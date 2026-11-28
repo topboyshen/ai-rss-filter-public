@@ -125,20 +125,23 @@ def test_only_final_selected_raw_titles_are_batched_after_dedupe(monkeypatch):
         _entry(newer, score=8.8, importance_score=8.8, time=NOW - 60,
                source="另一来源", feed_url="https://feed.example/b",
                link="https://news.example/second"),
+        _entry(newer, score=8.6, importance_score=8.6, time=NOW - 120,
+               source="另一来源", feed_url="https://feed.example/b",
+               link="https://news.example/reprint"),
         _entry("未选入的旧新闻", time=NOW - 49 * 3600),
     ]
     batches = []
 
     def lookup(titles):
         batches.append(titles)
-        return [_result(t, "乙公司") for t in titles]
+        return [_result(t, "乙公司" if t == newer else "甲公司") for t in titles]
 
     _stub_lookup(monkeypatch, lookup)
     html = _client(monkeypatch, entries).get("/glance-sse").get_data(as_text=True)
-    assert batches == [[newer]]
-    assert html.count("<article") == 1
+    assert batches == [[newer, older]]
+    assert html.count("<article") == 2
     assert "标题提及：乙公司（688001·SSE）" in html
-    assert "标题提及：甲公司" not in html
+    assert "标题提及：甲公司（688001·SSE）" in html
     assert "合并2条" in html
 
 

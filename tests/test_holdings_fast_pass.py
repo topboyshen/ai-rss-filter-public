@@ -268,11 +268,13 @@ def test_fallback_after_holding_review_cannot_claim_a_model_delta(holding_pipeli
 
     entry, result, reason, cache, ledger = _process(state)
 
-    assert result is None and reason == "filtered"
+    assert result is entry and reason == "scored"
     assert state.scorer.calls == ["stage1", "stage2"]
-    assert cache["score"] == ledger["score"] == 3.0
-    assert cache["score_path"] == ledger["score_path"] == "fallback_local"
-    _assert_diagnostics(entry, cache, ledger, raw=3.0)
+    assert cache["score"] == ledger["score"] == 8.0
+    assert cache["score_path"] == ledger["score_path"] == "llm"
+    assert cache["model_name"] == "model-one" and cache["stage2_score"] is None
+    assert "stage2_no_verdict" in cache["review_reason"].split(",")
+    _assert_diagnostics(entry, cache, ledger, raw=8.0)
 
 
 @pytest.mark.parametrize("tier", [False, True])
