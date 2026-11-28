@@ -88,7 +88,7 @@ def pipeline(monkeypatch):
             assert release.wait(3)
         if control["mode"] == "recovered":
             return _valid_quality_circuit_response()
-        if backend.name == "first":
+        if backend.name == "first" and control["mode"] != "all_timeout":
             return POLLUTED_TECH_EXAMPLE
         if control["mode"] == "fallback_recovered":
             return _valid_quality_circuit_response()
@@ -413,3 +413,27 @@ def test_real_refresh_resumes_article_missing_from_next_feeds_first_five(monkeyp
     assert len(_rows()[0]) == len(_rows()[1]) == 1
     assert _rows()[1][0]["score"] == 8.0
     assert first == preserved_first and first["status"] == "partial"
+
+def test_pure_outage_exhausts_without_score_or_low_threshold_publication(pipeline):
+    p = pipeline
+    p.control["mode"] = "all_timeout"
+    p.cfg["threshold"] = {"pass": 1.0, "notify": 1.0, "similarity": 0.6}
+    assert p.run() == (None, processor.SCORE_DEFERRED_REASON)
+    _make_due(p.cfg)
+    assert p.resume()["deferred"] == 1
+    _make_due(p.cfg)
+    assert p.resume()["terminal_unscored"] == 1
+    assert _record(p.cfg)["state"] == "exhausted"
+    assert _rows() == ([], [])
+    assert p.run(persist=False) == (None, processor.SCORE_TERMINAL_UNSCORED_REASON)
+    assert len(p.calls) == 6
+
+
+def test_webhook_only_pure_outage_can_recover_before_exhaustion(pipeline):
+    p = pipeline
+    p.control["mode"] = "all_timeout"
+    assert p.run(persist=False) == (None, processor.SCORE_DEFERRED_REASON)
+    assert _record(p.cfg) is None and _rows() == ([], [])
+    p.control["mode"] = "recovered"
+    assert p.run(persist=False)[1] == "scored"
+    assert len(_rows()[1]) == 1

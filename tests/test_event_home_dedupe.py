@@ -450,3 +450,31 @@ def test_block_and_correction_kind_are_part_of_slot_identity(
         "second": _candidate("second", title, right_block, right_kind),
     }
     assert home._select_distinct_items(items, candidates, 3) == items
+
+
+def test_equal_starting_claims_do_not_merge_distinct_latest_amounts(database):
+    ids = []
+    for index, amount in enumerate(("21.2", "22.2")):
+        event = _report_event(database, f"start-{index}", "甲公司披露项目进展",
+                              f"https://news.example/old-{index}", at=_ts(14, 9), priority=9)
+        ids.append(event)
+        _evidence(database, event, f"https://news.example/now-{index}",
+                  f"甲公司披露项目金额为{amount}亿元", at=_ts(15, 10))
+    items = home.load_home_event_digest(now=_ts(15, 12))["highlights"]
+    assert {item["event_id"] for item in items} == set(ids)
+
+
+def test_current_day_question_and_statement_are_distinct(database):
+    a = _seed(database, "statement", "甲公司储能项目已签约")
+    b = _seed(database, "question", "甲公司储能项目已签约？")
+    items = home.load_home_event_digest(now=_ts(15, 12))["highlights"]
+    assert {item["event_id"] for item in items} == {a, b}
+
+
+def test_byline_reprint_binds_the_latest_article_and_preserves_wire_date(database):
+    body = "甲公司披露海岛储能项目正式开工"
+    _seed(database, "first", "财联社11月15日电，" + body, hour=9)
+    _seed(database, "reprint", "格隆汇11月15日电，" + body, hour=10)
+    _seed(database, "different-date", "财联社11月14日电，" + body, hour=11)
+    items = home.load_home_event_digest(now=_ts(15, 12))["highlights"]
+    assert {item["sources"][0]["url"].rsplit("/", 1)[1] for item in items} == {"reprint", "different-date"}

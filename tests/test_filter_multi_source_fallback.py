@@ -330,7 +330,7 @@ def test_complete_combination_cache_avoids_repeating_individual_reads(multi_clie
 
 
 @pytest.mark.parametrize("failure_location", ["database", "cold"])
-def test_failure_preserves_existing_exception_and_does_not_cache_partial_output(
+def test_failure_preserves_available_source_and_does_not_cache_partial_output(
     multi_client, failure_location
 ):
     client, state = multi_client
@@ -340,12 +340,28 @@ def test_failure_preserves_existing_exception_and_does_not_cache_partial_output(
     else:
         state.cold[B] = RuntimeError("cold unavailable")
 
-    with pytest.raises(RuntimeError, match="unavailable"):
-        _get(client)
+    response = _get(client)
+    assert response.status_code == 200
+    assert _titles(response) == {"cached-A"}
+    assert response.headers["X-Filter-Multi-State"] == "partial"
 
     assert state.cache_writes == []
     if failure_location == "cold":
         assert state.acquired == state.released == 1
+
+
+def test_all_sources_failing_returns_retryable_unavailable(multi_client):
+    client, state = multi_client
+    state.rows[A] = RuntimeError("unavailable")
+    state.cold[B] = ([], {}, "upstream timeout", "B")
+
+    response = _get(client)
+
+    assert response.status_code == 503
+    assert response.headers["X-Filter-State"] == "unavailable"
+    assert response.headers["Retry-After"] == "30"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert state.cache_writes == []
 
 
 def test_mixed_source_cold_fallback_still_obeys_capacity(multi_client):
@@ -369,3 +385,24 @@ def test_multi_source_authentication_still_precedes_reads(multi_client, monkeypa
 
     assert response.status_code == 401
     assert state.cache_reads == state.db_reads == state.cold_reads == []
+
+
+@pytest.mark.parametrize("fault", [RuntimeError("transport failure"), "upstream timeout", None])
+def test_single_cold_outage_and_successful_empty_have_distinct_status(multi_client, monkeypatch, fault):
+    client, state = multi_client
+    stats = dict.fromkeys(("total", "passed", "cache_hits", "similarity_hits", "blacklist_hits", "api_calls"), 0)
+    state.cold[A] = fault if isinstance(fault, Exception) else ([], stats, fault, "A")
+    monkeypatch.setattr(feed_routes.DB, "log_request", lambda **_kw: None)
+    monkeypatch.setattr(feed_routes, "flush_stats", lambda *_a: None)
+
+    response = client.get("/filter", query_string={"url": A})
+
+    if fault:
+        assert response.status_code == 503
+        assert response.headers["X-Filter-State"] == "unavailable"
+        assert response.headers["Cache-Control"] == "no-store"
+    else:
+        assert response.status_code == 200
+        assert response.headers["X-Filter-State"] == "complete"
+        assert _titles(response) == set()
+    assert state.acquired == state.released == 1

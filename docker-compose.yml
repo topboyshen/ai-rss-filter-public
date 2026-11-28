@@ -20,6 +20,11 @@ services:
     # Leave headroom above Redis maxmemory for AOF rewrite and allocator
     # overhead, while preventing one cache process from exhausting the host.
     mem_limit: 384m
+    logging: &log-rotation
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     pids_limit: 128
     command:
       - redis-server
@@ -55,6 +60,7 @@ services:
     build: .
     image: ${IMAGE_REF:?set IMAGE_REF to an immutable version or sha256 digest}
     mem_limit: 768m
+    logging: *log-rotation
     pids_limit: 256
     command: /app/start.sh
     expose:
@@ -87,7 +93,7 @@ services:
       AI_FILTER_INTEGRATION_TOKEN: ""
       AI_FILTER_INTEGRATION_TOKEN_FILE: /run/secrets/ai_filter_integration_token
       AI_FILTER_DASHBOARD_SESSION_TTL_SECONDS: 28800
-      PUBLIC_BASE_URL: https://example.invalid
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       REDIS_URL: redis://redis:6379/0
       WEBHOOK_SPOOL_DIR: /app/data/webhook_spool
       JIN10_SOURCE_URL: http://rsshub:1200/jin10
@@ -147,6 +153,7 @@ services:
   ai-filter-web:
     image: nginx:stable-alpine@sha256:0d3b80406a13a767339fbe2f41406d6c7da727ab89cf8fae399e81f780f814d1
     mem_limit: 128m
+    logging: *log-rotation
     pids_limit: 64
     ports:
       - "127.0.0.1:5000:5000"
@@ -177,6 +184,7 @@ services:
     build: .
     image: ${IMAGE_REF:?set IMAGE_REF to an immutable version or sha256 digest}
     mem_limit: 768m
+    logging: *log-rotation
     pids_limit: 256
     command: python worker_main.py
     environment:
@@ -252,6 +260,7 @@ services:
     build: .
     image: ${IMAGE_REF:?set IMAGE_REF to an immutable version or sha256 digest}
     mem_limit: 384m
+    logging: *log-rotation
     pids_limit: 128
     command: python workers/market_close_collector.py
     # This one-shot only needs the explicitly scoped settings below. Do not
@@ -291,6 +300,7 @@ services:
     build: .
     image: ${IMAGE_REF:?set IMAGE_REF to an immutable version or sha256 digest}
     mem_limit: 768m
+    logging: *log-rotation
     pids_limit: 256
     command: python scripts/run_event_enrichment.py --days 7 --limit 5000 --max-pairs 10000
     environment:
@@ -322,6 +332,7 @@ services:
     build: .
     image: ${IMAGE_REF:?set IMAGE_REF to an immutable version or sha256 digest}
     mem_limit: 384m
+    logging: *log-rotation
     pids_limit: 128
     command: python workers/security_master_collector.py
     # The fixed CNINFO/Tencent adapters need no application or LLM secrets.
@@ -360,6 +371,7 @@ services:
     # Pin the validated derived artifact, not its unpatched upstream base.
     image: ghcr.io/topboyshen/ai-rss-filter-rsshub-compat@sha256:75e83ea300ba883de3d2d0877071c4bd54c46eabbd82c6a4cba30526ef795610
     mem_limit: 768m
+    logging: *log-rotation
     pids_limit: 256
     # Publish for Glance (host-gateway/172.17.0.1) and Miniflux (127.0.0.1).
     # Internal stack clients still use http://rsshub:1200 on ai-net.

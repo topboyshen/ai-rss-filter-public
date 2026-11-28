@@ -15,6 +15,7 @@ from typing import Optional, Tuple, List, Dict, Any
 from urllib.parse import quote
 
 from core.article_identity import article_identity_key, is_safe_article_url
+from db.llm_budget import account as account_llm_budget, limits as llm_budget_limits
 from db.first_rejection_evidence import (
     init_first_rejection_storage,
     safe_bounded_int,
@@ -29,6 +30,7 @@ from db.feed_config import (  # noqa: F401  re-exported public surface
     get_feed_config,
 )
 from db.score_quality import init_score_quality_storage
+from db import telegram_outbox
 from db.event_report_indexes import init_event_report_indexes
 from db.request_logs import get_request_logs, log_request
 from db.news_processing import (
@@ -527,6 +529,7 @@ def init_db() -> None:
             _init_score_bridge(cursor)
             _init_event_reference_triggers(cursor)
             init_integration_signal_outbox(conn)
+            telegram_outbox.init_storage(conn)
             _init_request_logs(cursor)
             _init_feed_health(cursor)
             _init_llm_call_logs(cursor)
@@ -2308,6 +2311,9 @@ def _init_feed_health(cursor) -> None:
 
 
 def _init_llm_call_logs(cursor) -> None:
+    cursor.execute("""CREATE TABLE IF NOT EXISTS llm_daily_budget (
+        day INTEGER PRIMARY KEY, calls INTEGER NOT NULL, tokens INTEGER NOT NULL, cost REAL NOT NULL
+    )""")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS llm_call_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2342,6 +2348,7 @@ def _init_llm_call_logs(cursor) -> None:
         ("usage_status", "TEXT NOT NULL DEFAULT 'legacy'"),
         ("processing_id", "TEXT NOT NULL DEFAULT ''"),
         ("article_key", "TEXT NOT NULL DEFAULT ''"),
+        ("budget_day", "INTEGER"),
     ):
         _add_column(cursor, "llm_call_logs", column, definition)
     cursor.execute(
@@ -5147,6 +5154,13 @@ def update_cached_entry_score_states(updates: List[Dict[str, Any]]) -> int:
     return inserted
 
 
+def _commit_scored_cache(conn, link, strategy, explanation, signal, notice, observed_at):
+    write_cache_score_explanation(conn, link, explanation, signal)
+    if notice is not None:
+        telegram_outbox.enqueue(conn, link, strategy, notice, observed_at)
+    _commit_dashboard_inputs(conn)
+
+
 def set_cached_entry(
     link: str, title: str, raw_title: str, score: float,
     tag: str, logic: str, summary: str = "", feed_url: str = "",
@@ -5159,6 +5173,7 @@ def set_cached_entry(
     direction: str = "中性", created_at: Optional[int] = None,
     backtest_signal: Optional[Dict[str, Any]] = None,
     score_explanation: Optional[Dict[str, Any]] = None,
+    telegram_notice: Optional[tuple[str, str]] = None,
 ) -> Tuple[str, int]:
     score_path = normalize_score_path(score_path)
     if score_path and not is_recognized_score_path(score_path):
@@ -5397,8 +5412,7 @@ def set_cached_entry(
                     raise RuntimeError(
                         "required backtest signal revision was not inserted"
                     )
-            write_cache_score_explanation(conn, link, explanation, stable_signal)
-            _commit_dashboard_inputs(conn)
+            _commit_scored_cache(conn, link, strategy_version, explanation, stable_signal, telegram_notice, observed_at)
             return event_id, event_version
 
 
@@ -6027,6 +6041,7 @@ def log_llm_call(
     usage_status: str = "legacy",
     processing_id: str = "",
     article_key: str = "",
+    budget_reservation=None,
 ) -> int:
     """Record one physical call and return its committed log row ID."""
     bounded_attempt_kind = str(attempt_kind or "").strip().lower()
@@ -6045,8 +6060,8 @@ def log_llm_call(
                 "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
                 "prompt_tokens, completion_tokens, total_tokens, estimated_cost, latency_ms, "
                 "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
-                "format_retry, usage_status, processing_id, article_key) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "format_retry, usage_status, processing_id, article_key, budget_day) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     timestamp, purpose, backend_name, model_name,
                     int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
@@ -6055,12 +6070,15 @@ def log_llm_call(
                     str(request_id or "").strip()[:128], bounded_attempt_kind,
                     bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
                     str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
+                    budget_reservation.day if budget_reservation else None,
                 ),
             )
             # Keep the Dashboard's cumulative counter aligned with the
             # authoritative attempt log for every application path (polling,
             # webhook, digest, band, and preference extraction). Per-feed
             # request_logs retain their own ContextVar-scoped count.
+            account_llm_budget(conn, timestamp, budget_reservation, bounded_usage_status,
+                               int(total_tokens or 0), float(estimated_cost or 0))
             conn.execute(
                 "UPDATE api_stats SET api_calls_made=api_calls_made+1, "
                 "updated_at=? WHERE id=1",
@@ -6176,7 +6194,7 @@ def get_llm_cost_stats(
         "window_start_utc": utc_naive_fromtimestamp(cutoff).isoformat() + "Z",
         "window_end_utc": utc_naive_fromtimestamp(window_end).isoformat() + "Z",
         "all_strategies": all_strategies,
-        "budget_enforced": False,
+        "budget_enforced": any(llm_budget_limits(cfg)),
         "by_model": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_model],
         "by_purpose": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_purpose],
     }

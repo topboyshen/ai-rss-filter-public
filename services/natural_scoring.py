@@ -48,6 +48,29 @@ def _payload(entry, prompt, feed_url, few_shot_context):
     return payload
 
 
+def overflow_state(entry, prompt, cfg, feed_url, few_shot_context, *, capture):
+    """Queue an unseen article at zero model attempts on a natural refresh."""
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    link = entry["link"]
+    try:
+        with store.locked_record(strategy, link) as record:
+            if record is not None:
+                return record.data["state"]
+        if not capture:
+            return "pending"
+        payload = _payload(entry, prompt, feed_url, few_shot_context)
+        outcome = store.enqueue(strategy, link, payload, initial_attempts=0)
+        if outcome == "stored":
+            return "pending"
+        if outcome == "duplicate":
+            with store.locked_record(strategy, link) as record:
+                if record is not None:
+                    return record.data["state"]
+    except OSError:
+        logger.warning("[NaturalContinuation] overflow journal unavailable")
+    return "unadmitted"
+
+
 def _entry(payload):
     entry = feedparser.FeedParserDict(
         title=payload["title"], link=payload["link"], summary=payload["summary"],
@@ -184,6 +207,15 @@ def durable_attempt():
     if session is None or session.record is None:
         return None
     return session.record.data["attempts"]
+
+
+def exhaust_without_verdict():
+    """Close the locked journal after its last paid round produced no score."""
+    session = _active.get()
+    data = session.record.data
+    data.update(state="exhausted", updated_at=time.time())
+    session.record.save(data)
+    raise ContinuationTerminalUnscored("exhausted")
 
 
 def current_processing_metadata():

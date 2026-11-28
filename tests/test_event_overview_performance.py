@@ -164,8 +164,12 @@ def test_stocks_work_does_not_grow_with_unrelated_mappings(
         "SEARCH mapping USING INDEX uq_event_securities_current (event_id=?" in step
         for step in plan
     ) >= (2 if has_mapping else 1), diagnostic
+    # SQLite 3.40 materializes and scans the event-scoped mapping_candidates
+    # CTE. Only scans or automatic indexes on the physical mapping table
+    # violate this contract; the progress bound also checks actual work.
     assert not any(
-        "SCAN mapping" in step or ("AUTOMATIC" in step and "mapping" in step)
+        step.split()[:2] == ["SCAN", "mapping"]
+        or (step.startswith("SEARCH mapping ") and "AUTOMATIC" in step)
         for step in plan
     ), diagnostic
     assert grown_steps <= initial_steps + 1_000, diagnostic

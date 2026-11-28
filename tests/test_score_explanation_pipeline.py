@@ -324,9 +324,10 @@ def test_fallback_stage_is_not_a_model_to_model_delta(pipeline, stage1_fallback)
     entry, result, reason = _process(pipeline)
 
     assert result is entry and reason == "scored"
-    expected_path = "stage2" if stage1_fallback else "fallback_local"
+    expected_path = "stage2" if stage1_fallback else "llm"
     assert entry.scoring_meta["score_path"] == expected_path
-    _assert_explanation(entry, _expected(raw=7.0, adjustment=0.0, margin=0.0))
+    raw = 7.0 if stage1_fallback else 8.0
+    _assert_explanation(entry, _expected(raw=raw, adjustment=0.0, margin=raw - 7.0))
 
 
 def test_invalid_stage1_sentinel_cannot_become_delta_after_hint_triggers_stage2(

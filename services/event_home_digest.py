@@ -17,6 +17,7 @@ from typing import Any
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from core.briefing_copies import display_copy_key
 from db.database import get_read_only_connection
 from services import event_daily_report as daily
 from services.event_radar_query import EventRadarUnavailableError, _safe_external_url
@@ -217,10 +218,54 @@ def _primary_observation(state: dict[str, Any]) -> dict[str, Any]:
     return max(candidates, key=daily._ingest_order)
 
 
+def _home_group_key(group):
+    """Fold only literal reprints with the same evidence history before classification."""
+    periods = []
+    for field in ("today", "prior"):
+        facts = set()
+        for row in group[field]:
+            title = row["claim_text"]
+            if len(title) >= 1000 or title.endswith(("…", "...")):
+                return None
+            identity = display_copy_key({"raw_title": title}, row["observed_at"])
+            facts.add((identity or title, row["stance"], daily._correction_kind(row)))
+        periods.append(frozenset(facts))
+    return tuple(periods)
+
+
+def _confirmed_plan_update(state):
+    """Require a later publisher statement that changes only the plan's stage."""
+    if state["block"] != "pending":
+        return None
+    latest = max(state["fresh"], key=daily._ingest_order)
+    title = latest["claim_text"]
+    if (daily._PENDING_RE.search(title) or any(mark in title for mark in ("?", "？"))
+            or len(title) >= 1000 or title.endswith(("…", "..."))):
+        return None
+    # Compare the full text. All counterparties, amounts, dates and qualifiers
+    # must match. A later discussion of the same project cannot clear a plan.
+    earlier, count = re.subn(r"已(签约|签署|开工|投产)", r"拟\1", title)
+    if count != 1:
+        return None
+    unresolved = [row for row in state["fresh"] if daily._PENDING_RE.search(row["claim_text"])]
+    if unresolved and all(row["claim_text"] == earlier and row["observed_at"] < latest["observed_at"]
+                          for row in unresolved):
+        return title
+    return None
+
+
 def _build_home_event_digest(conn: sqlite3.Connection, now: int, deadline: float) -> dict[str, Any]:
     day = datetime.fromtimestamp(now, daily.REPORT_TZ).date()
-    metadata, items, candidates, members = daily.prepare_daily_report(conn, day, now)
+    metadata, items, candidates, members = daily.prepare_daily_report(conn, day, now, group_key=_home_group_key)
     _check_deadline(deadline)
+    completed_plans = {}
+    for item in items:
+        state = candidates[item["event_id"]][1]
+        completed = _confirmed_plan_update(state)
+        if completed:
+            item["block"] = state["block"] = "advanced"
+            state["pending_language"] = False
+            completed_plans[item["event_id"]] = completed
     highlights = [
         item for key in ("new", "advanced", "pending")
         for item in daily.eligible_report_items(items, key)
@@ -252,6 +297,8 @@ def _build_home_event_digest(conn: sqlite3.Connection, now: int, deadline: float
     )
     for block in selected:
         for item in block["entries"]:
+            if item["event_id"] in completed_plans:
+                item["change"] = f"此前报道为计划，随后原文更新为：{completed_plans[item['event_id']]}"
             if candidates[item["event_id"]][1]["background_corrections"]:
                 item["background_note"] = "此前已有否认／更正，新增报道不代表推翻"
     _check_deadline(deadline)

@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from flask import Response, request
 from core.config import load_config
+from core.briefing_copies import display_copy_key
 from core.digest_engine import dedupe_articles, enrich_article_analysis
 from scoring_provenance import (
     NON_SUBSTANTIVE_SCORE_PATHS,
@@ -445,7 +446,7 @@ def _select_balanced_cards(
             continue
         prepared.append({**entry, "time_ts": ts})
 
-    deduped = dedupe_articles(prepared)
+    deduped = dedupe_articles(prepared, display_surface="realtime")
     fresh = [entry for entry in deduped if _entry_timestamp(entry) >= primary_cutoff]
     fallback = [entry for entry in deduped if _entry_timestamp(entry) < primary_cutoff]
     selected: list[dict] = []
@@ -794,17 +795,25 @@ def _cache_table_columns(conn, table: str) -> set[str]:
     return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
-def _first_seen_cache_projection(conn) -> str:
-    """Expose the source-ingest clock when the additive table exists."""
-    has_sources = bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_sources'"
-    ).fetchone())
-    if not has_sources:
-        return "NULL AS first_seen_at"
-    return (
-        "(SELECT MIN(s.first_seen_at) FROM article_sources AS s "
-        "WHERE s.link = cache.link) AS first_seen_at"
-    )
+def _optional_card_projections(conn):
+    """Use the ingest clock and protect mapped events when those tables exist."""
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('article_sources','event_securities')"
+    )}
+    first_seen = "NULL AS first_seen_at"
+    if "article_sources" in tables:
+        first_seen = (
+            "(SELECT MIN(s.first_seen_at) FROM article_sources AS s "
+            "WHERE s.link = cache.link) AS first_seen_at"
+        )
+    copy_partition = "realtime_copy_key(raw_title, direction, COALESCE(first_seen_at, created_at), selection_identity)"
+    if "event_securities" in tables:
+        copy_partition = (
+            "CASE WHEN EXISTS (SELECT 1 FROM event_securities AS m WHERE "
+            "m.event_id=representatives.canonical_id AND m.is_current=1) "
+            f"THEN selection_identity ELSE {copy_partition} END"
+        )
+    return first_seen, copy_partition
 
 
 def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, feed_url, source):
@@ -874,8 +883,17 @@ def _realtime_identity_ctes(has_event_graph: bool) -> str:
     """
 
 
+def _display_copy_partition(raw_title, direction, timestamp, selection_identity):
+    # Distinct persisted events can be newspaper reprints. This key is used
+    # only to select a whole card; it never reassigns evidence or scores.
+    identity = display_copy_key({"raw_title": raw_title, "direction": direction}, timestamp)
+    if identity is None:
+        return selection_identity
+    return "copy:" + repr(identity)
+
+
 def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, limit,
-                             has_event_graph):
+                             has_event_graph, copy_partition):
     """Bound returned candidates per source/window after eligibility and identity.
 
     The 48-hour SQL population is scanned/ranked, but at most
@@ -907,6 +925,7 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
         })
 
     conn.create_function("realtime_eligible", 5, eligible)
+    conn.create_function("realtime_copy_key", 4, _display_copy_partition)
     return conn.execute(f"""
         WITH RECURSIVE candidates AS ({query}), eligible AS (
             SELECT *, created_at >= ? AS fresh_window
@@ -921,7 +940,7 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
                 ORDER BY created_at DESC, score DESC, link
             ) AS freshness_rank FROM identified
         ), representatives AS (
-            SELECT semantic.title, semantic.raw_title, fresh.link, semantic.score,
+            SELECT fresh.title, fresh.raw_title, fresh.link, semantic.score,
                    semantic.tag, semantic.logic, fresh.created_at,
                    fresh.first_seen_at, fresh.feed_url,
                    semantic.direction, semantic.event_id, semantic.event_version,
@@ -933,13 +952,18 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
               ON fresh.selection_identity = semantic.selection_identity
              AND fresh.freshness_rank = 1
             WHERE semantic.semantic_rank = 1
+        ), copies AS (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY {copy_partition}
+                ORDER BY created_at DESC, score DESC, link
+            ) AS copy_rank FROM representatives
         ), ranked AS (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY feed_url, fresh_window
                 ORDER BY (score >= {REALTIME_STRONG_SCORE}) DESC,
                          CASE WHEN score >= {REALTIME_STRONG_SCORE} THEN score ELSE 0 END DESC,
                          created_at DESC, link
-            ) AS candidate_rank FROM representatives
+            ) AS candidate_rank FROM copies WHERE copy_rank = 1
         )
         SELECT * FROM ranked WHERE candidate_rank <= ?
         ORDER BY score DESC, created_at DESC, link
@@ -965,6 +989,20 @@ def _allowed_feed_urls(conn, cfg: dict, feed_url: Optional[str], cutoff: str) ->
             continue
         allowed.append(row_feed_url)
     return allowed
+
+
+def _realtime_event_sql(has_event_identity, event_columns):
+    event_join = (
+        "LEFT JOIN events AS event ON event.event_id = cache.event_id"
+        if has_event_identity else ""
+    )
+    has_event_graph = has_event_identity and {"merge_state", "merged_into"}.issubset(event_columns)
+    event_graph_projection = (
+        "event.version AS resolved_event_version, event.merge_state AS event_merge_state, "
+        "event.merged_into AS event_merged_into" if has_event_graph
+        else "0 AS resolved_event_version, '' AS event_merge_state, NULL AS event_merged_into"
+    )
+    return event_join, has_event_graph, event_graph_projection
 
 
 def _load_from_db(
@@ -1038,10 +1076,7 @@ def _load_from_db(
             _strategy_clause(cfg, strategy_params)
             if "strategy_version" in columns else ""
         )
-        event_join = (
-            "LEFT JOIN events AS event ON event.event_id = cache.event_id"
-            if has_event_identity else ""
-        )
+        event_join, has_event_graph, event_graph_projection = _realtime_event_sql(has_event_identity, event_columns)
         placeholders = ",".join("?" for _ in allowed_feed_urls)
         irrelevant_tags = sorted(IRRELEVANT_TAGS)
         irrelevant_placeholders = ",".join("?" for _ in irrelevant_tags)
@@ -1052,16 +1087,11 @@ def _load_from_db(
             *public_score_path_params,
             *strategy_params,
         ]
-        has_event_graph = has_event_identity and {"merge_state", "merged_into"}.issubset(event_columns)
-        event_graph_projection = (
-            "event.version AS resolved_event_version, event.merge_state AS event_merge_state, "
-            "event.merged_into AS event_merged_into" if has_event_graph
-            else "0 AS resolved_event_version, '' AS event_merge_state, NULL AS event_merged_into"
-        )
+        first_seen_projection, copy_partition = _optional_card_projections(conn)
         query = f"""
             SELECT cache.title, {raw_title_projection}, cache.link,
                    {importance_projection} AS score,
-                   cache.tag, cache.logic, cache.created_at, {_first_seen_cache_projection(conn)}, cache.feed_url,
+                   cache.tag, cache.logic, cache.created_at, {first_seen_projection}, cache.feed_url,
                    {direction_projection},
                    {event_projection},
                    {score_path_projection}, {strategy_projection},
@@ -1079,7 +1109,7 @@ def _load_from_db(
         """
         rows = _realtime_candidate_rows(
             conn, query, params, cfg=cfg, feed_urls=allowed_feed_urls,
-            min_score=min_score, limit=limit, has_event_graph=has_event_graph,
+            min_score=min_score, limit=limit, has_event_graph=has_event_graph, copy_partition=copy_partition,
         )
         clean = []
         for r in rows:

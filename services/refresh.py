@@ -82,9 +82,11 @@ def _incomplete_feed_reason(stats):
     deferred = int(stats.get("score_deferred", 0))
     terminal = int(stats.get("score_terminal_unscored", 0))
     errors = int(stats.get("entry_errors", 0))
-    if missing or deferred or terminal or errors:
+    overflow = int(stats.get("rss_overflow_pending", 0))
+    if missing or deferred or terminal or errors or overflow:
         return (f"采集或评分未完整完成: source_unrecognized={missing}, "
-                f"score_deferred={deferred}, score_terminal_unscored={terminal}, entry_errors={errors}")
+                f"score_deferred={deferred}, score_terminal_unscored={terminal}, entry_errors={errors}, "
+                f"rss_overflow_pending={overflow}, rss_overflow_unadmitted={stats.get('rss_overflow_unadmitted', 0)}")
     return None
 
 
@@ -161,7 +163,7 @@ def _execute_feed_refresh():
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
     succeeded_sources = partial_sources = source_unrecognized = score_deferred = 0
-    score_terminal_unscored = 0
+    score_terminal_unscored = rss_overflow = rss_overflow_unadmitted = 0
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
     logger.info("[Refresh] refresh_id=%s", refresh_id)
@@ -175,6 +177,8 @@ def _execute_feed_refresh():
                 source_unrecognized += int(stats.get("source_unrecognized", 0))
                 score_deferred += int(stats.get("score_deferred", 0))
                 score_terminal_unscored += int(stats.get("score_terminal_unscored", 0))
+                rss_overflow += int(stats.get("rss_overflow_pending", 0))
+                rss_overflow_unadmitted += int(stats.get("rss_overflow_unadmitted", 0))
                 if incomplete and not error:
                     partial_sources += 1
                 if error or incomplete:
@@ -226,6 +230,8 @@ def _execute_feed_refresh():
             "partial_sources": partial_sources,
             "source_unrecognized_entries": source_unrecognized,
             "score_deferred_entries": score_deferred,
+            "rss_overflow_pending": rss_overflow,
+            "rss_overflow_unadmitted": rss_overflow_unadmitted,
             "score_terminal_unscored_entries": score_terminal_unscored,
             "failures": failures,
             "score_continuations": continuations,

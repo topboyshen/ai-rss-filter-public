@@ -161,7 +161,7 @@ def test_legacy_database_full_title_sidecar_does_not_change_selection_title(tmp_
     assert escape_html(LONG_TITLE) in sse_engine._render_cards(entries, reading=True)
 
 
-def test_legacy_cross_source_title_follows_scoring_owner_not_freshest_link(monkeypatch):
+def test_legacy_long_titles_with_different_updates_keep_their_own_links_and_scores(monkeypatch):
     prefix = "企业发布投资计划并详细说明项目的建设和实施范围，" * 8
     low_title, high_title = prefix + "原先方案。", prefix + "更新方案。"
     entries = [
@@ -172,10 +172,10 @@ def test_legacy_cross_source_title_follows_scoring_owner_not_freshest_link(monke
     ]
     html = _client(monkeypatch, entries).get("/glance-sse").get_data(as_text=True)
 
-    assert html.count("<article") == 1
-    assert high_title in html and low_title not in html
+    assert html.count("<article") == 2
+    assert high_title in html and low_title in html
     assert 'href="https://news.example/fresh-copy"' in html
-    assert "阅读优先级 7.5/10" in html  # Existing independent importance_score behavior.
+    assert "阅读优先级 7.5/10" in html and "阅读优先级 8.8/10" in html
 
 
 @pytest.mark.parametrize("raw_title", ["", "明确的原始标题"])

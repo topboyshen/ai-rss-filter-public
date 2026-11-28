@@ -317,3 +317,15 @@ def test_home_and_daily_preserve_numeric_identity_differences(database):
     report = daily.load_daily_report("2026-10-05", now=_ts(5, 12))
     assert [item["event_id"] for item in digest["highlights"]] == [greater]
     assert _block(report, "new")["entries"][0]["event_id"] == greater
+
+
+def test_completed_plan_binds_matching_latest_claim_and_preserves_other_pending_changes(database):
+    event = _seed(database, "planned", "甲公司储能项目拟签约，金额21.2亿元", hour=9)
+    _evidence(database, event, "https://news.example/completed", "甲公司储能项目已签约，金额21.2亿元", at=_ts(5, 10))
+    item, = home.load_home_event_digest(now=_ts(5, 12))["highlights"]
+    assert item["block"] == "advanced" and item["sources"][0]["url"].endswith("/completed")
+    assert item["title"] in item["change"]
+
+    _evidence(database, event, "https://news.example/second", "甲公司储能项目拟签约，金额3亿元", at=_ts(5, 11))
+    item, = home.load_home_event_digest(now=_ts(5, 12))["highlights"]
+    assert item["block"] == "pending" and item["sources"][0]["url"].endswith("/second")

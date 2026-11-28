@@ -10,8 +10,7 @@ import re
 from urllib.parse import urlsplit
 
 
-def _origin(variable: str) -> str | None:
-    value = os.environ.get(variable, "")
+def _origin(value: str) -> str | None:
     if not value or len(value) > 2048 or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
         return None
     if any(char in value for char in "\\\"'<>%"):
@@ -42,8 +41,36 @@ def _origin(variable: str) -> str | None:
 
 
 def dashboard_origin() -> str | None:
-    return _origin("AI_FILTER_PUBLIC_DASHBOARD_ORIGIN")
+    return _origin(os.environ.get("AI_FILTER_PUBLIC_DASHBOARD_ORIGIN", ""))
 
 
 def news_home_origin() -> str | None:
-    return _origin("AI_FILTER_NEWS_HOME_ORIGIN")
+    return _origin(os.environ.get("AI_FILTER_NEWS_HOME_ORIGIN", ""))
+
+
+def _external_base(value: str) -> str | None:
+    """Validate the configured origin and preserve a reverse proxy's path prefix."""
+    if not value or len(value) > 2048 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    if any(c in value for c in ('\\', '"', "'", '<', '>', '?', '#')):
+        return None
+    try:
+        parsed = urlsplit(value)
+        origin = _origin(f"{parsed.scheme}://{parsed.netloc}")
+    except ValueError:
+        return None
+    if not origin:
+        return None
+    host = parsed.hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass
+    return origin + parsed.path.rstrip("/")
+
+
+def briefing_public_base() -> str | None:
+    return _external_base(os.environ.get("PUBLIC_BASE_URL", "")) or _external_base(dashboard_origin() or "")

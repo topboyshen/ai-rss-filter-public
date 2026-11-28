@@ -16,6 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from core.briefing_copies import display_copy_key
 from core.asset_mapping import classify_policy_region
 from core.theme_rules import (
     article_primary_theme_text,
@@ -25,7 +26,7 @@ from core.theme_rules import (
 )
 
 
-_POLICY_SCHEMA_VERSION = "briefing-assembly-v2"
+_POLICY_SCHEMA_VERSION = "briefing-assembly-v3"
 _DEFAULT_POLICY = {
     "enabled": False,
     "max_themes": 4,
@@ -354,6 +355,32 @@ def _normalized_limit(value: Any, article_count: int) -> int:
     return max(0, min(article_count, parsed))
 
 
+def _rank_distinct_candidates(source_articles, cfg, theme_resolver):
+    candidates: list[_Candidate] = []
+    for index, article in enumerate(source_articles):
+        mapping = article if isinstance(article, Mapping) else {}
+        candidates.append(_Candidate(
+            article=article,
+            input_index=index,
+            theme=_primary_theme(mapping, cfg, theme_resolver),
+            score=_score(mapping),
+            created_at=_timestamp(mapping),
+            identity=_article_identity(mapping),
+        ))
+    seen = set()
+    ranked = []
+    for candidate in sorted(candidates, key=lambda item: item.rank):
+        article = candidate.article
+        key = display_copy_key(article, candidate.created_at) if isinstance(article, Mapping) else None
+        if key is not None:
+            identity = (candidate.theme, key)
+            if identity in seen:
+                continue
+            seen.add(identity)
+        ranked.append(candidate)
+    return ranked
+
+
 def assemble_briefing_candidates(
     articles: Sequence[Mapping[str, Any]],
     cfg: Optional[Mapping[str, Any]],
@@ -409,18 +436,8 @@ def assemble_briefing_candidates(
             },
         }
 
-    candidates: list[_Candidate] = []
-    for index, article in enumerate(source_articles):
-        mapping = article if isinstance(article, Mapping) else {}
-        candidates.append(_Candidate(
-            article=article,
-            input_index=index,
-            theme=_primary_theme(mapping, cfg, theme_resolver),
-            score=_score(mapping),
-            created_at=_timestamp(mapping),
-            identity=_article_identity(mapping),
-        ))
-    ranked = sorted(candidates, key=lambda candidate: candidate.rank)
+    ranked = _rank_distinct_candidates(source_articles, cfg, theme_resolver)
+    base_audit["display_copy_count"] = len(source_articles) - len(ranked)
 
     eligible_themes: list[str] = []
     for candidate in ranked:

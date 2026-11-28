@@ -5,18 +5,21 @@
 输出结构化报告，支持 JSON / HTML / Markdown / RSS 多种格式。
 """
 
+import hashlib
 import json
 import logging
 import math
 import re
 from collections import defaultdict
-from utils.beijing_time import beijing_now, beijing_fromtimestamp
+from datetime import datetime
+from utils.beijing_time import BEIJING_TZ, beijing_now, beijing_fromtimestamp
 from html import unescape as html_unescape
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlsplit
 
 from core.scorer import RateLimitTimeoutException, Scorer, select_llm_backends
 from core.asset_mapping import format_mapping, map_article_to_assets
+from core.briefing_copies import display_copy_key
 from core.briefing_assembly import (
     assemble_briefing_candidates,
     briefing_policy_fingerprint,
@@ -27,6 +30,7 @@ from core.briefing_grounding import ground_theme_commentary
 from core.config import config
 from scoring_explanation import EXPLANATION_FIELDS
 from core.theme_rules import canonical_theme_name, theme_display_name
+from services.navigation_origins import briefing_public_base
 from services.quant_market_context import (
     quant_market_context_text,
     render_quant_market_context_html,
@@ -265,7 +269,7 @@ def _article_source_keys(article: Dict[str, Any]) -> set[str]:
     return result
 
 
-def dedupe_articles(articles: List[Dict[str, Any]], limit: Optional[int] = None) -> List[Dict[str, Any]]:
+def dedupe_articles(articles: List[Dict[str, Any]], limit: Optional[int] = None, *, display_surface=None) -> List[Dict[str, Any]]:
     """Merge by canonical persisted event ID; use titles only for legacy rows."""
     articles = list(articles or [])
     event_references = _canonical_event_references(articles)
@@ -286,6 +290,13 @@ def dedupe_articles(articles: List[Dict[str, Any]], limit: Optional[int] = None)
             key = "unresolved-event-row:" + str(
                 article.get("link") or id(article)
             )
+        elif display_surface:
+            canonical_id, canonical_version = "", 0
+            identity = display_copy_key(
+                article, _article_timestamp(article), distinguish_wire=True,
+                compare_direction=display_surface != "realtime",
+            )
+            key = f"briefing-title:{identity!r}" if identity else f"briefing-row:{article.get('link') or id(article)}"
         else:
             canonical_id, canonical_version = "", 0
             legacy_key = normalize_event_key(article.get("title", ""))
@@ -1047,7 +1058,7 @@ def aggregate_themes(
     if assembly_enabled:
         if assembly_audit is None:
             selected, assembly_audit = assemble_briefing_candidates(
-                dedupe_articles(source_articles),
+                dedupe_articles(source_articles, display_surface="briefing"),
                 cfg,
                 limit=min(20, len(source_articles)) if limit is None else limit,
             )
@@ -1460,6 +1471,66 @@ def render_themes_markdown(result: Dict[str, Any], period_hours: int) -> str:
     return "\n".join(lines)
 
 
+def _theme_anchor(theme):
+    name = canonical_theme_name(theme.get("theme") or theme.get("theme_display_name"))
+    return "theme-" + hashlib.sha256(name.encode()).hexdigest()[:24]
+
+
+def _theme_rss_item(theme, result):
+    articles = theme.get("articles") or []
+    evidence = sorted({
+        str(article.get("event_id") or article.get("link") or article.get("title") or "")
+        for article in articles
+    } - {""})
+    anchor = _theme_anchor(theme)
+    digest = hashlib.sha256(json.dumps([anchor, evidence], ensure_ascii=False).encode()).hexdigest()
+    timestamp = max([_article_timestamp({"created_at": theme.get("latest_at")}),
+                     *(_article_timestamp(a) for a in articles)])
+    if timestamp <= 0:
+        try:
+            stamp = datetime.fromisoformat(result.get("data_as_of") or "")
+            timestamp = (stamp if stamp.tzinfo else stamp.replace(tzinfo=BEIJING_TZ)).timestamp()
+        except (ValueError, TypeError, OverflowError, OSError):
+            timestamp = 0
+    try:
+        date = rfc822_date(timestamp) if timestamp > 0 else ""
+    except (ValueError, OverflowError, OSError):
+        date = ""
+    return anchor, "briefing-" + digest, date
+
+
+def _briefing_selection_status(assembly_audit):
+    candidate_count = int(
+        assembly_audit.get("deduplicated_count")
+        or assembly_audit.get("input_count")
+        or 0
+    )
+    selected_count = int(assembly_audit.get("selected_count") or 0)
+    excluded = (
+        assembly_audit.get("excluded")
+        if isinstance(assembly_audit.get("excluded"), dict)
+        else {}
+    )
+    quota_suppressed = int(
+        assembly_audit.get("quota_suppressed_count")
+        or int(excluded.get("theme_limit") or 0)
+        + int(excluded.get("theme_cap") or 0)
+    )
+    limit_suppressed = int(
+        assembly_audit.get("limit_suppressed_count")
+        or excluded.get("target_limit")
+        or 0
+    )
+    selection_status = f"候选 {candidate_count} · 入选 {selected_count}"
+    if assembly_audit.get("display_copy_count"):
+        selection_status += f" · 同稿折叠 {int(assembly_audit['display_copy_count'])}"
+    if quota_suppressed:
+        selection_status += f" · 配额剔除 {quota_suppressed}"
+    if limit_suppressed:
+        selection_status += f" · 展示上限 {limit_suppressed}"
+    return selection_status
+
+
 def render_themes_html(
     result: Dict[str, Any],
     period_hours: int,
@@ -1476,27 +1547,7 @@ def render_themes_html(
     ]
     assembly_audit = result.get("briefing_assembly") or {}
     if isinstance(assembly_audit, dict) and assembly_audit.get("enabled"):
-        candidate_count = int(
-            assembly_audit.get("deduplicated_count")
-            or assembly_audit.get("input_count")
-            or 0
-        )
-        selected_count = int(assembly_audit.get("selected_count") or 0)
-        excluded = (
-            assembly_audit.get("excluded")
-            if isinstance(assembly_audit.get("excluded"), dict)
-            else {}
-        )
-        quota_suppressed = int(
-            assembly_audit.get("quota_suppressed_count")
-            or int(excluded.get("theme_limit") or 0)
-            + int(excluded.get("theme_cap") or 0)
-        )
-        limit_suppressed = int(
-            assembly_audit.get("limit_suppressed_count")
-            or excluded.get("target_limit")
-            or 0
-        )
+        selection_status = _briefing_selection_status(assembly_audit)
         if result.get("source") == "llm":
             grounding_policy = assembly_audit.get("grounding_policy") or {}
             if not grounding_policy.get("enabled"):
@@ -1530,11 +1581,6 @@ def render_themes_html(
                     commentary_status += " · 操作本地规则"
         else:
             commentary_status = "评论由本地规则生成"
-        selection_status = f"候选 {candidate_count} · 入选 {selected_count}"
-        if quota_suppressed:
-            selection_status += f" · 配额剔除 {quota_suppressed}"
-        if limit_suppressed:
-            selection_status += f" · 展示上限 {limit_suppressed}"
         html_parts.append(
             '<div style="font-size:11px;color:var(--color-text-subdue,inherit);margin:-6px 2px 10px;line-height:1.5;">'
             f'{escape_html(selection_status)} · '
@@ -1557,7 +1603,7 @@ def render_themes_html(
         )
         full_theme = str(theme.get("theme") or display_theme)
         html_parts.append(
-            f'<div style="border-left:3px solid {color};padding:10px 11px 10px 10px;margin-bottom:9px;'
+            f'<div id="{_theme_anchor(theme)}" style="border-left:3px solid {color};padding:10px 11px 10px 10px;margin-bottom:9px;'
             f'border-radius:14px;background:linear-gradient(180deg,hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 7%),0.62),hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 2%),0.38));'
             f'border-top:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.12);'
             f'border-right:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.10);'
@@ -1653,18 +1699,21 @@ def render_themes_rss(result: Dict[str, Any], period_hours: int) -> str:
         description += "\n" + escape_html(
             quant_market_context_text(result.get("quant_context"))
         )
+    base = briefing_public_base() or ""
+    page_url = f"{base}/briefing?format=html&hours={int(period_hours)}"
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<rss version="2.0"><channel>',
         f'<title>{escape_xml(title)}</title>',
-        '<link>http://localhost:5000/digest</link>',
+        f'<link>{escape_xml(page_url)}</link>',
         # RSS readers commonly interpret description text as HTML. Double-encode
         # untrusted markup so the parsed RSS value remains inert HTML text.
         f'<description>{escape_xml(description)}</description>',
         '<language>zh-CN</language>',
         f'<lastBuildDate>{rfc822_date()}</lastBuildDate>',
     ]
-    for idx, theme in enumerate(result.get("themes", []), 1):
+    for theme in result.get("themes", []):
+        anchor, guid, pub_date = _theme_rss_item(theme, result)
         display_theme = str(
             theme.get("theme_display_name")
             or theme_display_name(theme.get("theme", ""))
@@ -1692,8 +1741,9 @@ def render_themes_rss(result: Dict[str, Any], period_hours: int) -> str:
         parts.extend([
             '<item>',
             f'<title><![CDATA[{escape_cdata(safe_item_title)}]]></title>',
-            f'<link>http://localhost:5000/digest#theme-{idx}</link>',
-            f'<guid isPermaLink="false">briefing-{escape_xml(result.get("generated_at", ""))}-{idx}</guid>',
+            f'<link>{escape_xml(page_url)}#{anchor}</link>',
+            f'<guid isPermaLink="false">{guid}</guid>',
+            f'<pubDate>{pub_date}</pubDate>' if pub_date else "",
             f'<description><![CDATA[{escape_cdata(safe_desc)}]]></description>',
             '</item>',
         ])

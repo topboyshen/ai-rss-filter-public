@@ -322,3 +322,19 @@ def test_prometheus_metrics_include_worker_queue_alerts(monkeypatch):
     assert "ai_filter_cold_filter_limit 2" in body
     assert "ai_filter_cold_filter_inflight 1" in body
     assert "ai_filter_cold_filter_rejections_total 6" in body
+
+
+def test_spool_dead_letter_counts_match_all_writer_formats(isolated_worker_health):
+    worker_health, spool = isolated_worker_health
+    directory = spool / "dead-letter"
+    directory.mkdir(parents=True)
+    for suffix in ("5.1", "1.terminal", "2.terminal-pending", "2.unknown", "terminal"):
+        (directory / f"{'a' * 64}.{suffix}.json").write_text("{}")
+    (directory / f"{'b' * 64}.1.terminal.json").mkdir()
+    from routes import admin_routes
+    from services import dashboard_ops
+
+    queue = admin_routes._worker_queue_metrics()
+    assert queue["dead_letter"] == 3
+    assert queue["dead_letter_ordinary"] == queue["dead_letter_terminal"] == queue["dead_letter_terminal_pending"] == 1
+    assert dashboard_ops._queue_metrics(spool, 100)["dead_letter"] == 3

@@ -651,3 +651,22 @@ def test_unjournaled_empty_title_keeps_input_filter_without_model_call(terminal_
     assert list((webhook._ensure_spool_dir() / "dead-letter").glob("*.json")) == []
     with webhook._locked_spool() as directory:
         assert set(webhook._load_receipts_unlocked(directory)) == {envelope["digest"]}
+
+
+def test_webhook_transport_outage_retains_cursor_until_terminal_archive(terminal_batch):
+    p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
+    task["entries"] = task["entries"][:1]
+    p.control["mode"] = "all_timeout"
+    assert webhook._persist_webhook_task(task) == "stored"
+    for _ in range(processor.TRANSPORT_RETRY_MAX):
+        path, envelope = _claim(webhook)
+        outcome = webhook._execute_claimed_spooled_task(path, envelope)
+        assert outcome == webhook._SCORE_TRANSPORT_RETRY
+        assert webhook._load_spooled_task(path).get("next_entry_index", 0) == 0
+        _finish(webhook, path, envelope, outcome)
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome == webhook._WEBHOOK_PARTIAL
+    _finish(webhook, path, envelope, outcome)
+    _archived_partial(webhook, task, passed=0)
+    assert _rows() == ([], [])

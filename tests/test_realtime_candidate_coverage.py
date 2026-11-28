@@ -127,7 +127,7 @@ def test_fresh_copy_of_canonical_event_keeps_fresh_delivery_metadata(news_db):
     assert (fresh, fallback) == (1, 0)
     assert selected[0]["link"] == "https://news.example/fresh-root"
     assert selected[0]["score"] == 9.0
-    assert selected[0]["raw_title"] == "第old-merged-copy号产业进展公告"
+    assert selected[0]["raw_title"] == "第fresh-root号产业进展公告"
 
 
 def test_shared_canonical_events_cannot_starve_a_sources_independent_card(news_db):
@@ -157,3 +157,32 @@ def test_invalid_legacy_score_does_not_abort_other_candidates(news_db, score):
     candidates = sse_engine._load_from_db(limit=30, cfg=CFG, strict=True)
     assert [entry["link"] for entry in candidates] == ["https://news.example/valid"]
     assert candidates[0]["raw_title"] == ""
+
+
+def test_reprint_collapse_precedes_source_rank_and_preserves_the_selected_article(news_db):
+    title = "甲公司披露海岛储能项目正式开工"
+    for i in range(5):
+        _insert(news_db, f"copy{i}", age=60 + i, score=9.2, title="财联社11月28日电，" + title)
+    _insert(news_db, "latest", age=1, score=8.7, title="格隆汇11月28日电，" + title)
+    _insert(news_db, "independent", age=120, score=8.6)
+
+    candidates = sse_engine._load_from_db(limit=2, cfg=CFG, strict=True)
+    assert {row["link"].rsplit("/", 1)[1] for row in candidates} == {"latest", "independent"}
+    latest = next(row for row in candidates if row["link"].endswith("/latest"))
+    assert latest["score"] == 8.7
+    assert latest["raw_title"].startswith("格隆汇")
+
+
+@pytest.mark.parametrize("first,second", [
+    ("甲公司获得2.10亿元订单", "甲公司获得21.0亿元订单"),
+    ("海岛储能项目合同金额21.20亿元【拟签约】", "海岛储能项目合同金额21.20亿元【已签约】"),
+    ("甲公司" + "储能项目" * 30, "甲公司" + "储能项目" * 30 + "，尚待审批"),
+])
+def test_realtime_legacy_cards_keep_every_distinct_fact(news_db, first, second):
+    _insert(news_db, "a", title=first)
+    _insert(news_db, "b", title=second)
+    with sqlite3.connect(news_db) as conn:
+        conn.execute("UPDATE news_cache SET event_id=NULL")
+    rows = sse_engine._load_from_db(limit=2, cfg=CFG, strict=True)
+    selected, *_ = sse_engine._select_balanced_cards(rows, now_ts=NOW)
+    assert {item["raw_title"] for item in selected} == {first, second}

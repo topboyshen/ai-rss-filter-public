@@ -226,12 +226,11 @@ def test_corrupt_records_are_retained_and_fail_closed(body):
     assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
     path = next(journal.journal_directory().glob("*.json"))
     path.write_text(body)
-    with pytest.raises(journal.ContinuationInvalid):
-        journal.pending(STRATEGY)
+    assert journal.pending(STRATEGY) == []
     with pytest.raises(journal.ContinuationInvalid):
         read_record()
     assert journal.enqueue(STRATEGY, LINK, payload()) == "invalid"
-    assert path.read_text() == body
+    assert (path.parent / ".quarantine" / path.name).read_text() == body
 
 
 @pytest.mark.parametrize("field", ["created_at", "updated_at", "next_attempt_at"])
@@ -246,7 +245,7 @@ def test_stored_time_missing_or_null_is_retained_and_fails_closed(field, missing
         data[field] = None
     body = json.dumps(data)
     path.write_text(body)
-    for read in (lambda: journal.pending(STRATEGY), lambda: journal.overview(STRATEGY), read_record):
+    for read in (lambda: journal.overview(STRATEGY), read_record):
         with pytest.raises(journal.ContinuationInvalid, match="time is required"):
             read()
     assert journal.enqueue(STRATEGY, LINK, payload()) == "invalid"
@@ -257,9 +256,8 @@ def test_unknown_file_and_symlink_are_not_followed(tmp_path):
     assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
     directory = journal.journal_directory()
     (directory / "unknown.json").write_text("{}")
-    with pytest.raises(journal.ContinuationInvalid, match="filename"):
-        journal.pending(STRATEGY)
-    (directory / "unknown.json").unlink()
+    assert journal.pending(STRATEGY) == []
+    assert (directory / ".quarantine" / "unknown.json").read_text() == "{}"
     target = tmp_path / "outside.json"
     target.write_text("untouched")
     path = next(directory.glob("*.json"))
@@ -349,3 +347,48 @@ def test_failed_initial_writes_cannot_grow_lock_files_without_bound(monkeypatch)
             journal.enqueue(STRATEGY, LINK + f"/{number}", payload())
     assert journal.enqueue(STRATEGY, LINK + "/overflow", payload()) == "full"
     assert len(list((journal.journal_directory() / ".locks").iterdir())) == 2
+
+
+def test_corrupt_record_does_not_block_healthy_jobs_or_admission():
+    assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
+    healthy = LINK + "/healthy"
+    assert journal.enqueue(STRATEGY, healthy, payload()) == "stored"
+    due = read_record(link=healthy)["next_attempt_at"]
+    key = journal.identity(STRATEGY, LINK)[2]
+    path = journal.journal_directory() / f"{key}.json"
+    path.write_bytes(b"truncated")
+
+    counts = {}
+    assert [job["link"] for job in journal.pending(STRATEGY, now=due, terminal_counts=counts)] == [healthy]
+    assert counts == {"invalid": 1}
+    assert journal.overview(STRATEGY)["quarantined"] == 1
+    assert (path.parent / ".quarantine" / path.name).read_bytes() == b"truncated"
+    with pytest.raises(journal.ContinuationInvalid):
+        read_record()
+    assert journal.enqueue(STRATEGY, LINK, payload()) == "invalid"
+    assert journal.enqueue(STRATEGY, LINK + "/new", payload()) == "stored"
+
+
+def test_retention_reclaims_only_unlocked_old_tombstones_and_orphan_locks(monkeypatch):
+    monkeypatch.setattr(journal.time, "time", lambda: 1000)
+    monkeypatch.setattr(journal, "MAX_RECORDS", 3)
+    assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
+    save_state("exhausted")
+    frozen_link = LINK + "/commit"
+    clock = 1000 + 7 * 86400
+    monkeypatch.setattr(journal.time, "time", lambda: clock)
+    assert journal.enqueue(STRATEGY, frozen_link, payload()) == "stored"
+    with journal.locked_record(STRATEGY, frozen_link) as record:
+        record.save(record.data | {"state": "commit_pending", "frozen_result": {"score": 8}})
+    directory = journal.journal_directory()
+    orphan = directory / ".locks" / ("a" * 64 + ".lock")
+    orphan.touch()
+    os.utime(orphan, (900, 900))
+    with journal.locked_record(STRATEGY, LINK):
+        journal.pending(STRATEGY, now=clock)
+        assert read_record(link=frozen_link)["state"] == "commit_pending"
+        assert len(list(directory.glob("*.json"))) == 2
+    journal.pending(STRATEGY, now=clock)
+    assert read_record() is None
+    assert read_record(link=frozen_link)["frozen_result"] == {"score": 8}
+    assert len(list((directory / ".locks").iterdir())) == 1

@@ -76,6 +76,11 @@ def test_different_links_same_identity_share_transport_and_persist_separately(pi
                 "SELECT score FROM backtest_signals WHERE link=?", (LINK + "/" + suffix,),
             ).fetchone()
         assert row is not None and row[0] == 8.0
+    with database.get_connection() as connection:
+        reuse = connection.execute(
+            "SELECT reuse_kind FROM news_processing_logs WHERE link=?", (LINK + "/waiter",),
+        ).fetchone()
+    assert reuse[0] == "score_flight"
     assert getattr(p.scorer, "_score_flights", {}) == {}
 
 
@@ -341,3 +346,21 @@ def test_rss_feeds_share_identity_and_report_owner_waiter_call_counts(
     assert third[1]["api_calls"] == 0
     assert all(result[2] is None for result in (first, second, third))
     assert all(result[1]["entry_errors"] == 0 for result in (first, second, third))
+
+def test_completed_flight_at_deadline_is_reused_without_blocking(pipeline, monkeypatch):
+    p = pipeline
+    p.control["mode"] = "recovered"
+    entered, release = threading.Event(), threading.Event()
+    p.control["pause"] = (entered, release)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        owner = pool.submit(_score, p.scorer, p.cfg)
+        assert entered.wait(2)
+
+        def deadline():
+            release.set()
+            owner.result(timeout=2)
+            return 0.0
+
+        monkeypatch.setattr(scorer_module, "_remaining_coordination_wait", deadline)
+        assert _score(p.scorer, p.cfg) is owner.result(timeout=2)
+    assert len(p.calls) == 1

@@ -27,6 +27,7 @@ from routes.browser_auth import (
 from routes.shared import (
     _cfg,
     check_api_key,
+    feed_unavailable_response,
     scorer,
     DB,
     flush_stats,
@@ -39,7 +40,7 @@ from routes.shared import (
     QUOTES_CACHE_TTL_SEC,
 )
 from db import database
-from services.navigation_origins import news_home_origin
+from services.navigation_origins import briefing_public_base, news_home_origin
 from db.database import db_lock, get_connection
 from scoring_provenance import (
     DEFAULT_FEED_SCORE_COUNTS,
@@ -69,6 +70,7 @@ from core.digest_engine import (
     dedupe_articles,
     enrich_article_analysis,
 )
+from core.briefing_copies import display_copy_key
 from core.briefing_assembly import (
     assemble_briefing_candidates,
     briefing_candidate_multiplier,
@@ -855,9 +857,10 @@ def _prepare_briefing_candidates(articles_info, *, limit, cfg=None):
         normalized = dict(article)
         normalized["direction"] = _briefing_direction_for_article(normalized)
         filtered_articles.append(normalized)
+    surface = "briefing" if normalize_briefing_policy(cfg)["enabled"] else None
     deduped = [
         enrich_article_analysis(article, trusted_only=True)
-        for article in dedupe_articles(filtered_articles)
+        for article in dedupe_articles(filtered_articles, display_surface=surface)
     ]
     selected, audit = assemble_briefing_candidates(
         deduped,
@@ -1269,7 +1272,18 @@ def _get_dashboard_summary_articles(min_score=None, limit=12, hours=48):
     rows = DB.get_high_score_articles_with_summary(
         min_score=min_score, limit=limit * 4, hours=hours, cfg=_cfg()
     )
-    clean_rows = [tuple(r) for r in rows if _is_clean_summary_article(tuple(r))]
+    clean_rows = []
+    seen = set()
+    for row in rows:
+        if not _is_clean_summary_article(row):
+            continue
+        key = display_copy_key({"title": row[1], "raw_title": row[2]}, row[7])
+        if key is not None:
+            identity = (key, row[4], row[6])
+            if identity in seen:
+                continue
+            seen.add(identity)
+        clean_rows.append(tuple(row))
     return clean_rows[:limit]
 
 
@@ -2542,6 +2556,41 @@ def _render_briefing_content(result, format_type, hours):
     return content, mimetype
 
 
+def _briefing_refresh_response(refresh_state):
+    if refresh_state == "invalid-feed":
+        status = 400
+    elif refresh_state == "full":
+        status = 503
+    else:
+        status = 202
+    payload = {
+        "status": (
+            "invalid_feed"
+            if status == 400
+            else "queue_full"
+            if status == 503
+            else "queued"
+        ),
+        "message": (
+            "feed_url 未在当前配置中"
+            if status == 400
+            else "后台持久队列已满，请稍后重试"
+            if status == 503
+            else "LLM Briefing 正在后台生成；缓存命中后才能推送"
+        ),
+        "refresh_state": refresh_state,
+    }
+    response = Response(
+        json.dumps(payload, ensure_ascii=False),
+        status=status,
+        mimetype="application/json",
+    )
+    response.headers["X-Briefing-Refresh"] = refresh_state
+    response.headers["Retry-After"] = "30" if status == 503 else "10"
+    return response
+
+
+
 @dash_bp.route("/briefing", methods=["GET", "POST"])
 def briefing():
     """跨文章主题聚合情报简报
@@ -2563,13 +2612,16 @@ def briefing():
     min_score = _bounded_float_arg("min_score", None, 0.0, 10.0)
     limit = _bounded_int_arg("limit", 20, 1, 50)
     format_type = request.args.get('format', 'json', type=str).lower()
+    if format_type == 'rss' and not briefing_public_base():
+        return feed_unavailable_response()
 
-    rows = _get_briefing_articles(
-        min_score=min_score,
-        limit=limit,
-        hours=hours,
-        overfetch=True,
-    )
+    try:
+        rows = _get_briefing_articles(min_score=min_score, limit=limit, hours=hours, overfetch=True)
+    except Exception as exc:
+        if format_type != "rss":
+            raise
+        logger.warning("Briefing RSS read failed: %s", type(exc).__name__)
+        return feed_unavailable_response()
 
     if not rows:
         empty_result = {
@@ -2615,37 +2667,7 @@ def briefing():
     aggregation = attach_quant_market_context(aggregation)
 
     if push_requested and use_llm and refresh_state != "hit":
-        if refresh_state == "invalid-feed":
-            status = 400
-        elif refresh_state == "full":
-            status = 503
-        else:
-            status = 202
-        payload = {
-            "status": (
-                "invalid_feed"
-                if status == 400
-                else "queue_full"
-                if status == 503
-                else "queued"
-            ),
-            "message": (
-                "feed_url 未在当前配置中"
-                if status == 400
-                else "后台持久队列已满，请稍后重试"
-                if status == 503
-                else "LLM Briefing 正在后台生成；缓存命中后才能推送"
-            ),
-            "refresh_state": refresh_state,
-        }
-        response = Response(
-            json.dumps(payload, ensure_ascii=False),
-            status=status,
-            mimetype="application/json",
-        )
-        response.headers["X-Briefing-Refresh"] = refresh_state
-        response.headers["Retry-After"] = "30" if status == 503 else "10"
-        return response
+        return _briefing_refresh_response(refresh_state)
 
     content, mimetype = _render_briefing_content(aggregation, format_type, hours)
 
