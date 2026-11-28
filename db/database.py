@@ -5171,6 +5171,7 @@ def set_cached_entry(
     stage1_model: str = "", stage2_score: Optional[float] = None,
     stage2_model: str = "", score_confidence: float = 0.0, review_reason: str = "",
     direction: str = "中性", created_at: Optional[int] = None,
+    first_seen_at: Optional[int] = None,
     backtest_signal: Optional[Dict[str, Any]] = None,
     score_explanation: Optional[Dict[str, Any]] = None,
     telegram_notice: Optional[tuple[str, str]] = None,
@@ -5344,7 +5345,6 @@ def set_cached_entry(
                     quarantine_event_id,
                     quarantine_event_version,
                 )
-
             if quarantined_identity is not None:
                 resolved_event_id, resolved_event_version = (
                     _current_canonical_event_identity(
@@ -5380,7 +5380,7 @@ def set_cached_entry(
                 )
             )
             if not quality_repair:
-                _upsert_article_source(conn, link, feed_url)
+                _upsert_article_source(conn, link, feed_url, min(int(first_seen_at), observed_at) if first_seen_at else None)
                 _record_article_evidence(
                     conn,
                     event_id=event_id,
@@ -5818,12 +5818,18 @@ def record_refresh_attempt(result: Dict[str, Any], successful_at: Optional[int] 
     """Persist refresh observability and freshness in one transaction.
 
     The caller supplies ``successful_at`` only after every enabled source
-    completed successfully. Keeping both keys in the same transaction prevents
-    a partial refresh from being recorded as a full-source freshness update.
-    The changed latest attempt also commits an existing cheap-snapshot
-    publication obligation, including all-failed attempts with no new news.
+    completed.  A deferred-only partial still sets ``collection_complete``
+    because the source pull finished; scoring stays partial.  Keeping both keys
+    in the same transaction prevents a failed collection from advancing the
+    full-source freshness clock.  The changed latest attempt also commits an
+    existing cheap-snapshot publication obligation, including all-failed
+    attempts with no new news.
     """
-    if successful_at is not None and result.get("status") != "success":
+    if (
+        successful_at is not None
+        and result.get("status") != "success"
+        and not result.get("collection_complete")
+    ):
         logger.warning(
             "Ignoring full-refresh timestamp for non-success status: %s",
             result.get("status"),

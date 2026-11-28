@@ -251,6 +251,8 @@ def test_terminal_unscored_partial_still_marks_readiness_degraded(monkeypatch):
         {"status": "partial", "failed_sources": 1},
         {"status": "partial", "source_unrecognized_entries": 1},
         {"status": "partial", "score_terminal_unscored_entries": 1},
+        {"status": "partial", "rss_overflow_unadmitted": 1, "score_continuations": {"deferred": 1}},
+        {"status": "partial", "entry_errors": 1, "rss_overflow_pending": 1, "score_continuations": {}},
         {"status": "partial", "score_continuations": None},
         {"status": "partial", "score_continuations": {"errors": 1}},
         {"status": "partial", "score_continuations": {"terminal_unscored": 1}},
@@ -260,3 +262,12 @@ def test_deferred_only_partial_rejects_every_non_deferred_error(attempt):
     from routes.shared import _deferred_only_partial
 
     assert _deferred_only_partial(attempt) is False
+
+
+def test_durably_admitted_overflow_allows_collection_clock_to_advance():
+    from services.refresh_state import deferred_only_partial
+
+    assert deferred_only_partial({
+        "status": "partial", "rss_overflow_pending": 2, "rss_overflow_unadmitted": 0,
+        "score_continuations": {},
+    })

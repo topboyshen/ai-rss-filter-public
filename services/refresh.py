@@ -16,6 +16,7 @@ from core.metrics import get_metrics
 from core.scorer import capture_llm_calls
 from core.processor import process_feed, process_entry, build_rss_xml
 from services.natural_scoring import remaining_overview, resume_continuations
+from services.refresh_state import deferred_only_partial
 from services.news_processing_trace import processing_origin
 from services.admission_fence import guarded
 from db.database import (
@@ -145,6 +146,17 @@ def _refresh_one_feed(feed, cfg, name):
     return stats, error, incomplete
 
 
+def _refresh_status(enabled, succeeded, partial, continuations):
+    if not enabled:
+        return "noop"
+    if succeeded != enabled:
+        return "partial" if succeeded or partial else "failed"
+    if (continuations["deferred"] or continuations["errors"] or continuations["terminal_unscored"]
+            or (continuations.get("remaining") or {}).get("active", 0)):
+        return "partial"
+    return "success"
+
+
 @guarded("execute_feed_refresh", kind="inherit")
 def _execute_feed_refresh():
     """处理全部启用源并返回可持久化的刷新结果。
@@ -153,7 +165,7 @@ def _execute_feed_refresh():
     待评分条目归入 ``partial_sources``，保留可用内容但不写完整结果缓存。
     ``succeeded_sources``、``partial_sources``、``failed_sources`` 分别计完整、
     部分完成、失败的源，三者之和为启用源总数；未识别行与待评分条目另行汇总。
-    ``last_full_refresh`` 仅在全部启用源完整完成时更新；
+    全部源采集完成后允许推进采集时间，已持久入队的待评分条目仍记为部分完成。
     存在可用内容时返回 ``partial``，全部拉取/解析失败才返回 ``failed``。
     """
     get_metrics()
@@ -163,7 +175,7 @@ def _execute_feed_refresh():
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
     succeeded_sources = partial_sources = source_unrecognized = score_deferred = 0
-    score_terminal_unscored = rss_overflow = rss_overflow_unadmitted = 0
+    score_terminal_unscored = entry_errors = rss_overflow = rss_overflow_unadmitted = 0
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
     logger.info("[Refresh] refresh_id=%s", refresh_id)
@@ -177,6 +189,7 @@ def _execute_feed_refresh():
                 source_unrecognized += int(stats.get("source_unrecognized", 0))
                 score_deferred += int(stats.get("score_deferred", 0))
                 score_terminal_unscored += int(stats.get("score_terminal_unscored", 0))
+                entry_errors += int(stats.get("entry_errors", 0))
                 rss_overflow += int(stats.get("rss_overflow_pending", 0))
                 rss_overflow_unadmitted += int(stats.get("rss_overflow_unadmitted", 0))
                 if incomplete and not error:
@@ -203,20 +216,7 @@ def _execute_feed_refresh():
 
         enabled_sources = len(enabled_feeds)
         failed_sources = enabled_sources - succeeded_sources - partial_sources
-        if enabled_sources == 0:
-            status = "noop"
-        elif succeeded_sources == enabled_sources:
-            status = "success"
-        elif succeeded_sources > 0 or partial_sources > 0:
-            status = "partial"
-        else:
-            status = "failed"
-        if status == "success" and (
-            continuations["deferred"] or continuations["errors"]
-            or continuations["terminal_unscored"]
-            or (continuations.get("remaining") or {}).get("active", 0)
-        ):
-            status = "partial"
+        status = _refresh_status(enabled_sources, succeeded_sources, partial_sources, continuations)
         finished_at = int(time.time())
         result = {
             "version": 1,
@@ -230,15 +230,23 @@ def _execute_feed_refresh():
             "partial_sources": partial_sources,
             "source_unrecognized_entries": source_unrecognized,
             "score_deferred_entries": score_deferred,
+            "entry_errors": entry_errors,
             "rss_overflow_pending": rss_overflow,
             "rss_overflow_unadmitted": rss_overflow_unadmitted,
             "score_terminal_unscored_entries": score_terminal_unscored,
             "failures": failures,
             "score_continuations": continuations,
         }
+        # The source pull can be complete while scoring is still queued.  Keep
+        # the partial status for scoring, but advance the full-refresh clock
+        # so a deferred-only round does not alert as a stale collection.
+        collection_complete = status == "success" or (
+            status == "partial" and deferred_only_partial(result)
+        )
+        result["collection_complete"] = collection_complete
         DB.record_refresh_attempt(
             result,
-            successful_at=finished_at if status == "success" else None,
+            successful_at=finished_at if collection_complete else None,
         )
 
         if succeeded_sources > 0:
