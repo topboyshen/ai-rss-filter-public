@@ -1,4 +1,5 @@
 """Call-volume / cost / new-dead-letter alerts: thresholds, baselines, wiring."""
+import json
 import os
 import time
 from contextlib import contextmanager
@@ -126,6 +127,39 @@ def test_only_newly_arrived_dead_letters_alert(tmp_path):
     assert cva.count_new_dead_letters(tmp_path, 3600, now) == 1
     assert cva.count_new_dead_letters(tmp_path, 3600, now + 7200) == 0  # window passed
     assert cva.count_new_dead_letters(tmp_path / "missing", 3600, now) == 0
+
+
+def test_overlapping_terminal_names_count_once_and_ignore_non_files(tmp_path):
+    digest = "a" * 64
+    header = {"dead_at": NOW - 1, "digest": digest, "task": "x" * 1_000_000}
+    pending = tmp_path / f"{digest}.1.terminal-pending.json"
+    pending.write_text(json.dumps(header, sort_keys=True, separators=(",", ":")))
+    os.link(pending, tmp_path / f"{digest}.1.terminal.json")
+    (tmp_path / ("b" * 64 + ".1.terminal.json")).symlink_to(pending)
+    (tmp_path / ("c" * 64 + ".2.terminal.json")).mkdir()
+    assert cva.count_new_dead_letters(tmp_path, 10, NOW) == 1
+
+
+def test_unreadable_terminal_clock_reports_unavailable(db, tmp_path):
+    path = tmp_path / ("a" * 64 + ".1.terminal.json")
+    path.write_text('{"dead_at":true}')
+    lines = cva.prometheus_lines({}, connect=db.get_connection, dead_letter_dir=tmp_path)
+    assert "ai_filter_llm_alerts_available 0" in lines
+
+
+def test_archive_rename_during_scrape_keeps_the_arrival(tmp_path, monkeypatch):
+    digest = "a" * 64
+    pending = tmp_path / f"{digest}.1.terminal-pending.json"
+    final = tmp_path / f"{digest}.1.terminal.json"
+    pending.write_text(json.dumps({"dead_at": NOW - 2, "digest": digest}, separators=(",", ":")))
+    original = os.open
+    def rename_first(path, *args, **kwargs):
+        if path == pending and pending.exists():
+            pending.rename(final)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(os, "open", rename_first)
+    assert cva.count_new_dead_letters(tmp_path, 10, NOW) == 1
+    assert final.exists() and not pending.exists()
 
 
 # --- real SQLite + Prometheus wiring -----------------------------------------

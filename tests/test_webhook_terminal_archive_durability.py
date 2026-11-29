@@ -108,6 +108,28 @@ def test_archive_directory_sync_failure_is_not_success_and_recovers_without_budg
     _recover_without_rescoring(case)
 
 
+def test_alert_uses_same_arrival_before_and_after_terminal_archive_rename(completed_partial, monkeypatch):
+    from services.call_volume_alerts import collect
+
+    case = completed_partial
+    spool = case.webhook._ensure_spool_dir()
+    monkeypatch.setenv("WEBHOOK_SPOOL_DIR", str(spool))
+    directory = spool / "dead-letter"
+    real_sync, failures = _fail_directory_sync(monkeypatch, directory)
+    assert not case.webhook._archive_partial_task(case.path, case.envelope["digest"], case.envelope["owner"])
+    pending, = _archives(case)
+    assert failures and pending.name.endswith(".terminal-pending.json")
+    arrived = case.webhook._load_spooled_task(pending)["dead_at"]
+    assert collect({}, now=arrived + 1)["dlq_new"] == 1
+    assert collect({}, now=arrived + 3601)["dlq_new_alert"] is False
+    monkeypatch.setattr(os, "fsync", real_sync)
+    _recover_without_rescoring(case)
+    final, = _archives(case)
+    os.utime(final, (arrived + 3601, arrived + 3601))
+    assert collect({}, now=arrived + 1)["dlq_new"] == 1
+    assert collect({}, now=arrived + 3601)["dlq_new_alert"] is False
+
+
 @pytest.mark.parametrize("crash", [False, True])
 def test_failure_after_archive_rename_retains_evidence_and_restart_only_finishes_archive(
     completed_partial, monkeypatch, crash,

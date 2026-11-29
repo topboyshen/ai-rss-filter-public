@@ -79,3 +79,44 @@ def test_ambiguous_delivery_and_throttle(monkeypatch):
     notifier.drain_due_notices(CFG)
     assert state()[:2] == ("delivery_unknown", 2)
     assert len(calls) == 2
+
+
+def test_throttle_holds_only_same_destination_for_immediate_and_worker_sends(monkeypatch):
+    database.init_db()
+    second = {"telegram": dict(CFG["telegram"], chat_id="second")}
+    with database.get_connection() as conn:
+        for i, dest in enumerate(("first", "first", "second")):
+            telegram_outbox.enqueue(conn, str(i), "v1", (dest, str(i)), i)
+        conn.commit()
+    now = [1000]
+    monkeypatch.setattr(notifier.time, "time", lambda: now[0])
+    calls = []
+    def submit(_token, destination, message):
+        calls.append((destination, message))
+        if len(calls) == 1:
+            body = io.BytesIO(b'{"parameters":{"retry_after":30}}')
+            raise HTTPError("https://example.invalid", 429, "throttle", {}, body)
+        return Receipt(b'{"ok":true,"result":{"message_id":42}}')
+    monkeypatch.setattr(notifier, "_request", submit)
+    notifier.drain_due_notices(CFG)
+    assert calls == [("first", "0")]
+    assert not notifier.send_telegram_notification("title", "1", 10, "tag", "logic", CFG, 8, queued=True)
+    notifier.drain_due_notices(second)
+    now[0] += 29
+    notifier.drain_due_notices(CFG)
+    assert calls == [("first", "0"), ("second", "2")]
+    with database.get_read_only_connection() as conn:
+        assert conn.execute("SELECT attempts FROM telegram_article_outbox WHERE message='1'").fetchone()[0] == 0
+    now[0] += 1
+    notifier.drain_due_notices(CFG)
+    assert sorted(calls[2:]) == [("first", "0"), ("first", "1")]
+
+
+def test_known_throttle_with_unreadable_body_uses_default_delay(monkeypatch):
+    class Interrupted(io.BytesIO):
+        def read(self, *args):
+            raise TimeoutError("interrupted")
+    def throttle(*args):
+        raise HTTPError("https://example.invalid", 429, "throttle", {}, Interrupted())
+    monkeypatch.setattr(notifier, "_request", throttle)
+    assert notifier._provider_result("test", "destination", "message") == ("throttled", None, 60)

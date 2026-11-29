@@ -188,6 +188,78 @@ def test_rotation_fails_if_another_writer_holds_sqlite_lock():
     assert _state() == before
 
 
+def test_restored_article_notices_are_held_while_new_notices_can_send(tmp_path, monkeypatch, capsys):
+    from core import notifier
+    from db import telegram_outbox as notices
+    from scripts import rotate_integration_outbox_epoch as recovery
+
+    database.init_db()
+    cfg = {"telegram": {"enabled": True, "chat_id": "local", "bot_token": "test"}}
+    states = ("pending", "confirmed", "delivery_unknown", "rejected", "throttled")
+    snapshot = tmp_path / "backup.db"
+    with database.get_connection() as live:
+        for original in states:
+            notices.enqueue(live, original, "v1", ("local", original), 10)
+            if original != "pending":
+                key = notices.article_key(original, "v1")
+                assert notices.claim(live, key, "local", 11) == original
+                notices.finish(live, key, original, 23 if original == "confirmed" else None, 12, 12)
+        live.commit()
+        with sqlite3.connect(snapshot) as backup:
+            live.backup(backup)
+    sent = []
+    def acknowledge(token, destination, message):
+        sent.append(message)
+        return "confirmed", 100 + len(sent), 0
+    monkeypatch.setattr(notifier, "_provider_result", acknowledge)
+    notifier.drain_due_notices(cfg)
+    assert set(sent) == {"pending", "throttled"}
+
+    monkeypatch.setattr(database, "DB_PATH", str(snapshot))
+    assert recovery.main(["--db", str(snapshot), "--confirm-writes-stopped"]) == 0
+    assert "telegram_notices_held=2" in capsys.readouterr().out
+    with database.get_connection() as restored:
+        rows = restored.execute(
+            "SELECT state, message, attempts, ready_at, message_id FROM telegram_article_outbox ORDER BY article_key"
+        ).fetchall()
+        assert {tuple(row) for row in rows} == {
+            ("delivery_unknown", "pending", 0, 0, None), ("delivery_unknown", "throttled", 1, 12, None),
+            ("confirmed", "", 1, 12, 23), ("delivery_unknown", "delivery_unknown", 1, 12, None),
+            ("rejected", "rejected", 1, 12, None),
+        }
+        notices.enqueue(restored, "fresh", "v1", ("local", "fresh"), 20)
+        restored.commit()
+    notifier.drain_due_notices(cfg)
+    assert len(sent) == 3 and sent[-1] == "fresh"
+
+
+def test_database_from_before_article_outbox_still_rotates():
+    database.init_db()
+    with database.get_connection() as connection:
+        connection.execute("DROP TABLE telegram_article_outbox")
+        connection.commit()
+    result = _run(Path(database.DB_PATH), "--confirm-writes-stopped")
+    assert result.returncode == 0, result.stderr
+    assert "telegram_notices_held=0" in result.stdout
+
+
+def test_failed_telegram_hold_rolls_back_quant_epoch():
+    from db import telegram_outbox
+    from scripts import rotate_integration_outbox_epoch as recovery
+
+    database.init_db()
+    before = _state()
+    with database.get_connection() as conn:
+        telegram_outbox.enqueue(conn, "item", "v1", ("dst", "test"), 1)
+        conn.execute("""CREATE TRIGGER refuse_hold BEFORE UPDATE OF state ON telegram_article_outbox
+                        BEGIN SELECT RAISE(ABORT, 'unavailable'); END""")
+        conn.commit()
+    assert recovery.main(["--db", database.DB_PATH, "--confirm-writes-stopped"]) == 1
+    assert _state() == before
+    with database.get_read_only_connection() as conn:
+        assert conn.execute("SELECT state FROM telegram_article_outbox").fetchone()[0] == "pending"
+
+
 def test_rotation_rolls_back_when_outbox_state_is_not_contiguous():
     database.init_db()
     for number in range(2):

@@ -3,6 +3,7 @@ import logging
 import os
 import socket
 import time
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -116,7 +117,7 @@ def _provider_result(token, destination, message):
             if exc.code == 429:
                 try:
                     delay = int(json.loads(exc.read(65536))["parameters"]["retry_after"])
-                except (KeyError, TypeError, ValueError, OverflowError):
+                except (KeyError, TypeError, ValueError, OverflowError, OSError, HTTPException):
                     delay = 60
                 return "throttled", None, min(2**62, max(1, delay))
             if exc.code in (400, 401, 403, 404):

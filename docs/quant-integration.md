@@ -101,7 +101,9 @@ python3 scripts/rotate_integration_outbox_epoch.py \
 ```
 
 命令使用 `BEGIN IMMEDIATE`，执行 SQLite `quick_check` 与 Outbox 连续性检查，再原子旋转
-epoch。正常应用镜像发布不需要旋转 epoch。`--clear-retained` 属于最后手段，不应作为
+epoch。同一事务将恢复库中待发送和限流中的 Telegram 新闻通知转为待人工核对，
+回显 `telegram_notices_held`。核对方法见[数据库恢复](deployment-and-recovery.md#5-数据库恢复)。
+正常应用镜像发布不需要旋转 epoch。`--clear-retained` 属于最后手段，不应作为
 普通恢复流程使用。
 
 旋转完成后继续保持 API 和 consumer 停止，备份 Quant 本地状态，对账新的

@@ -36,6 +36,17 @@ def enqueue(conn, link, strategy, notice, now):
     )
 
 
+def hold_restored_notices(conn):
+    """Hold replayable articles in the caller's offline recovery transaction."""
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='telegram_article_outbox'").fetchone()
+    if table is None:
+        return 0  # Backup predates article notifications.
+    return conn.execute(
+        "UPDATE telegram_article_outbox SET state='delivery_unknown', updated_at=CAST(strftime('%s','now') AS INTEGER) "
+        "WHERE state IN ('pending', 'throttled')"
+    ).rowcount
+
+
 def claim(conn, key, destination, now):
     # Persist ambiguity before sending. A crash after provider acceptance must
     # not convert a possibly delivered alert back into an automatic retry.
@@ -43,8 +54,10 @@ def claim(conn, key, destination, now):
         "UPDATE telegram_article_outbox SET state='delivery_unknown', "
         "destination=?, attempts=attempts+1, updated_at=? WHERE article_key=? "
         "AND destination IN ('',?) AND state IN ('pending','throttled') AND ready_at<=? "
+        "AND NOT EXISTS (SELECT 1 FROM telegram_article_outbox AS limited "
+        "WHERE limited.destination=? AND limited.state='throttled' AND limited.ready_at>?) "
         "RETURNING message",
-        (destination, now, key, destination, now),
+        (destination, now, key, destination, now, destination, now),
     ).fetchone()
     conn.commit()
     return row[0] if row else None
