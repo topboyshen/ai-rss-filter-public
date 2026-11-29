@@ -1,0 +1,219 @@
+"""Public-sample regression for identical report facts on the home news column.
+
+The two 2026-11-28 headlines below report one fact from two publishers and
+belong to two valid active root events.  The /glance-sse home column builds,
+publishes and reads back one card.  Stored articles and their event relations
+stay intact; the fold is display-only.
+"""
+
+import sqlite3
+import socket
+import uuid
+
+from flask import Flask
+import pytest
+
+import db.database as database
+import sse_engine
+
+
+NOW = 1795838400  # 2026-11-28 12:00 +08:00
+YICAI_LINK = "https://www.yicai.com/news/103458667.html"
+THS_LINK = "https://news.10jqka.com.cn/20261128/c682326768.shtml"
+YICAI_TITLE = "意向成交与投融资额超1750亿元 第二十八届高交会今天闭幕"
+THS_TITLE = "意向成交与投融资额超1750亿元，第二十八届高交会今天闭幕"
+FEED_A = "https://feed.example/yicai"
+FEED_B = "https://feed.example/10jqka"
+FEED_C = "https://feed.example/other"
+CFG = {
+    "scoring_strategy_version": "audit-v1",
+    "threshold": {"pass": 7.0},
+    "feeds": [
+        {"name": "第一财经", "url": FEED_A},
+        {"name": "同花顺", "url": FEED_B},
+        {"name": "其他来源", "url": FEED_C},
+    ],
+}
+
+
+@pytest.fixture
+def news_db(tmp_path, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("External network is forbidden")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(sse_engine.time, "time", lambda: NOW)
+    monkeypatch.setattr(sse_engine, "load_config", lambda: CFG)
+    monkeypatch.setattr(database, "get_direct_equity_mentions_batch", lambda titles: [
+        {"raw_title": title, "status": "ok", "reason": "no_match", "mentions": []}
+        for title in titles
+    ])
+    path = tmp_path / "public-sample.sqlite"
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE news_cache (title TEXT, raw_title TEXT, link TEXT, score REAL, "
+                     "tag TEXT, logic TEXT, created_at INTEGER, feed_url TEXT, direction TEXT, "
+                     "event_id TEXT, event_version INTEGER, score_path TEXT, strategy_version TEXT)")
+        conn.execute("CREATE TABLE events (event_id TEXT PRIMARY KEY, version INTEGER, "
+                     "priority REAL, direction TEXT, merged_into TEXT, strategy_version TEXT, "
+                     "merge_state TEXT)")
+    return path
+
+
+def _seed(path, key, *, title=None, link=None, feed=FEED_A, age=120, score=8.8,
+          event_id=None, version=1):
+    event_id = event_id or str(uuid.uuid5(uuid.NAMESPACE_URL, str(key)))
+    title = title or f"第{key}号产业进展公告"
+    link = link or f"https://news.example/{key}"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO events VALUES (?, ?, ?, '中性', NULL, 'audit-v1', 'active')",
+            (event_id, version, score),
+        )
+        conn.execute(
+            "INSERT INTO news_cache VALUES (?, ?, ?, ?, '宏观政策', '', ?, ?, '中性', ?, ?, "
+            "'llm', 'audit-v1')",
+            (title, title, link, score, NOW - age, feed, event_id, version),
+        )
+    return event_id
+
+
+def _app():
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    return app
+
+
+def _build_publish_read(app, snapshot_dir, monkeypatch):
+    """Build the worker card, publish the snapshot, then read it as Web."""
+    from services import dashboard_snapshots as snapshots
+
+    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
+    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(snapshot_dir))
+    monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:test-9478")
+    monkeypatch.setenv("AI_FILTER_ROLE", "worker")
+    built = snapshots._build_one_dashboard_snapshot("realtime", app, snapshot_dir=snapshot_dir)
+    assert built["card"] == "realtime"
+
+    monkeypatch.setenv("AI_FILTER_ROLE", "web")
+    response = app.test_client().get("/glance-sse")
+    assert response.status_code == 200
+    assert response.headers["X-Card-Snapshot-State"] in {"ready", "stale"}
+    return built["html"], response.get_data(as_text=True)
+
+
+def test_public_gaojiaohui_headlines_publish_one_home_card(news_db, tmp_path, monkeypatch):
+    yicai = _seed(news_db, "yicai-gaojiaohui", title=YICAI_TITLE, link=YICAI_LINK,
+                  feed=FEED_A, age=300, score=8.9)
+    ths = _seed(news_db, "ths-gaojiaohui", title=THS_TITLE, link=THS_LINK,
+                feed=FEED_B, age=120, score=8.7)
+    built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert yicai != ths
+    assert built.count("<article") == 1
+    assert html.count("<article") == 1, html
+    shown = {
+        title: (link, source, score)
+        for title, link, source, score in (
+            (YICAI_TITLE, YICAI_LINK, "第一财经", 8.9),
+            (THS_TITLE, THS_LINK, "同花顺", 8.7),
+        )
+        if title in html
+    }
+    assert len(shown) == 1, shown
+    title, (link, source, score) = next(iter(shown.items()))
+    assert f'href="{link}"' in html
+    assert source in html
+    assert f"阅读优先级 {score:.1f}/10" in html
+    other_link = THS_LINK if link == YICAI_LINK else YICAI_LINK
+    assert other_link not in html
+
+    with sqlite3.connect(news_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM news_cache").fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE merge_state='active' AND merged_into IS NULL"
+        ).fetchone()[0] == 2
+        assert {row[0] for row in conn.execute("SELECT link FROM news_cache")} == {
+            YICAI_LINK, THS_LINK,
+        }
+
+
+def test_folded_copy_releases_a_card_slot_for_the_next_event(news_db, tmp_path, monkeypatch):
+    _seed(news_db, "yicai-gaojiaohui", title=YICAI_TITLE, link=YICAI_LINK,
+          feed=FEED_A, age=300, score=8.9)
+    _seed(news_db, "ths-gaojiaohui", title=THS_TITLE, link=THS_LINK,
+          feed=FEED_B, age=120, score=8.7)
+    _seed(news_db, "independent", title="央行开展中期借贷便利操作", feed=FEED_C,
+          age=60, score=8.6)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert "央行开展中期借贷便利操作" in html
+    assert (YICAI_TITLE in html) != (THS_TITLE in html)
+
+
+def test_many_punctuation_variants_do_not_starve_the_remaining_candidate(
+    news_db, tmp_path, monkeypatch,
+):
+    for index in range(40):
+        separator = " " if index % 2 else "，"
+        _seed(
+            news_db, f"copy-{index}",
+            title=f"意向成交与投融资额超1750亿元{separator}第二十八届高交会今天闭幕",
+            feed=FEED_A, age=3600 + index, score=9.0,
+        )
+    _seed(news_db, "backfill", title="央行开展中期借贷便利操作", feed=FEED_A,
+          age=10, score=7.6)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert "央行开展中期借贷便利操作" in html
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("甲公司获得21.20亿元订单", "甲公司获得22.20亿元订单"),
+    ("甲公司数量为21.2", "甲公司数量为2.12"),
+    ("海岛储能项目合同金额21.20亿元【拟签约】",
+     "海岛储能项目合同金额21.20亿元【已签约】"),
+])
+def test_distinct_facts_keep_separate_home_cards(news_db, tmp_path, monkeypatch, left, right):
+    _seed(news_db, "left", title=left, feed=FEED_A, age=120, score=8.9)
+    _seed(news_db, "right", title=right, feed=FEED_B, age=120, score=8.8)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert left in html and right in html
+
+
+def test_optional_event_sidebar_keeps_the_measured_distinctions():
+    """The existing sidebar rule already folds this copy and keeps these facts."""
+    from services.event_home_digest import _headline_slot_key
+
+    assert _headline_slot_key(YICAI_TITLE) == _headline_slot_key(THS_TITLE)
+    for left, right in (
+        ("甲公司获得21.20亿元订单", "甲公司获得22.20亿元订单"),
+        ("甲公司数量为21.2", "甲公司数量为2.12"),
+        ("海岛储能项目合同金额21.20亿元【拟签约】",
+         "海岛储能项目合同金额21.20亿元【已签约】"),
+    ):
+        assert _headline_slot_key(left) != _headline_slot_key(right)
+
+
+def test_same_event_latest_title_and_link_are_not_masked(news_db, tmp_path, monkeypatch):
+    event_id = _seed(
+        news_db, "staged", title="甲公司储能项目拟签约，金额21.2亿元",
+        link="https://news.example/planned", feed=FEED_A, age=3600, score=9.2,
+    )
+    _seed(
+        news_db, "staged", title="甲公司储能项目已签约，金额21.2亿元",
+        link="https://news.example/completed", feed=FEED_B, age=60, score=8.7,
+        event_id=event_id,
+    )
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 1, html
+    assert "甲公司储能项目已签约，金额21.2亿元" in html
+    assert 'href="https://news.example/completed"' in html
+    assert "甲公司储能项目拟签约，金额21.2亿元" not in html
+    assert "https://news.example/planned" not in html

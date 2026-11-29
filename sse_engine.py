@@ -883,13 +883,23 @@ def _realtime_identity_ctes(has_event_graph: bool) -> str:
     """
 
 
+_COPY_SEPARATOR_RUN = _re.compile(r"[\s　,，、；;：:]+")
+_COPY_SEPARATOR = "\u0001"
+
+
 def _display_copy_partition(raw_title, direction, timestamp, selection_identity):
     # Distinct persisted events can be newspaper reprints. This key is used
     # only to select a whole card; it never reassigns evidence or scores.
     identity = display_copy_key({"raw_title": raw_title, "direction": direction}, timestamp)
     if identity is None:
         return selection_identity
-    return "copy:" + repr(identity)
+    day, title, evidence, direction_key = identity
+    # A space, a comma, or a colon between the same clauses carries no report
+    # fact. Collapse every separator run to one sentinel so punctuation-only
+    # reprints fold, while word boundaries and all other characters stay
+    # distinct. A missed fold is safer than a wrong merge.
+    title = _COPY_SEPARATOR_RUN.sub(_COPY_SEPARATOR, title).strip(_COPY_SEPARATOR)
+    return "copy:" + repr((day, title, evidence, direction_key))
 
 
 def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, limit,
