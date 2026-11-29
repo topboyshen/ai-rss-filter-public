@@ -2699,23 +2699,26 @@ def get_cached_entry_meta(link: str) -> Dict[str, Any]:
             return dict(row) if row else {}
 
 
-def get_latest_signal_score_path(link: str, strategy_version: str = "") -> str:
-    """Return the newest ledger score path for one link and strategy."""
+def get_latest_signal_score(link: str, strategy_version: str) -> Optional[Tuple[float, str]]:
+    """Read the frozen score and path for one link and exact strategy."""
     normalized = str(link or "").strip()
     strategy = str(strategy_version or "").strip()
     if not normalized or not strategy:
-        return ""
+        return None
     with db_lock:
         with get_connection() as conn:
             row = conn.execute(
-                "SELECT score_path FROM backtest_signals "
+                "SELECT score, score_path FROM backtest_signals "
                 "WHERE link = ? AND strategy_version = ? "
                 "ORDER BY available_at DESC, id DESC LIMIT 1",
                 (normalized, strategy),
             ).fetchone()
-    if row is None:
-        return ""
-    return normalize_score_path(row["score_path"] if "score_path" in row.keys() else row[0])
+    return (row[0], normalize_score_path(row[1])) if row is not None else None
+
+
+def get_latest_signal_score_path(link: str, strategy_version: str = "") -> str:
+    verdict = get_latest_signal_score(link, strategy_version)
+    return verdict[1] if verdict else ""
 
 
 def get_event_identity_for_link(link: str) -> Dict[str, Any]:
@@ -6712,6 +6715,7 @@ class DB:
     equivalent_feed_urls = staticmethod(equivalent_feed_urls)
     get_cached_entry_meta = staticmethod(get_cached_entry_meta)
     get_latest_signal_score_path = staticmethod(get_latest_signal_score_path)
+    get_latest_signal_score = staticmethod(get_latest_signal_score)
     get_event_identity_for_link = staticmethod(get_event_identity_for_link)
     get_canonical_event = staticmethod(get_canonical_event)
     get_cached_entries_by_links = staticmethod(get_cached_entries_by_links)

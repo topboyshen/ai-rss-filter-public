@@ -186,6 +186,60 @@ def test_refresh_rechecks_committed_overflow_after_the_scoring_batch(
         assert _record(p.cfg, LINK) is None
 
 
+@pytest.mark.parametrize("outcome", ["selected", "selected_after_read", "ledger_only", "blacklist", "missing_verdict"])
+def test_overflow_completed_while_the_head_runs(monkeypatch, pipeline, outcome):  # noqa: F811
+    p = pipeline
+    assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+    assert _rows(LINK) == ([], [])
+    p.control["mode"] = "recovered"
+    stats, _, _, items, cached = _real_refresh(monkeypatch, p)
+    p.cfg["feeds"][0]["max_entries"] = 1
+    p.cfg["output"] = {"max_items": 1}
+    p.cfg["_blacklist_re"] = re.compile("First")
+    selected = outcome.startswith("selected")
+    if selected:
+        second = _entry(link=LINK + "/other", title="Central bank announces new interest rate decision")
+        assert p.run(link=second.link, title=second.title)[0] is not None
+        items.append(second)
+    elif outcome == "ledger_only":
+        p.cfg["cache_rejected_entries"] = False
+        p.cfg["threshold"]["pass"] = 9
+    else:
+        p.cfg["_blacklist_re"] = re.compile("First|" + re.escape(items[0].title))
+        if outcome == "missing_verdict":
+            items[0] = _entry(title="A different publisher claim at the same URL")
+    items.insert(0, _entry(link=LINK + "/head", title="First"))
+    calls_after_resume = []
+    module, name, trigger = (
+        (processor.natural_scoring, "overflow_state", LINK) if outcome == "selected_after_read"
+        else (processor, "process_entry", items[0].link)
+    )
+    original = getattr(module, name)
+    def complete_at_read_boundary(entry, *args, **kwargs):
+        if entry.link == trigger:
+            _make_due(p.cfg, LINK)
+            assert p.resume()["completed"] == 1
+            calls_after_resume.append(len(p.calls))
+        return original(entry, *args, **kwargs)
+    monkeypatch.setattr(module, name, complete_at_read_boundary)
+
+    result = refresh._execute_feed_refresh()
+    assert calls_after_resume == [len(p.calls)] and _record(p.cfg, LINK)["state"] == "completed"
+    if outcome == "missing_verdict":
+        assert _rows(LINK) == ([], [])
+        assert result["status"] == "partial" and result["entry_errors"] == 1
+        assert not result["collection_complete"] and not cached
+        return
+    assert result["status"] == "success" and result["rss_overflow_pending"] == 0
+    links = [node.findtext("link") for node in ET.fromstring(cached[-1][1]).findall("channel/item")]
+    if selected:
+        assert _rows(LINK)[1][0]["selected"] and stats[-1]["passed"] == 2 and links == [LINK]
+    else:
+        cache, ledger = _rows(LINK)
+        assert not cache and not links and stats[-1]["passed"] == 0
+        assert len(ledger) == int(outcome == "ledger_only")
+
+
 def _exported_signals(link):
     with get_connection() as conn:
         rows = conn.execute("""

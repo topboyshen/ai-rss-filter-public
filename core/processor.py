@@ -2296,51 +2296,68 @@ def _plan_feed_batch(valid_entries, target_url, cfg, stats):
         valid_entries[:repair_limit], target_url, cfg
     )
     entries = valid_entries[:max_entries]
-    cached_tail = set()
     seen = {e["link"] for e in entries}
-    unseen_tail = []
-    tail = valid_entries[max_entries:]
-    stats["rss_overflow_seen"] = len(tail)
-    for offset in range(0, len(tail), 300):
-        batch = tail[offset:offset + 300]
-        # The metadata repair window can be smaller than the publisher burst.
-        missing = [e["link"] for e in batch if e["link"] not in link_cache and e["link"] not in seen]
-        cached = DB.get_cached_entries_by_links(missing) if missing else {}
-        for item in batch:
-            link = item["link"]
-            if link in seen:
-                continue
-            seen.add(link)
-            row = link_cache.get(link) or cached.get(link)
-            if row and len(row) > 7 and row[7] == cfg.get("scoring_strategy_version"):
-                entries.append(item)
-                cached_tail.add(link)
-                continue
-            unseen_tail.append(item)
-    return entries, link_cache, cached_tail, unseen_tail
+    tail = []
+    stats["rss_overflow_seen"] = len(valid_entries) - len(entries)
+    for item in valid_entries[max_entries:]:
+        if item["link"] not in seen:
+            seen.add(item["link"])
+            tail.append(item)
+    return entries, link_cache, tail
 
 
-def _record_feed_overflow(unseen_tail, prompt, cfg, target_url, stats, *, capture, cached_tail):
-    """Give the current batch first claim on finite journal space."""
+def _feed_overflow_outcome(item, prompt, cfg, source, capture):
+    result, reason = _reuse_feed_tail_entry(item, cfg, source)
+    if reason != "rss_overflow":
+        return result, reason
+    state = natural_scoring.overflow_state(
+        item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""), capture=capture,
+    )
+    if state != "completed":
+        return None, state
+    # A scoring worker can commit between the first read and the journal check.
+    result, reason = _reuse_feed_tail_entry(item, cfg, source)
+    if reason != "rss_overflow":
+        return result, reason
+    # Rejections may legitimately leave no cache. A terminal journal alone
+    # cannot distinguish one of those from a missing publishable cache row.
+    _, _, rejected = _normalize_entry_source(item, cfg)
+    if rejected:
+        return None, rejected
+    verdict = DB.get_latest_signal_score(item["link"], cfg["scoring_strategy_version"])
+    if verdict:
+        score, path = verdict
+        if path == "similarity":
+            return None, "similarity"
+        if path in NON_SUBSTANTIVE_SCORE_PATHS or (
+            path in RECOGNIZED_SCORE_PATHS and isinstance(score, (int, float))
+            and 0 <= score < _pass_threshold_for_feed(cfg, source)
+        ):
+            return None, "filtered"
+    return None, "missing_overflow_verdict"
+
+
+def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, scores, *, capture):
+    """Resolve every tail item after the capped batch, without model calls."""
     source = DB.canonical_feed_url(cfg, target_url)
-    pending = unadmitted = terminal = 0
-    for item in unseen_tail:
-        state = natural_scoring.overflow_state(
-            item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""), capture=capture,
-        )
-        if state == "completed" and item["link"] in cached_tail:
-            # A previously published verdict disappeared during this round.
-            # Its immutable completion cannot supply a current cache row.
+    stats.update(rss_overflow_pending=0, rss_overflow_unadmitted=0)
+    for item in tail:
+        try:
+            result, reason = _feed_overflow_outcome(item, prompt, cfg, source, capture)
+        except Exception:
+            logger.exception("Overflow entry read failed")
+            result, reason = None, "missing_overflow_verdict"
+        if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
+            stats["rss_overflow_pending"] += 1
+            stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
+            continue
+        stats["total"] += 1
+        if reason in natural_scoring.store.TERMINAL_STATES:
+            stats["score_terminal_unscored"] += 1
+        elif reason == "missing_overflow_verdict":
             stats["entry_errors"] += 1
-            stats["total"] += 1
-        elif state in natural_scoring.store.TERMINAL_STATES:
-            terminal += int(state != "completed")
         else:
-            pending += 1
-            unadmitted += int(state == "unadmitted")
-    stats.update(rss_overflow_pending=pending, rss_overflow_unadmitted=unadmitted)
-    stats["score_terminal_unscored"] += terminal
-    stats["total"] += terminal
+            _feed_result_stats(reason, result, stats, passed_entries, scores)
 
 
 def _reuse_feed_tail_entry(entry, cfg, feed_url):
@@ -2447,7 +2464,7 @@ def process_feed(
         return [], stats, error_msg, None
 
     recent_entries = DB.get_recent_entries(cfg=cfg)
-    entries, link_cache, cached_tail, unseen_tail = _plan_feed_batch(valid_entries, target_url, cfg, stats)
+    entries, link_cache, tail = _plan_feed_batch(valid_entries, target_url, cfg, stats)
     stats["total"] = len(entries)
 
     few_shot_context = str(cfg.get("_few_shot_context") or "")
@@ -2467,19 +2484,12 @@ def process_feed(
     with capture_llm_calls() as llm_calls:
         for e in entries:
             try:
-                if e["link"] in cached_tail:
-                    result_entry, reason = _reuse_feed_tail_entry(e, cfg, target_url)
-                    if reason == "rss_overflow":
-                        unseen_tail.append(e)
-                        stats["total"] -= 1
-                        continue
-                else:
-                    result_entry, reason = process_entry(
-                        e, recent_entries, prompt_text, cfg, scorer,
-                        few_shot_context=few_shot_context, link_cache=link_cache,
-                        feed_url=target_url, persist_deferred=persist_deferred,
-                        notify_threshold=notify_threshold, similarity_identity=similarity_identity,
-                    )
+                result_entry, reason = process_entry(
+                    e, recent_entries, prompt_text, cfg, scorer,
+                    few_shot_context=few_shot_context, link_cache=link_cache,
+                    feed_url=target_url, persist_deferred=persist_deferred,
+                    notify_threshold=notify_threshold, similarity_identity=similarity_identity,
+                )
             except EventCoreConflictError as exc:
                 logger.info(
                     "Frozen score-path conflict for %s: %s",
@@ -2498,15 +2508,14 @@ def process_feed(
                     and not natural_scoring.deferral_is_durable(cfg, e["link"])):
                 stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
     stats["api_calls"] = llm_calls.total
-    _record_feed_overflow(unseen_tail, prompt_text, cfg, target_url, stats,
-                          capture=persist_deferred, cached_tail=cached_tail)
+    _record_feed_overflow(tail, prompt_text, cfg, target_url, stats, passed_entries, scores, capture=persist_deferred)
 
     # \u6700\u7ec8\u53bb\u91cd\uff1a\u6309\u539f\u59cb\u6807\u9898\u53bb\u91cd\uff0c\u4fdd\u7559 score \u6700\u9ad8\u7684\uff08\u9632\u6b62\u591a\u6e90\u5e76\u53d1\u5904\u7406\u65f6\u7684\u8fb9\u754c\u6761\u4ef6\u7ade\u6001\uff09
-    if entries and stats["entry_errors"] == len(entries):
+    if stats["total"] and stats["entry_errors"] == stats["total"]:
         duration_ms = int((time.time() - start_time) * 1000)
         stats["duration_ms"] = duration_ms
         error_msg = (
-            f"条目处理全部失败: {stats['entry_errors']}/{len(entries)}; "
+            f"条目处理全部失败: {stats['entry_errors']}/{stats['total']}; "
             f"{error_msg or 'unknown error'}"
         )[:300]
         DB.update_feed_health(
@@ -2534,7 +2543,7 @@ def process_feed(
     stats["duration_ms"] = duration_ms
 
     avg_score = sum(scores) / len(scores) if scores else None
-    health_warning = _feed_health_warning(stats, len(entries), error_msg)
+    health_warning = _feed_health_warning(stats, stats["total"], error_msg)
     if health_warning:
         logger.warning("Feed processing degraded [%s]: %s", feed_name, health_warning)
     # Keep usable entries without disguising a source gap or pending score as a
