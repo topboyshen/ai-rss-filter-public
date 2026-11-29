@@ -27,6 +27,7 @@ def _make_runner_repo(tmp_path: Path) -> Path:
     scripts = repo / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy2(RUNNER, scripts / RUNNER.name)
+    shutil.copy2(PROJECT_ROOT / "scripts" / "pytest_release_workers.py", scripts)
     shutil.copy2(PROJECT_ROOT / "pytest.ini", repo / "pytest.ini")
     (repo / ".gitignore").write_text(
         "secrets/\n.venv/\n.venv-*/\n", encoding="utf-8"
@@ -85,7 +86,7 @@ fi
 
 
 def _runner_env(
-    fake_python: Path,
+    python: Path,
     tmp_base: Path,
     *,
     coverage_output: Path | None = None,
@@ -93,7 +94,8 @@ def _runner_env(
     env = os.environ.copy()
     env.update(
         {
-            "AI_FILTER_TEST_PYTHON": str(fake_python.resolve()),
+            # Keep a virtualenv's interpreter symlink when exercising real pytest.
+            "AI_FILTER_TEST_PYTHON": str(python.absolute()),
             "AI_FILTER_TEST_TMPDIR": str(tmp_base.resolve()),
             "RELEASE_RUNNER_MUST_NOT_LEAK": "production-like-secret",
         }
@@ -141,6 +143,8 @@ def test_runner_rejects_missing_mode_and_arbitrary_pytest_arguments(
                 "--dist",
                 "loadfile",
                 "--max-worker-restart=0",
+                "-p",
+                "scripts.pytest_release_workers",
                 "--cov",
                 "--cov-config=.coveragerc",
                 "--cov-report=xml",

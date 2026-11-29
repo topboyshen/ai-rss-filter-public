@@ -255,6 +255,7 @@ else
     --dist loadfile
     # Report the crashed test and exit before xdist reschedules its worker's files.
     --max-worker-restart=0
+    -p scripts.pytest_release_workers
     --cov
     --cov-config=.coveragerc
     --cov-report=xml
