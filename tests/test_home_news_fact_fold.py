@@ -62,15 +62,17 @@ def news_db(tmp_path, monkeypatch):
 
 
 def _seed(path, key, *, title=None, link=None, feed=FEED_A, age=120, score=8.8,
-          event_id=None, version=1, summary=""):
-    event_id = event_id or str(uuid.uuid5(uuid.NAMESPACE_URL, str(key)))
+          event_id=None, version=1, summary="", event_row=True):
+    if event_id is None:
+        event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, str(key)))
     title = title or f"第{key}号产业进展公告"
     link = link or f"https://news.example/{key}"
     with sqlite3.connect(path) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO events VALUES (?, ?, ?, '中性', NULL, 'audit-v1', 'active')",
-            (event_id, version, score),
-        )
+        if event_row:
+            conn.execute(
+                "INSERT OR REPLACE INTO events VALUES (?, ?, ?, '中性', NULL, 'audit-v1', 'active')",
+                (event_id, version, score),
+            )
         conn.execute(
             "INSERT INTO news_cache VALUES (?, ?, ?, ?, '宏观政策', '', ?, ?, ?, '中性', ?, ?, "
             "'llm', 'audit-v1')",
@@ -214,6 +216,48 @@ def test_missing_body_is_not_evidence_of_the_same_fact(news_db, tmp_path, monkey
 
     assert html.count("<article") == 2, html
     assert left in html and right in html
+
+
+SHARED_TITLE = "甲公司发布公告 披露储能项目签约细节"
+LEFT_BODY = "甲公司与乙公司签订储能项目合同，合同金额21.20亿元。"
+RIGHT_BODY = "甲公司与丙公司签订储能项目合同，合同金额22.20亿元。"
+
+
+def test_identical_title_with_conflicting_bodies_and_active_roots_keeps_two_cards(
+    news_db, tmp_path, monkeypatch,
+):
+    _seed(news_db, "root-a", title=SHARED_TITLE, feed=FEED_A, age=600, score=8.9,
+          summary=LEFT_BODY)
+    _seed(news_db, "root-b", title=SHARED_TITLE, feed=FEED_B, age=300, score=8.8,
+          summary=RIGHT_BODY)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert 'href="https://news.example/root-a"' in html
+    assert 'href="https://news.example/root-b"' in html
+
+
+@pytest.mark.parametrize(("left_id", "right_id"), [("", ""), ("ghost-left", "ghost-right")])
+def test_legacy_rows_keep_conflicting_bodies_without_resolvable_event_ids(
+    news_db, tmp_path, monkeypatch, left_id, right_id,
+):
+    """The second dedupe layer must read the same row's private summary."""
+    _seed(news_db, "legacy-a", title=SHARED_TITLE, feed=FEED_A, age=600, score=8.9,
+          summary=LEFT_BODY, event_id=left_id, event_row=False)
+    _seed(news_db, "legacy-b", title=SHARED_TITLE, feed=FEED_B, age=300, score=8.8,
+          summary=RIGHT_BODY, event_id=right_id, event_row=False)
+    built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert built.count("<article") == 2, built
+    assert html.count("<article") == 2, html
+    assert html.count(SHARED_TITLE) == 2
+    assert 'href="https://news.example/legacy-a"' in html
+    assert 'href="https://news.example/legacy-b"' in html
+    for private in ("乙公司", "丙公司", "21.20亿元", "22.20亿元"):
+        assert private not in built
+        assert private not in html
+    with sqlite3.connect(news_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM news_cache").fetchone()[0] == 2
 
 
 @pytest.mark.parametrize(("left", "right"), [

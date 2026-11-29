@@ -292,8 +292,14 @@ def dedupe_articles(articles: List[Dict[str, Any]], limit: Optional[int] = None,
             )
         elif display_surface:
             canonical_id, canonical_version = "", 0
+            # A realtime row may carry private display evidence from its own
+            # stored summary. It is read here only; the card never renders it.
+            display_article = (
+                {**article, "raw_content": article["_copy_evidence"]}
+                if "_copy_evidence" in article else article
+            )
             identity = display_copy_key(
-                article, _article_timestamp(article), distinguish_wire=True,
+                display_article, _article_timestamp(article), distinguish_wire=True,
                 compare_direction=display_surface != "realtime",
             )
             key = f"briefing-title:{identity!r}" if identity else f"briefing-row:{article.get('link') or id(article)}"

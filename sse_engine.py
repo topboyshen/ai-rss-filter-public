@@ -826,6 +826,12 @@ def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, f
         first_seen_at = int(row["first_seen_at"] or 0)
     except (IndexError, KeyError, TypeError, ValueError):
         first_seen_at = 0
+    try:
+        # Display-only dedupe evidence for rows without a resolvable event ID.
+        # It never enters the rendered card.
+        copy_evidence = str(row["summary"] or "")
+    except (IndexError, KeyError, TypeError):
+        copy_evidence = ""
     entry = {
         "event_id": event_id,
         "event_version": event_version,
@@ -845,6 +851,7 @@ def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, f
         "score_path": str(row["score_path"] or ""),
         "safe_neutral_reason": _row_safe_neutral_reason(row),
         "strategy_version": str(row["strategy_version"] or ""),
+        "_copy_evidence": copy_evidence,
     }
     entry["_score_sources"] = {
         field: {"version": str(row[f"display_{field}_strategy_version"] or ""),
