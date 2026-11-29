@@ -1,5 +1,10 @@
-import os
 import json
+import logging
+import os
+import socket
+import time
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from utils.helpers import escape_html, safe_http_url
@@ -73,41 +78,108 @@ def _bounded_telegram_message(title, link, score, tag, logic):
     ) + _LINK_OMITTED
 
 
-def send_telegram_notification(title, link, score, tag, logic, cfg, notify_threshold=None):
+def _destination(cfg):
+    return str(cfg.get("telegram", {}).get("chat_id") or os.environ.get("TELEGRAM_CHAT_ID", ""))
+
+
+def prepare_telegram_notice(title, link, score, tag, logic, cfg, threshold):
+    if not cfg.get("telegram", {}).get("enabled") or score < threshold:
+        return None
+    return _destination(cfg), _bounded_telegram_message(
+        title, safe_http_url(link, fallback=""), score, tag, logic
+    )
+
+
+def _token(cfg):
+    return cfg.get("telegram", {}).get("bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+
+
+def _request(token, destination, message):
+    body = json.dumps({
+        "chat_id": destination, "text": message, "parse_mode": "HTML",
+        "disable_web_page_preview": False,
+    }, ensure_ascii=False).encode("utf-8")
+    request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body,
+                      headers={"Content-Type": "application/json"}, method="POST")
+    return urlopen(request, timeout=10)
+
+
+def _provider_result(token, destination, message):
+    try:
+        with _request(token, destination, message) as response:
+            raw = response.read(65537)
+            receipt = json.loads(raw) if len(raw) <= 65536 else {}
+            message_id = receipt["result"]["message_id"]
+            if response.status == 200 and receipt["ok"] is True and type(message_id) is int and message_id > 0:
+                return "confirmed", message_id, 0
+    except HTTPError as exc:
+        with exc:
+            if exc.code == 429:
+                try:
+                    delay = int(json.loads(exc.read(65536))["parameters"]["retry_after"])
+                except (KeyError, TypeError, ValueError, OverflowError, OSError, HTTPException):
+                    delay = 60
+                return "throttled", None, min(2**62, max(1, delay))
+            if exc.code in (400, 401, 403, 404):
+                return "rejected", None, 0
+    except URLError as exc:
+        if isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror)):
+            return "pending", None, 60
+    except Exception as exc:
+        logging.warning("Telegram receipt unavailable: %s", type(exc).__name__)
+    return "delivery_unknown", None, 0
+
+
+def deliver_queued_notice(cfg, key):
+    from db import database, telegram_outbox
+
+    destination, token = _destination(cfg), _token(cfg)
+    if not cfg.get("telegram", {}).get("enabled") or not token or not destination:
+        return False
+    with database.get_connection() as conn:
+        message = telegram_outbox.claim(conn, key, destination, int(time.time()))
+    if message is None:
+        return False
+    state, message_id, delay = _provider_result(token, destination, message)
+    now = int(time.time())
+    with database.get_connection() as conn:
+        telegram_outbox.finish(conn, key, state, message_id, now + delay, now)
+    if state != "confirmed":
+        logging.warning("Telegram article delivery state=%s key=%s", state, key)
+    return state == "confirmed"
+
+
+def drain_due_notices(cfg):
+    from db import database, telegram_outbox
+
+    destination = _destination(cfg)
+    if not cfg.get("telegram", {}).get("enabled") or not destination or not _token(cfg):
+        return
+    with database.get_read_only_connection() as conn:
+        keys = telegram_outbox.due_keys(conn, destination, int(time.time()))
+    for key in keys:
+        deliver_queued_notice(cfg, key)
+
+
+def send_telegram_notification(title, link, score, tag, logic, cfg, notify_threshold=None, queued=False):
     if not cfg.get("telegram", {}).get("enabled"):
         return False
-    if notify_threshold is not None:
-        threshold = notify_threshold
-    else:
+    if notify_threshold is None:
         from db.database import get_feed_thresholds
-        threshold = get_feed_thresholds(cfg, "")["notify"]
-    if score < threshold:
-        return False
-    token = cfg["telegram"]["bot_token"] or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat_id = cfg["telegram"]["chat_id"] or os.environ.get("TELEGRAM_CHAT_ID", "")
-    if not token or not chat_id:
+        notify_threshold = get_feed_thresholds(cfg, "")["notify"]
+    if queued:
+        from db.telegram_outbox import article_key
+        try:
+            return deliver_queued_notice(cfg, article_key(link, str(cfg.get("scoring_strategy_version", ""))))
+        except Exception as exc:
+            logging.warning("Telegram outbox delivery interrupted: %s", type(exc).__name__)
+            return False
+    notice = prepare_telegram_notice(title, link, score, tag, logic, cfg, notify_threshold)
+    if not notice or not notice[0] or not _token(cfg):
         return False
     try:
-        safe_link = safe_http_url(link, fallback="")
-        msg = _bounded_telegram_message(title, safe_link, score, tag, logic)
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = json.dumps({
-            "chat_id": chat_id,
-            "text": msg,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": False
-        }, ensure_ascii=False).encode("utf-8")
-        req = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-        with urlopen(req, timeout=10) as resp:
-            return resp.status == 200
+        with _request(_token(cfg), *notice) as response:
+            return response.status == 200
     except Exception as exc:
-        import logging
-        # Never interpolate the exception text: provider errors can embed the
-        # request URL, which carries the bot token.
-        logging.warning(
-            "[WARN] Telegram 推送失败 type=%s score=%s title=%s",
-            type(exc).__name__,
-            score,
-            str(title or "")[:40],
-        )
+        logging.warning("Telegram notification failed: %s", type(exc).__name__)
         return False

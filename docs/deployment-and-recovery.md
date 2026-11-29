@@ -229,12 +229,18 @@ python scripts/run_event_enrichment.py \
 3. 将当前 `cache.db`、`cache.db-wal`、`cache.db-shm` 作为一组移动到权限受控、可恢复的
    隔离位置，不要裸删 sidecar；
 4. 放入经过验证的备份，并核对 owner、mode、普通文件及非符号链接属性；
-5. 在同一维护窗口旋转 Integration Outbox epoch；
+5. 在同一维护窗口运行下述 epoch 旋转命令。它同时隔离恢复库中可自动发送的 Telegram 新闻通知；
 6. 创建新的恢复后备份；
 7. 完成 Quant reconciliation 后，再启动服务并执行健康和只读接口验收。
 
 epoch 旋转命令见 [Quant 集成契约](quant-integration.md#恢复与-epoch)。不要静默推进旧
 Quant 游标，也不要把清空 retained Outbox 当作普通恢复步骤。
+
+记录命令回显的 `telegram_notices_held`。原备份中状态为 `pending` 或 `throttled`
+的消息可能已在备份之后发送。恢复命令将这些行转为 `delivery_unknown`，保留消息正文、
+目的地、尝试次数及原重试时间。按原备份中的 `article_key` 和目的地逐条对照隔离旧库的
+回执或接收端记录。确认送达后可登记对应的消息编号。只有确认未送达且仍需发送时才将
+该项恢复为 `pending`。证据不足时保留 `delivery_unknown`。服务启动后可正常发送新入队的消息。
 
 ### 5.1 Restore Drill Log
 
@@ -312,3 +318,44 @@ notes:
 - 发布脚本：[`scripts/release.sh`](../scripts/release.sh)
 - Outbox epoch：[`scripts/rotate_integration_outbox_epoch.py`](../scripts/rotate_integration_outbox_epoch.py)
 - 主机运维：[`ops/README.md`](../ops/README.md)
+
+## 新闻通知、巡检心跳与容器权限
+
+启用 Telegram 后，正式入选且达到通知阈值的新闻会在新闻写入事务中登记到
+`telegram_article_outbox`。同一链接和评分契约共享一项。提交后立即认领发送，
+Worker 的续评定时器也会扫描待办。可以按状态查询数量。
+
+```sql
+SELECT state, COUNT(*) FROM telegram_article_outbox GROUP BY state;
+```
+
+| 状态 | 处理方式 |
+|---|---|
+| pending | 等待发送。配置缺失时保留。已绑定其他聊天的待办等待原目的地配置恢复。 |
+| throttled | Telegram 返回 429。同一聊天的新闻通知等待 retry_after 到期，其他聊天可继续发送。 |
+| confirmed | 已收到 Telegram 返回的有效消息编号。 |
+| delivery_unknown | 发送期间进程退出、超时或回执无法校验。先检查接收端。自动重发可能造成重复提醒，因此系统保留此状态供人工核对。 |
+| rejected | Telegram 拒绝请求。检查凭据、收件人权限及消息格式。 |
+
+如需监测巡检进程失联，在独立心跳服务上创建检测项。按实际 cron 周期及允许延迟设置失联告警。
+将专用 HTTPS 地址写入主机 0600 的 `ops-monitor.env` 中的 `OPS_WATCHDOG_HEARTBEAT_URL`。
+正式巡检写完状态文件后，向该地址发送一个空 POST。业务状态为 failing 时也发心跳。
+`--dry-run` 不发送。验收时在独立服务核对自然心跳、漏报超时告警及心跳恢复。
+
+Compose 每个服务的 json-file 日志最多保留 3 份，每份 10 MB。
+`docker-compose.hardened.yml` 可为 API 和 Worker 启用 UID/GID 65532、
+只读根文件系统、空 capability 集及独立 `/tmp`。先在隔离的部署副本使用相同的
+目录、属主、权限和 Secret 挂载。对两个角色分别运行以下检查。
+
+```sh
+for role in ai-filter-api ai-filter-worker
+do
+  docker compose -f docker-compose.yml -f docker-compose.hardened.yml \
+    run -T --rm --no-deps --entrypoint python "$role" - < ops/check_hardened_runtime.py || exit 1
+done
+```
+
+检查程序仅在数据卷和 `/tmp` 新建临时文件，验证 SQLite WAL 写入、文件锁、Secret 可读性
+及根文件系统权限。它还检查旧队列目录的所有者、现有锁和任务文件的访问权限，以及回执目录和
+文件的私有权限。继续在副本启动业务进程并检查健康状态、现存队列和新闻入库。
+旧数据卷需要逐项核对所有者。保留 `data/releases` 的 root 所有权及只读遮罩。

@@ -51,9 +51,8 @@ def test_cached_feed_primary_query_failure_is_logged(monkeypatch, caplog):
         with caplog.at_level(logging.WARNING, logger="routes.feed_routes"):
             response = feed_routes.cached_feed()
 
-    # 控制流不变：仍然返回 200 的空 RSS，而不是 500。
-    assert response.status_code == 200
-    assert "暂无高分情报" in response.get_data(as_text=True)
+    assert response.status_code == 503
+    assert response.headers["Cache-Control"] == "no-store"
     assert "[cached_feed]" in caplog.text
     assert "database is locked" in caplog.text
 

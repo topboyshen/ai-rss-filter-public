@@ -91,13 +91,25 @@ def test_pure_semantic_rejection_stays_final_safe_neutral_and_cached(monkeypatch
     assert calls == [] and again.semantic_resolution == "safe_neutral_grounding"
 
 
-def test_pure_transport_failure_keeps_local_fallback(monkeypatch, scorer):
+def test_pure_transport_failure_is_uncached_and_recovers(monkeypatch, scorer):
     calls = _route(monkeypatch, scorer, _timeout(), _server_error())
     result = scorer.score_stage1_with_identity("company demand update", "reported demand", "prompt", CFG)
     assert calls == ["first", "second"]
     assert result.model_name == "fallback_local"
     assert result.semantic_resolution == ""
     assert result.transport_unverdicted is False
+    assert result.retryable_no_verdict
+    assert not scorer.cache_writes
+    _route(monkeypatch, scorer, _valid_quality_circuit_response(), _server_error())
+    recovered = scorer.score_stage1_with_identity("company demand update", "reported demand", "prompt", CFG)
+    assert recovered.model_name == "first-model" and not recovered.retryable_no_verdict
+
+
+def test_configured_local_rule_can_still_decide_after_transport_failure(monkeypatch, scorer):
+    _route(monkeypatch, scorer, _timeout(), _server_error())
+    cfg = dict(CFG, local_scoring={"enabled": True, "rules": [{"pattern": "company", "score": 6}]})
+    result = scorer.score_stage1_with_identity("company demand update", "reported demand", "prompt", cfg)
+    assert result.values[0] == 6 and not result.retryable_no_verdict
 
 
 def test_reject_then_valid_backup_is_unchanged(monkeypatch, scorer):
@@ -150,7 +162,7 @@ def test_processor_defers_twice_without_writes_then_persists_final(monkeypatch, 
         assert raised.value.attempt == attempt
     final = one_round()  # third round: cap reached; a successful write may clear it
     assert final.transport_unverdicted is True
-    assert processor._transport_retry_counts[("v-test", "https://example.test/a")] == 3
+    assert processor._transport_retry_counts[("v-test", "https://example.test/a")].attempts == 3
     assert calls == ["first", "second"] * (processor.TRANSPORT_RETRY_MAX + 1)
     assert scorer.cache_writes == []
 
@@ -305,8 +317,9 @@ def test_processor_defers_circuit_open_fallback_with_the_same_bound():
         with pytest.raises(processor.ScoringTransportRetryable) as raised:
             processor._defer_unverdicted_safe_neutral(Ctx, result)
         assert raised.value.attempt == attempt
-    processor._defer_unverdicted_safe_neutral(Ctx, result)
-    assert processor._transport_retry_counts[("v-test", "https://example.test/circuit-open")] == 3
+    with pytest.raises(processor.natural_scoring.ContinuationTerminalUnscored):
+        processor._defer_unverdicted_safe_neutral(Ctx, result)
+    assert processor._transport_retry_counts[("v-test", "https://example.test/circuit-open")].attempts == 3
 
 
 def test_retryable_no_verdict_requires_the_local_fallback_identity():

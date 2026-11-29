@@ -257,6 +257,68 @@ def test_full_briefing_html_route_adds_dashboard_back_link_for_browsers(monkeypa
     assert body.endswith(expected)
 
 
+@pytest.mark.parametrize("empty", [True, False])
+def test_briefing_rss_links_reopen_the_same_public_selection(monkeypatch, empty):
+    from urllib.parse import urlsplit
+    from xml.etree import ElementTree
+
+    app, routes = _app()
+    queries = []
+
+    def read_articles(**query):
+        queries.append(query)
+        return [] if empty else [("row",)]
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://reports.example")
+    monkeypatch.setattr(routes, "_cfg", lambda: {})
+    monkeypatch.setattr(routes, "_get_briefing_articles", read_articles)
+    monkeypatch.setattr(routes, "_briefing_article_from_row", lambda row: {"title": "原文"})
+    monkeypatch.setattr(routes, "enrich_article_analysis", lambda value, **kw: value)
+    monkeypatch.setattr(routes, "dedupe_articles", lambda values: values)
+    monkeypatch.setattr(routes, "_select_briefing_result", lambda *args, **kw: (_result(), "local"))
+    monkeypatch.setattr(routes, "attach_quant_market_context", lambda value: value)
+    client = app.test_client()
+    rss = client.get("/briefing?format=rss&hours=40&min_score=6.75&limit=3&key=private")
+    assert rss.status_code == 200
+    channel = ElementTree.fromstring(rss.data).find("channel")
+    page = channel.findtext("link")
+    assert page == "https://reports.example/briefing?format=html&hours=40&min_score=6.75&limit=3"
+    parsed = urlsplit(page)
+    html = client.get(parsed.path + "?" + parsed.query)
+    assert html.status_code == 200
+    assert queries == [dict(min_score=6.75, limit=3, hours=40, overfetch=True)] * 2
+    if not empty:
+        links = channel.findall("item/link")
+        assert links
+        for link in links:
+            url, anchor = link.text.split("#")
+            assert url == page and f'id="{anchor}"' in html.get_data(as_text=True)
+
+
+def test_guid_tracks_evidence_beyond_representative_links_and_event_revisions(monkeypatch):
+    from xml.etree import ElementTree
+    from core.digest_engine import render_themes_rss
+    from routes import dashboard_routes as routes
+
+    def prepare(articles, **kwargs):
+        return articles, {"enabled": True}
+
+    monkeypatch.setattr(routes, "_prepare_briefing_candidates", prepare)
+    group = [dict(title=f"事件{n}", briefing_theme="投资", score=9-n, created_at=100+n,
+                  link=f"https://news.example/{n}", event_id=f"e{n}", event_version=1,
+                  feed_url="https://news.example/rss") for n in range(4)]
+
+    def identity(articles):
+        result = routes._local_briefing_from_articles(articles, cfg={})
+        assert [a["link"] for a in result["themes"][0]["articles"]] == [group[0]["link"]]
+        return ElementTree.fromstring(render_themes_rss(result, 24)).findtext("channel/item/guid")
+
+    guid = identity(group)
+    assert identity(group[::-1]) == guid
+    assert identity(group[:-1]) != guid
+    assert identity([*group[:-1], dict(group[-1], event_version=2)]) != guid
+
+
 @pytest.mark.parametrize("result", [
     {"themes": None},
     {"themes": [], "briefing_assembly": {"enabled": True, "input_count": "invalid"}},

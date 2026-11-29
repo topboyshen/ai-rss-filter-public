@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   lint:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
@@ -77,6 +78,7 @@ jobs:
     # The previous matrix had only 3.11. Keep one explicit job so GitHub does
     # not append "(3.11)" again or change the name when docs skip this job.
     name: test (3.11)
+    timeout-minutes: 90
     needs: lint
     # Only a successful complete docs check grants an exemption. A failed lint
     # or classifier must not make the required test check implicitly skip.
@@ -184,6 +186,9 @@ jobs:
             AI_FILTER_TEST_COVERAGE_OUTPUT="${RUNNER_TEMP}/ai-filter-coverage.xml" \
             AI_FILTER_CUTOVER_EVIDENCE_DIR="${RUNNER_TEMP}/ai-filter-synthetic-cutover-evidence" \
             ./scripts/run-release-tests.sh full
+
+      - name: Check coverage of critical scoring and queue paths
+        run: python scripts/check_critical_coverage.py "${RUNNER_TEMP}/ai-filter-coverage.xml"
 
       - name: Diff coverage gate (changed lines only)
         # Gate only lines this PR adds or changes. The global --cov-fail-under

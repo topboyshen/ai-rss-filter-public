@@ -638,6 +638,9 @@ def test_local_and_llm_paths_share_theme_order_and_representative_links():
     assert [theme["theme"] for theme in llm["themes"]] == [
         theme["theme"] for theme in local["themes"]
     ]
+    assert [theme["evidence_fingerprint"] for theme in llm["themes"]] == [
+        theme["evidence_fingerprint"] for theme in local["themes"]
+    ]
     assert [
         [article["link"] for article in theme["articles"]]
         for theme in llm["themes"]

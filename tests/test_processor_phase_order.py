@@ -223,36 +223,20 @@ def test_safe_neutral_does_not_record_distribution_or_notify_even_below_threshol
     assert phases.entry.scoring_meta["safe_neutral_reason"] == "contract"
 
 
-@pytest.mark.parametrize(
-    ("failure", "path", "model", "error"),
-    [
-        (TypeError("invalid stage2"), "parse_error", "model-one", "parse_error"),
-        (
-            RuntimeError("stage2 unavailable"),
-            "fallback_local",
-            "fallback_local",
-            "score_error",
-        ),
-    ],
-)
-def test_stage2_failure_retains_completed_stage1_identity(
-    phases, failure, path, model, error
-):
+@pytest.mark.parametrize("failure", [
+    TypeError("invalid stage2"), RuntimeError("stage2 unavailable"), processor.ScoreFlightRetryable(),
+])
+def test_stage2_failure_retains_completed_stage1_identity(phases, failure):
     phases.cfg["two_stage_scoring"] = {"enabled": True}
     phases.failures["stage2"] = failure
 
-    assert run(phases) == (None, "filtered")
+    assert run(phases) == (phases.entry, "scored")
     meta = phases.entry.scoring_meta
-    assert meta["stage1_score"] == 8.0
-    assert meta["stage1_model"] == "model-one"
+    assert meta["stage1_score"] == 8.0 and meta["stage1_model"] == "model-one"
     assert meta["stage2_score"] is None and meta["stage2_model"] == ""
-    assert (meta["score_path"], meta["model_name"], meta["error_type"]) == (
-        path,
-        model,
-        error,
-    )
-    assert phases.calls[3:5] == ["stage1", "stage2"]
-    assert ("fallback" in phases.calls) == (path == "fallback_local")
+    assert (meta["score_path"], meta["model_name"]) == ("llm", "model-one")
+    assert meta["review_reason"] == "boundary_score,stage2_unavailable"
+    assert "fallback" not in phases.calls
 
 
 @pytest.mark.parametrize("notification_failure", [False, True])

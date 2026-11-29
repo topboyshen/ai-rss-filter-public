@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Invalidate AI -> Quant cursors after restoring or rebuilding SQLite.
+"""Invalidate Quant cursors and hold replayable Telegram notices after SQLite recovery.
 
 The API and every writer must be stopped before this command is run.  The
 explicit confirmation is intentional: a WAL read can otherwise continue on
@@ -25,11 +25,12 @@ from db.integration_outbox import (  # noqa: E402
     get_integration_outbox_state,
     rotate_integration_outbox_epoch,
 )
+from db.telegram_outbox import hold_restored_notices  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Rotate the durable AI -> Quant Outbox epoch after recovery"
+        description="Rotate the AI -> Quant Outbox epoch and hold restored Telegram notices for reconciliation"
     )
     parser.add_argument("--db", required=True, help="explicit restored cache.db path")
     parser.add_argument(
@@ -138,6 +139,7 @@ def rotate_database(
                 raise RuntimeError("epoch rotation produced an invalid Outbox floor")
             if after["epoch"] != new_epoch or new_epoch == before["epoch"]:
                 raise RuntimeError("epoch rotation did not produce a new epoch")
+            held = hold_restored_notices(connection)
             connection.commit()
             return {
                 "ledger_id": after["ledger_id"],
@@ -145,6 +147,7 @@ def rotate_database(
                 "floor_seq": after["floor_seq"],
                 "last_seq": after["last_seq"],
                 "cleared_retained_rows": retained_rows if clear_retained else 0,
+                "telegram_notices_held": held,
             }
         except Exception:
             if connection.in_transaction:
@@ -186,7 +189,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"OK integration Outbox {action} "
         f"floor_seq={state['floor_seq']} last_seq={state['last_seq']} "
-        f"cleared_retained_rows={state['cleared_retained_rows']}"
+        f"cleared_retained_rows={state['cleared_retained_rows']} "
+        f"telegram_notices_held={state['telegram_notices_held']}"
     )
     return 0
 

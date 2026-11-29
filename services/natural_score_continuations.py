@@ -11,6 +11,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import stat
@@ -18,8 +19,10 @@ import tempfile
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = 1
 MAX_ACTIVE_RECORDS = 128
@@ -27,6 +30,7 @@ MAX_RECORDS = 4096
 MAX_RECORD_BYTES = 256 * 1024
 MAX_ATTEMPTS = 3
 TTL_SECONDS = 24 * 60 * 60
+TOMBSTONE_RETENTION_SECONDS = 7 * TTL_SECONDS
 ACTIVE_STATES = frozenset({"pending", "running", "commit_pending"})
 TERMINAL_STATES = frozenset({"completed", "expired", "contract_changed", "exhausted", "invalid"})
 _PAYLOAD_KEYS = frozenset({
@@ -91,6 +95,14 @@ def _lock(path: Path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ContinuationBusy("continuation process lock busy") from error
+        # A sweeper can unlink an old lock after open() and before flock().
+        # Only the owner of the current directory entry may use the record.
+        try:
+            current = path.lstat()
+        except FileNotFoundError as error:
+            raise ContinuationBusy("continuation lock was retired") from error
+        if not os.path.samestat(os.fstat(fd), current):
+            raise ContinuationBusy("continuation lock was replaced")
         yield
     finally:
         if fd is not None:
@@ -167,6 +179,8 @@ def _validate(data, *, key=None) -> dict:
     created, updated, due = (_now(data[name]) for name in time_fields)
     if updated < created or due < created:
         raise ContinuationInvalid("invalid journal time ordering")
+    if "budget_retry_at" in data:
+        _now(data["budget_retry_at"])
     if data["state"] in ACTIVE_STATES:
         _payload(data.get("payload"))
         if "link" in data["payload"] and data["payload"]["link"] != link:
@@ -188,7 +202,9 @@ def _unique_object(pairs):
 
 def _read(path: Path) -> dict:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ContinuationInvalid("journal record is not a regular file")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise ContinuationInvalid("journal record is not a regular file")
@@ -212,16 +228,36 @@ def _write(path: Path, data: dict) -> None:
             output.flush()
             os.fsync(output.fileno())
         os.replace(name, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        _sync_directory(path.parent)
     finally:
         if fd >= 0:
             os.close(fd)
         if os.path.exists(name):
             os.unlink(name)
+
+
+def _sync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _is_key(key: str) -> bool:
+    return len(key) == 64 and all(char in "0123456789abcdef" for char in key)
+
+
+def _quarantine_path(path: Path) -> Path:
+    directory = path.parent / ".quarantine"
+    if directory.is_symlink():
+        raise ContinuationInvalid("journal quarantine is a symlink")
+    return directory / path.name
+
+
+def _check_quarantine(path: Path) -> None:
+    if os.path.lexists(_quarantine_path(path)):
+        raise ContinuationInvalid("journal identity is quarantined")
 
 
 def _paths(directory: Path) -> list[Path]:
@@ -233,8 +269,6 @@ def _paths(directory: Path) -> list[Path]:
     for path in directory.iterdir():
         if path.suffix != ".json":
             continue
-        if len(path.stem) != 64 or any(char not in "0123456789abcdef" for char in path.stem):
-            raise ContinuationInvalid("unknown journal filename retained")
         result.append(path)
         if len(result) > MAX_RECORDS:
             raise ContinuationInvalid("journal record capacity exceeded")
@@ -267,6 +301,7 @@ class Record:
         if updated.get("state") in TERMINAL_STATES:
             updated.pop("payload", None)
             updated.pop("frozen_result", None)
+            updated.pop("budget_retry_at", None)
         elif updated.get("payload") != self._data["payload"]:
             raise ContinuationInvalid("frozen input cannot be replaced")
         if _now(updated.get("updated_at")) < self._data["updated_at"]:
@@ -285,6 +320,7 @@ def locked_record(strategy: str, link: str):
     if directory.is_symlink():
         raise ContinuationInvalid("journal directory is a symlink")
     if not path.exists() and not path.is_symlink():
+        _check_quarantine(path)
         yield None
         return
     _private_directory(directory / ".locks")
@@ -296,7 +332,7 @@ def locked_record(strategy: str, link: str):
             record._open = False
 
 
-def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1) -> str:
+def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retry_at=None) -> str:
     """Freeze new input once; full/invalid never truncate or overwrite work."""
     try:
         strategy, link, key = identity(strategy, link)
@@ -307,32 +343,58 @@ def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1) -> str:
         data = {
             "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
             "created_at": now, "updated_at": now,
-            "next_attempt_at": now + 60 * max(1, initial_attempts),
+            "next_attempt_at": max(now + 60 * max(1, initial_attempts), _now(retry_at) if retry_at else now),
             "attempts": initial_attempts, "state": "pending", "payload": copy.deepcopy(payload),
         }
-        _validate(data, key=key)
-        directory = journal_directory()
-        _private_directory(directory)
-        with _lock(directory / ".lock"):
-            target = directory / f"{key}.json"
-            if target.exists() or target.is_symlink():
-                _read(target)
-                return "duplicate"
-            paths = _paths(directory)
-            if len(paths) >= MAX_RECORDS:
-                return "full"
-            active = sum(_read(path)["state"] in ACTIVE_STATES for path in paths)
-            if active >= MAX_ACTIVE_RECORDS:
-                return "full"
-            _private_directory(directory / ".locks")
-            lock_path = directory / ".locks" / f"{key}.lock"
-            if not lock_path.exists() and sum(1 for _ in (directory / ".locks").iterdir()) >= MAX_RECORDS:
-                return "full"  # Failed initial writes must not leak unbounded lock files.
-            with _lock(lock_path):
-                _write(target, data)
-        return "stored"
+        if retry_at is not None:
+            data["budget_retry_at"] = data["next_attempt_at"]
+        return _insert_record(key, data)
     except ContinuationInvalid:
         return "invalid"
+
+
+def record_exhaustion(strategy: str, link: str) -> str:
+    """Record an exhausted arrival without admitting work for the timer."""
+    strategy, link, key = identity(strategy, link)
+    now = _now()
+    return _insert_record(key, {
+        "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
+        "created_at": now, "updated_at": now, "next_attempt_at": now,
+        "attempts": MAX_ATTEMPTS, "state": "exhausted",
+    })
+
+
+def _insert_record(key, data):
+    _validate(data, key=key)
+    directory = journal_directory()
+    _private_directory(directory)
+    with _lock(directory / ".lock"):
+        target = directory / f"{key}.json"
+        _check_quarantine(target)
+        if target.exists() or target.is_symlink():
+            existing = _read(target)
+            if data["state"] == "exhausted" and existing["state"] in ACTIVE_STATES:
+                return "active"
+            return "duplicate"
+        paths = _paths(directory)
+        if len(paths) + len(_paths(directory / ".quarantine")) >= MAX_RECORDS:
+            return "full"
+        active = 0
+        for path in paths:
+            try:
+                active += _read(path)["state"] in ACTIVE_STATES
+            except ContinuationInvalid:
+                # The timer quarantines this identity; other admissions continue.
+                continue
+        if data["state"] in ACTIVE_STATES and active >= MAX_ACTIVE_RECORDS:
+            return "full"
+        _private_directory(directory / ".locks")
+        lock_path = directory / ".locks" / f"{key}.lock"
+        if not lock_path.exists() and sum(1 for _ in (directory / ".locks").iterdir()) >= MAX_RECORDS:
+            return "full"  # Failed initial writes must not leak unbounded lock files.
+        with _lock(lock_path):
+            _write(target, data)
+    return "stored"
 
 
 def _terminalize(strategy: str, link: str, state: str, now: float) -> bool:
@@ -345,6 +407,59 @@ def _terminalize(strategy: str, link: str, state: str, now: float) -> bool:
         return True
 
 
+def _retire(path: Path, now: float) -> str | None:
+    """Re-read under both locks before moving malformed or deleting expired evidence."""
+    directory = path.parent
+    with _lock(directory / ".lock"):
+        lock = nullcontext()
+        if _is_key(path.stem):
+            _private_directory(directory / ".locks")
+            lock = _lock(directory / ".locks" / f"{path.stem}.lock")
+        with lock:
+            try:
+                data = _read(path)
+            except ContinuationInvalid:
+                target = _quarantine_path(path)
+                _private_directory(target.parent)
+                _check_quarantine(path)
+                path.rename(target)
+                _sync_directory(target.parent)
+                _sync_directory(directory)
+                logger.warning("[NaturalContinuation] quarantined a malformed journal record")
+                return "quarantined"
+            if (data["state"] in TERMINAL_STATES
+                    and now - data["updated_at"] >= TOMBSTONE_RETENTION_SECONDS):
+                path.unlink()
+                _sync_directory(directory)
+                (directory / ".locks" / f"{path.stem}.lock").unlink()
+                _sync_directory(directory / ".locks")
+                return "retired"
+    return None
+
+
+def _prune_orphan_locks(directory: Path, now: float) -> None:
+    locks = directory / ".locks"
+    if locks.is_symlink():
+        raise ContinuationInvalid("journal lock directory is a symlink")
+    if not locks.is_dir():
+        return
+    for path in locks.iterdir():
+        if path.suffix != ".lock" or not _is_key(path.stem):
+            continue
+        record = directory / f"{path.stem}.json"
+        try:
+            if os.path.lexists(record) or now - path.lstat().st_mtime < TOMBSTONE_RETENTION_SECONDS:
+                continue
+            with _lock(directory / ".lock"):
+                if os.path.lexists(record) or now - path.lstat().st_mtime < TOMBSTONE_RETENTION_SECONDS:
+                    continue
+                with _lock(path):
+                    path.unlink()
+                    _sync_directory(locks)
+        except (FileNotFoundError, ContinuationBusy):
+            continue
+
+
 def pending(strategy, *, limit=20, now=None, terminal_counts=None) -> list[dict]:
     """Return at most 20 due, same-contract records; expiry never renews a budget."""
     if isinstance(strategy, dict):
@@ -355,9 +470,20 @@ def pending(strategy, *, limit=20, now=None, terminal_counts=None) -> list[dict]
         raise ContinuationInvalid("pending limit must be between 0 and 20")
     strategy, now = strategy.strip(), _now(now)
     due = []
-    for path in _paths(journal_directory()):
-        data = _read(path)
-        if data["state"] in TERMINAL_STATES:
+    directory = journal_directory()
+    for path in _paths(directory):
+        try:
+            try:
+                data = _read(path)
+            except ContinuationInvalid:
+                if _retire(path, now) == "quarantined" and terminal_counts is not None:
+                    terminal_counts["invalid"] = terminal_counts.get("invalid", 0) + 1
+                continue
+            if data["state"] in TERMINAL_STATES:
+                if now - data["updated_at"] >= TOMBSTONE_RETENTION_SECONDS:
+                    _retire(path, now)
+                continue
+        except (FileNotFoundError, ContinuationBusy):
             continue
         terminal = "contract_changed" if data["strategy_version"] != strategy else (
             "expired" if now - data["created_at"] >= TTL_SECONDS else ""
@@ -372,6 +498,7 @@ def pending(strategy, *, limit=20, now=None, terminal_counts=None) -> list[dict]
             continue
         if data["next_attempt_at"] <= now:
             due.append(data)
+    _prune_orphan_locks(directory, now)
     return sorted(due, key=lambda data: (data["created_at"], data["article_key"]))[:limit]
 
 
@@ -388,8 +515,12 @@ def overview(strategy, *, now=None) -> dict:
     strategy, now = strategy.strip(), _now(now)
     result = {"total": 0, "active": 0, "due": 0, "terminal": 0}
     result.update({state: 0 for state in sorted(TERMINAL_STATES)})
-    for path in _paths(journal_directory()):
-        data = _read(path)
+    directory = journal_directory()
+    for path in _paths(directory):
+        try:
+            data = _read(path)
+        except FileNotFoundError:
+            continue
         result["total"] += 1
         if data["state"] in TERMINAL_STATES:
             result["terminal"] += 1
@@ -399,4 +530,6 @@ def overview(strategy, *, now=None) -> dict:
             if (data["strategy_version"] == strategy and now - data["created_at"] < TTL_SECONDS
                     and data["next_attempt_at"] <= now):
                 result["due"] += 1
+    result["quarantined"] = len(_paths(directory / ".quarantine"))
+    result["total"] += result["quarantined"]
     return result

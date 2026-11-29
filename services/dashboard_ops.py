@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from services.market_close_result import VALID_STATUSES, result_dir_from_env
 from services.release_info import release_version
-from services.worker_health import QUEUE_MAX_AGE_SECONDS, _spool_dir
+from services.worker_health import QUEUE_MAX_AGE_SECONDS, _spool_dir, dead_letter_kind
 from utils.helpers import feed_data_health
 
 MAX_JSON_BYTES = 65536
@@ -22,7 +22,6 @@ MAX_QUEUE_ENTRIES = 512
 QUEUE_SCAN_SECONDS = 0.05
 CST = ZoneInfo("Asia/Shanghai")
 _TASK = re.compile(r"^[0-9a-f]{64}\.json$")
-_DEAD = re.compile(r"^[0-9a-f]{64}\.[0-9]+\.[0-9]+\.json$")
 _KINDS = (("collector", "收盘采集"), ("repair", "待结算修复"), ("history", "历史行情"))
 HOST_SNAPSHOT_MAX_AGE = 90 * 60
 _HOST_CHECKS = {
@@ -292,12 +291,13 @@ def _queue_metrics(directory: Path, now: float) -> dict:
                 inspected += 1
                 if inspected > MAX_QUEUE_ENTRIES or time.monotonic() > deadline:
                     raise ValueError("queue read budget reached")
-                pattern = _DEAD if key == "dead_letter" else _TASK
-                if not pattern.fullmatch(entry.name):
+                if key == "dead_letter":
+                    if dead_letter_kind(entry.name) and entry.is_file(follow_symlinks=False):
+                        counts[key] += 1
+                    continue
+                if not _TASK.fullmatch(entry.name):
                     continue
                 counts[key] += 1
-                if key == "dead_letter":
-                    continue
                 try:
                     payload = read_small_json(Path(entry.path))
                     created = payload.get("created_at")

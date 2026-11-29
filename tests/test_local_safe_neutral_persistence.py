@@ -206,10 +206,9 @@ class _BoundLocalScorer:
         return self._neutral()
 
 
-@pytest.mark.parametrize("stage", ["stage1", "stage2"])
 @pytest.mark.parametrize("resolution,reason", RESOLUTIONS)
-def test_processor_local_neutral_stays_filtered_and_unexported_at_low_thresholds(
-    monkeypatch, stage, resolution, reason,
+def test_stage1_local_neutral_stays_filtered_and_unexported_at_low_thresholds(
+    monkeypatch, resolution, reason,
 ):
     database.init_db()
     cfg = {
@@ -240,13 +239,13 @@ def test_processor_local_neutral_stays_filtered_and_unexported_at_low_thresholds
     notify = Mock()
     monkeypatch.setattr(processor.DB, "record_score", distribution)
     monkeypatch.setattr(processor, "send_telegram_notification", notify)
-    scorer = _BoundLocalScorer(stage, resolution, reason)
-    entry = FeedEntry("公司发布日常经营信息", f"https://example.test/processor/{stage}/{reason}")
+    scorer = _BoundLocalScorer("stage1", resolution, reason)
+    entry = FeedEntry("公司发布日常经营信息", f"https://example.test/processor/stage1/{reason}")
 
     assert processor.process_entry(
         entry, [similar], "prompt", cfg, scorer=scorer, feed_url=FEED,
     ) == (None, "filtered")
-    assert scorer.calls == (["stage1"] if stage == "stage1" else ["stage1", "stage2"])
+    assert scorer.calls == ["stage1"]
     assert entry.scoring_meta["model_name"] == LOCAL_MODEL
     assert entry.scoring_meta["safe_neutral_reason"] == reason
     assert entry.scoring_meta["score_confidence"] == 0.0
@@ -260,7 +259,7 @@ def test_processor_local_neutral_stays_filtered_and_unexported_at_low_thresholds
         assert cache["score"] == ledger["score"] == 4.0
         assert cache["logic"] == SAFE_NEUTRAL_CONTRACT_VALUES[2]
         assert cache["score_path"] == ledger["score_path"] == entry.scoring_meta["score_path"]
-        assert cache[f"{stage}_model"] == LOCAL_MODEL
+        assert cache["stage1_model"] == LOCAL_MODEL
         assert ledger["selected"] == 0
         assert conn.execute("SELECT COUNT(*) FROM integration_signal_outbox").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM llm_call_logs").fetchone()[0] == 0
@@ -271,5 +270,32 @@ def test_processor_local_neutral_stays_filtered_and_unexported_at_low_thresholds
     assert processor.process_entry(
         replay, [], "prompt", cfg, scorer=scorer, feed_url=FEED,
     ) == (None, "filtered")
-    assert scorer.calls == (["stage1"] if stage == "stage1" else ["stage1", "stage2"])
+    assert scorer.calls == ["stage1"]
     notify.assert_not_called()
+
+
+@pytest.mark.parametrize("resolution,reason", RESOLUTIONS)
+def test_stage2_locally_synthesized_neutral_retains_verified_stage1(monkeypatch, resolution, reason):
+    database.init_db()
+    cfg = {
+        "scoring_strategy_version": STRATEGY,
+        "threshold": {"pass": 1.0, "notify": 99.0, "similarity": 0.6},
+        "two_stage_scoring": {"enabled": True},
+        "feeds": [{"url": FEED, "aggregation_threshold": 8.0}],
+        "generate_summary": False,
+    }
+    monkeypatch.setattr(processor, "map_article_to_assets", lambda *_a, **_kw: {})
+    scorer = _BoundLocalScorer("stage2", resolution, reason)
+    entry = FeedEntry("公司发布日常经营信息", f"https://example.test/review/{reason}")
+
+    assert processor.process_entry(entry, [], "prompt", cfg, scorer=scorer, feed_url=FEED) == (entry, "scored")
+    assert scorer.calls == ["stage1", "stage2"]
+    with database.get_connection() as conn:
+        cache = conn.execute("SELECT * FROM news_cache WHERE link=?", (entry.link,)).fetchone()
+        ledger = conn.execute("SELECT * FROM backtest_signals WHERE link=?", (entry.link,)).fetchone()
+        assert cache["score"] == ledger["score"] == 7.0
+        assert cache["score_path"] == ledger["score_path"] == "llm"
+        assert cache["model_name"] == "backup-stage1-model"
+        assert cache["stage2_model"] == LOCAL_MODEL and cache["stage2_score"] is None
+        assert "stage2_no_verdict" in cache["review_reason"].split(",")
+        assert cache["safe_neutral_reason"] == "" and ledger["selected"] == 0

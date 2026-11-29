@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import feedparser
 
+from db import llm_budget
 from services import natural_score_continuations as store
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,8 @@ class _Session:
     record: object = None
     scored: bool = False
     initial_attempts: int = 0
+    awaiting_admission: bool = False
+    budget_retry_at: float | None = None
 
 
 def _payload(entry, prompt, feed_url, few_shot_context):
@@ -48,6 +51,31 @@ def _payload(entry, prompt, feed_url, few_shot_context):
     return payload
 
 
+def overflow_state(entry, prompt, cfg, feed_url, few_shot_context, *, capture, source_rejection=""):
+    """Queue an unseen article at zero model attempts on a natural refresh."""
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    link = entry["link"]
+    try:
+        with store.locked_record(strategy, link) as record:
+            if record is not None:
+                return record.data["state"]
+        if source_rejection:
+            return source_rejection
+        if not capture:
+            return "pending"
+        payload = _payload(entry, prompt, feed_url, few_shot_context)
+        outcome = store.enqueue(strategy, link, payload, initial_attempts=0)
+        if outcome == "stored":
+            return "pending"
+        if outcome == "duplicate":
+            with store.locked_record(strategy, link) as record:
+                if record is not None:
+                    return record.data["state"]
+    except OSError:
+        logger.warning("[NaturalContinuation] overflow journal unavailable")
+    return "unadmitted"
+
+
 def _entry(payload):
     entry = feedparser.FeedParserDict(
         title=payload["title"], link=payload["link"], summary=payload["summary"],
@@ -58,7 +86,36 @@ def _entry(payload):
     return entry
 
 
-def _finish_record(record, outcome, *, scored):
+def finish_unattempted_overflow(cfg, link):
+    """Retire a zero-attempt input when a concurrent scorer committed its verdict."""
+    try:
+        with store.locked_record(cfg["scoring_strategy_version"], link) as record:
+            if record is None:
+                return
+            data = record.data
+            if data["state"] == "pending" and data["attempts"] == 0 and not data.get("frozen_result"):
+                data.update(state="completed", updated_at=max(time.time(), data["updated_at"]))
+                record.save(data)
+    except (store.ContinuationBusy, FileNotFoundError):
+        # The owner completes its own record. The database verdict is usable.
+        return
+    except OSError as error:
+        # The sweeper reports journal damage independently of the article
+        # verdict that was already verified before this cleanup.
+        logger.warning("[NaturalContinuation] overflow cleanup failed; committed verdict retained (%s)",
+                       type(error).__name__)
+
+
+def deferral_is_durable(cfg, link):
+    """Require a stored input or a completed decision before advancing collection."""
+    try:
+        with store.locked_record(str(cfg.get("scoring_strategy_version") or ""), link) as record:
+            return record is not None and record.data["state"] in store.ACTIVE_STATES | {"completed"}
+    except OSError:
+        return False
+
+
+def _finish_record(record, outcome, session):
     data = record.data
     if data["state"] in store.TERMINAL_STATES:
         return
@@ -66,7 +123,10 @@ def _finish_record(record, outcome, *, scored):
         return
     if outcome[1] != DEFERRED:
         data["state"] = "completed"
-    elif not scored:
+    elif session.budget_retry_at is not None:
+        data.update(state="pending", next_attempt_at=session.budget_retry_at,
+                    budget_retry_at=session.budget_retry_at)
+    elif not session.scored:
         return
     elif data["state"] != "commit_pending":
         data["state"] = "pending"
@@ -83,6 +143,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
     ordinary per-link single-flight lock.
     """
     strategy, link = str(cfg.get("scoring_strategy_version") or ""), str(entry.link)
+    arrival = entry
     if not strategy or not link:
         return run(entry, prompt, feed_url, few_shot_context)
     session = _Session()
@@ -95,19 +156,24 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
             if record is not None and record.data.get("payload"):
                 saved = record.data["payload"]
                 entry, prompt = _entry(saved), saved["prompt"]
-                feed_url, few_shot_context = saved["feed_url"], saved["few_shot_context"]
+                feed_url, few_shot_context = saved["feed_url"], saved.get("few_shot_context", "")
             elif capture:
                 initial = _payload(entry, prompt, feed_url, few_shot_context)
             invoking = True
             outcome = run(entry, prompt, feed_url, few_shot_context)
             invoking = False
+            if outcome[1] == DEFERRED:
+                retry_at = session.budget_retry_at or (record and record.data.get("budget_retry_at"))
+                if retry_at and retry_at > time.time():
+                    arrival.score_budget_retry_at = retry_at
             if record is not None:
-                _finish_record(record, outcome, scored=session.scored)
+                _finish_record(record, outcome, session)
                 return outcome
         if capture and outcome[1] == DEFERRED:
             result = store.enqueue(
                 strategy, link, initial,
                 initial_attempts=session.initial_attempts if session.scored else 0,
+                **({"retry_at": session.budget_retry_at} if session.budget_retry_at else {}),
             )
             if result not in {"stored", "duplicate"}:
                 logger.warning("[NaturalContinuation] admission=%s; remains deferred", result)
@@ -124,7 +190,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
         _active.reset(token)
 
 
-def before_score():
+def before_score(cfg=None):
     """Reserve one whole pipeline round durably BEFORE any model request."""
     session = _active.get()
     if session is None:
@@ -147,10 +213,31 @@ def before_score():
         raise ContinuationTerminalUnscored("exhausted")
     if data["next_attempt_at"] > time.time():
         raise ContinuationDeferred("not due")
+    session.awaiting_admission = True
+    if llm_budget.status(cfg) == "disabled":
+        reserve_admitted_round()
+
+
+def reserve_admitted_round():
+    """Checkpoint once under the identity lock before an admitted SDK dispatch."""
+    session = _active.get()
+    if session is None or not session.awaiting_admission:
+        return
+    data = session.record.data
     data.update(state="running", attempts=data["attempts"] + 1, updated_at=time.time())
+    data.pop("budget_retry_at", None)
     data["next_attempt_at"] = time.time() + 60 * data["attempts"]
     session.record.save(data)
     session.scored = True
+    session.awaiting_admission = False
+
+
+def defer_for_budget(retry_at, initial_attempts):
+    session = _active.get()
+    if session is not None:
+        session.budget_retry_at = max(time.time(), retry_at)
+        session.initial_attempts = initial_attempts
+    raise ContinuationDeferred("daily model budget")
 
 
 def before_uncommitted_work():
@@ -184,6 +271,15 @@ def durable_attempt():
     if session is None or session.record is None:
         return None
     return session.record.data["attempts"]
+
+
+def exhaust_without_verdict():
+    """Close the locked journal after its last paid round produced no score."""
+    session = _active.get()
+    data = session.record.data
+    data.update(state="exhausted", updated_at=time.time())
+    session.record.save(data)
+    raise ContinuationTerminalUnscored("exhausted")
 
 
 def current_processing_metadata():
@@ -271,7 +367,7 @@ def resume_continuations(cfg, *, run_entry):
             with processing_origin("natural_continuation", current_refresh_id()):
                 outcome = run_entry(
                     _entry(saved), DB.get_recent_entries(cfg=cfg), saved["prompt"], cfg,
-                    feed_url=saved["feed_url"], few_shot_context=saved["few_shot_context"],
+                    feed_url=saved["feed_url"], few_shot_context=saved.get("few_shot_context", ""),
                 )
             outcome_key = {
                 DEFERRED: "deferred", TERMINAL_UNSCORED: "terminal_unscored",

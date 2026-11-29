@@ -18,6 +18,7 @@ from typing import Optional, Tuple, List, Dict, Any, Iterable, TypeAlias, cast
 from dataclasses import dataclass, field
 
 from core.metrics import get_metrics
+from db import llm_budget
 from core.score_evidence import (
     _EVENT as _SUMMARY_EVENT_VERBS,
     explicit_event_claims_are_grounded,
@@ -88,6 +89,10 @@ def _remaining_coordination_wait() -> float:
     if deadline is None:
         deadline = bounded_coordination_deadline()
     return max(0.0, deadline - time.monotonic())
+
+
+class IncompleteCompletion(Exception):
+    """The provider returned an unfinished or filtered completion."""
 
 
 class ScoreFlightRetryable(Exception):
@@ -1235,6 +1240,12 @@ class RateLimitTimeoutException(Exception):
     """Local rate-limit queue exceeded its bounded wait budget; do not count as backend failure."""
 
 
+class DailyBudgetBlocked(RateLimitTimeoutException):
+    def __init__(self, retry_at):
+        super().__init__("daily model budget unavailable")
+        self.retry_at = retry_at
+
+
 def _remote_retry_after_seconds(exc: Exception) -> Optional[float]:
     """A valid server delay is a minimum, never a value to truncate locally."""
     headers = getattr(getattr(exc, "response", None), "headers", None) or {}
@@ -1450,6 +1461,19 @@ class LLMCallResult:
     usage_status: str = "unavailable"
     call_metadata: Dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def incomplete(self) -> bool:
+        return self.finish_reason in {"length", "content_filter"}
+
+    def read_choice(self, choice) -> None:
+        self.finish_reason = _normalize_finish_reason(getattr(choice, "finish_reason", None))
+        if self.incomplete:
+            # Some providers omit the entire message for filtered completions.
+            partial = getattr(getattr(choice, "message", None), "content", None)
+            self.content = partial.strip() if isinstance(partial, str) else ""
+        else:
+            self.content = choice.message.content.strip()
+
 
 @dataclass(frozen=True)
 class ScoringResult:
@@ -1468,9 +1492,10 @@ class ScoringResult:
     # gave no verdict (timeout, API/transport error, rate-limit wait).  Such a
     # safe-neutral is a retryable outcome, not a final one; see processor.
     transport_unverdicted: bool = False
-    # True when every routed backend was circuit-open before any call.  The
-    # local fallback is then a temporary placeholder, not a final verdict.
+    # All routed backends were unavailable or returned no complete response.
+    # Local scoring is disabled, so the tuple carries no verdict.
     retryable_no_verdict: bool = False
+    budget_retry_at: float | None = None
 
     @property
     def input_status(self) -> str:
@@ -2196,6 +2221,8 @@ class Scorer:
                 article_key = str(news_metadata.get("article_key") or "")
             except Exception:
                 processing_id, article_key = "", ""
+            if success and result and result.incomplete:
+                error_type = f"finish_{result.finish_reason}"
             return DB.log_llm_call(
                 purpose=purpose,
                 backend_name=backend.name,
@@ -2215,10 +2242,30 @@ class Scorer:
                 usage_status=result.usage_status if result else "unavailable",
                 processing_id=processing_id,
                 article_key=article_key,
+                **({"budget_reservation": metadata["budget_reservation"]}
+                   if metadata.get("budget_reservation") else {}),
             )
         except Exception:
             logger.debug("[LLM] call logging failed")
             return None
+
+    def _reserve_budget(self, cfg, request):
+        from services.natural_scoring import reserve_admitted_round
+
+        reservation = None
+        try:
+            cap = request.get("max_completion_tokens", request.get("max_tokens"))
+            reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost)
+            reserve_admitted_round()
+            return reservation
+        except Exception as exc:
+            if reservation is not None:
+                try:
+                    llm_budget.cancel_undispatched(reservation)
+                except Exception:
+                    logger.warning("[LLM] failed to release unused daily budget reservation")
+            logger.warning("[LLM] local daily budget blocked dispatch (%s)", type(exc).__name__)
+            raise DailyBudgetBlocked(getattr(exc, "retry_at", None) or time.time() + 60) from exc
 
     def _call_llm_result(
         self,
@@ -2230,6 +2277,9 @@ class Scorer:
         cfg: Optional[dict] = None,
         response_format: Optional[Dict[str, Any]] = None,
     ) -> LLMCallResult:
+        if cfg is None:
+            from core.config import config
+            cfg = config.cfg
         wait_started = time.monotonic()
         backend.rate_limit_wait()
         start = time.time()
@@ -2272,9 +2322,11 @@ class Scorer:
                 backend, max(0.0, wait_budget - (time.monotonic() - wait_started))
             )
             # Count SDK attempts only after local request preparation succeeds.
+            metadata["budget_reservation"] = self._reserve_budget(cfg, request_kwargs)
             dispatched = True
             _record_llm_attempt(purpose)
             if score_attempt is not None:
+                score_attempt["dispatched"] = True
                 dispatch_identity = get_news_processing_call_metadata()
             resp = create(**request_kwargs)
             _REMOTE_BACKEND_COOLDOWNS.record_success(backend)
@@ -2287,11 +2339,7 @@ class Scorer:
             result.model = model_name
             result.latency_ms = latency_ms
             result.estimated_cost = self._estimate_cost(model_name, usage, cfg)
-            choice = resp.choices[0]
-            result.content = choice.message.content.strip()
-            result.finish_reason = _normalize_finish_reason(
-                getattr(choice, "finish_reason", None)
-            )
+            result.read_choice(resp.choices[0])
         except Exception as exc:
             latency_ms = int((time.time() - start) * 1000)
             result.latency_ms = latency_ms
@@ -2318,7 +2366,7 @@ class Scorer:
         # Scoring and summary calls are only backend-quality successes after
         # their content passes caller-side validation. Keep API success logging
         # here, but do not erase consecutive transport failures prematurely.
-        if purpose not in {"score", "stage1", "stage2", "summary"}:
+        if not result.incomplete and purpose not in {"score", "stage1", "stage2", "summary"}:
             backend.record_success()
         get_metrics().record_llm_call(
             backend_name=backend.name,
@@ -2336,6 +2384,8 @@ class Scorer:
             backend.name, purpose, result.finish_reason,
             _raw_response_diagnostic(result.content), _score_attempt_reference(dispatch_identity),
         )
+        if result.incomplete:
+            raise IncompleteCompletion(result.finish_reason)
         return result
 
     def _call_llm(
@@ -2618,7 +2668,7 @@ class Scorer:
         if not owner:
             try:
                 remaining = _remaining_coordination_wait()
-                if remaining <= 0 or not flight.event.wait(remaining):
+                if not flight.event.wait(max(0.0, remaining)):
                     raise ScoreFlightRetryable()
             finally:
                 with self._runtime_lock():
@@ -2671,6 +2721,8 @@ class Scorer:
         unverdicted = 0
         request_id = uuid.uuid4().hex
         attempted_backends = 0
+        budget_retry_at = None
+        dispatched = False
         for backend in routed_backends:
             if not backend.is_healthy():
                 # A circuit-open backend gave no verdict.  If an earlier
@@ -2678,6 +2730,7 @@ class Scorer:
                 # instead of being frozen into the final safe-neutral.
                 unverdicted += 1
                 continue
+            score_attempt = {"format_retry": False}
             try:
                 requested_tokens = 128 if stage == "stage2" else 100
                 messages = _score_request_messages(
@@ -2689,7 +2742,6 @@ class Scorer:
                 )
                 attempt_kind = "initial" if attempted_backends == 0 else "fallback"
                 attempted_backends += 1
-                score_attempt = {"format_retry": False}
                 with _llm_call_scope(
                     request_id=request_id, attempt_kind=attempt_kind, score_attempt=score_attempt,
                 ):
@@ -2718,6 +2770,11 @@ class Scorer:
                 )
                 if _semantic_repair_enabled(cfg):
                     exhausted_semantic = failure_reason
+            except IncompleteCompletion:
+                unverdicted += 1
+            except DailyBudgetBlocked as exc:
+                unverdicted += 1
+                budget_retry_at = min(budget_retry_at or exc.retry_at, exc.retry_at)
             except RateLimitTimeoutException:
                 unverdicted += 1
                 logger.warning("[Score] %s local rate-limit timeout", backend.name)
@@ -2742,6 +2799,8 @@ class Scorer:
                 unverdicted += 1
                 logger.warning("[Score] %s unexpected error", backend.name)
                 backend.record_fail()
+            finally:
+                dispatched |= bool(score_attempt.get("dispatched"))
 
         if exhausted_semantic is not None and unverdicted:
             return self._unverdicted_local_neutral(
@@ -2751,15 +2810,15 @@ class Scorer:
             return self._exhausted_local_neutral(
                 exhausted_semantic, cache_cfg, key, stage
             )
-        if routed_backends and attempted_backends == 0:
+        if not cfg.get("local_scoring", {}).get("enabled", False):
             logger.warning(
-                "[Score] all routed backends are circuit-open; "
-                "local fallback stays retryable"
+                "[Score] no routed backend returned a verdict; deferring local placeholder"
             )
             return ScoringResult(
                 self._fallback_local_score(title, cfg),
                 "fallback_local",
                 retryable_no_verdict=True,
+                budget_retry_at=None if dispatched else budget_retry_at,
             )
         logger.warning("[Score] All LLM backends failed, using local scoring")
         return ScoringResult(self._fallback_local_score(title, cfg), "fallback_local")
@@ -2925,6 +2984,8 @@ class Scorer:
                         failure_reason or "invalid_summary",
                         _raw_response_diagnostic(result),
                     )
+            except IncompleteCompletion:
+                continue
             except RateLimitTimeoutException as e:
                 logger.warning(
                     "[Summarize] %s local rate-limit timeout: %s",

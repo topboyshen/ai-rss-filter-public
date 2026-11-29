@@ -14,7 +14,9 @@ def deferred_only_partial(attempt: dict | None) -> bool:
     """
     if not isinstance(attempt, dict) or attempt.get("status") != "partial":
         return False
-    if int(attempt.get("failed_sources") or 0) != 0:
+    if any(int(attempt.get(key) or 0) for key in (
+        "failed_sources", "entry_errors", "rss_overflow_unadmitted", "score_deferred_unadmitted",
+    )):
         return False
     if int(attempt.get("source_unrecognized_entries") or 0) != 0:
         return False
@@ -31,6 +33,7 @@ def deferred_only_partial(attempt: dict | None) -> bool:
     active = int(remaining.get("active") or 0) if isinstance(remaining, dict) else 0
     return bool(
         int(attempt.get("score_deferred_entries") or 0)
+        or int(attempt.get("rss_overflow_pending") or 0)
         or int(continuation.get("deferred") or 0)
         or active
     )

@@ -732,7 +732,7 @@ def _ingest_order(item: dict[str, Any]) -> tuple[int, str]:
     return (item["observed_at"], item["evidence_id"])
 
 
-def _merge_duplicate_groups(groups: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+def _merge_duplicate_groups(groups: list[dict[str, Any]], group_key=None) -> tuple[list[dict[str, Any]], int]:
     """Merge display groups whose headline identity is the same.
 
     The stable resolver already merges exact normalized titles inside fixed
@@ -740,10 +740,11 @@ def _merge_duplicate_groups(groups: list[dict[str, Any]]) -> tuple[list[dict[str
     Numbers keep sign, decimals and units, so a changed figure stays apart.
     Merging is display-only and never changes any stored event.
     """
-    merged: dict[str, dict[str, Any]] = {}
+    merged: dict[Any, dict[str, Any]] = {}
     folded = 0
     for group in groups:
-        key = _normalized_key(group.get("identity_title", group["title"])) or group["root_ids"][0]
+        key = group_key(group) if group_key else _normalized_key(group.get("identity_title", group["title"]))
+        key = key or group["root_ids"][0]
         existing = merged.get(key)
         if existing is None:
             merged[key] = group
@@ -1445,7 +1446,7 @@ def _report_header(day: date, window: dict[str, Any], now: int) -> dict[str, Any
     }
 
 
-def prepare_daily_report(conn: sqlite3.Connection, day: date, now: int) -> tuple:
+def prepare_daily_report(conn: sqlite3.Connection, day: date, now: int, *, group_key=None) -> tuple:
     """Classify bounded daily evidence without materializing display cards.
 
     The authenticated report and worker-published homepage use the same
@@ -1469,7 +1470,7 @@ def prepare_daily_report(conn: sqlite3.Connection, day: date, now: int) -> tuple
         _load_event_rows(conn, set(roots.values())),
         {},
     )
-    groups, folded = _merge_duplicate_groups(groups)
+    groups, folded = _merge_duplicate_groups(groups, group_key)
     # Include every classified group, including low-score/repeated groups and
     # historical identities. Event IDs or only the five visible home cards
     # would miss cross-root reposts and change correction/background semantics.

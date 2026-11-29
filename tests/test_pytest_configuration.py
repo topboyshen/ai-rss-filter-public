@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def _run_probe(root, *arguments):
     return subprocess.run(
-        [sys.executable, "-I", "-m", "pytest", *arguments],
+        [sys.executable, "-I", "-m", "pytest", "-p", "timeout", *arguments],
         cwd=root,
         env={"PATH": os.defpath, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
         text=True,

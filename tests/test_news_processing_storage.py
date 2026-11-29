@@ -69,7 +69,10 @@ def test_additive_migration_keeps_every_historical_value(tmp_path, monkeypatch):
         storage.init_news_processing_storage(conn.cursor())
         row = conn.execute("SELECT * FROM llm_call_logs").fetchone()
         assert row[:len(historical)] == historical
-        assert row[-2:] == ("", "")
+        linkage = conn.execute(
+            "SELECT processing_id, article_key, budget_day FROM llm_call_logs WHERE id = 7"
+        ).fetchone()
+        assert linkage == ("", "", None)
         assert conn.execute("SELECT count(*) FROM news_processing_logs").fetchone()[0] == 0
         indexes = {row[1] for row in conn.execute("PRAGMA index_list(llm_call_logs)")}
         assert "idx_llm_call_logs_processing" in indexes

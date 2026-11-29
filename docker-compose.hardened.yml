@@ -1,0 +1,10 @@
+# Apply to API/worker only after checking the runtime data and secret mounts
+# with these credentials on an isolated clone of the deployment.
+services:
+  ai-filter-api: &restricted-app
+    user: "65532:65532"
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+  ai-filter-worker: *restricted-app

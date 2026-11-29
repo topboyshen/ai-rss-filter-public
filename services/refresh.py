@@ -83,9 +83,12 @@ def _incomplete_feed_reason(stats):
     deferred = int(stats.get("score_deferred", 0))
     terminal = int(stats.get("score_terminal_unscored", 0))
     errors = int(stats.get("entry_errors", 0))
-    if missing or deferred or terminal or errors:
+    overflow = int(stats.get("rss_overflow_pending", 0))
+    if missing or deferred or terminal or errors or overflow:
         return (f"采集或评分未完整完成: source_unrecognized={missing}, "
-                f"score_deferred={deferred}, score_terminal_unscored={terminal}, entry_errors={errors}")
+                f"score_deferred={deferred}, score_deferred_unadmitted={stats.get('score_deferred_unadmitted', 0)}, "
+                f"score_terminal_unscored={terminal}, entry_errors={errors}, "
+                f"rss_overflow_pending={overflow}, rss_overflow_unadmitted={stats.get('rss_overflow_unadmitted', 0)}")
     return None
 
 
@@ -144,6 +147,17 @@ def _refresh_one_feed(feed, cfg, name):
     return stats, error, incomplete
 
 
+def _refresh_status(enabled, succeeded, partial, continuations):
+    if not enabled:
+        return "noop"
+    if succeeded != enabled:
+        return "partial" if succeeded or partial else "failed"
+    if (continuations["deferred"] or continuations["errors"] or continuations["terminal_unscored"]
+            or (continuations.get("remaining") or {}).get("active", 0)):
+        return "partial"
+    return "success"
+
+
 @guarded("execute_feed_refresh", kind="inherit")
 def _execute_feed_refresh():
     """处理全部启用源并返回可持久化的刷新结果。
@@ -152,7 +166,7 @@ def _execute_feed_refresh():
     待评分条目归入 ``partial_sources``，保留可用内容但不写完整结果缓存。
     ``succeeded_sources``、``partial_sources``、``failed_sources`` 分别计完整、
     部分完成、失败的源，三者之和为启用源总数；未识别行与待评分条目另行汇总。
-    ``last_full_refresh`` 仅在全部启用源完整完成时更新；
+    全部源采集完成后允许推进采集时间，已持久入队的待评分条目仍记为部分完成。
     存在可用内容时返回 ``partial``，全部拉取/解析失败才返回 ``failed``。
     """
     get_metrics()
@@ -162,7 +176,7 @@ def _execute_feed_refresh():
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
     succeeded_sources = partial_sources = source_unrecognized = score_deferred = 0
-    score_terminal_unscored = 0
+    score_terminal_unscored = entry_errors = rss_overflow = rss_overflow_unadmitted = deferred_unadmitted = 0
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
     logger.info("[Refresh] refresh_id=%s", refresh_id)
@@ -175,7 +189,11 @@ def _execute_feed_refresh():
                     stats, error, incomplete = _refresh_one_feed(feed, cfg, name)
                 source_unrecognized += int(stats.get("source_unrecognized", 0))
                 score_deferred += int(stats.get("score_deferred", 0))
+                deferred_unadmitted += int(stats.get("score_deferred_unadmitted", 0))
                 score_terminal_unscored += int(stats.get("score_terminal_unscored", 0))
+                entry_errors += int(stats.get("entry_errors", 0))
+                rss_overflow += int(stats.get("rss_overflow_pending", 0))
+                rss_overflow_unadmitted += int(stats.get("rss_overflow_unadmitted", 0))
                 if incomplete and not error:
                     partial_sources += 1
                 if error or incomplete:
@@ -200,20 +218,7 @@ def _execute_feed_refresh():
 
         enabled_sources = len(enabled_feeds)
         failed_sources = enabled_sources - succeeded_sources - partial_sources
-        if enabled_sources == 0:
-            status = "noop"
-        elif succeeded_sources == enabled_sources:
-            status = "success"
-        elif succeeded_sources > 0 or partial_sources > 0:
-            status = "partial"
-        else:
-            status = "failed"
-        if status == "success" and (
-            continuations["deferred"] or continuations["errors"]
-            or continuations["terminal_unscored"]
-            or (continuations.get("remaining") or {}).get("active", 0)
-        ):
-            status = "partial"
+        status = _refresh_status(enabled_sources, succeeded_sources, partial_sources, continuations)
         finished_at = int(time.time())
         result = {
             "version": 1,
@@ -227,6 +232,10 @@ def _execute_feed_refresh():
             "partial_sources": partial_sources,
             "source_unrecognized_entries": source_unrecognized,
             "score_deferred_entries": score_deferred,
+            "score_deferred_unadmitted": deferred_unadmitted,
+            "entry_errors": entry_errors,
+            "rss_overflow_pending": rss_overflow,
+            "rss_overflow_unadmitted": rss_overflow_unadmitted,
             "score_terminal_unscored_entries": score_terminal_unscored,
             "failures": failures,
             "score_continuations": continuations,

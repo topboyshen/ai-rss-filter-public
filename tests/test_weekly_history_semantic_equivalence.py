@@ -195,6 +195,28 @@ def _semantic_report(module, conn):
         return module._build_weekly_report(conn, date(2026, 10, 5), NOW, float("inf"))
 
 
+def _large_history_reference(oracle, conn, owner, monkeypatch):
+    """Reuse only equal inputs while running the frozen report on every row."""
+    publisher = oracle.daily.resolve_publisher.__globals__
+    registry = oracle.daily._PUBLISHER_REGISTRY
+    normalized = publisher["_normalize_registry"](registry)
+
+    def fixed_registry(config):
+        assert config is registry
+        return normalized
+
+    # These three SQL values repeat in all 60,000 rows. Decode other fields
+    # normally, including each distinct claim and source link.
+    repeated = {text.encode(): text for text in (owner, "supports", "https://history.test/feed")}
+    with monkeypatch.context() as patch:
+        patch.setattr(conn, "text_factory", lambda value: repeated.get(value) or value.decode())
+        patch.setitem(publisher, "_normalize_registry", fixed_registry)
+        # The frozen classifier revisits the same headlines in several passes.
+        # Keep its exact results for the history, current claim and event title.
+        patch.setattr(oracle.daily, "_TEXT_CACHE_SIZE", 60_002)
+        return _semantic_report(oracle, conn)
+
+
 def test_public_builder_still_arms_and_clears_exact_five_second_sql_budget(monkeypatch):
     class ProgressConnection:
         def __init__(self):
@@ -223,7 +245,7 @@ def test_public_builder_still_arms_and_clears_exact_five_second_sql_budget(monke
     assert conn.handlers[-1] == (None, 0)
 
 
-def test_sixty_thousand_long_history_full_report_equals_frozen_oracle(old_report):
+def test_sixty_thousand_long_history_full_report_equals_frozen_oracle(old_report, monkeypatch):
     import db.database as database
     from db.event_core import resolve_or_create_event, upsert_event_evidence
 
@@ -249,7 +271,7 @@ def test_sixty_thousand_long_history_full_report_equals_frozen_oracle(old_report
         conn.commit()
     with database.get_read_only_connection() as conn:
         before = conn.total_changes
-        expected = _semantic_report(old_report, conn)
+        expected = _large_history_reference(old_report, conn, owner, monkeypatch)
         actual = _semantic_report(weekly, conn)
         assert actual == expected  # Every nested source, note, count, company and page field.
         assert conn.total_changes == before == 0

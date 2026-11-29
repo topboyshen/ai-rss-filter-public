@@ -206,7 +206,7 @@
             <div class="card-sub">已记录用量，估算非账单{% if llm_cost_stats.unknown_usage_calls|default(0) or llm_cost_stats.partial_usage_calls|default(0) %}；用量未知/未标记 {{ llm_cost_stats.unknown_usage_calls|default(0) }} 次，部分用量 {{ llm_cost_stats.partial_usage_calls|default(0) }} 次{% endif %}</div>
             {% if llm_cost_stats.window_start_utc|default('') %}<div class="card-sub">统计窗口（UTC）：{{ llm_cost_stats.window_start_utc }} — {{ llm_cost_stats.window_end_utc }}</div>{% endif %}
             <div class="card-sub">失败 {{ llm_cost_stats.failures|default(0) }} 次{% if llm_cost_stats.failed_unknown_usage_calls|default(0) %}，其中 {{ llm_cost_stats.failed_unknown_usage_calls }} 次用量不完整或未知{% endif %}；未知用量不按零消耗认定。</div>
-            <div class="card-sub">按配置单价估算；未配置或为0时显示0，不代表免费。预算配置尚未接入自动阻断。</div>
+            <div class="card-sub">按配置单价估算；未配置或为0时显示0，不代表免费。UTC 日调用限额{% if llm_cost_stats.budget_status == "invalid" %}配置无效，已暂停派发{% elif llm_cost_stats.budget_enforced %}已启用{% else %}未启用{% endif %}。</div>
         </div>
         <div class="card">
             <div class="card-label">静默模式</div>

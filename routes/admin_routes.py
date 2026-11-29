@@ -566,6 +566,38 @@ def readiness():
     )
 
 
+def _worker_queue_prometheus(worker_queue):
+    return [
+        "# HELP ai_filter_worker_queue_pending Durable tasks waiting to run",
+        "# TYPE ai_filter_worker_queue_pending gauge",
+        f"ai_filter_worker_queue_pending {worker_queue['pending']}",
+        "# HELP ai_filter_worker_queue_inflight Durable tasks currently claimed",
+        "# TYPE ai_filter_worker_queue_inflight gauge",
+        f"ai_filter_worker_queue_inflight {worker_queue['inflight']}",
+        "# HELP ai_filter_worker_queue_dead_letter Total dead letters (informational; never alerts by itself)",
+        "# TYPE ai_filter_worker_queue_dead_letter gauge",
+        f"ai_filter_worker_queue_dead_letter {worker_queue['dead_letter']}",
+        "# HELP ai_filter_worker_queue_dead_letter_by_kind Dead letter files by archive type",
+        "# TYPE ai_filter_worker_queue_dead_letter_by_kind gauge",
+        *[
+            f'ai_filter_worker_queue_dead_letter_by_kind{{kind="{kind}"}} {worker_queue.get("dead_letter_" + kind, 0)}'
+            for kind in ("ordinary", "terminal", "terminal_pending")
+        ],
+        "# HELP ai_filter_worker_queue_invalid_files Malformed active spool files",
+        "# TYPE ai_filter_worker_queue_invalid_files gauge",
+        f"ai_filter_worker_queue_invalid_files {worker_queue.get('invalid_files', 0)}",
+        "# HELP ai_filter_worker_queue_oldest_age_seconds Age of the oldest active durable task",
+        "# TYPE ai_filter_worker_queue_oldest_age_seconds gauge",
+        f"ai_filter_worker_queue_oldest_age_seconds {worker_queue['oldest_task_age_seconds']}",
+        "# HELP ai_filter_worker_queue_stale Oldest task exceeded the configured age limit",
+        "# TYPE ai_filter_worker_queue_stale gauge",
+        f"ai_filter_worker_queue_stale {1 if worker_queue['stale'] else 0}",
+        "# HELP ai_filter_worker_queue_alert Queue needs attention due to scan failure, invalid files, or stale work (DLQ: see ai_filter_dead_letter_new_alert)",
+        "# TYPE ai_filter_worker_queue_alert gauge",
+        f"ai_filter_worker_queue_alert {1 if worker_queue['alert'] else 0}",
+    ]
+
+
 @admin_bp.route("/metrics")
 def metrics():
     """Authenticated, read-only Prometheus metrics endpoint."""
@@ -695,27 +727,7 @@ def metrics():
         "# HELP ai_filter_score_fallback_alert Local fallback ratio crossed the alert threshold",
         "# TYPE ai_filter_score_fallback_alert gauge",
         f"ai_filter_score_fallback_alert {1 if score_fallback.get('alert') else 0}",
-        "# HELP ai_filter_worker_queue_pending Durable tasks waiting to run",
-        "# TYPE ai_filter_worker_queue_pending gauge",
-        f"ai_filter_worker_queue_pending {worker_queue['pending']}",
-        "# HELP ai_filter_worker_queue_inflight Durable tasks currently claimed",
-        "# TYPE ai_filter_worker_queue_inflight gauge",
-        f"ai_filter_worker_queue_inflight {worker_queue['inflight']}",
-        "# HELP ai_filter_worker_queue_dead_letter Total dead letters (informational; never alerts by itself)",
-        "# TYPE ai_filter_worker_queue_dead_letter gauge",
-        f"ai_filter_worker_queue_dead_letter {worker_queue['dead_letter']}",
-        "# HELP ai_filter_worker_queue_invalid_files Malformed active spool files",
-        "# TYPE ai_filter_worker_queue_invalid_files gauge",
-        f"ai_filter_worker_queue_invalid_files {worker_queue.get('invalid_files', 0)}",
-        "# HELP ai_filter_worker_queue_oldest_age_seconds Age of the oldest active durable task",
-        "# TYPE ai_filter_worker_queue_oldest_age_seconds gauge",
-        f"ai_filter_worker_queue_oldest_age_seconds {worker_queue['oldest_task_age_seconds']}",
-        "# HELP ai_filter_worker_queue_stale Oldest task exceeded the configured age limit",
-        "# TYPE ai_filter_worker_queue_stale gauge",
-        f"ai_filter_worker_queue_stale {1 if worker_queue['stale'] else 0}",
-        "# HELP ai_filter_worker_queue_alert Queue needs attention due to scan failure, invalid files, or stale work (DLQ: see ai_filter_dead_letter_new_alert)",
-        "# TYPE ai_filter_worker_queue_alert gauge",
-        f"ai_filter_worker_queue_alert {1 if worker_queue['alert'] else 0}",
+        *_worker_queue_prometheus(worker_queue),
         "# HELP ai_filter_cold_filter_limit Maximum concurrent RSS/LLM cold paths in the API worker",
         "# TYPE ai_filter_cold_filter_limit gauge",
         f"ai_filter_cold_filter_limit {cold_filter['limit']}",

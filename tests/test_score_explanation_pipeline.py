@@ -157,7 +157,7 @@ def _enable_stage2(pipeline):
         ("neutral", 4.0, "llm_safe_neutral_contract", "filtered", 0.0, ["stage1"]),
         ("parse_failure", -1.0, "parse_error", "filtered", 0.0, ["stage1"]),
         (
-            "transport_failure",
+            "configured_local_fallback",
             3.0,
             "fallback_local",
             "filtered",
@@ -191,7 +191,8 @@ def test_legacy_score_path_selection_and_confidence_do_not_change(
         pipeline.scorer = FixedScorer(_outcome(resolution="safe_neutral_contract"))
     elif case == "parse_failure":
         pipeline.scorer = FixedScorer(ValueError("invalid model tuple"))
-    elif case == "transport_failure":
+    elif case == "configured_local_fallback":
+        pipeline.cfg["local_scoring"] = {"enabled": True, "default_score": 3.0}
         pipeline.scorer = FixedScorer(TimeoutError("model request timed out"))
 
     entry, result, actual_reason = _process(pipeline)
@@ -324,9 +325,10 @@ def test_fallback_stage_is_not_a_model_to_model_delta(pipeline, stage1_fallback)
     entry, result, reason = _process(pipeline)
 
     assert result is entry and reason == "scored"
-    expected_path = "stage2" if stage1_fallback else "fallback_local"
+    expected_path = "stage2" if stage1_fallback else "llm"
     assert entry.scoring_meta["score_path"] == expected_path
-    _assert_explanation(entry, _expected(raw=7.0, adjustment=0.0, margin=0.0))
+    raw = 7.0 if stage1_fallback else 8.0
+    _assert_explanation(entry, _expected(raw=raw, adjustment=0.0, margin=raw - 7.0))
 
 
 def test_invalid_stage1_sentinel_cannot_become_delta_after_hint_triggers_stage2(
@@ -349,16 +351,20 @@ def test_invalid_stage1_sentinel_cannot_become_delta_after_hint_triggers_stage2(
     _assert_explanation(entry, _expected(raw=7.0, adjustment=0.0, margin=0.0, hint=9.0))
 
 
-def test_transport_exception_records_fallback_output_not_an_unavailable_model_score(
-    pipeline,
-):
+def test_transport_exception_defers_without_explanation_or_final_score_then_recovers(pipeline):
     pipeline.scorer = FixedScorer(TimeoutError("model timeout"))
 
     entry, result, reason = _process(pipeline)
 
-    assert result is None and reason == "filtered"
-    assert entry.scoring_meta["score_path"] == "fallback_local"
-    _assert_explanation(entry, _expected(raw=3.0, adjustment=0.0, margin=-4.0))
+    assert result is None and reason == processor.SCORE_DEFERRED_REASON
+    with database.get_connection() as conn:
+        for table in ("news_cache", "backtest_signals", "integration_signal_outbox"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    pipeline.scorer = FixedScorer(_outcome(8))
+    recovered, result, reason = _process(pipeline, entry=entry)
+    assert result is recovered and reason == "scored"
+    assert recovered.scoring_meta["model_name"] == "test-stage1"
+    _assert_explanation(recovered, _expected(raw=8.0, adjustment=0.0, margin=1.0))
 
 
 def test_parse_failure_does_not_turn_minus_one_sentinel_into_raw_model_evidence(

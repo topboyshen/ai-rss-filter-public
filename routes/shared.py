@@ -12,7 +12,7 @@ import time
 import threading
 import logging
 from utils.beijing_time import beijing_fromtimestamp
-from flask import request
+from flask import Response, request
 
 from core.config import config
 from core.scorer import Scorer
@@ -67,6 +67,14 @@ DASHBOARD_TEMPLATE = os.path.join(
 
 
 # ---------- Config helpers ----------
+
+def feed_unavailable_response() -> Response:
+    response = Response("Feed temporarily unavailable", status=503, mimetype="text/plain")
+    response.headers.update({
+        "Retry-After": "30", "Cache-Control": "no-store", "X-Filter-State": "unavailable",
+    })
+    return response
+
 
 def _cfg():
     return config.cfg

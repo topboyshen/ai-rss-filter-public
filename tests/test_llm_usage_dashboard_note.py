@@ -39,5 +39,5 @@ def test_dashboard_cost_window_failures_zero_pricing_and_budget_are_explicit():
     assert "2026-10-09T12:00:00Z — 2026-10-10T12:00:00Z" in html
     assert "失败 2 次，其中 1 次用量不完整或未知" in html
     assert "不代表免费" in html
-    assert "预算配置尚未接入自动阻断" in html
+    assert "UTC 日调用限额未启用" in html
     assert "未知用量不按零消耗认定" in html

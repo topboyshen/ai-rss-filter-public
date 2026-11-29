@@ -651,3 +651,83 @@ def test_unjournaled_empty_title_keeps_input_filter_without_model_call(terminal_
     assert list((webhook._ensure_spool_dir() / "dead-letter").glob("*.json")) == []
     with webhook._locked_spool() as directory:
         assert set(webhook._load_receipts_unlocked(directory)) == {envelope["digest"]}
+
+
+def test_webhook_transport_outage_retains_cursor_until_terminal_archive(terminal_batch):
+    p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
+    task["entries"] = task["entries"][:1]
+    p.control["mode"] = "all_timeout"
+    assert webhook._persist_webhook_task(task) == "stored"
+    for _ in range(processor.TRANSPORT_RETRY_MAX):
+        path, envelope = _claim(webhook)
+        outcome = webhook._execute_claimed_spooled_task(path, envelope)
+        assert outcome == webhook._SCORE_TRANSPORT_RETRY
+        assert webhook._load_spooled_task(path).get("next_entry_index", 0) == 0
+        _finish(webhook, path, envelope, outcome)
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome == webhook._WEBHOOK_PARTIAL
+    _finish(webhook, path, envelope, outcome)
+    _archived_partial(webhook, task, passed=0)
+    assert _rows() == ([], [])
+
+
+def test_budget_blocked_webhook_cursor_waits_for_next_utc_day(terminal_batch, monkeypatch):
+    from core.scorer import Scorer
+    from db import database
+
+    p, webhook = terminal_batch.p, terminal_batch.webhook
+    task = {**terminal_batch.task, "entries": terminal_batch.task["entries"][:1]}
+    day = int(time.time()) // 86400 * 86400
+    clock = [day + 12 * 3600]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    p.cfg["cost_control"] = {"daily_call_limit": 1}
+    database.log_llm_call("summary", "previous", "previous")
+    monkeypatch.setattr(p.scorer, "_call_llm", Scorer._call_llm.__get__(p.scorer))
+    for backend in p.scorer.backends:
+        backend.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+            create=lambda **_kw: pytest.fail("the daily cap must prevent dispatch"),
+        )))
+    assert webhook._persist_webhook_task(task) == "stored"
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome == webhook._ScoreBudgetRetry(day + 86400)
+    _finish(webhook, path, envelope, outcome)
+    persisted = webhook._load_spooled_task(_pending_files(webhook)[0])
+    assert persisted["attempts"] == persisted.get("next_entry_index", 0) == 0
+    assert persisted["next_attempt_at"] == day + 86400
+    assert _record(p.cfg) is None and _rows() == ([], [])
+
+
+def test_invalid_daily_budget_does_not_spend_webhook_retries(terminal_batch, monkeypatch):
+    from core.scorer import Scorer
+    from tests.test_scorer import _valid_quality_circuit_response
+
+    p, webhook = terminal_batch.p, terminal_batch.webhook
+    task = {**terminal_batch.task, "entries": terminal_batch.task["entries"][:1]}
+    p.cfg["cost_control"] = {"daily_call_limit": "invalid"}
+    monkeypatch.setattr(p.scorer, "_call_llm", Scorer._call_llm.__get__(p.scorer))
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs["model"])
+        choice = SimpleNamespace(message=SimpleNamespace(content=_valid_quality_circuit_response()), finish_reason="stop")
+        return SimpleNamespace(model=kwargs["model"], choices=[choice], usage=None)
+
+    for backend in p.scorer.backends:
+        backend.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    assert webhook._persist_webhook_task(task) == "stored"
+    for _ in range(webhook._SCORE_TRANSPORT_DEFERRAL_MAX + webhook._webhook_max_attempts + 1):
+        path, envelope = _claim(webhook)
+        outcome = webhook._execute_claimed_spooled_task(path, envelope)
+        assert isinstance(outcome, webhook._ScoreBudgetRetry)
+        _finish(webhook, path, envelope, outcome)
+        pending = webhook._load_spooled_task(_pending_files(webhook)[0])
+        assert pending["attempts"] == pending.get("score_transport_deferrals", 0) == 0
+        assert pending["last_error"] == webhook._SCORE_BUDGET_RETRY
+    assert not calls and _record(p.cfg) is None
+    p.cfg["cost_control"] = {"daily_call_limit": 1}
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    _finish(webhook, path, envelope, outcome)
+    assert outcome is True and len(calls) == 1 and not _pending_files(webhook)

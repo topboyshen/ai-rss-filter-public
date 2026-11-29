@@ -304,17 +304,16 @@ def test_real_event_score_does_not_turn_cached_path_into_its_field_provenance(tm
 def test_fresh_source_link_and_scoring_owner_are_not_claimed_to_be_the_same(monkeypatch):
     from test_home_news_reading import NOW, _client, _entry as source_entry
 
-    prefix = "企业发布投资计划并详细说明项目的建设和实施范围，" * 8
-    low_title, high_title = prefix + "原先方案。", prefix + "更新方案。"
+    title = "企业发布投资计划并详细说明项目的建设和实施范围。"
     entries = [
-        source_entry(low_title, raw_title="", score=7.5, importance_score=7.5, event_id="",
+        source_entry(title, raw_title="", score=7.5, importance_score=7.5, event_id="",
                      score_path="llm", time=NOW - 10, link="https://news.example/fresh-copy"),
-        source_entry(high_title, raw_title="", score=8.8, importance_score=8.8, event_id="",
+        source_entry(title, raw_title="", score=8.8, importance_score=8.8, event_id="",
                      score_path="llm", time=NOW - 60, source="另一来源", feed_url="https://feed.example/b"),
     ]
     html = _client(monkeypatch, entries).get("/glance-sse").get_data(as_text=True)
     context, = _contexts(html)
-    assert high_title in html and low_title not in html
+    assert html.count("<article") == 1 and title in html
     assert 'href="https://news.example/fresh-copy"' in html
     assert "阅读优先级 7.5/10" in html
     assert "标题缺失" in context

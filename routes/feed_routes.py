@@ -16,6 +16,7 @@ from flask import Blueprint, Response, request
 from routes.security import rate_limit, validate_target_url
 from routes.shared import (
     _cfg,
+    feed_unavailable_response,
     check_api_key,
     get_cached,
     set_cached,
@@ -492,11 +493,11 @@ def _feed_from_cache(format_type: str, *, default_min_score: bool = False):
     if theme is not None:
         query_kwargs["theme_terms"] = theme.terms
     query_kwargs["include_event_identity"] = True
-    rows = (
-        []
-        if unknown_theme
-        else DB.get_entries_for_cached_rss(cfg, **query_kwargs)
-    )
+    try:
+        rows = [] if unknown_theme else DB.get_entries_for_cached_rss(cfg, **query_kwargs)
+    except Exception as exc:
+        logger.warning("Public feed cache read failed: %s", type(exc).__name__)
+        return feed_unavailable_response()
     rows = _safe_public_rows(rows, context=f"/feed/{format_type}")
     entries = [_feed_entry_from_cached_row(row) for row in rows]
     if target_url == "all":
@@ -678,15 +679,14 @@ def filter_rss():
         return _single_source_response(cached_xml, complete=True)
 
     # 内\u5b58\u7f13\u5b58\u4e0d\u5b58\u5728\uff0c\u4ece\u6570\u636e\u5e93\u964d\u7ea7\u91cd\u5efa（\u6309\u6765\u6e90\u8fc7\u6ee4）
-    raw_rows = list(
-        DB.get_entries_for_cached_rss(
-            cfg,
-            hours=24,
-            limit=cfg.get("output", {}).get("max_items", 30) or 30,
+    try:
+        raw_rows = list(DB.get_entries_for_cached_rss(
+            cfg, hours=24, limit=cfg.get("output", {}).get("max_items", 30) or 30,
             feed_url=target_url,
-        )
-        or []
-    )
+        ) or [])
+    except Exception as exc:
+        logger.warning("Single filter cache read failed: %s", type(exc).__name__)
+        return feed_unavailable_response()
     rows = _safe_public_rows(raw_rows, context="/filter DB fallback")
     if raw_rows:
         passed = [_feed_entry_from_cached_row(row) for row in rows]
@@ -710,6 +710,9 @@ def filter_rss():
         passed_entries, stats, error, src_title = process_feed(
             target_url, prompt_text, cfg=cfg, check_output_cache=False
         )
+    except Exception as exc:
+        logger.warning("Single filter cold read failed: %s", type(exc).__name__)
+        return feed_unavailable_response()
     finally:
         _release_cold_filter_slot()
     duration_ms = int((time.time() - req_start) * 1000)
@@ -730,6 +733,8 @@ def filter_rss():
 
     flush_stats(DB.update_stats)
 
+    if error and not passed_entries:
+        return feed_unavailable_response()
     _sort_entries_by_timeline(passed_entries)
     max_items = cfg.get("output", {}).get("max_items", 0)
     if max_items > 0:
@@ -763,10 +768,11 @@ def _multi_source_cached_entries(cache_key: str, cfg: dict) -> list | None:
     ) for entry in parsed.entries]
 
 
-def _multi_source_warm_entries(urls: list, cfg: dict) -> tuple[list, list, bool]:
+def _multi_source_warm_entries(urls: list, cfg: dict) -> tuple[list, list, bool, bool]:
     """Resolve each source independently through XML cache, then its DB rows."""
     entries, db_rows, pending = [], [], []
     complete = True
+    available = False
     seen_cache_keys = set()
     fallback_limit = cfg.get("output", {}).get("max_items", 30) or 30
     for url in urls:
@@ -774,24 +780,31 @@ def _multi_source_warm_entries(urls: list, cfg: dict) -> tuple[list, list, bool]
         if cache_key in seen_cache_keys:
             continue
         seen_cache_keys.add(cache_key)
-        cached_entries = _multi_source_cached_entries(cache_key, cfg)
-        if cached_entries is not None:
-            entries.extend(cached_entries)
+        try:
+            cached_entries = _multi_source_cached_entries(cache_key, cfg)
+            if cached_entries is not None:
+                entries.extend(cached_entries)
+                available = True
+                continue
+            rows = DB.get_entries_for_cached_rss(
+                cfg, hours=24, limit=fallback_limit, feed_url=url,
+            )
+        except Exception as exc:
+            logger.warning("Multi-source filter cache read failed: %s", type(exc).__name__)
+            complete = False
             continue
-        rows = DB.get_entries_for_cached_rss(
-            cfg, hours=24, limit=fallback_limit, feed_url=url,
-        )
         if rows:
             # Existing but excluded rows must not trigger a refill or expanded
             # query. Preserve that safety boundary separately from no DB rows.
             db_rows.extend(_safe_public_rows(rows, context="/filter/multi DB fallback"))
             # No full-feed completion proof accompanies these stored rows.
             complete = False
+            available = True
         else:
             pending.append(url)
     for row in sorted(db_rows, key=lambda r: (r[7] or 0, r[3] or 0), reverse=True):
         entries.append(_feed_entry_from_cached_row(row))
-    return entries, pending, complete
+    return entries, pending, complete, available
 
 
 def _multi_source_event_references(entries: list) -> dict[str, str]:
@@ -848,16 +861,23 @@ def _dedupe_multi_source_entries(entries: list) -> list:
     return [entry for _rank, entry in selected.values()]
 
 
-def _multi_source_cold_entries(urls: list, cfg: dict) -> tuple[list, bool]:
+def _multi_source_cold_entries(urls: list, cfg: dict) -> tuple[list, bool, bool]:
     """One admitted request processes cold sources serially, never in fan-out."""
     entries = []
     complete = True
+    available = False
     for url in urls:
         prompt = resolve_prompt(url, cfg)[1]
-        passed, stats, error, _title = process_feed(
-            url, prompt, cfg=cfg, check_output_cache=False,
-        )
+        try:
+            passed, stats, error, _title = process_feed(
+                url, prompt, cfg=cfg, check_output_cache=False,
+            )
+        except Exception as exc:
+            logger.warning("Multi-source filter cold read failed: %s", type(exc).__name__)
+            complete = False
+            continue
         entries.extend(passed)
+        available |= bool(passed) or not error
         # process_feed reports partial entry failures in stats while retaining
         # a successful transport result. They must not populate a full cache.
         if not feed_processing_complete(stats, error):
@@ -868,7 +888,7 @@ def _multi_source_cold_entries(urls: list, cfg: dict) -> tuple[list, bool]:
                 url, error, stats.get("entry_errors", 0),
                 stats.get("score_deferred", 0), stats.get("source_unrecognized", 0),
             )
-    return entries, complete
+    return entries, complete, available
 
 
 def _multi_source_response(xml: str, *, complete: bool) -> Response:
@@ -903,17 +923,20 @@ def filter_multi():
     if cached_xml is not None:
         return _multi_source_response(cached_xml, complete=True)
 
-    all_passed, pending, complete = _multi_source_warm_entries(urls, cfg)
+    all_passed, pending, complete, available = _multi_source_warm_entries(urls, cfg)
     if pending:
         if not _try_acquire_cold_filter_slot():
             return _cold_filter_busy_response()
         try:
-            cold_entries, cold_complete = _multi_source_cold_entries(pending, cfg)
+            cold_entries, cold_complete, cold_available = _multi_source_cold_entries(pending, cfg)
             complete = complete and cold_complete
+            available = available or cold_available
             all_passed.extend(cold_entries)
         finally:
             _release_cold_filter_slot()
 
+    if not available:
+        return feed_unavailable_response()
     all_passed = _dedupe_multi_source_entries(all_passed)
 
     _sort_entries_by_timeline(all_passed)
@@ -950,6 +973,7 @@ def cached_feed():
     hours = _bounded_query_int("hours", 48, 1, 24 * 7)
     limit = _bounded_query_int("limit", 20, 1, 50)
     force_preview = request.args.get("preview", "false").lower() == "true"
+    query_failed = False
 
     if force_preview:
         try:
@@ -967,8 +991,9 @@ def cached_feed():
                     request.url,
                     cfg,
                 )
-                return Response(xml, mimetype="application/rss+xml")
+                return _single_source_response(xml, complete=not query_failed)
         except Exception as e:
+            query_failed = True
             logger.warning("[cached_feed] preview failed for %s: %s", target_url, str(e)[:160])
 
     try:
@@ -986,11 +1011,12 @@ def cached_feed():
                 request.url,
                 cfg,
             )
-            return Response(xml, mimetype="application/rss+xml")
+            return _single_source_response(xml, complete=not query_failed)
     except Exception as e:
         # 与 preview/fallback 两条路径保持一致：数据库或渲染故障必须留痕，
         # 否则日志里与「该源确实没有高分条目」无法区分。
         logger.warning("[cached_feed] primary query failed for %s: %s", target_url, str(e)[:160])
+        query_failed = True
 
     # 通用观察流兜底：不按高分阈值过滤，避免新增源或低频源完全不可读。
     try:
@@ -1014,16 +1040,14 @@ def cached_feed():
                 request.url,
                 cfg,
             )
-            return Response(xml, mimetype="application/rss+xml")
+            return _single_source_response(xml, complete=not query_failed)
     except Exception as e:
         logger.warning("[cached_feed] fallback preview failed for %s: %s", target_url, str(e)[:160])
-    # 若 DB 和 7天降级均无数据，返回空 RSS
-    empty_rss = '''<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0">
-<channel>
-<title>AI-Filter 暂无高分情报</title>
-<link>http://localhost:5000</link>
-<description>当前源暂无达到阈值的高分情报</description>
-</channel>
-</rss>'''
+        return feed_unavailable_response()
+    if query_failed:
+        return feed_unavailable_response()
+    empty_rss = build_rss_xml(
+        [], "AI-Filter 暂无高分情报", "", request.base_url, cfg,
+        channel_description="当前源暂无达到阈值的高分情报",
+    )
     return Response(empty_rss, mimetype="application/rss+xml")

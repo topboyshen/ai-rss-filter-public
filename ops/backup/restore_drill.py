@@ -356,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         except BlockingIOError:
             return 0
 
+        started = time.monotonic()
         archive_name = ""
         archive_hash = ""
         previous_handlers: dict[int, object] = {}
@@ -425,6 +426,9 @@ def main(argv: list[str] | None = None) -> int:
                 "archive": archive_name,
                 "sha256": archive_hash,
                 "database_size": database_size,
+                "started_at": now,
+                "finished_at": now + int(time.monotonic() - started),
+                "database_restore_seconds": round(time.monotonic() - started, 6),
                 "required_tables": list(required),
             }
             _atomic_state(state_path, payload)

@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 _ACTIVE_PROCESSING: ContextVar[dict | None] = ContextVar(
     "active_news_processing", default=None
 )
-_REUSE_KINDS = frozenset({"cache", "ledger", "similarity", "score_cache"})
+_REUSE_KINDS = frozenset({"cache", "ledger", "similarity", "score_cache", "score_flight"})
 _PROCESSING_ORIGIN: ContextVar[tuple[str, str]] = ContextVar(
     "news_processing_origin", default=("unknown", "")
 )

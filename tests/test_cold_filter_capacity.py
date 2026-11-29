@@ -146,8 +146,12 @@ def test_cold_slot_is_released_when_processing_raises(client, monkeypatch):
 
     monkeypatch.setattr(feed_routes, "process_feed", fail)
 
-    with pytest.raises(RuntimeError, match="fetch failed"):
-        client.get("/filter?url=https://example.com/feed")
+    response = client.get("/filter?url=https://example.com/feed")
+    assert response.status_code == 503
+    assert response.headers["X-Filter-State"] == "unavailable"
+    assert int(response.headers["Retry-After"]) > 0
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "fetch failed" not in response.get_data(as_text=True)
 
     assert slot.acquired == 1
     assert slot.released == 1

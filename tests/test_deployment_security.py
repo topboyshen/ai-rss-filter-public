@@ -60,6 +60,7 @@ def test_compose_projects_only_explicit_role_credentials_without_env_file():
     expected = {
         "redis": set(),
         "ai-filter-api": {
+            "PUBLIC_BASE_URL",
             "AI_FILTER_API_KEY",
             "KIMI_CODE_API_KEY",
             "LLM_API_KEY",
@@ -93,7 +94,7 @@ def test_compose_projects_only_explicit_role_credentials_without_env_file():
 
     assert (
         services["ai-filter-api"]["environment"]["PUBLIC_BASE_URL"]
-        == "https://example.invalid"
+        == "${PUBLIC_BASE_URL:-}"
     )
 
 

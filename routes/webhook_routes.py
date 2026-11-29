@@ -22,6 +22,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,7 @@ _DASHBOARD_SNAPSHOT_INPUTS_CHANGED = "dashboard_snapshot_inputs_changed"
 # without consuming an attempt: 60/120/240/300 s, at most 4 times per task.
 # The processor caps re-scores per link separately (TRANSPORT_RETRY_MAX).
 _SCORE_TRANSPORT_RETRY = "score_transport_retry"
+_SCORE_BUDGET_RETRY = "score_budget_retry"
 _WEBHOOK_PARTIAL = "webhook_terminal_unscored"
 _DELIVERY_CONTRACT_CHANGED = "delivery_contract_changed"
 _SCORE_TRANSPORT_DEFERRAL_MAX = 4
@@ -1261,10 +1263,11 @@ def _defer_spooled_task_without_attempt(
                     return False
                 envelope["score_transport_entry_index"] = entry_index
                 envelope["score_transport_deferrals"] = score_deferrals + 1
-                retry_delay = min(
+                transport_delay = min(
                     300.0,
                     _SCORE_TRANSPORT_BASE_DELAY_SECONDS * float(2 ** score_deferrals),
                 )
+                retry_delay = max(retry_delay, transport_delay)
             if error == _DASHBOARD_SNAPSHOT_INPUTS_CHANGED:
                 transient_deferrals += 1
                 retry_delay = min(
@@ -1300,12 +1303,16 @@ def _finish_spooled_task(
     defer_error = ""
     error = "task_failed"
     pending_ack = None
+    budget_delay = 0.0
     try:
         result = future.result()
         if result == "task_busy":
             defer_error = "refresh_lock_busy"
         elif result == _DASHBOARD_SNAPSHOT_INPUTS_CHANGED:
             defer_error = _DASHBOARD_SNAPSHOT_INPUTS_CHANGED
+        elif isinstance(result, _ScoreBudgetRetry):
+            defer_error = _SCORE_BUDGET_RETRY
+            budget_delay = max(0.0, result.retry_at - time.time())
         elif result == _SCORE_TRANSPORT_RETRY:
             defer_error = _SCORE_TRANSPORT_RETRY
         elif result == _DELIVERY_CONTRACT_CHANGED:
@@ -1333,7 +1340,7 @@ def _finish_spooled_task(
             else _dashboard_snapshot_retry_delay_seconds
         )
         deferred = _defer_spooled_task_without_attempt(
-            path, digest, owner, defer_error, delay_seconds=defer_delay,
+            path, digest, owner, defer_error, delay_seconds=max(defer_delay, budget_delay),
             pending_ack=pending_ack,
         )
         if not deferred and defer_error == _SQLITE_LOCKED:
@@ -1474,7 +1481,12 @@ def _resume_dashboard_acknowledge(pending_ack: dict) -> bool | str:
     return _dashboard_snapshot_outcome(pending_ack)
 
 
-def _execute_spooled_task(task: dict) -> bool | str:
+@dataclass(frozen=True)
+class _ScoreBudgetRetry:
+    retry_at: float
+
+
+def _execute_spooled_task(task: dict) -> bool | str | _ScoreBudgetRetry:
     if task.get("task_type") == "refresh":
         from services.refresh import REFRESH_BUSY, run_refresh_command
 
@@ -1582,7 +1594,7 @@ def _persist_claim_progress(
         return False
 
 
-def _execute_claimed_spooled_task(path: Path, envelope: dict) -> bool | str:
+def _execute_claimed_spooled_task(path: Path, envelope: dict) -> bool | str | _ScoreBudgetRetry:
     """Execute one claimed task with a durable per-entry progress cursor."""
     task = envelope["task"]
     if task.get("task_type"):
@@ -1974,7 +1986,11 @@ def _finish_webhook_batch(feed_url, feed_name, passed, filtered, terminal) -> bo
     return _WEBHOOK_PARTIAL if terminal else True
 
 
-def _score_in_background(task: dict) -> bool | str:
+def _cursor_count(name: str) -> int:
+    return max(0, int(getattr(_task_execution_context, name, 0) or 0))
+
+
+def _score_in_background(task: dict) -> bool | str | _ScoreBudgetRetry:
     """后台线程池任务：不阻塞 Flask 主线程，独立完成评分→入库"""
     try:
         cfg = resolve_scoring_contract(_cfg(), register_snapshot=True)
@@ -1988,19 +2004,11 @@ def _score_in_background(task: dict) -> bool | str:
         notify_threshold = _find_notify_threshold(cfg, feed_url)
         feed_cfg = DB.get_feed_config(cfg, feed_url)
         feed_name = str(feed_cfg.get("name") or "").strip() or feed_url.rsplit("/", 1)[-1]
-        passed_count = max(
-            0,
-            int(getattr(_task_execution_context, "start_passed_count", 0) or 0),
-        )
-        filtered_count = max(
-            0,
-            int(getattr(_task_execution_context, "start_filtered_count", 0) or 0),
-        )
-        terminal_count = int(getattr(_task_execution_context, "start_terminal_count", 0))
+        passed_count = _cursor_count("start_passed_count")
+        filtered_count = _cursor_count("start_filtered_count")
+        terminal_count = _cursor_count("start_terminal_count")
         entries = task["entries"]
-        start_index = max(
-            0, int(getattr(_task_execution_context, "start_entry_index", 0) or 0)
-        )
+        start_index = _cursor_count("start_entry_index")
         progress_callback = getattr(
             _task_execution_context,
             "progress_callback",
@@ -2065,6 +2073,9 @@ def _score_in_background(task: dict) -> bool | str:
                 return False
 
             if reason == SCORE_DEFERRED_REASON:
+                retry_at = getattr(wrapper, "score_budget_retry_at", None)
+                if retry_at:
+                    return _ScoreBudgetRetry(retry_at)
                 return _SCORE_TRANSPORT_RETRY  # nothing persisted; cursor stays
             if reason == SCORE_TERMINAL_UNSCORED_REASON:
                 _checkpoint_terminal_entry(

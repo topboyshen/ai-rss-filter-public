@@ -645,3 +645,20 @@ def test_trace_finally_preserves_base_exception_and_clears_context(pipeline, fai
     assert row["state"] == "error" and row["error_type"] == type(failure).__name__
     assert row["model_attempts"] == 0 and row["signal_association"] == "none"
     assert tracing.get_news_processing_call_metadata() == {}
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "content_filter"])
+def test_incomplete_completion_cannot_supply_a_verdict_even_with_valid_json(pipeline, finish_reason):
+    def respond(name, kwargs):
+        response = _response()
+        if name == "primary":
+            response.choices[0].finish_reason = finish_reason
+        return response
+
+    pipeline.control["respond"] = respond
+    entry, reason = _process(pipeline.scorer, pipeline.cfg)
+    assert reason == "scored" and entry.scoring_meta["model_name"] == "backup-configured"
+    first, second = _table("llm_call_logs")
+    assert first["error_type"] == "finish_" + finish_reason
+    assert first["success"] == 1  # The provider returned a billable HTTP success.
+    assert second["attempt_kind"] == "fallback" and not second["error_type"]

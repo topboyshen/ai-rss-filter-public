@@ -100,6 +100,21 @@ def run_once(*, cfg=None):
     return result
 
 
+@guarded("telegram_article_timer", kind="drain")
+def _drain_article_notifications(cfg):
+    from core.notifier import drain_due_notices
+
+    drain_due_notices(cfg)
+
+
+def _retry_article_notifications():
+    from routes.shared import _cfg
+
+    cfg = _cfg()
+    if cfg.get("telegram", {}).get("enabled"):
+        _drain_article_notifications(cfg)
+
+
 def _loop(stop: threading.Event, *, run_once_fn=None) -> None:
     run = run_once_fn or run_once
     delay = initial_delay_seconds()
@@ -114,6 +129,12 @@ def _loop(stop: threading.Event, *, run_once_fn=None) -> None:
             # A scoring or database failure must not kill the timer; the
             # journal keeps the record for the next tick.
             logger.exception("[ScoreContinuation] batch failed; timer retained")
+        try:
+            _retry_article_notifications()
+        except AdmissionClosed:
+            pass
+        except Exception:
+            logger.exception("Telegram outbox recovery tick failed")
         if stop.wait(interval_seconds()):
             break
 

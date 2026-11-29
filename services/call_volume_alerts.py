@@ -23,11 +23,16 @@ it is not part of the scoring strategy fingerprint.
 
 from __future__ import annotations
 
-import re
+import json
+import math
+import os
+import stat
 import statistics
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+from services.worker_health import _spool_dir, dead_letter_kind
 
 HOUR = 3600
 DEFAULTS: dict[str, Any] = {
@@ -139,35 +144,59 @@ def evaluate(
     }
 
 
-_DEAD_LETTER_NAME = re.compile(r"^[0-9a-f]{64}\.[0-9]+\.([0-9]+)\.json$")
-
-
 def dead_letter_arrival_seconds(name: str) -> float | None:
-    """Arrival time embedded by the writer (``<digest>.<attempts>.<time_ns>.json``).
+    """Ordinary archives embed the arrival time in their immutable filename."""
+    if dead_letter_kind(name) == "ordinary":
+        return int(name.rsplit(".", 2)[1]) / 1e9
+    return None
 
-    The name is immutable, so copying, restoring or touching an old dead letter
-    cannot make it look new.  Names without the timestamp (legacy two-part names,
-    notes, archives) are never treated as new.
-    """
-    match = _DEAD_LETTER_NAME.match(name)
-    if match is None:
-        return None
-    return int(match.group(1)) / 1e9
+
+def _terminal_arrival(directory: Path, identity: str, kind: str) -> float | None:
+    # The writer serializes sorted keys without whitespace. The bounded fields
+    # through dead_at precede digest, followed by the potentially large task.
+    # A pending archive can reach its final name between listing and opening.
+    suffixes = ("terminal-pending", "terminal") if kind == "terminal_pending" else ("terminal",)
+    for suffix in suffixes:
+        path = directory / f"{identity}.{suffix}.json"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as archive:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("invalid terminal archive")
+            prefix = archive.read(4096)
+        header, separator, _ = prefix.partition(b',"digest":')
+        record = json.loads(header + b"}" if separator else prefix)
+        arrived = record.get("dead_at") if isinstance(record, dict) else None
+        if type(arrived) not in (float, int) or not math.isfinite(arrived) or arrived <= 0:
+            raise ValueError("invalid terminal archive clock")
+        return arrived
+    return None
 
 
 def count_new_dead_letters(directory: Path, window_seconds: float, now: float) -> int:
-    """Count dead letters that arrived within the window -- never the total."""
+    """Use the immutable archive clock across copies, restores and renames."""
     try:
-        names = [entry.name for entry in directory.iterdir()]
-    except OSError:
+        entries = os.scandir(directory)
+    except FileNotFoundError:
         return 0
     cutoff = now - float(window_seconds)
-    count = 0
-    for name in names:
-        arrived = dead_letter_arrival_seconds(name)
-        if arrived is not None and cutoff <= arrived <= now + 300:
-            count += 1
-    return count
+    recent = set()
+    with entries:
+        for entry in entries:
+            kind = dead_letter_kind(entry.name)
+            if not kind or not entry.is_file(follow_symlinks=False):
+                continue
+            identity = entry.name
+            if kind == "ordinary":
+                arrived = dead_letter_arrival_seconds(entry.name)
+            else:
+                identity = entry.name.rsplit(".", 2)[0]
+                arrived = _terminal_arrival(directory, identity, kind)
+            if arrived is not None and cutoff <= arrived <= now + 300:
+                recent.add(identity)
+    return len(recent)
 
 
 def load_hourly_rows(conn, since: int, until: int):
@@ -196,7 +225,7 @@ def collect(cfg: Mapping[str, Any] | None, *, now: float | None = None,
     with connect() as conn:
         rows, first = load_hourly_rows(conn, since, until)
     if dead_letter_dir is None:
-        dead_letter_dir = Path(__file__).resolve().parents[1] / "data" / "webhook_spool" / "dead-letter"
+        dead_letter_dir = _spool_dir() / "dead-letter"
     dlq_new = count_new_dead_letters(dead_letter_dir, opts["dlq_new_window_seconds"], now)
     return evaluate(rows, first, now, opts, dlq_new)
 

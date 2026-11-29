@@ -83,16 +83,24 @@ def _defer_twice(run):
         assert _rows() == ([], [])
 
 
-@pytest.mark.parametrize("stage2", [False, True])
+def test_unavailable_route_defers_at_low_threshold_then_recovers(pipeline):
+    cfg, calls, _, run = pipeline
+    cfg["llm_routing"]["stage1"] = ["not-initialized"]
+    cfg["threshold"]["pass"] = 4
+    _defer_twice(run)
+    assert calls == []
+    cfg["llm_routing"]["stage1"] = ["stage1"]
+    entry, reason = run()
+    assert reason == "scored" and entry.scoring_meta["model_name"] == "stage1-model"
+    assert len(_rows()[0]) == len(_rows()[1]) == 1
+
+
 @pytest.mark.parametrize("cache_rejected", [False, True])
 def test_terminal_neutral_retries_only_write_and_retains_decision(
-    monkeypatch, pipeline, stage2, cache_rejected,
+    monkeypatch, pipeline, cache_rejected,
 ):
     cfg, calls, _control, run = pipeline
     cfg["cache_rejected_entries"] = cache_rejected
-    if stage2:
-        cfg["llm_routing"]["stage1"] = ["stage1"]
-        cfg["two_stage_scoring"] = {"enabled": True}
     write_name = "set_cached_entry" if cache_rejected else "store_backtest_signal"
     real_write = getattr(processor.DB, write_name)
     writes = []
@@ -108,7 +116,7 @@ def test_terminal_neutral_retries_only_write_and_retains_decision(
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         run()
     paid = len(calls)
-    assert paid == (7 if stage2 else 6)
+    assert paid == 6
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         run(title="changed source while the original decision awaits its commit")
     assert len(calls) == paid
@@ -122,9 +130,7 @@ def test_terminal_neutral_retries_only_write_and_retains_decision(
     if cache_rejected:
         assert dict(cache[0])["raw_title"] == TITLE
     assert signal["score"] == 4.0 and signal["selected"] == 0
-    assert signal["score_path"] == (
-        "stage2_safe_neutral_grounding" if stage2 else "llm_safe_neutral_grounding"
-    )
+    assert signal["score_path"] == "llm_safe_neutral_grounding"
     assert processor._transport_retry_counts == {}
     assert processor._transport_pending_writes == {}
     assert run() == (None, "filtered") and len(calls) == paid
@@ -254,3 +260,35 @@ def test_same_link_pending_commit_is_single_flight(monkeypatch, pipeline):
         assert first.result(timeout=2) == second.result(timeout=2) == (None, "filtered")
     assert writes == [True] and len(calls) == 6
     assert len(_rows()[0]) == len(_rows()[1]) == 1
+
+def test_review_without_model_verdict_preserves_stage1_and_its_identity(pipeline):
+    cfg, calls, _, run = pipeline
+    cfg["llm_routing"]["stage1"] = ["stage1"]
+    cfg["two_stage_scoring"] = {"enabled": True}
+    entry, reason = run()
+    assert reason == "scored"
+    meta = entry.scoring_meta
+    assert meta["stage1_score"] == 8 and meta["stage2_score"] is None
+    assert meta["model_name"] == "stage1-model" and meta["score_path"] == "llm"
+    assert meta["review_reason"] == "boundary_score,stage2_no_verdict"
+    assert meta["stage2_model"] == "local_safe_neutral"
+    assert len(_rows()[1]) == 1 and len(calls) == 3
+
+
+def test_unexpected_scoring_exception_cannot_publish_placeholder(monkeypatch, pipeline):
+    cfg, calls, _, run = pipeline
+    cfg["threshold"]["pass"] = 4
+    cfg["llm_routing"]["stage1"] = ["stage1"]
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("route initialization failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(processor, "_score_stage_with_identity", unavailable)
+        _defer_twice(run)
+        assert run() == (None, processor.SCORE_TERMINAL_UNSCORED_REASON)
+        assert _rows() == ([], [])
+        assert not calls
+    entry, reason = run()
+    assert reason == "scored"
+    assert entry.scoring_meta["model_name"] == "stage1-model"

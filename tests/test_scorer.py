@@ -2472,15 +2472,19 @@ def test_finish_reason_is_bounded_and_response_meta_never_logs_raw(
     monkeypatch.setattr(scorer, "_log_llm_call", lambda *_args, **_kwargs: None)
     caplog.set_level(logging.INFO, logger="core.scorer")
 
-    result = scorer._call_llm_result(
-        backend,
-        [{"role": "user", "content": "test"}],
-        max_tokens=20,
-        purpose="diagnostic_finish_reason",
-        cfg={},
-    )
+    def call():
+        return scorer._call_llm_result(
+            backend, [{"role": "user", "content": "test"}],
+            max_tokens=20, purpose="diagnostic_finish_reason", cfg={},
+        )
 
-    assert result.finish_reason == expected_reason
+    if expected_reason == "length":
+        from core.scorer import IncompleteCompletion
+
+        with pytest.raises(IncompleteCompletion, match="length"):
+            call()
+    else:
+        assert call().finish_reason == expected_reason
     response_meta = [
         record.getMessage()
         for record in caplog.records

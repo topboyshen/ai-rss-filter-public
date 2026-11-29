@@ -2137,6 +2137,25 @@ def _render(results: list[CheckResult], *, as_json: bool, quiet: bool) -> None:
         print(f"{state} {item.name}: {item.detail}")
 
 
+def _watchdog_heartbeat() -> None:
+    """Signal that this monitor completed one run, including a failing run."""
+    endpoint = os.environ.get("OPS_WATCHDOG_HEARTBEAT_URL", "").strip()
+    if not endpoint:
+        return
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+            raise ValueError("invalid heartbeat endpoint")
+        request = urllib.request.Request(endpoint, data=b"", method="POST")
+        opener = urllib.request.build_opener(_NoRedirect)
+        with opener.open(request, timeout=4) as response:
+            if not 200 <= response.status < 300:
+                raise ValueError("heartbeat rejected")
+    except Exception as exc:
+        # Endpoints often contain a private check token.
+        print(f"WARN watchdog heartbeat: {type(exc).__name__}", file=sys.stderr)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Read-only AI-Filter host checks")
     parser.add_argument("--config", default=os.environ.get("OPS_CONFIG_FILE", "/etc/ai-filter/ops-monitor.env"))
@@ -2232,6 +2251,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
         }
         _write_state(settings.state_file, state)
+        _watchdog_heartbeat()
         _render(results, as_json=args.json, quiet=args.quiet)
         return 1 if failing else 0
 

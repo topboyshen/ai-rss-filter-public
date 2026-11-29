@@ -88,7 +88,7 @@ def pipeline(monkeypatch):
             assert release.wait(3)
         if control["mode"] == "recovered":
             return _valid_quality_circuit_response()
-        if backend.name == "first":
+        if backend.name == "first" and control["mode"] != "all_timeout":
             return POLLUTED_TECH_EXAMPLE
         if control["mode"] == "fallback_recovered":
             return _valid_quality_circuit_response()
@@ -413,3 +413,175 @@ def test_real_refresh_resumes_article_missing_from_next_feeds_first_five(monkeyp
     assert len(_rows()[0]) == len(_rows()[1]) == 1
     assert _rows()[1][0]["score"] == 8.0
     assert first == preserved_first and first["status"] == "partial"
+
+def test_pure_outage_exhausts_without_score_or_low_threshold_publication(pipeline):
+    p = pipeline
+    p.control["mode"] = "all_timeout"
+    p.cfg["threshold"] = {"pass": 1.0, "notify": 1.0, "similarity": 0.6}
+    assert p.run() == (None, processor.SCORE_DEFERRED_REASON)
+    _make_due(p.cfg)
+    assert p.resume()["deferred"] == 1
+    _make_due(p.cfg)
+    assert p.resume()["terminal_unscored"] == 1
+    assert _record(p.cfg)["state"] == "exhausted"
+    assert _rows() == ([], [])
+    assert p.run(persist=False) == (None, processor.SCORE_TERMINAL_UNSCORED_REASON)
+    assert len(p.calls) == 6
+
+
+def test_webhook_only_pure_outage_can_recover_before_exhaustion(pipeline):
+    p = pipeline
+    p.control["mode"] = "all_timeout"
+    assert p.run(persist=False) == (None, processor.SCORE_DEFERRED_REASON)
+    assert _record(p.cfg) is None and _rows() == ([], [])
+    p.control["mode"] = "recovered"
+    assert p.run(persist=False)[1] == "scored"
+    assert len(_rows()[1]) == 1
+
+
+def test_repeated_cold_arrivals_preserve_terminal_without_scheduling(pipeline):
+    p = pipeline
+    p.control["mode"] = "all_timeout"
+    for reason in [processor.SCORE_DEFERRED_REASON] * 2 + [processor.SCORE_TERMINAL_UNSCORED_REASON]:
+        assert p.run(persist=False)[1] == reason
+    assert len(p.calls) == 6
+    record = _record(p.cfg)
+    assert record["state"] == "exhausted" and "payload" not in record
+    processor._transport_retry_counts.clear()
+    processor._transport_pending_writes.clear()
+    p.control["mode"] = "recovered"
+    assert p.run(persist=False)[1] == p.run(persist=True)[1] == processor.SCORE_TERMINAL_UNSCORED_REASON
+    assert p.resume()["attempted"] == 0 and _rows() == ([], []) and len(p.calls) == 6
+    store.pending(p.cfg, now=record["updated_at"] + store.TOMBSTONE_RETENTION_SECONDS + 1)
+    assert p.run(persist=False)[1] == "scored" and len(p.calls) == 7
+
+
+def test_terminal_marker_retries_failed_write_without_more_model_calls(pipeline, monkeypatch):
+    p = pipeline
+    p.control["mode"] = "all_timeout"
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "record_exhaustion", lambda *_: "full")
+        for _ in range(4):
+            assert p.run(persist=False)[1] == processor.SCORE_DEFERRED_REASON
+        assert len(p.calls) == 6 and _record(p.cfg) is None
+    assert p.run(persist=False)[1] == processor.SCORE_TERMINAL_UNSCORED_REASON
+    assert _record(p.cfg)["state"] == "exhausted" and len(p.calls) == 6
+
+
+@pytest.mark.parametrize("unavailable", ["empty", "circuit_open"])
+def test_disabled_default_budgets_keep_bounded_journal_rounds(pipeline, unavailable):
+    p = pipeline
+    p.cfg["cost_control"] = {"daily_call_limit": 0, "daily_token_limit": 0, "daily_budget": 0}
+    if unavailable == "empty":
+        p.cfg["llm_routing"]["stage1"] = ["missing"]
+    else:
+        for backend in p.scorer.backends:
+            backend.fail_count = backend.max_fail_count
+            backend.last_fail_time = time.time()
+    assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+    assert _record(p.cfg)["attempts"] == 1
+    _make_due(p.cfg)
+    assert p.resume()["deferred"] == 1 and _record(p.cfg)["attempts"] == 2
+    _make_due(p.cfg)
+    assert p.resume()["terminal_unscored"] == 1 and _record(p.cfg)["attempts"] == 3
+    assert not p.calls
+
+
+@pytest.mark.parametrize("first_paid", [False, True])
+def test_budget_wait_preserves_paid_rounds_and_recovers_after_utc_reset(pipeline, monkeypatch, first_paid):
+    p = pipeline
+    day = int(time.time()) // 86400 * 86400
+    clock = [day + 12 * 3600]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    p.cfg["cost_control"] = {"daily_call_limit": 1}
+    if not first_paid:
+        database.log_llm_call("summary", "previous", "previous")
+    hits = []
+
+    def create(**kwargs):
+        hits.append(kwargs["model"])
+        if clock[0] < day + 86400:
+            raise APITimeoutError(request=httpx.Request("POST", "https://fixture.invalid"))
+        choice = SimpleNamespace(message=SimpleNamespace(content=_valid_quality_circuit_response()), finish_reason="stop")
+        return SimpleNamespace(model=kwargs["model"], choices=[choice], usage=None)
+
+    monkeypatch.setattr(p.scorer, "_call_llm", Scorer._call_llm.__get__(p.scorer))
+    for backend in p.scorer.backends:
+        backend.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+    assert _record(p.cfg)["attempts"] == int(first_paid) == len(hits)
+    if first_paid:
+        clock[0] += 61
+        assert p.resume()["deferred"] == 1
+    record = _record(p.cfg)
+    assert record["state"] == "pending" and record["next_attempt_at"] == day + 86400
+    assert record["attempts"] == int(first_paid) and _rows() == ([], [])
+    assert p.resume()["attempted"] == 0
+    clock[0] = day + 86401
+    assert p.resume()["completed"] == 1
+    assert _record(p.cfg)["attempts"] == int(first_paid) + 1 == len(hits)
+    assert _rows()[1][0]["score"] == 8.0
+
+
+def test_default_limits_keep_one_journal_round_for_cached_stage1_and_stage2_outage(pipeline):
+    p = pipeline
+    p.cfg["cost_control"] = {"daily_call_limit": 0, "daily_token_limit": 0, "daily_budget": 0}
+    p.cfg["two_stage_scoring"] = {"enabled": True}
+    p.cfg["llm_routing"]["stage2"] = ["missing"]
+    p.control["mode"] = "recovered"
+    p.scorer.score_stage1_with_identity(TITLE, SUMMARY, PROMPT, p.cfg)
+    assert len(p.calls) == 1
+    assert store.enqueue(p.cfg["scoring_strategy_version"], LINK, {
+        "link": LINK, "title": TITLE, "summary": SUMMARY, "prompt": PROMPT, "feed_url": FEED,
+    }, initial_attempts=0) == "stored"
+    _make_due(p.cfg)
+    assert p.resume()["completed"] == 1
+    assert _record(p.cfg)["attempts"] == 1 and len(p.calls) == 1
+    cached = _rows()[0][0]
+    assert cached["model_name"] == "first-model" and cached["stage2_score"] is None
+    assert "stage2_no_verdict" in cached["review_reason"]
+
+
+@pytest.mark.parametrize("fault", ["budget_write", "journal_write"])
+def test_failed_admission_writes_preserve_round_and_release_known_unused_budget(pipeline, monkeypatch, fault):
+    p = pipeline
+    p.cfg["cost_control"] = {"daily_call_limit": 1}
+    assert store.enqueue(p.cfg["scoring_strategy_version"], LINK, {
+        "link": LINK, "title": TITLE, "summary": SUMMARY, "prompt": PROMPT, "feed_url": FEED,
+    }, initial_attempts=0) == "stored"
+    monkeypatch.setattr(p.scorer, "_call_llm", Scorer._call_llm.__get__(p.scorer))
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs["model"])
+        choice = SimpleNamespace(message=SimpleNamespace(content=_valid_quality_circuit_response()), finish_reason="stop")
+        return SimpleNamespace(model=kwargs["model"], choices=[choice], usage=None)
+
+    for backend in p.scorer.backends:
+        backend.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with monkeypatch.context() as failure:
+        if fault == "journal_write":
+            save = store.Record.save
+
+            def fail_running(record, data):
+                if data["state"] == "running":
+                    raise OSError("simulated journal write failure")
+                return save(record, data)
+
+            failure.setattr(store.Record, "save", fail_running)
+        else:
+            with database.get_connection() as conn:
+                conn.execute("CREATE TRIGGER fail_budget BEFORE INSERT ON llm_daily_budget "
+                             "BEGIN SELECT RAISE(ABORT,'simulated storage failure'); END")
+        for _ in range(4):
+            _make_due(p.cfg)
+            assert p.resume()["deferred"] == 1
+            record = _record(p.cfg)
+            assert (record["state"], record["attempts"]) == ("pending", 0)
+        with database.get_connection() as conn:
+            assert conn.execute("SELECT COALESCE(SUM(calls),0) FROM llm_daily_budget").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM llm_call_logs").fetchone()[0] == 0
+            conn.execute("DROP TRIGGER IF EXISTS fail_budget")
+        assert not calls
+    _make_due(p.cfg)
+    assert p.resume()["completed"] == 1 and _record(p.cfg)["attempts"] == 1 == len(calls)

@@ -55,7 +55,15 @@ _dependency_cache: dict[str, Any] = {
 }
 _redis_client_lock = threading.Lock()
 _redis_client: Any | None = None
-_DEAD_LETTER_NAME_RE = re.compile(r"^[0-9a-f]{64}\.[0-9]+\.[0-9]+\.json$")
+_DEAD_LETTER_NAME_RE = re.compile(r"[0-9a-f]{64}\.[0-9]+\.(?P<kind>[0-9]+|terminal|terminal-pending)\.json")
+
+
+def dead_letter_kind(name: str) -> str | None:
+    match = _DEAD_LETTER_NAME_RE.fullmatch(name)
+    if match is None:
+        return None
+    kind = match["kind"]
+    return "ordinary" if kind.isdigit() else kind.replace("-", "_")
 
 
 def _spool_dir() -> Path:
@@ -185,7 +193,7 @@ def collect_spool_metrics(now: float | None = None) -> dict[str, Any]:
     directory = _spool_dir()
     pending: list[Path] = []
     inflight: list[Path] = []
-    dead_letter: list[Path] = []
+    dead_letters = {"ordinary": 0, "terminal": 0, "terminal_pending": 0}
     scan_ok = True
     invalid_files = 0
     try:
@@ -198,12 +206,11 @@ def collect_spool_metrics(now: float | None = None) -> dict[str, Any]:
                 ]
             dead_letter_dir = directory / "dead-letter"
             if dead_letter_dir.exists():
-                dead_letter = [
-                    path
-                    for path in dead_letter_dir.iterdir()
-                    if path.is_file()
-                    and _DEAD_LETTER_NAME_RE.fullmatch(path.name)
-                ]
+                with os.scandir(dead_letter_dir) as entries:
+                    for entry in entries:
+                        kind = dead_letter_kind(entry.name)
+                        if kind and entry.is_file(follow_symlinks=False):
+                            dead_letters[kind] += 1
     except OSError:
         scan_ok = False
 
@@ -224,7 +231,8 @@ def collect_spool_metrics(now: float | None = None) -> dict[str, Any]:
     return {
         "pending": len(pending),
         "inflight": len(inflight),
-        "dead_letter": len(dead_letter),
+        "dead_letter": sum(dead_letters.values()),
+        **{f"dead_letter_{kind}": count for kind, count in dead_letters.items()},
         "invalid_files": invalid_files,
         "oldest_task_age_seconds": round(oldest_age, 3),
         "task_max_age_seconds": QUEUE_MAX_AGE_SECONDS,
