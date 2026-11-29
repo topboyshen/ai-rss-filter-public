@@ -1151,11 +1151,31 @@ def _prepare_entry_quality_repair(ctx, raw_title_cached, summary, meta):
     return None
 
 
+def _ledger_filter_reason(link, strategy, pass_threshold):
+    verdict = DB.get_latest_signal_score(link, strategy)
+    if verdict:
+        score, path = verdict
+        if path == "similarity":
+            return "similarity"
+        if path in NON_SUBSTANTIVE_SCORE_PATHS or (
+            path in RECOGNIZED_SCORE_PATHS and type(score) in (int, float)
+            and 0 <= score < pass_threshold
+        ):
+            return "filtered"
+    return None
+
+
 def _reuse_cached_entry(ctx, cached, meta):
     title, raw_title_cached, score, _tag, _logic, _created_at, summary = cached[:7]
     path = meta["score_path"]
-    if path not in RECOGNIZED_SCORE_PATHS:
-        return None, "filtered"
+    if path not in RECOGNIZED_SCORE_PATHS or (
+        path != "similarity" and path not in NON_SUBSTANTIVE_SCORE_PATHS
+        and (type(score) not in (int, float) or not 0 <= score <= 10)
+    ):
+        reason = _ledger_filter_reason(ctx.entry.link, ctx.strategy_version, ctx.pass_threshold)
+        if reason:
+            return None, reason
+        raise ValueError("cached score lacks a verifiable verdict")
     _refresh_cached_entry_origin(
         ctx.entry,
         ctx.cfg,
@@ -2308,33 +2328,22 @@ def _plan_feed_batch(valid_entries, target_url, cfg, stats):
 
 def _feed_overflow_outcome(item, prompt, cfg, source, capture):
     result, reason = _reuse_feed_tail_entry(item, cfg, source)
-    if reason != "rss_overflow":
-        return result, reason
-    state = natural_scoring.overflow_state(
-        item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""), capture=capture,
-    )
-    if state != "completed":
-        return None, state
-    # A scoring worker can commit between the first read and the journal check.
-    result, reason = _reuse_feed_tail_entry(item, cfg, source)
-    if reason != "rss_overflow":
-        return result, reason
-    # Rejections may legitimately leave no cache. A terminal journal alone
-    # cannot distinguish one of those from a missing publishable cache row.
-    _, _, rejected = _normalize_entry_source(item, cfg)
-    if rejected:
-        return None, rejected
-    verdict = DB.get_latest_signal_score(item["link"], cfg["scoring_strategy_version"])
-    if verdict:
-        score, path = verdict
-        if path == "similarity":
-            return None, "similarity"
-        if path in NON_SUBSTANTIVE_SCORE_PATHS or (
-            path in RECOGNIZED_SCORE_PATHS and isinstance(score, (int, float))
-            and 0 <= score < _pass_threshold_for_feed(cfg, source)
-        ):
-            return None, "filtered"
-    return None, "missing_overflow_verdict"
+    if reason == "rss_overflow":
+        _, _, rejected = _normalize_entry_source(copy(item), cfg)
+        state = natural_scoring.overflow_state(
+            item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""),
+            capture=capture, source_rejection=rejected,
+        )
+        # An independent scorer can commit without touching the journal. Read
+        # the actual decision after admission, even for newly queued inputs.
+        result, reason = _reuse_feed_tail_entry(item, cfg, source)
+        if reason == "rss_overflow":
+            if state != "completed":
+                return None, state
+            return None, rejected or "missing_cached_verdict"
+    if capture and reason in ("cache", "filtered", "similarity", "quality_quarantine"):
+        natural_scoring.finish_unattempted_overflow(cfg, item["link"])
+    return result, reason
 
 
 def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, scores, *, capture):
@@ -2346,7 +2355,7 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
             result, reason = _feed_overflow_outcome(item, prompt, cfg, source, capture)
         except Exception:
             logger.exception("Overflow entry read failed")
-            result, reason = None, "missing_overflow_verdict"
+            result, reason = None, "missing_cached_verdict"
         if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
             stats["rss_overflow_pending"] += 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
@@ -2354,8 +2363,6 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
         stats["total"] += 1
         if reason in natural_scoring.store.TERMINAL_STATES:
             stats["score_terminal_unscored"] += 1
-        elif reason == "missing_overflow_verdict":
-            stats["entry_errors"] += 1
         else:
             _feed_result_stats(reason, result, stats, passed_entries, scores)
 
@@ -2365,7 +2372,8 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
     cached = DB.get_cached_entry(entry["link"])
     strategy = cfg["scoring_strategy_version"]
     if cached is None or len(cached) <= 7 or cached[7] != strategy:
-        return None, "rss_overflow"
+        reason = _ledger_filter_reason(entry["link"], strategy, _pass_threshold_for_feed(cfg, feed_url))
+        return None, reason or "rss_overflow"
     raw_title, summary, reason = _normalize_entry_source(entry, cfg)
     if reason:
         return None, reason
@@ -2383,6 +2391,8 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
 def _feed_result_stats(reason, result_entry, stats, passed_entries, scores):
     if unfinished := _unfinished_score_stat(reason):
         stats[unfinished] += 1
+    elif reason == "missing_cached_verdict":
+        stats["entry_errors"] += 1
     elif reason == "blacklist":
         stats["blacklist_hits"] += 1
     elif reason == "similarity":

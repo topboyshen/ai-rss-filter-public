@@ -51,7 +51,7 @@ def _payload(entry, prompt, feed_url, few_shot_context):
     return payload
 
 
-def overflow_state(entry, prompt, cfg, feed_url, few_shot_context, *, capture):
+def overflow_state(entry, prompt, cfg, feed_url, few_shot_context, *, capture, source_rejection=""):
     """Queue an unseen article at zero model attempts on a natural refresh."""
     strategy = str(cfg.get("scoring_strategy_version") or "")
     link = entry["link"]
@@ -59,6 +59,8 @@ def overflow_state(entry, prompt, cfg, feed_url, few_shot_context, *, capture):
         with store.locked_record(strategy, link) as record:
             if record is not None:
                 return record.data["state"]
+        if source_rejection:
+            return source_rejection
         if not capture:
             return "pending"
         payload = _payload(entry, prompt, feed_url, few_shot_context)
@@ -82,6 +84,21 @@ def _entry(payload):
         if payload.get(key):
             entry[key] = tuple(payload[key])
     return entry
+
+
+def finish_unattempted_overflow(cfg, link):
+    """Retire a zero-attempt input when a concurrent scorer committed its verdict."""
+    try:
+        with store.locked_record(cfg["scoring_strategy_version"], link) as record:
+            if record is None:
+                return
+            data = record.data
+            if data["state"] == "pending" and data["attempts"] == 0 and not data.get("frozen_result"):
+                data.update(state="completed", updated_at=max(time.time(), data["updated_at"]))
+                record.save(data)
+    except (store.ContinuationBusy, FileNotFoundError):
+        # The owner completes its own record. The database verdict is usable.
+        return
 
 
 def deferral_is_durable(cfg, link):

@@ -251,6 +251,102 @@ def _exported_signals(link):
         return [tuple(row) for row in rows]
 
 
+def _independent_score_rss(monkeypatch, p):
+    p.control["mode"] = "recovered"
+    stats, _, _, items, cached = _real_refresh(monkeypatch, p)
+    p.cfg["feeds"][0]["max_entries"] = 1
+    p.cfg["_blacklist_re"] = re.compile("First")
+    items.insert(0, _entry(link=LINK + "/head", title="First"))
+    return stats, cached
+
+
+def test_independent_scorer_wins_between_cache_read_and_overflow_admission(monkeypatch, pipeline):  # noqa: F811
+    p = pipeline
+    stats, cached = _independent_score_rss(monkeypatch, p)
+    original = processor.natural_scoring.overflow_state
+    def independent_score(*args, **kwargs):
+        assert p.run()[0] is not None
+        assert _rows(LINK)[1][0]["selected"] and _record(p.cfg, LINK) is None
+        return original(*args, **kwargs)
+    monkeypatch.setattr(processor.natural_scoring, "overflow_state", independent_score)
+    result = refresh._execute_feed_refresh()
+    assert result["status"] == "success" and result["rss_overflow_pending"] == 0
+    assert result["score_continuations"]["remaining"]["active"] == 0
+    assert stats[-1]["passed"] == 1 and len(p.calls) == 1
+    assert ET.fromstring(cached[-1][1]).findtext("channel/item/link") == LINK
+    record = _record(p.cfg, LINK)
+    assert record is None or (record["state"] == "completed" and record["attempts"] == 0)
+
+
+def test_initial_ledger_only_filter_never_enters_overflow_queue(monkeypatch, pipeline):  # noqa: F811
+    p = pipeline
+    stats, cached = _independent_score_rss(monkeypatch, p)
+    p.cfg["threshold"]["pass"] = 9
+    p.cfg["cache_rejected_entries"] = False
+    assert p.run() == (None, "filtered") and _rows(LINK)[1][0]["score"] == 8
+    assert not _rows(LINK)[0] and _record(p.cfg, LINK) is None
+    paid = len(p.calls)
+    result = refresh._execute_feed_refresh()
+    assert result["status"] == "success" and result["rss_overflow_pending"] == 0
+    assert stats[-1]["passed"] == 0 and not ET.fromstring(cached[-1][1]).findall("channel/item")
+    assert len(p.calls) == paid and _record(p.cfg, LINK) is None
+
+
+def test_first_blacklisted_overflow_requires_no_model_or_journal(monkeypatch, pipeline):  # noqa: F811
+    p = pipeline
+    stats, cached = _independent_score_rss(monkeypatch, p)
+    p.cfg["_blacklist_re"] = re.compile("First|" + re.escape(_entry().title))
+    result = refresh._execute_feed_refresh()
+    assert result["status"] == "success" and stats[-1]["blacklist_hits"] == 2
+    assert not ET.fromstring(cached[-1][1]).findall("channel/item")
+    assert not p.calls and _record(p.cfg, LINK) is None
+
+
+@pytest.mark.parametrize("threshold,expected", [(0, 1), (0.1, 0)])
+def test_substantive_zero_score_uses_the_actual_pass_threshold(monkeypatch, pipeline, threshold, expected):  # noqa: F811
+    p = pipeline
+    stats, cached = _independent_score_rss(monkeypatch, p)
+    p.cfg["local_reject_rules"] = {
+        "enabled": True, "rules": [{"pattern": re.escape(_entry().title), "score": 0}],
+    }
+    assert p.run()[1] == "filtered"
+    assert _rows(LINK)[0][0]["score"] == _rows(LINK)[1][0]["score"] == 0
+    p.cfg["feeds"][0]["pass_threshold"] = threshold
+    result = refresh._execute_feed_refresh()
+    assert result["status"] == "success" and stats[-1]["passed"] == expected
+    assert len(ET.fromstring(cached[-1][1]).findall("channel/item")) == expected
+    assert not p.calls and _record(p.cfg, LINK) is None
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("assignment,threshold,blacklist,status", [
+    ("score_path=''", 8, False, "partial"),
+    ("score=NULL", 8, False, "partial"),
+    ("score=0", 7, False, "success"),
+    ("score_path=''", 9, False, "success"),
+    ("score=NULL", 7, True, "success"),
+])
+def test_unverifiable_cached_verdict_requires_proof_of_exclusion(
+    monkeypatch, pipeline, batch_size, assignment, threshold, blacklist, status,  # noqa: F811
+):
+    p = pipeline
+    stats, cached = _independent_score_rss(monkeypatch, p)
+    assert p.run()[0] is not None and _rows(LINK)[1][0]["selected"] == 1
+    paid = len(p.calls)
+    with get_connection() as conn:
+        conn.execute(f"UPDATE news_cache SET {assignment} WHERE link=?", (LINK,))
+        conn.commit()
+    p.cfg["feeds"][0]["max_entries"] = batch_size
+    p.cfg["threshold"]["pass"] = threshold
+    if blacklist:
+        p.cfg["_blacklist_re"] = re.compile("First|" + re.escape(_entry().title))
+    result = refresh._execute_feed_refresh()
+    assert result["status"] == status and result["collection_complete"] == (status == "success")
+    assert result["entry_errors"] == int(status == "partial") and stats[-1]["passed"] == 0
+    assert bool(cached) == (status == "success")
+    assert len(p.calls) == paid and _record(p.cfg, LINK) is None
+
+
 @pytest.mark.parametrize("base", ["", "https://example.invalid", "http://127.0.0.1:8000", "http://localhost"])
 def test_briefing_rss_requires_configured_external_base(monkeypatch, base):
     from routes import dashboard_routes
