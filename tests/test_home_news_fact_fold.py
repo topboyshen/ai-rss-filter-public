@@ -52,8 +52,9 @@ def news_db(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "DB_PATH", str(path))
     with sqlite3.connect(path) as conn:
         conn.execute("CREATE TABLE news_cache (title TEXT, raw_title TEXT, link TEXT, score REAL, "
-                     "tag TEXT, logic TEXT, created_at INTEGER, feed_url TEXT, direction TEXT, "
-                     "event_id TEXT, event_version INTEGER, score_path TEXT, strategy_version TEXT)")
+                     "tag TEXT, logic TEXT, summary TEXT, created_at INTEGER, feed_url TEXT, "
+                     "direction TEXT, event_id TEXT, event_version INTEGER, score_path TEXT, "
+                     "strategy_version TEXT)")
         conn.execute("CREATE TABLE events (event_id TEXT PRIMARY KEY, version INTEGER, "
                      "priority REAL, direction TEXT, merged_into TEXT, strategy_version TEXT, "
                      "merge_state TEXT)")
@@ -61,7 +62,7 @@ def news_db(tmp_path, monkeypatch):
 
 
 def _seed(path, key, *, title=None, link=None, feed=FEED_A, age=120, score=8.8,
-          event_id=None, version=1):
+          event_id=None, version=1, summary=""):
     event_id = event_id or str(uuid.uuid5(uuid.NAMESPACE_URL, str(key)))
     title = title or f"第{key}号产业进展公告"
     link = link or f"https://news.example/{key}"
@@ -71,9 +72,9 @@ def _seed(path, key, *, title=None, link=None, feed=FEED_A, age=120, score=8.8,
             (event_id, version, score),
         )
         conn.execute(
-            "INSERT INTO news_cache VALUES (?, ?, ?, ?, '宏观政策', '', ?, ?, '中性', ?, ?, "
+            "INSERT INTO news_cache VALUES (?, ?, ?, ?, '宏观政策', '', ?, ?, ?, '中性', ?, ?, "
             "'llm', 'audit-v1')",
-            (title, title, link, score, NOW - age, feed, event_id, version),
+            (title, title, link, score, summary, NOW - age, feed, event_id, version),
         )
     return event_id
 
@@ -183,6 +184,36 @@ def test_subject_separator_change_keeps_two_home_cards(news_db, tmp_path, monkey
     assert left in html and right in html
     assert 'href="https://news.example/colon-subject"' in html
     assert 'href="https://news.example/enumeration-subject"' in html
+
+
+def test_same_title_with_conflicting_observed_bodies_keeps_two_cards(
+    news_db, tmp_path, monkeypatch,
+):
+    """Observed summaries that name different companies and amounts conflict."""
+    left = "甲公司发布公告 披露储能项目签约细节"
+    right = "甲公司发布公告，披露储能项目签约细节"
+    _seed(news_db, "contract-a", title=left, feed=FEED_A, age=600, score=8.9,
+          summary="甲公司与乙公司签订储能项目合同，合同金额21.20亿元。")
+    _seed(news_db, "contract-b", title=right, feed=FEED_B, age=300, score=8.8,
+          summary="甲公司与丙公司签订储能项目合同，合同金额22.20亿元。")
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert left in html and right in html
+    assert 'href="https://news.example/contract-a"' in html
+    assert 'href="https://news.example/contract-b"' in html
+
+
+def test_missing_body_is_not_evidence_of_the_same_fact(news_db, tmp_path, monkeypatch):
+    left = "甲公司发布公告 披露储能项目签约细节"
+    right = "甲公司发布公告，披露储能项目签约细节"
+    _seed(news_db, "observed-body", title=left, feed=FEED_A, age=600, score=8.9,
+          summary="甲公司与乙公司签订储能项目合同，合同金额21.20亿元。")
+    _seed(news_db, "missing-body", title=right, feed=FEED_B, age=300, score=8.8)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert left in html and right in html
 
 
 @pytest.mark.parametrize(("left", "right"), [

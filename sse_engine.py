@@ -785,6 +785,7 @@ def _cache_column_projections(columns, event_columns=()) -> tuple:
         if "safe_neutral_reason" in columns
         else "'' AS safe_neutral_reason",
         _cache_score_source_projection(columns, event_columns),
+        "cache.summary AS summary" if "summary" in columns else "'' AS summary",
     )
 
 
@@ -806,7 +807,10 @@ def _optional_card_projections(conn):
             "(SELECT MIN(s.first_seen_at) FROM article_sources AS s "
             "WHERE s.link = cache.link) AS first_seen_at"
         )
-    copy_partition = "realtime_copy_key(raw_title, direction, COALESCE(first_seen_at, created_at), selection_identity)"
+    copy_partition = (
+        "realtime_copy_key(raw_title, direction, COALESCE(first_seen_at, created_at), "
+        "summary, selection_identity)"
+    )
     if "event_securities" in tables:
         copy_partition = (
             "CASE WHEN EXISTS (SELECT 1 FROM event_securities AS m WHERE "
@@ -887,10 +891,16 @@ _COPY_SEPARATOR_RUN = _re.compile(r"(?<!\d)[\s　,，]+(?!\d)")
 _COPY_SEPARATOR = "\u0001"
 
 
-def _display_copy_partition(raw_title, direction, timestamp, selection_identity):
+def _display_copy_partition(raw_title, direction, timestamp, summary, selection_identity):
     # Distinct persisted events can be newspaper reprints. This key is used
     # only to select a whole card; it never reassigns evidence or scores.
-    identity = display_copy_key({"raw_title": raw_title, "direction": direction}, timestamp)
+    # The observed summary is display evidence: identical copies fold, a
+    # different or one-sided summary stays separate. Missing evidence is not
+    # treated as proof that two articles report the same fact.
+    identity = display_copy_key(
+        {"raw_title": raw_title, "direction": direction, "raw_content": summary},
+        timestamp,
+    )
     if identity is None:
         return selection_identity
     day, title, evidence, direction_key = identity
@@ -936,7 +946,7 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
         })
 
     conn.create_function("realtime_eligible", 5, eligible)
-    conn.create_function("realtime_copy_key", 4, _display_copy_partition)
+    conn.create_function("realtime_copy_key", 5, _display_copy_partition)
     return conn.execute(f"""
         WITH RECURSIVE candidates AS ({query}), eligible AS (
             SELECT *, created_at >= ? AS fresh_window
@@ -958,7 +968,8 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
                    semantic.score_path, semantic.strategy_version, semantic.safe_neutral_reason,
                    semantic.display_score_strategy_version, semantic.display_direction_strategy_version,
                    semantic.display_logic_strategy_version, semantic.canonical_id,
-                   semantic.canonical_version, semantic.selection_identity, fresh.fresh_window
+                   semantic.canonical_version, semantic.selection_identity, fresh.fresh_window,
+                   fresh.summary
             FROM owners AS semantic JOIN owners AS fresh
               ON fresh.selection_identity = semantic.selection_identity
              AND fresh.freshness_rank = 1
@@ -1061,6 +1072,7 @@ def _load_from_db(
             strategy_projection,
             safe_neutral_projection,
             score_sources_projection,
+            summary_projection,
         ) = _cache_column_projections(columns, event_columns)
         # Reuse the unified public intelligence-query strategy contract.  A
         # current production configuration must fail closed if an old rolling
@@ -1107,6 +1119,7 @@ def _load_from_db(
                    {event_projection},
                    {score_path_projection}, {strategy_projection},
                    {safe_neutral_projection}, {score_sources_projection},
+                   {summary_projection},
                    {event_graph_projection}
             FROM (
                 SELECT * FROM news_cache
