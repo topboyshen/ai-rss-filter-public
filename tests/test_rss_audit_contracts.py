@@ -292,6 +292,35 @@ def test_initial_ledger_only_filter_never_enters_overflow_queue(monkeypatch, pip
     assert len(p.calls) == paid and _record(p.cfg, LINK) is None
 
 
+@pytest.mark.parametrize("has_verdict", [True, False])
+def test_quarantined_journal_preserves_the_actual_overflow_verdict(monkeypatch, pipeline, caplog, has_verdict):  # noqa: F811
+    p = pipeline
+    stats, cached = _independent_score_rss(monkeypatch, p)
+    if has_verdict:
+        assert p.run()[0] is not None and _rows(LINK)[1][0]["selected"]
+    paid = len(p.calls)
+    directory = store.journal_directory()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    damaged = directory / (store.identity(p.cfg["scoring_strategy_version"], LINK)[2] + ".json")
+    damaged.write_text("{damaged", encoding="utf-8")
+    damaged.chmod(0o600)
+
+    result = refresh._execute_feed_refresh()
+
+    assert result["status"] == "partial" and not result["collection_complete"]
+    assert result["score_continuations"]["terminal_unscored"] == 1
+    assert result["score_continuations"]["remaining"]["quarantined"] == 1
+    assert (directory / ".quarantine" / damaged.name).read_text() == "{damaged"
+    assert len(p.calls) == paid and result["entry_errors"] == 0
+    if has_verdict:
+        assert "overflow cleanup failed; committed verdict retained (ContinuationInvalid)" in caplog.text
+        assert stats[-1]["passed"] == 1 and result["rss_overflow_pending"] == 0
+        assert ET.fromstring(cached[-1][1]).findtext("channel/item/link") == LINK
+    else:
+        assert "overflow cleanup failed" not in caplog.text
+        assert stats[-1]["passed"] == 0 and result["rss_overflow_unadmitted"] == 1 and not cached
+
+
 def test_first_blacklisted_overflow_requires_no_model_or_journal(monkeypatch, pipeline):  # noqa: F811
     p = pipeline
     stats, cached = _independent_score_rss(monkeypatch, p)

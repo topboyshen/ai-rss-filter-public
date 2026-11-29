@@ -99,6 +99,11 @@ def finish_unattempted_overflow(cfg, link):
     except (store.ContinuationBusy, FileNotFoundError):
         # The owner completes its own record. The database verdict is usable.
         return
+    except OSError as error:
+        # The sweeper reports journal damage independently of the article
+        # verdict that was already verified before this cleanup.
+        logger.warning("[NaturalContinuation] overflow cleanup failed; committed verdict retained (%s)",
+                       type(error).__name__)
 
 
 def deferral_is_durable(cfg, link):
