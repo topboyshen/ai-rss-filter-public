@@ -333,6 +333,45 @@ def test_repeated_source_claims_do_not_multiply_candidates(news_db, tmp_path, mo
     assert html.count("<article") == 2, html
 
 
+EN_ALL_SUBSIDIARIES = "The subsidiaries, which are insolvent, will be sold."
+EN_INSOLVENT_ONLY = "The subsidiaries which are insolvent will be sold."
+
+
+def test_english_restrictive_clause_in_title_keeps_two_cards(news_db, tmp_path, monkeypatch):
+    _seed(news_db, "title-all", title=EN_ALL_SUBSIDIARIES, feed=FEED_A, age=250, score=8.9)
+    _seed(news_db, "title-subset", title=EN_INSOLVENT_ONLY, feed=FEED_B, age=100, score=8.8)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert EN_ALL_SUBSIDIARIES in html and EN_INSOLVENT_ONLY in html
+
+
+def test_english_restrictive_clause_in_summary_keeps_two_cards(news_db, tmp_path, monkeypatch):
+    title = "集团公布旗下子公司的后续处置安排"
+    _seed(news_db, "summary-all", title=title, feed=FEED_A, age=250, score=8.9,
+          summary=EN_ALL_SUBSIDIARIES)
+    _seed(news_db, "summary-subset", title=title, feed=FEED_B, age=100, score=8.8,
+          summary=EN_INSOLVENT_ONLY)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert EN_ALL_SUBSIDIARIES not in html and EN_INSOLVENT_ONLY not in html
+
+
+def test_english_restrictive_clause_in_source_claim_keeps_two_cards(
+    news_db, tmp_path, monkeypatch,
+):
+    title = "集团公布旗下子公司的后续处置安排"
+    left_id = _seed(news_db, "claim-all", title=title, feed=FEED_A, age=250, score=8.9)
+    right_id = _seed(news_db, "claim-subset", title=title, feed=FEED_B, age=100, score=8.8)
+    _add_evidence(news_db, left_id, "https://news.example/claim-all", EN_ALL_SUBSIDIARIES)
+    _add_evidence(news_db, right_id, "https://news.example/claim-subset", EN_INSOLVENT_ONLY)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert EN_ALL_SUBSIDIARIES not in html and EN_INSOLVENT_ONLY not in html
+
+
 @pytest.mark.parametrize(("left", "right"), [
     ("甲公司获得21.20亿元订单", "甲公司获得22.20亿元订单"),
     ("甲公司数量为21.2", "甲公司数量为2.12"),

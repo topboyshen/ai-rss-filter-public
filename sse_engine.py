@@ -865,8 +865,8 @@ def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, f
     except (IndexError, KeyError, TypeError):
         claim_evidence = ""
     copy_evidence = (
-        _normalize_copy_evidence(summary_evidence),
-        _normalize_copy_claim_set(claim_evidence),
+        summary_evidence,
+        _copy_claim_key(claim_evidence, raw_title),
     )
     entry = {
         "event_id": event_id,
@@ -930,24 +930,37 @@ def _realtime_identity_ctes(has_event_graph: bool) -> str:
     """
 
 
-_COPY_SEPARATOR_RUN = _re.compile(r"(?<!\d)[\s　,，]+(?!\d)")
+# Only a space or a comma between two Han characters is a clause boundary.
+# English commas, separators between digits, colons, enumeration commas and
+# question marks can change scope, number or verification, so they stay.
+_COPY_CJK_SEPARATOR_RUN = _re.compile(
+    r"(?<=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])[\s,\uff0c]+"
+    r"(?=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])"
+)
 _COPY_SEPARATOR = "\u0001"
 
 
-def _normalize_copy_evidence(value):
-    """Fold only clause separators; keep digits, signs and every other mark."""
-    return _COPY_SEPARATOR_RUN.sub(_COPY_SEPARATOR, str(value or "")).strip(
+def _copy_title_key(value):
+    """Fold a clause separator only between two Han characters."""
+    return _COPY_CJK_SEPARATOR_RUN.sub(_COPY_SEPARATOR, str(value or "")).strip(
         _COPY_SEPARATOR
     )
 
 
-def _normalize_copy_claim_set(value):
-    """One order-independent key for every stored claim on one article."""
-    claims = {
-        _normalize_copy_evidence(part)
-        for part in str(value or "").split("\u001f")
-    }
-    claims.discard("")
+def _copy_claim_key(value, title):
+    """Keep every stored claim with its original punctuation.
+
+    A claim that only restates this row's own title adds no fact beyond the
+    title, so it uses the title key instead of blocking an otherwise equal
+    copy. Every other claim stays exact and order-independent.
+    """
+    title_key = _copy_title_key(title)
+    claims = set()
+    for part in str(value or "").split("\u001f"):
+        part = part.strip()
+        if not part or _copy_title_key(part) == title_key:
+            continue
+        claims.add(part)
     return "\u001f".join(sorted(claims))
 
 
@@ -956,27 +969,25 @@ def _display_copy_partition(
 ):
     # Distinct persisted events can be newspaper reprints. This key is used
     # only to select a whole card; it never reassigns evidence or scores.
-    # Stored summary and this source's own claim are display evidence:
+    # Stored summary and this source's own claims are display evidence:
     # identical copies fold; a different or one-sided input stays separate.
     # Missing evidence is not treated as proof of the same fact.
     identity = display_copy_key(
         {
             "raw_title": raw_title,
             "direction": direction,
-            "raw_content": _normalize_copy_evidence(summary),
-            "content": _normalize_copy_claim_set(claim),
+            "raw_content": str(summary or ""),
+            "content": _copy_claim_key(claim, raw_title),
         },
         timestamp,
     )
     if identity is None:
         return selection_identity
     day, title, evidence, direction_key = identity
-    # A space or a comma between the same clauses carries no report fact.
-    # Collapse only that run to one sentinel so punctuation-only reprints fold.
-    # Keep separators between digits and every other separator (colon,
-    # enumeration comma, semicolon) because they can change the subject or
-    # number being reported. A missed fold is safer than a wrong merge.
-    title = _COPY_SEPARATOR_RUN.sub(_COPY_SEPARATOR, title).strip(_COPY_SEPARATOR)
+    # display_copy_key already collapsed whitespace and translated full-width
+    # punctuation. Fold only a remaining space/comma run between two Han
+    # characters; keep every other mark that can change the reported fact.
+    title = _copy_title_key(title)
     return "copy:" + repr((day, title, evidence, direction_key))
 
 
