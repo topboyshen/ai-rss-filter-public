@@ -140,6 +140,7 @@ def test_runner_rejects_missing_mode_and_arbitrary_pytest_arguments(
                 "auto",
                 "--dist",
                 "loadfile",
+                "--max-worker-restart=0",
                 "--cov",
                 "--cov-config=.coveragerc",
                 "--cov-report=xml",
