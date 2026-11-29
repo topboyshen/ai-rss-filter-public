@@ -33,7 +33,7 @@ def _reason(previous, validations, matches):
     # Older validation rows carry no call ID. Only report unique same-second
     # matches separately as inferred. Ambiguity must stay unattributed.
     key = _key(previous)
-    if matches[key] != 1 or len(validations[key]) != 1:
+    if not all(value is not None and value != "" for value in key) or matches[key] != 1 or len(validations[key]) != 1:
         return "unattributed", "no_unique_validation"
     reason = validations[key][0]
     if reason.startswith("ungrounded_"):
@@ -59,7 +59,8 @@ def _summarize(calls, validation):
     last, fallback_articles = {}, set()
     for call in calls:
         purpose, kind = call["purpose"], call["attempt_kind"]
-        counts[purpose, call["backend_name"], kind] += 1
+        backend = call["backend_name"] or "unknown"
+        counts[purpose or "unknown", backend, kind or "unknown"] += 1
         request = (call["request_id"], purpose, call["strategy_version"])
         if kind == "fallback":
             if call["format_retry"]:
@@ -67,7 +68,7 @@ def _summarize(calls, validation):
             else:
                 previous = last.get(request) if call["request_id"] else None
                 cause, certainty = _reason(previous, validations, matches)
-            fallback[purpose, call["backend_name"], cause, certainty] += 1
+            fallback[purpose or "unknown", backend, cause, certainty] += 1
             if call["article_key"]:
                 fallback_articles.add(call["article_key"])
         last[request] = call
@@ -161,8 +162,10 @@ def audit(db_path, end):
         batch = _sample(conn, window, articles)
         return dict(window_start_utc=datetime.fromtimestamp(window[0], timezone.utc).isoformat(),
                     window_end_utc=datetime.fromtimestamp(end, timezone.utc).isoformat(),
-                    seed=end, physical_calls=len(calls), recorded_tokens=sum(r["total_tokens"] for r in calls),
-                    estimated_cost=sum(r["estimated_cost"] for r in calls),
+                    seed=end, physical_calls=len(calls), recorded_tokens=sum(r["total_tokens"] or 0 for r in calls),
+                    missing_token_totals=sum(r["total_tokens"] is None for r in calls),
+                    estimated_cost=sum(r["estimated_cost"] or 0 for r in calls),
+                    missing_cost_estimates=sum(r["estimated_cost"] is None for r in calls),
                     usage_status=dict(Counter(r["usage_status"] for r in calls)), attempts=attempts,
                     fallbacks=causes, sample=batch)
     finally:

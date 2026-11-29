@@ -60,6 +60,7 @@ from utils.helpers import (
 )
 from core.digest_engine import (
     aggregate_themes,
+    briefing_evidence_fingerprint,
     briefing_representative_articles,
     briefing_source_confirmation,
     briefing_source_metrics,
@@ -958,6 +959,7 @@ def _local_briefing_from_articles(articles_info, hours=24, limit=None, cfg=None)
             "why_it_matters": _briefing_why_now(group, hours),
             "market_impact": "；".join(impact_parts) or "等待资产价格确认",
             "articles": _briefing_representative_articles(group, limit=3),
+            "evidence_fingerprint": briefing_evidence_fingerprint(group),
             "signal_count": sum(max(1, int(a.get("duplicate_count") or 1)) for a in group),
             "source_count": source_count,
             "top_event_source_count": top_event_source_count,
@@ -2548,9 +2550,9 @@ def score_backtest_widget():
     return rsp
 
 
-def _render_briefing_content(result, format_type, hours):
+def _render_briefing_content(result, format_type, hours, min_score, limit):
     """Render a briefing and add the browser return link outside the route."""
-    content, mimetype = render_digest(result, format_type, hours)
+    content, mimetype = render_digest(result, format_type, hours, min_score=min_score, limit=limit)
     if format_type == "html":
         content = _dashboard_back_link_html() + content
     return content, mimetype
@@ -2632,7 +2634,7 @@ def briefing():
             "generated_at": beijing_now().isoformat()
         }
         empty_result = attach_quant_market_context(empty_result)
-        content, mimetype = _render_briefing_content(empty_result, format_type, hours)
+        content, mimetype = _render_briefing_content(empty_result, format_type, hours, min_score, limit)
         return Response(content, mimetype=mimetype)
 
     articles_info = _briefing_articles_from_rows(rows)
@@ -2669,7 +2671,7 @@ def briefing():
     if push_requested and use_llm and refresh_state != "hit":
         return _briefing_refresh_response(refresh_state)
 
-    content, mimetype = _render_briefing_content(aggregation, format_type, hours)
+    content, mimetype = _render_briefing_content(aggregation, format_type, hours, min_score, limit)
 
     if push_requested:
         if not _push_digest_to_telegram(aggregation, _cfg()):

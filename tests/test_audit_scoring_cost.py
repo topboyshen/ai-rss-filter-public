@@ -40,6 +40,21 @@ def test_audit_reads_existing_database_without_fabricating_missing_samples(isola
     assert report["sample"]["actual"] == 0 and report["sample"]["blind"] == []
 
 
+def test_legacy_nullable_telemetry_remains_visible_in_cost_audit(isolate_ai_filter_db):
+    database.init_db()
+    end = int(time.time())
+    database.log_llm_call("stage1", "primary", "model", total_tokens=7, estimated_cost=0.5)
+    with database.get_connection() as conn:
+        conn.execute("INSERT INTO llm_call_logs(timestamp,purpose,backend_name,total_tokens,estimated_cost) "
+                     "VALUES(?,NULL,NULL,NULL,NULL)", (end,))
+        conn.commit()
+    report = audit(isolate_ai_filter_db, end + 1)
+    assert report["physical_calls"] == 2
+    assert report["recorded_tokens"] == 7 and report["missing_token_totals"] == 1
+    assert report["estimated_cost"] == 0.5 and report["missing_cost_estimates"] == 1
+    assert any(row["purpose"] == row["backend"] == "unknown" for row in report["attempts"])
+
+
 def test_sampling_preserves_blind_labels_caps_quota_and_separates_stage2():
     import sqlite3
     from scripts.audit_scoring_cost import _sample

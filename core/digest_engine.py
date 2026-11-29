@@ -15,7 +15,7 @@ from datetime import datetime
 from utils.beijing_time import BEIJING_TZ, beijing_now, beijing_fromtimestamp
 from html import unescape as html_unescape
 from typing import List, Dict, Any, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from core.scorer import RateLimitTimeoutException, Scorer, select_llm_backends
 from core.asset_mapping import format_mapping, map_article_to_assets
@@ -491,6 +491,21 @@ def briefing_source_metrics(
     }
 
 
+def briefing_evidence_fingerprint(articles):
+    """Identify all selected evidence before trimming representative links."""
+    identities = set()
+    for article in articles:
+        event_id = article.get("event_id")
+        if event_id:
+            identities.add(("event", str(event_id), str(article.get("event_version") or 0)))
+        elif article.get("link"):
+            identities.add(("link", str(article["link"]), ""))
+        elif article.get("title"):
+            identities.add(("title", str(article["title"]), ""))
+    payload = json.dumps(sorted(identities), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def briefing_source_confirmation(articles: List[Dict[str, Any]]) -> str:
     """Describe selected-publisher coverage without claiming independence."""
     group = list(articles or [])
@@ -811,6 +826,7 @@ def _reconcile_model_themes(
             "market_impact": deterministic["market_impact"],
             "source_confirmation": deterministic["source_confirmation"],
             "evidence_article_ids": requested_ids,
+            "evidence_fingerprint": briefing_evidence_fingerprint(group),
             "articles": display_articles,
             "signal_count": sum(
                 max(1, int(article.get("duplicate_count") or 1))
@@ -915,6 +931,8 @@ def _normalize_briefing(
             "evidence_article_ids": evidence_article_ids,
             "articles": t.get("articles") or [],
         }
+        if t.get("articles") and t.get("evidence_fingerprint"):
+            normalized["evidence_fingerprint"] = t["evidence_fingerprint"]
         if preserve_source_confirmation:
             normalized["source_confirmation"] = str(
                 t.get("source_confirmation") or ""
@@ -1321,6 +1339,7 @@ def _enrich_themes_with_articles(result: Dict[str, Any], articles: List[Dict[str
                 matched.append(idx)
         if not matched:
             matched = list(range(min(3, len(articles))))
+        theme["evidence_fingerprint"] = briefing_evidence_fingerprint(articles[idx] for idx in matched)
         theme["articles"] = [
             enrich_article_analysis(dict(articles[idx]))
             for idx in matched[:8]
@@ -1355,6 +1374,7 @@ def _fallback_aggregation(
                 "why_it_matters": "多篇高分情报集中出现，可能代表资金关注度提升",
                 "market_impact": "关注主题持续性",
                 "articles": group[:5],
+                "evidence_fingerprint": briefing_evidence_fingerprint(group),
             })
         return _normalize_briefing({
             "themes": legacy_themes,
@@ -1391,6 +1411,7 @@ def _fallback_aggregation(
             **commentary,
             "background": "本地规则降级聚合",
             "articles": clean_articles[:5],
+            "evidence_fingerprint": briefing_evidence_fingerprint(group),
             "grounding": {
                 "status": "local_derived",
                 "fields": {
@@ -1478,10 +1499,7 @@ def _theme_anchor(theme):
 
 def _theme_rss_item(theme, result):
     articles = theme.get("articles") or []
-    evidence = sorted({
-        str(article.get("event_id") or article.get("link") or article.get("title") or "")
-        for article in articles
-    } - {""})
+    evidence = theme.get("evidence_fingerprint") or briefing_evidence_fingerprint(articles)
     anchor = _theme_anchor(theme)
     digest = hashlib.sha256(json.dumps([anchor, evidence], ensure_ascii=False).encode()).hexdigest()
     timestamp = max([_article_timestamp({"created_at": theme.get("latest_at")}),
@@ -1688,7 +1706,7 @@ def render_themes_html(
     return "\n".join(html_parts)
 
 
-def render_themes_rss(result: Dict[str, Any], period_hours: int) -> str:
+def render_themes_rss(result: Dict[str, Any], period_hours: int, *, min_score=None, limit=20) -> str:
     enhanced_briefing = bool(
         isinstance(result.get("briefing_assembly"), dict)
         and result["briefing_assembly"].get("enabled")
@@ -1700,7 +1718,12 @@ def render_themes_rss(result: Dict[str, Any], period_hours: int) -> str:
             quant_market_context_text(result.get("quant_context"))
         )
     base = briefing_public_base() or ""
-    page_url = f"{base}/briefing?format=html&hours={int(period_hours)}"
+    query = {"format": "html", "hours": int(period_hours)}
+    if min_score is not None:
+        query["min_score"] = min_score
+    if limit != 20:
+        query["limit"] = limit
+    page_url = f"{base}/briefing?{urlencode(query)}"
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<rss version="2.0"><channel>',
@@ -1751,11 +1774,12 @@ def render_themes_rss(result: Dict[str, Any], period_hours: int) -> str:
     return "\n".join(parts)
 
 
-def render_digest(result: Dict[str, Any], format_type: str = "json", period_hours: int = 24) -> tuple:
+def render_digest(result: Dict[str, Any], format_type: str = "json", period_hours: int = 24,
+                  *, min_score=None, limit=20) -> tuple:
     if format_type == "html":
         return render_themes_html(result, period_hours), "text/html"
     if format_type == "markdown":
         return render_themes_markdown(result, period_hours), "text/plain"
     if format_type == "rss":
-        return render_themes_rss(result, period_hours), "application/rss+xml"
+        return render_themes_rss(result, period_hours, min_score=min_score, limit=limit), "application/rss+xml"
     return render_themes_json(result), "application/json"
