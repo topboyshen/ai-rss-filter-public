@@ -81,6 +81,18 @@ def _seed(path, key, *, title=None, link=None, feed=FEED_A, age=120, score=8.8,
     return event_id
 
 
+def _add_evidence(path, event_id, link, claim_text, *, observed_at=NOW, claim_key="claim"):
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS event_evidence (event_id TEXT, source_uri TEXT, "
+            "claim_text TEXT, observed_at INTEGER, claim_key TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO event_evidence VALUES (?, ?, ?, ?, ?)",
+            (event_id, link, claim_text, observed_at, claim_key),
+        )
+
+
 def _app():
     app = Flask(__name__)
     app.config["TESTING"] = True
@@ -258,6 +270,67 @@ def test_legacy_rows_keep_conflicting_bodies_without_resolvable_event_ids(
         assert private not in html
     with sqlite3.connect(news_db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM news_cache").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("summary", ["", "两地项目持续推进，签约细节详见企业披露。"])
+def test_source_claim_conflict_overrides_inconclusive_summary(
+    news_db, tmp_path, monkeypatch, summary,
+):
+    """Stored per-source claims decide when summaries cannot tell the rows apart."""
+    left = "甲公司发布公告 披露储能项目签约细节"
+    right = "甲公司发布公告，披露储能项目签约细节"
+    left_id = _seed(news_db, "claim-a", title=left, feed=FEED_A, age=600, score=8.9,
+                    summary=summary)
+    right_id = _seed(news_db, "claim-b", title=right, feed=FEED_B, age=300, score=8.8,
+                     summary=summary)
+    _add_evidence(news_db, left_id, "https://news.example/claim-a", left)
+    _add_evidence(news_db, right_id, "https://news.example/claim-b", right)
+    _add_evidence(news_db, left_id, "https://news.example/claim-a",
+                  "甲公司与乙公司签订储能项目合同，合同金额21.20亿元。")
+    _add_evidence(news_db, right_id, "https://news.example/claim-b",
+                  "甲公司与丙公司签订储能项目合同，合同金额22.20亿元。")
+    built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert built.count("<article") == 2, built
+    assert html.count("<article") == 2, html
+    assert left in html and right in html
+    for private in ("乙公司", "丙公司", "21.20亿元", "22.20亿元"):
+        assert private not in built
+        assert private not in html
+
+
+def test_public_pair_folds_when_source_claims_are_equal(news_db, tmp_path, monkeypatch):
+    left_id = _seed(news_db, "yicai-gaojiaohui", title=YICAI_TITLE, link=YICAI_LINK,
+                    feed=FEED_A, age=300, score=8.9)
+    right_id = _seed(news_db, "ths-gaojiaohui", title=THS_TITLE, link=THS_LINK,
+                     feed=FEED_B, age=120, score=8.7)
+    _add_evidence(news_db, left_id, YICAI_LINK, YICAI_TITLE)
+    _add_evidence(news_db, right_id, THS_LINK, THS_TITLE)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 1, html
+
+
+def test_repeated_source_claims_do_not_multiply_candidates(news_db, tmp_path, monkeypatch):
+    left_id = _seed(news_db, "claim-many-a", title="甲公司发布公告 披露储能项目签约细节",
+                    feed=FEED_A, age=600, score=8.9)
+    right_id = _seed(news_db, "claim-many-b", title="甲公司发布公告，披露储能项目签约细节",
+                     feed=FEED_B, age=300, score=8.8)
+    _add_evidence(news_db, left_id, "https://news.example/claim-many-a",
+                  "甲公司发布公告 披露储能项目签约细节")
+    _add_evidence(news_db, right_id, "https://news.example/claim-many-b",
+                  "甲公司发布公告，披露储能项目签约细节")
+    for index in range(6):
+        _add_evidence(news_db, left_id, "https://news.example/claim-many-a",
+                      f"甲公司与乙公司签订储能项目合同，合同金额21.20亿元。{index}",
+                      observed_at=NOW - index, claim_key=f"a{index}")
+        _add_evidence(news_db, right_id, "https://news.example/claim-many-b",
+                      f"甲公司与丙公司签订储能项目合同，合同金额22.20亿元。{index}",
+                      observed_at=NOW - index, claim_key=f"b{index}")
+    candidates = sse_engine._load_from_db(limit=30, cfg=CFG, strict=True)
+    assert len(candidates) == 2
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    assert html.count("<article") == 2, html
 
 
 @pytest.mark.parametrize(("left", "right"), [

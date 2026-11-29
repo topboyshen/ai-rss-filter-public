@@ -797,9 +797,10 @@ def _cache_table_columns(conn, table: str) -> set[str]:
 
 
 def _optional_card_projections(conn):
-    """Use the ingest clock and protect mapped events when those tables exist."""
+    """Use the ingest clock, per-source claims and mapped-event guard if present."""
     tables = {row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('article_sources','event_securities')"
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('article_sources','event_securities','event_evidence')"
     )}
     first_seen = "NULL AS first_seen_at"
     if "article_sources" in tables:
@@ -807,17 +808,44 @@ def _optional_card_projections(conn):
             "(SELECT MIN(s.first_seen_at) FROM article_sources AS s "
             "WHERE s.link = cache.link) AS first_seen_at"
         )
+    claim_cte = ""
+    claim_column = "''"
+    copy_source = "representatives"
+    if "event_evidence" in tables:
+        evidence_columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(event_evidence)")
+        }
+        if {"event_id", "source_uri", "claim_text", "observed_at", "claim_key"}.issubset(
+            evidence_columns
+        ):
+            # All stored claims for this candidate article, joined by its own
+            # link. Other sources of the same root never lend their claim here.
+            claim_column = "evidence_claim"
+            copy_source = "claimed"
+            claim_cte = (
+                ", claimed AS ("
+                " SELECT representatives.*, evidence.claims AS evidence_claim"
+                " FROM representatives"
+                " LEFT JOIN ("
+                "  SELECT source_uri, GROUP_CONCAT(claim_text, char(31)) AS claims"
+                "  FROM ("
+                "   SELECT DISTINCT source_uri, claim_text FROM event_evidence"
+                "   WHERE source_uri IN (SELECT link FROM representatives)"
+                "  ) GROUP BY source_uri"
+                " ) AS evidence ON evidence.source_uri = representatives.link"
+                ")"
+            )
     copy_partition = (
         "realtime_copy_key(raw_title, direction, COALESCE(first_seen_at, created_at), "
-        "summary, selection_identity)"
+        f"summary, {claim_column}, selection_identity)"
     )
     if "event_securities" in tables:
         copy_partition = (
             "CASE WHEN EXISTS (SELECT 1 FROM event_securities AS m WHERE "
-            "m.event_id=representatives.canonical_id AND m.is_current=1) "
+            "m.event_id=canonical_id AND m.is_current=1) "
             f"THEN selection_identity ELSE {copy_partition} END"
         )
-    return first_seen, copy_partition
+    return first_seen, copy_partition, claim_cte, copy_source
 
 
 def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, feed_url, source):
@@ -826,12 +854,20 @@ def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, f
         first_seen_at = int(row["first_seen_at"] or 0)
     except (IndexError, KeyError, TypeError, ValueError):
         first_seen_at = 0
+    # Display-only dedupe evidence from this row and its own source claim.
+    # It never enters the rendered card.
     try:
-        # Display-only dedupe evidence for rows without a resolvable event ID.
-        # It never enters the rendered card.
-        copy_evidence = str(row["summary"] or "")
+        summary_evidence = str(row["summary"] or "")
     except (IndexError, KeyError, TypeError):
-        copy_evidence = ""
+        summary_evidence = ""
+    try:
+        claim_evidence = str(row["evidence_claim"] or "")
+    except (IndexError, KeyError, TypeError):
+        claim_evidence = ""
+    copy_evidence = (
+        _normalize_copy_evidence(summary_evidence),
+        _normalize_copy_claim_set(claim_evidence),
+    )
     entry = {
         "event_id": event_id,
         "event_version": event_version,
@@ -898,14 +934,38 @@ _COPY_SEPARATOR_RUN = _re.compile(r"(?<!\d)[\s　,，]+(?!\d)")
 _COPY_SEPARATOR = "\u0001"
 
 
-def _display_copy_partition(raw_title, direction, timestamp, summary, selection_identity):
+def _normalize_copy_evidence(value):
+    """Fold only clause separators; keep digits, signs and every other mark."""
+    return _COPY_SEPARATOR_RUN.sub(_COPY_SEPARATOR, str(value or "")).strip(
+        _COPY_SEPARATOR
+    )
+
+
+def _normalize_copy_claim_set(value):
+    """One order-independent key for every stored claim on one article."""
+    claims = {
+        _normalize_copy_evidence(part)
+        for part in str(value or "").split("\u001f")
+    }
+    claims.discard("")
+    return "\u001f".join(sorted(claims))
+
+
+def _display_copy_partition(
+    raw_title, direction, timestamp, summary, claim, selection_identity,
+):
     # Distinct persisted events can be newspaper reprints. This key is used
     # only to select a whole card; it never reassigns evidence or scores.
-    # The observed summary is display evidence: identical copies fold, a
-    # different or one-sided summary stays separate. Missing evidence is not
-    # treated as proof that two articles report the same fact.
+    # Stored summary and this source's own claim are display evidence:
+    # identical copies fold; a different or one-sided input stays separate.
+    # Missing evidence is not treated as proof of the same fact.
     identity = display_copy_key(
-        {"raw_title": raw_title, "direction": direction, "raw_content": summary},
+        {
+            "raw_title": raw_title,
+            "direction": direction,
+            "raw_content": _normalize_copy_evidence(summary),
+            "content": _normalize_copy_claim_set(claim),
+        },
         timestamp,
     )
     if identity is None:
@@ -921,7 +981,7 @@ def _display_copy_partition(raw_title, direction, timestamp, summary, selection_
 
 
 def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, limit,
-                             has_event_graph, copy_partition):
+                             has_event_graph, copy_partition, claim_cte, copy_source):
     """Bound returned candidates per source/window after eligibility and identity.
 
     The 48-hour SQL population is scanned/ranked, but at most
@@ -953,7 +1013,7 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
         })
 
     conn.create_function("realtime_eligible", 5, eligible)
-    conn.create_function("realtime_copy_key", 5, _display_copy_partition)
+    conn.create_function("realtime_copy_key", 6, _display_copy_partition)
     return conn.execute(f"""
         WITH RECURSIVE candidates AS ({query}), eligible AS (
             SELECT *, created_at >= ? AS fresh_window
@@ -981,11 +1041,11 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
               ON fresh.selection_identity = semantic.selection_identity
              AND fresh.freshness_rank = 1
             WHERE semantic.semantic_rank = 1
-        ), copies AS (
+        ){claim_cte}, copies AS (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY {copy_partition}
                 ORDER BY created_at DESC, score DESC, link
-            ) AS copy_rank FROM representatives
+            ) AS copy_rank FROM {copy_source}
         ), ranked AS (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY feed_url, fresh_window
@@ -1117,7 +1177,9 @@ def _load_from_db(
             *public_score_path_params,
             *strategy_params,
         ]
-        first_seen_projection, copy_partition = _optional_card_projections(conn)
+        (
+            first_seen_projection, copy_partition, claim_cte, copy_source,
+        ) = _optional_card_projections(conn)
         query = f"""
             SELECT cache.title, {raw_title_projection}, cache.link,
                    {importance_projection} AS score,
@@ -1140,7 +1202,8 @@ def _load_from_db(
         """
         rows = _realtime_candidate_rows(
             conn, query, params, cfg=cfg, feed_urls=allowed_feed_urls,
-            min_score=min_score, limit=limit, has_event_graph=has_event_graph, copy_partition=copy_partition,
+            min_score=min_score, limit=limit, has_event_graph=has_event_graph,
+            copy_partition=copy_partition, claim_cte=claim_cte, copy_source=copy_source,
         )
         clean = []
         for r in rows:
