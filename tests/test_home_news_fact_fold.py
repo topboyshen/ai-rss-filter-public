@@ -171,11 +171,26 @@ def test_many_punctuation_variants_do_not_starve_the_remaining_candidate(
     assert "央行开展中期借贷便利操作" in html
 
 
+def test_subject_separator_change_keeps_two_home_cards(news_db, tmp_path, monkeypatch):
+    """A colon and an enumeration comma name different subjects, not a reprint."""
+    left = "甲公司：乙公司将收购丙公司全部股权"
+    right = "甲公司、乙公司将收购丙公司全部股权"
+    _seed(news_db, "colon-subject", title=left, feed=FEED_A, age=120, score=8.9)
+    _seed(news_db, "enumeration-subject", title=right, feed=FEED_B, age=120, score=8.8)
+    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+
+    assert html.count("<article") == 2, html
+    assert left in html and right in html
+    assert 'href="https://news.example/colon-subject"' in html
+    assert 'href="https://news.example/enumeration-subject"' in html
+
+
 @pytest.mark.parametrize(("left", "right"), [
     ("甲公司获得21.20亿元订单", "甲公司获得22.20亿元订单"),
     ("甲公司数量为21.2", "甲公司数量为2.12"),
     ("海岛储能项目合同金额21.20亿元【拟签约】",
      "海岛储能项目合同金额21.20亿元【已签约】"),
+    ("甲公司获得1,750亿元订单", "甲公司获得1 750亿元订单"),
 ])
 def test_distinct_facts_keep_separate_home_cards(news_db, tmp_path, monkeypatch, left, right):
     _seed(news_db, "left", title=left, feed=FEED_A, age=120, score=8.9)
