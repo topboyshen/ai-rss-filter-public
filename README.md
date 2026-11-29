@@ -209,6 +209,9 @@ dirty build 与外部 Compose build 均不被收据授权；部署和回滚不�
 /events/rss?min_score=7&direction=看多&hours=24&limit=30
 ```
 
+`/filter?url=...` 的完整结果只展示该源本轮抓取时仍在源内的入选文章。
+已离开上游的文章补评达标后，可通过 `/feed/rss?url=...` 订阅。此接口按入选门槛和发布时间窗口查询，默认最近 48 小时、30 条，最多 168 小时、50 条。
+
 未知主题返回合法空 Feed；非法分数或方向返回 400，不触发实时抓取或模型调用。
 事件卡片与 `/events/{json,rss,html}` 只展示对读者有意义的事件内容，不暴露内部回放队列或账本。
 AI ↔ Quant 的双向边界、游标和恢复语义见 [Quant 集成契约](docs/quant-integration.md)。

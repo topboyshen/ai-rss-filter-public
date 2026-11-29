@@ -40,6 +40,7 @@ from services.score_evidence_capture import (
     persist_scoring_evidence,
 )
 from services.news_processing_trace import (
+    get_news_processing_call_metadata,
     mark_news_processing_reuse,
     trace_news_processing,
 )
@@ -78,7 +79,14 @@ _SCHEDULE_TZ = ZoneInfo("Asia/Shanghai")
 TRANSPORT_RETRY_MAX = 2
 _TRANSPORT_RETRY_TRACKED_MAX = 4096
 _transport_retry_lock = threading.Lock()
-_transport_retry_counts: "OrderedDict[tuple[str, str], int]" = OrderedDict()
+@dataclass
+class _TransportRetry:
+    attempts: int = 0
+    only_local_failures: bool = True
+    terminal_write_pending: bool = False
+
+
+_transport_retry_counts: "OrderedDict[tuple[str, str], _TransportRetry]" = OrderedDict()
 _transport_pending_writes: dict = {}
 # process_entry reason for such a deferral: nothing was persisted.  Refresh
 # sweeps save it for a later natural refresh; webhook spools retain their entry.
@@ -105,6 +113,7 @@ class _StageOutcome(tuple):
 
     transport_unverdicted = False
     retryable_no_verdict = False
+    budget_retry_at = None
 _INTERNAL_WEB_HOSTS = {"ai-filter-web", "127.0.0.1", "localhost", "172.17.0.1"}
 
 
@@ -350,6 +359,7 @@ def _score_stage_with_identity(
         stage_outcome.retryable_no_verdict = bool(
             getattr(outcome, "retryable_no_verdict", False)
         )
+        stage_outcome.budget_retry_at = getattr(outcome, "budget_retry_at", None)
         return stage_outcome
 
     public_method = getattr(scorer, f"score_{stage}")
@@ -1011,6 +1021,7 @@ class _EntryScore:
     raw_score: float = -1.0
     transport_unverdicted: bool = False
     retryable_no_verdict: bool = False
+    budget_retry_at: Optional[float] = None
 
 
 @dataclass
@@ -1443,6 +1454,9 @@ def _review_entry_score(
             few_shot_context=few_shot_context,
         )
         values, result.stage2_model, result.stage2_resolution, stage2_reason = stage2_outcome
+        review_budget = getattr(stage2_outcome, "budget_retry_at", None)
+        if result.retryable_no_verdict and review_budget:
+            result.budget_retry_at = min(result.budget_retry_at or review_budget, review_budget)
         if (keep_stage1 or result.retryable_no_verdict) and (
             not _is_real_model_identity(result.stage2_model)
             or result.stage2_model == "local_market_flash_rule"
@@ -1533,6 +1547,7 @@ def _score_entry_with_llm(
         result.retryable_no_verdict = bool(
             getattr(stage1_outcome, "retryable_no_verdict", False)
         )
+        result.budget_retry_at = getattr(stage1_outcome, "budget_retry_at", None)
         result.score, result.tag, result.logic, result.sentiment = values
         result.stage1_score = result.score
         result.selected_model = result.stage1_model
@@ -1880,7 +1895,7 @@ def _reserve_transport_retry_slot(ctx):
             if len(_transport_retry_counts) >= _TRANSPORT_RETRY_TRACKED_MAX:
                 logger.warning("[Score] transport retry capacity full; deferring before scoring")
                 raise ScoringTransportRetryable(key[1], 0)
-            _transport_retry_counts[key] = 0
+            _transport_retry_counts[key] = _TransportRetry()
 
 
 def _remember_transport_write(ctx, result, meta, scored_at, snapshot):
@@ -1917,7 +1932,11 @@ def _commit_transport_write(pending, entry):
 
 def _resume_transport_write(ctx):
     with _transport_retry_lock:
-        pending = _transport_pending_writes.get(_transport_retry_key(ctx))
+        key = _transport_retry_key(ctx)
+        retries = _transport_retry_counts.get(key)
+        if retries and retries.terminal_write_pending:
+            raise natural_scoring.ContinuationTerminalUnscored("exhausted")
+        pending = _transport_pending_writes.get(key)
     return _commit_transport_write(pending, ctx.entry) if pending is not None else None
 
 
@@ -1931,6 +1950,16 @@ def _defer_unverdicted_safe_neutral(ctx, result) -> None:
         )
         or getattr(result, "retryable_no_verdict", False)
     ) and not ctx.quality_repair and bool(key[1])
+    physical_attempts = get_news_processing_call_metadata().get("attempt_ordinal")
+    if unverdicted and getattr(result, "budget_retry_at", None) and not physical_attempts:
+        with _transport_retry_lock:
+            previous = _transport_retry_counts.get(key, _TransportRetry()).attempts
+            if not previous:
+                _transport_retry_counts.pop(key, None)
+        natural_scoring.defer_for_budget(result.budget_retry_at, previous)
+    if unverdicted:
+        # Circuit-open calls and shared no-verdict results keep the normal round bound.
+        natural_scoring.reserve_admitted_round()
     persisted_attempt = natural_scoring.durable_attempt()
     if persisted_attempt is not None:
         if unverdicted and persisted_attempt <= TRANSPORT_RETRY_MAX:
@@ -1944,12 +1973,15 @@ def _defer_unverdicted_safe_neutral(ctx, result) -> None:
             return
         if key not in _transport_retry_counts and len(_transport_retry_counts) >= _TRANSPORT_RETRY_TRACKED_MAX:
             raise ScoringTransportRetryable(key[1], 0)
-        attempt = min(
-            _transport_retry_counts.get(key, 0) + 1, TRANSPORT_RETRY_MAX + 1
+        retries = _transport_retry_counts.setdefault(key, _TransportRetry())
+        retries.attempts = attempt = min(retries.attempts + 1, TRANSPORT_RETRY_MAX + 1)
+        retries.only_local_failures &= (
+            getattr(result, "error_type", "") == "score_error" and physical_attempts == 0
         )
-        _transport_retry_counts[key] = attempt
         if attempt > TRANSPORT_RETRY_MAX:
             if result.retryable_no_verdict:
+                if retries.only_local_failures:
+                    raise natural_scoring.ContinuationTerminalUnscored("local_unavailable")
                 raise natural_scoring.ContinuationTerminalUnscored("exhausted")
             logger.warning(
                 "[Score] no-verdict scoring retries exhausted; persisting as final"
@@ -2015,6 +2047,25 @@ def process_entry(
         )
 
 
+def _record_terminal_outcome(strategy, link, cause):
+    key = (strategy, link)
+    status = "stored"
+    if strategy and cause == "exhausted" and natural_scoring.durable_attempt() is None:
+        try:
+            status = natural_scoring.store.record_exhaustion(strategy, link)
+        except OSError:
+            status = "unavailable"
+    with _transport_retry_lock:
+        if status in {"full", "unavailable"}:
+            # Retry the marker write before another dispatch can use this identity.
+            _transport_retry_counts[key].terminal_write_pending = True
+            natural_scoring.note_deferred_attempt(TRANSPORT_RETRY_MAX + 1)
+            return None, SCORE_DEFERRED_REASON
+        _transport_retry_counts.pop(key, None)
+        _transport_pending_writes.pop(key, None)
+    return None, SCORE_DEFERRED_REASON if status == "active" else SCORE_TERMINAL_UNSCORED_REASON
+
+
 def _traced_process_entry(entry, recent_entries, prompt_text, cfg, scorer, **kwargs):
     with trace_news_processing(entry, cfg, kwargs["feed_url"]) as trace:
         try:
@@ -2022,17 +2073,16 @@ def _traced_process_entry(entry, recent_entries, prompt_text, cfg, scorer, **kwa
                 entry, recent_entries, prompt_text, cfg, scorer, **kwargs,
             )
         except (ScoringTransportRetryable, ScoreFlightRetryable) as exc:
+            natural_scoring.reserve_admitted_round()
             natural_scoring.note_deferred_attempt(exc.attempt)
             logger.info("[Score] entry deferred before any write: %s", exc)
             outcome = None, SCORE_DEFERRED_REASON
         except natural_scoring.ContinuationDeferred:
             outcome = None, SCORE_DEFERRED_REASON
-        except natural_scoring.ContinuationTerminalUnscored:
-            with _transport_retry_lock:
-                key = (str(cfg.get("scoring_strategy_version") or ""), str(entry.link or ""))
-                _transport_retry_counts.pop(key, None)
-                _transport_pending_writes.pop(key, None)
-            outcome = None, SCORE_TERMINAL_UNSCORED_REASON
+        except natural_scoring.ContinuationTerminalUnscored as exc:
+            outcome = _record_terminal_outcome(
+                str(cfg.get("scoring_strategy_version") or ""), str(entry.link or ""), str(exc)
+            )
         trace["result"] = outcome
         return outcome
 
@@ -2113,7 +2163,7 @@ def _process_entry_phases(
     result = _match_entry_scoring_rules(ctx)
     if not result.used_local_fast and not result.used_fast_pass:
         _reserve_transport_retry_slot(ctx)
-        natural_scoring.before_score()
+        natural_scoring.before_score(cfg)
         _score_entry_with_llm(
             ctx,
             result,
@@ -2220,7 +2270,7 @@ def _feed_health_warning(stats, entry_count, error):
         warnings.append(f"RSS 超出本轮上限: {stats['rss_overflow_pending']}条待处理"
                         f"，其中{stats['rss_overflow_unadmitted']}条尚未入队")
     if stats["score_deferred"]:
-        warnings.append(f"待评分: {stats['score_deferred']}条，未计入过滤")
+        warnings.append(f"待评分: {stats['score_deferred']}条，其中{stats.get('score_deferred_unadmitted', 0)}条尚未确认入队，未计入过滤")
     if stats.get("score_terminal_unscored", 0):
         warnings.append(f"终止未评分: {stats['score_terminal_unscored']}条，不再续作，未计入过滤")
     return "; ".join(warnings)[:500] or None
@@ -2233,7 +2283,7 @@ def _unfinished_score_stat(reason):
     }.get(reason)
 
 
-def _plan_feed_batch(valid_entries, target_url, prompt, cfg, stats, *, capture):
+def _plan_feed_batch(valid_entries, target_url, cfg, stats):
     me_global = int(cfg.get("max_entries", 15) or 15)
     me_cap = max_entries_for_feed_url(target_url, cfg)
     max_entries = me_cap if me_cap is not None else me_global
@@ -2246,10 +2296,11 @@ def _plan_feed_batch(valid_entries, target_url, prompt, cfg, stats, *, capture):
         valid_entries[:repair_limit], target_url, cfg
     )
     entries = valid_entries[:max_entries]
+    cached_tail = set()
     seen = {e["link"] for e in entries}
-    source = DB.canonical_feed_url(cfg, target_url)
-    pending = unadmitted = terminal = 0
+    unseen_tail = []
     tail = valid_entries[max_entries:]
+    stats["rss_overflow_seen"] = len(tail)
     for offset in range(0, len(tail), 300):
         batch = tail[offset:offset + 300]
         # The metadata repair window can be smaller than the publisher burst.
@@ -2262,18 +2313,78 @@ def _plan_feed_batch(valid_entries, target_url, prompt, cfg, stats, *, capture):
             seen.add(link)
             row = link_cache.get(link) or cached.get(link)
             if row and len(row) > 7 and row[7] == cfg.get("scoring_strategy_version"):
+                entries.append(item)
+                cached_tail.add(link)
                 continue
-            state = natural_scoring.overflow_state(
-                item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""), capture=capture,
-            )
-            if state in natural_scoring.store.TERMINAL_STATES:
-                terminal += int(state != "completed")
-            else:
-                pending += 1
-                unadmitted += int(state == "unadmitted")
-    stats.update(rss_overflow_pending=pending, rss_overflow_unadmitted=unadmitted,
-                 rss_overflow_seen=len(tail), score_terminal_unscored=terminal)
-    return entries, link_cache
+            unseen_tail.append(item)
+    return entries, link_cache, cached_tail, unseen_tail
+
+
+def _record_feed_overflow(unseen_tail, prompt, cfg, target_url, stats, *, capture, cached_tail):
+    """Give the current batch first claim on finite journal space."""
+    source = DB.canonical_feed_url(cfg, target_url)
+    pending = unadmitted = terminal = 0
+    for item in unseen_tail:
+        state = natural_scoring.overflow_state(
+            item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""), capture=capture,
+        )
+        if state == "completed" and item["link"] in cached_tail:
+            # A previously published verdict disappeared during this round.
+            # Its immutable completion cannot supply a current cache row.
+            stats["entry_errors"] += 1
+            stats["total"] += 1
+        elif state in natural_scoring.store.TERMINAL_STATES:
+            terminal += int(state != "completed")
+        else:
+            pending += 1
+            unadmitted += int(state == "unadmitted")
+    stats.update(rss_overflow_pending=pending, rss_overflow_unadmitted=unadmitted)
+    stats["score_terminal_unscored"] += terminal
+    stats["total"] += terminal
+
+
+def _reuse_feed_tail_entry(entry, cfg, feed_url):
+    """Read the committed verdict after the head finishes, without scoring."""
+    cached = DB.get_cached_entry(entry["link"])
+    strategy = cfg["scoring_strategy_version"]
+    if cached is None or len(cached) <= 7 or cached[7] != strategy:
+        return None, "rss_overflow"
+    raw_title, summary, reason = _normalize_entry_source(entry, cfg)
+    if reason:
+        return None, reason
+    meta = _cached_entry_scoring_meta(entry, cached, strategy)
+    if meta["score_path"] == "quality_quarantine":
+        return None, "quality_quarantine"
+    ctx = _EntryContext(
+        entry=entry, cfg=cfg, feed_url=DB.canonical_feed_url(cfg, feed_url),
+        raw_title=raw_title, source_summary=summary, pass_threshold=_pass_threshold_for_feed(cfg, feed_url),
+        strategy_version=strategy, prompt_name="",
+    )
+    return _reuse_cached_entry(ctx, cached, meta)
+
+
+def _feed_result_stats(reason, result_entry, stats, passed_entries, scores):
+    if unfinished := _unfinished_score_stat(reason):
+        stats[unfinished] += 1
+    elif reason == "blacklist":
+        stats["blacklist_hits"] += 1
+    elif reason == "similarity":
+        stats["similarity_hits"] += 1
+    elif reason in ("cache", "scored", "local_fast", "fast_pass"):
+        stats["cache_hits"] += int(reason == "cache")
+        stats["fast_pass_hits"] += int(reason == "fast_pass")
+        passed_entries.append(result_entry)
+        scores.append(0 if reason == "cache" else extract_score_from_title(result_entry.title))
+
+
+def _distinct_feed_results(passed_entries):
+    best = {}
+    for entry in passed_entries:
+        title = clean_title_for_compare(entry.title)
+        score = extract_score_from_title(entry.title)
+        if title not in best or score > best[title][0]:
+            best[title] = (score, entry)
+    return [entry for _, entry in best.values()]
 
 
 def process_feed(
@@ -2336,9 +2447,7 @@ def process_feed(
         return [], stats, error_msg, None
 
     recent_entries = DB.get_recent_entries(cfg=cfg)
-    entries, link_cache = _plan_feed_batch(
-        valid_entries, target_url, prompt_text, cfg, stats, capture=persist_deferred,
-    )
+    entries, link_cache, cached_tail, unseen_tail = _plan_feed_batch(valid_entries, target_url, cfg, stats)
     stats["total"] = len(entries)
 
     few_shot_context = str(cfg.get("_few_shot_context") or "")
@@ -2358,17 +2467,19 @@ def process_feed(
     with capture_llm_calls() as llm_calls:
         for e in entries:
             try:
-                result_entry, reason = process_entry(
-                    e,
-                    recent_entries,
-                    prompt_text,
-                    cfg,
-                    scorer,
-                    few_shot_context=few_shot_context,
-                    link_cache=link_cache,
-                    feed_url=target_url, persist_deferred=persist_deferred,
-                    notify_threshold=notify_threshold, similarity_identity=similarity_identity,
-                )
+                if e["link"] in cached_tail:
+                    result_entry, reason = _reuse_feed_tail_entry(e, cfg, target_url)
+                    if reason == "rss_overflow":
+                        unseen_tail.append(e)
+                        stats["total"] -= 1
+                        continue
+                else:
+                    result_entry, reason = process_entry(
+                        e, recent_entries, prompt_text, cfg, scorer,
+                        few_shot_context=few_shot_context, link_cache=link_cache,
+                        feed_url=target_url, persist_deferred=persist_deferred,
+                        notify_threshold=notify_threshold, similarity_identity=similarity_identity,
+                    )
             except EventCoreConflictError as exc:
                 logger.info(
                     "Frozen score-path conflict for %s: %s",
@@ -2382,25 +2493,13 @@ def process_feed(
                 logger.exception("Entry processing failed")
                 continue
 
-            if unfinished := _unfinished_score_stat(reason):
-                stats[unfinished] += 1
-            elif reason == "blacklist":
-                stats["blacklist_hits"] += 1
-            elif reason == "cache":
-                stats["cache_hits"] += 1
-                passed_entries.append(result_entry)
-                scores.append(0)
-            elif reason in ("similarity", "scored", "local_fast", "fast_pass"):
-                if reason == "similarity":
-                    stats["similarity_hits"] += 1
-                    # 相似度命中的文章不输出到 RSS（避免重复噪音）
-                    continue
-                if reason == "fast_pass":
-                    stats["fast_pass_hits"] += 1
-                passed_entries.append(result_entry)
-                s = extract_score_from_title(result_entry.title)
-                scores.append(s)
+            _feed_result_stats(reason, result_entry, stats, passed_entries, scores)
+            if (reason == SCORE_DEFERRED_REASON and persist_deferred
+                    and not natural_scoring.deferral_is_durable(cfg, e["link"])):
+                stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
     stats["api_calls"] = llm_calls.total
+    _record_feed_overflow(unseen_tail, prompt_text, cfg, target_url, stats,
+                          capture=persist_deferred, cached_tail=cached_tail)
 
     # \u6700\u7ec8\u53bb\u91cd\uff1a\u6309\u539f\u59cb\u6807\u9898\u53bb\u91cd\uff0c\u4fdd\u7559 score \u6700\u9ad8\u7684\uff08\u9632\u6b62\u591a\u6e90\u5e76\u53d1\u5904\u7406\u65f6\u7684\u8fb9\u754c\u6761\u4ef6\u7ade\u6001\uff09
     if entries and stats["entry_errors"] == len(entries):
@@ -2428,13 +2527,7 @@ def process_feed(
         feed_title = (feed.feed.get("title") or "").strip() or None
         return [], stats, error_msg, feed_title
 
-    seen_titles = {}
-    for e in passed_entries:
-        clean = clean_title_for_compare(e.title)
-        score = extract_score_from_title(e.title)
-        if clean not in seen_titles or score > seen_titles[clean][0]:
-            seen_titles[clean] = (score, e)
-    passed_entries = [e for _, e in seen_titles.values()]
+    passed_entries = _distinct_feed_results(passed_entries)
 
     stats["passed"] = len(passed_entries)
     duration_ms = int((time.time() - start_time) * 1000)

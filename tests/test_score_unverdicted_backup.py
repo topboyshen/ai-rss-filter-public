@@ -162,7 +162,7 @@ def test_processor_defers_twice_without_writes_then_persists_final(monkeypatch, 
         assert raised.value.attempt == attempt
     final = one_round()  # third round: cap reached; a successful write may clear it
     assert final.transport_unverdicted is True
-    assert processor._transport_retry_counts[("v-test", "https://example.test/a")] == 3
+    assert processor._transport_retry_counts[("v-test", "https://example.test/a")].attempts == 3
     assert calls == ["first", "second"] * (processor.TRANSPORT_RETRY_MAX + 1)
     assert scorer.cache_writes == []
 
@@ -319,7 +319,7 @@ def test_processor_defers_circuit_open_fallback_with_the_same_bound():
         assert raised.value.attempt == attempt
     with pytest.raises(processor.natural_scoring.ContinuationTerminalUnscored):
         processor._defer_unverdicted_safe_neutral(Ctx, result)
-    assert processor._transport_retry_counts[("v-test", "https://example.test/circuit-open")] == 3
+    assert processor._transport_retry_counts[("v-test", "https://example.test/circuit-open")].attempts == 3
 
 
 def test_retryable_no_verdict_requires_the_local_fallback_identity():

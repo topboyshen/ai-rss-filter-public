@@ -119,3 +119,16 @@ def test_prior_day_completion_is_not_counted_twice_in_next_day_budget(monkeypatc
     assert today.day - hold.day == 86400
     with pytest.raises(llm_budget.BudgetUnavailable):
         llm_budget.reserve(cfg, {}, None, None)
+
+
+def test_invalid_limit_blocks_only_dispatch_and_preserves_dashboard(dispatch):
+    from tests.test_llm_usage_dashboard_note import _render_cost_card
+
+    call, hits, *_ = dispatch
+    call({})
+    bad = {"cost_control": {"daily_token_limit": "1000"}}
+    with pytest.raises(RateLimitTimeoutException):
+        call(bad)
+    stats = database.get_llm_cost_stats(cfg=bad, all_strategies=True)
+    assert len(hits) == stats["calls"] == 1 and stats["budget_status"] == "invalid"
+    assert "配置无效，已暂停派发" in _render_cost_card(stats)

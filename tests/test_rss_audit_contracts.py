@@ -1,3 +1,5 @@
+import re
+from email.utils import formatdate
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -7,7 +9,11 @@ from core import digest_engine, processor
 from db.database import get_connection
 from routes import feed_routes
 from services import refresh
-from tests.test_natural_score_continuation import FEED, LINK, PROMPT, _make_due, _record, _rows, pipeline  # noqa: F401
+from services import natural_score_continuations as store
+from services.ingestion_status import public_refresh_attempt, describe_refresh_coverage
+from tests.test_natural_score_continuation import FEED, LINK, PROMPT, _entry, _make_due, _record, _rows, pipeline  # noqa: F401
+from tests.test_natural_continuation_terminal_outcomes import _real_refresh
+from utils.helpers import MemoryCache
 
 
 def unavailable(*args, **kwargs):
@@ -57,13 +63,17 @@ def test_briefing_rss_evidence_identity_and_date(monkeypatch):
 
 def test_overflow_drains_after_leaving_upstream(monkeypatch, pipeline):  # noqa: F811
     p = pipeline
-    cfg = dict(p.cfg, max_entries=1)
+    cfg = dict(p.cfg, max_entries=1, cache_ttl=60, output={"max_items": 1}, _blacklist_re=re.compile("First"))
     p.control["mode"] = "recovered"
-    feed = ("<rss version='2.0'><channel><title>source</title>"
-            "<item><title>First</title><link>https://news.invalid/front</link></item>"
-            f"<item><title>Company reports stronger demand</title><link>{LINK}</link>"
-            "<description>Original publisher context retained.</description></item></channel></rss>")
-    monkeypatch.setattr(processor, "_load_feed_bytes", lambda *_a: feed.encode())
+    front = "<item><title>First</title><link>https://news.invalid/front</link></item>"
+    tail = (f"<item><title>Company reports stronger demand</title><link>{LINK}</link>"
+            f"<pubDate>{formatdate(usegmt=True)}</pubDate>"
+            "<description>Original publisher context retained.</description></item>")
+    source_items = [front, tail]
+    def feed_bytes(*_args):
+        return ("<rss version='2.0'><channel><title>source</title>"
+                + "".join(source_items) + "</channel></rss>").encode()
+    monkeypatch.setattr(processor, "_load_feed_bytes", feed_bytes)
     monkeypatch.setattr(processor, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
     _entries, stats, error, _title = processor.process_feed(
         FEED, PROMPT, cfg=cfg, check_output_cache=False, persist_deferred=True,
@@ -76,6 +86,7 @@ def test_overflow_drains_after_leaving_upstream(monkeypatch, pipeline):  # noqa:
     assert not _exported_signals(LINK)
     record = _record(cfg, LINK)
     assert record["attempts"] == 0 and record["payload"]["prompt"] == PROMPT
+    source_items.remove(tail)
     _make_due(cfg, LINK)
     resumed = p.resume(cfg)
     assert resumed["completed"] == 1 and resumed["errors"] == 0
@@ -83,12 +94,96 @@ def test_overflow_drains_after_leaving_upstream(monkeypatch, pipeline):  # noqa:
     assert len(signals) == 1
     revisions = _exported_signals(LINK)
     assert revisions == [(signals[0]["id"], signals[0]["score"], signals[0]["selected"])]
-    _entries, stats, error, _ = processor.process_feed(
-        FEED, PROMPT, cfg=cfg, check_output_cache=False, persist_deferred=True,
-    )
+    cache = MemoryCache()
+    monkeypatch.setattr(refresh, "set_cached", cache.set)
+    monkeypatch.setattr(refresh, "resolve_prompt", lambda *_a: ("test", PROMPT))
+    monkeypatch.setattr(feed_routes, "_cfg", lambda: cfg)
+    monkeypatch.setattr(feed_routes, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
+    monkeypatch.setattr(feed_routes, "validate_target_url", lambda *_a: (True, ""))
+    monkeypatch.setattr(feed_routes, "check_api_key", lambda: True)
+    monkeypatch.setattr(feed_routes, "get_cached", cache.get)
+    app = Flask(__name__)
+    app.register_blueprint(feed_routes.feed_bp)
+    client = app.test_client()
+    # The current-round subscription may now be empty, but the public
+    # time-window subscription must publish the completed article from the DB.
+    stats, error, incomplete = refresh._refresh_one_feed({"url": FEED}, cfg, "publisher")
+    assert error is None and incomplete is None and stats["passed"] == 0
+    response = client.get("/feed/rss", query_string={"url": FEED, "hours": 24, "limit": 1})
+    assert response.status_code == 200
+    assert [item.findtext("link") for item in ET.fromstring(response.data).findall("channel/item")] == [LINK]
+
+    source_items.append(tail)
+    paid = len(p.calls)
+    stats, error, incomplete = refresh._refresh_one_feed({"url": FEED}, cfg, "publisher")
     assert error is None and stats["rss_overflow_pending"] == 0
+    assert incomplete is None and stats["total"] == 2 and stats["passed"] == 1
     assert processor.feed_processing_complete(stats)
-    assert _exported_signals(LINK) == revisions
+    assert _exported_signals(LINK) == revisions and len(p.calls) == paid
+    response = client.get("/filter", query_string={"url": FEED})
+    assert response.status_code == 200 and response.headers["X-Filter-State"] == "complete"
+    assert [item.findtext("link") for item in ET.fromstring(response.data).findall("channel/item")] == [LINK]
+
+
+def test_deferral_without_journal_capacity_blocks_collection_clock(monkeypatch, pipeline):  # noqa: F811
+    stats, recorded, _counts, _entries, cached = _real_refresh(monkeypatch, pipeline)
+    monkeypatch.setattr(store, "MAX_ACTIVE_RECORDS", 0)
+    result = refresh._execute_feed_refresh()
+    assert stats[-1]["score_deferred"] == stats[-1]["score_deferred_unadmitted"] == 1
+    assert result["status"] == "partial" and result["score_deferred_unadmitted"] == 1
+    assert not result["collection_complete"] and recorded[-1][1] is None
+    assert _record(pipeline.cfg, LINK) is None and not cached
+    assert public_refresh_attempt(result)["score_deferred_unadmitted"] == 1
+    assert "尚未确认入队 1 条" in describe_refresh_coverage(result)[1]
+
+
+@pytest.mark.parametrize("change,queued,previously_completed", [
+    ("UPDATE news_cache SET score_path='quality_quarantine', score=0 WHERE link=?", False, False),
+    ("DELETE FROM news_cache WHERE link=?", True, False),
+    ("UPDATE news_cache SET strategy_version='different' WHERE link=?", True, False),
+    ("DELETE FROM news_cache WHERE link=?", False, True),
+])
+def test_refresh_rechecks_committed_overflow_after_the_scoring_batch(
+    monkeypatch, pipeline, change, queued, previously_completed,  # noqa: F811
+):
+    p = pipeline
+    if previously_completed:
+        assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+        _make_due(p.cfg, LINK)
+    p.control["mode"] = "recovered"
+    if previously_completed:
+        assert p.resume()["completed"] == 1
+    else:
+        assert p.run()[0] is not None
+    paid = len(p.calls)
+    stats, _recorded, _counts, items, cached = _real_refresh(monkeypatch, p)
+    p.cfg["feeds"][0]["max_entries"] = 1
+    p.cfg["_blacklist_re"] = re.compile("First")
+    items.insert(0, _entry(link=LINK + "/head", title="First"))
+    process_head = processor.process_entry
+    def change_tail_while_processing_head(*args, **kwargs):
+        with get_connection() as conn:
+            conn.execute(change, (LINK,))
+            conn.commit()
+        return process_head(*args, **kwargs)
+    monkeypatch.setattr(processor, "process_entry", change_tail_while_processing_head)
+
+    result = refresh._execute_feed_refresh()
+    assert stats[-1]["passed"] == 0 and len(p.calls) == paid
+    assert result["rss_overflow_pending"] == int(queued)
+    if queued:
+        assert result["status"] == "partial" and not cached
+        assert _record(p.cfg, LINK)["attempts"] == 0
+        _make_due(p.cfg, LINK)
+        assert p.resume()["completed"] == 1
+        assert len(p.calls) == paid and len(_rows(LINK)[1]) == 1
+    elif previously_completed:
+        assert result["status"] == "partial" and result["entry_errors"] == 1 and not cached
+        assert not result["collection_complete"] and _record(p.cfg, LINK)["state"] == "completed"
+    else:
+        assert result["status"] == "success"
+        assert ET.fromstring(cached[-1][1]).findall("channel/item") == []
+        assert _record(p.cfg, LINK) is None
 
 
 def _exported_signals(link):

@@ -1240,6 +1240,12 @@ class RateLimitTimeoutException(Exception):
     """Local rate-limit queue exceeded its bounded wait budget; do not count as backend failure."""
 
 
+class DailyBudgetBlocked(RateLimitTimeoutException):
+    def __init__(self, retry_at):
+        super().__init__("daily model budget unavailable")
+        self.retry_at = retry_at
+
+
 def _remote_retry_after_seconds(exc: Exception) -> Optional[float]:
     """A valid server delay is a minimum, never a value to truncate locally."""
     headers = getattr(getattr(exc, "response", None), "headers", None) or {}
@@ -1489,6 +1495,7 @@ class ScoringResult:
     # All routed backends were unavailable or returned no complete response.
     # Local scoring is disabled, so the tuple carries no verdict.
     retryable_no_verdict: bool = False
+    budget_retry_at: float | None = None
 
     @property
     def input_status(self) -> str:
@@ -2243,12 +2250,22 @@ class Scorer:
             return None
 
     def _reserve_budget(self, cfg, request):
+        from services.natural_scoring import reserve_admitted_round
+
+        reservation = None
         try:
             cap = request.get("max_completion_tokens", request.get("max_tokens"))
-            return llm_budget.reserve(cfg, request, cap, self._estimate_cost)
+            reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost)
+            reserve_admitted_round()
+            return reservation
         except Exception as exc:
+            if reservation is not None:
+                try:
+                    llm_budget.cancel_undispatched(reservation)
+                except Exception:
+                    logger.warning("[LLM] failed to release unused daily budget reservation")
             logger.warning("[LLM] local daily budget blocked dispatch (%s)", type(exc).__name__)
-            raise RateLimitTimeoutException("daily model budget unavailable") from exc
+            raise DailyBudgetBlocked(getattr(exc, "retry_at", None) or time.time() + 60) from exc
 
     def _call_llm_result(
         self,
@@ -2309,6 +2326,7 @@ class Scorer:
             dispatched = True
             _record_llm_attempt(purpose)
             if score_attempt is not None:
+                score_attempt["dispatched"] = True
                 dispatch_identity = get_news_processing_call_metadata()
             resp = create(**request_kwargs)
             _REMOTE_BACKEND_COOLDOWNS.record_success(backend)
@@ -2703,6 +2721,8 @@ class Scorer:
         unverdicted = 0
         request_id = uuid.uuid4().hex
         attempted_backends = 0
+        budget_retry_at = None
+        dispatched = False
         for backend in routed_backends:
             if not backend.is_healthy():
                 # A circuit-open backend gave no verdict.  If an earlier
@@ -2710,6 +2730,7 @@ class Scorer:
                 # instead of being frozen into the final safe-neutral.
                 unverdicted += 1
                 continue
+            score_attempt = {"format_retry": False}
             try:
                 requested_tokens = 128 if stage == "stage2" else 100
                 messages = _score_request_messages(
@@ -2721,7 +2742,6 @@ class Scorer:
                 )
                 attempt_kind = "initial" if attempted_backends == 0 else "fallback"
                 attempted_backends += 1
-                score_attempt = {"format_retry": False}
                 with _llm_call_scope(
                     request_id=request_id, attempt_kind=attempt_kind, score_attempt=score_attempt,
                 ):
@@ -2752,6 +2772,9 @@ class Scorer:
                     exhausted_semantic = failure_reason
             except IncompleteCompletion:
                 unverdicted += 1
+            except DailyBudgetBlocked as exc:
+                unverdicted += 1
+                budget_retry_at = min(budget_retry_at or exc.retry_at, exc.retry_at)
             except RateLimitTimeoutException:
                 unverdicted += 1
                 logger.warning("[Score] %s local rate-limit timeout", backend.name)
@@ -2776,6 +2799,8 @@ class Scorer:
                 unverdicted += 1
                 logger.warning("[Score] %s unexpected error", backend.name)
                 backend.record_fail()
+            finally:
+                dispatched |= bool(score_attempt.get("dispatched"))
 
         if exhausted_semantic is not None and unverdicted:
             return self._unverdicted_local_neutral(
@@ -2793,6 +2818,7 @@ class Scorer:
                 self._fallback_local_score(title, cfg),
                 "fallback_local",
                 retryable_no_verdict=True,
+                budget_retry_at=None if dispatched else budget_retry_at,
             )
         logger.warning("[Score] All LLM backends failed, using local scoring")
         return ScoringResult(self._fallback_local_score(title, cfg), "fallback_local")

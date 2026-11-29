@@ -41,7 +41,8 @@ _PUBLIC_ATTEMPT_INTS = (
     "version", "started_at", "finished_at",
     "enabled_sources", "succeeded_sources", "failed_sources", "partial_sources",
     "source_unrecognized_entries", "score_deferred_entries",
-    "score_terminal_unscored_entries",
+    "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
+    "rss_overflow_pending", "rss_overflow_unadmitted",
 )
 _PUBLIC_CONTINUATION_INTS = (
     "attempted", "completed", "deferred", "terminal_unscored", "errors",
@@ -139,11 +140,12 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
     total, succeeded, failed, started, finished = (attempt[field] for field in fields)
     extra = tuple(attempt.get(field, 0) for field in (
         "partial_sources", "source_unrecognized_entries", "score_deferred_entries",
-        "score_terminal_unscored_entries",
+        "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
+        "rss_overflow_pending", "rss_overflow_unadmitted",
     ))
     if any(type(value) is not int or value < 0 for value in extra):
         return "unknown", _UNKNOWN
-    partial, unrecognized, deferred, terminal = extra
+    partial, unrecognized, deferred, terminal, errors, deferred_unadmitted, overflow, overflow_unadmitted = extra
     continuation = _continuation_gaps(attempt)
     if continuation is None:
         return "unknown", _UNKNOWN
@@ -156,9 +158,8 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         or started <= 0 or started > finished or finished > clock
         or type(attempt.get("version")) is not int or attempt["version"] != 1
         or not isinstance(status, str) or status not in {"success", "partial", "failed", "noop"}
-        or (status == "success" and (total == 0 or (
-            failed + partial + unrecognized + deferred + terminal + continuation_gap != 0
-        )))
+        or deferred_unadmitted > deferred or overflow_unadmitted > overflow
+        or (status == "success" and (total == 0 or failed + sum(extra) + continuation_gap != 0))
         or (status == "partial" and (succeeded + partial == 0 or failed + partial + continuation_gap == 0))
         or (status == "failed" and (succeeded + partial != 0 or failed == 0))
         or (status == "noop" and total != 0)
@@ -178,6 +179,12 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         text += (f"；部分完成 {partial} 源（未识别内容 {unrecognized} 条、待评分 {deferred} 条"
                  f"、终止未评分 {terminal} 条）"
                  f"，抓取／处理失败 {failed} 源")
+    if overflow:
+        text += f"；超出本轮评分上限 {overflow} 条"
+    if deferred_unadmitted or overflow_unadmitted:
+        text += f"；尚未确认入队 {deferred_unadmitted + overflow_unadmitted} 条"
+    if errors:
+        text += f"；条目处理异常 {errors} 条"
     if continuation_gap:
         text += (f"；续作批次：待续作 {active} 条，本批递延 {continued_deferred} 条"
                  f"、终止未评分 {continued_terminal} 条、执行异常 {continued_errors} 条")

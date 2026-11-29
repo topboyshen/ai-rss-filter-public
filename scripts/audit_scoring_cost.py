@@ -69,7 +69,7 @@ def _summarize(calls, validation):
                 previous = last.get(request) if call["request_id"] else None
                 cause, certainty = _reason(previous, validations, matches)
             fallback[purpose or "unknown", backend, cause, certainty] += 1
-            if call["article_key"]:
+            if call["article_key"] and purpose in {"score", "stage1", "stage2"}:
                 fallback_articles.add(call["article_key"])
         last[request] = call
     return ([_group(k, n, ("purpose", "backend", "attempt")) for k, n in sorted(counts.items())],

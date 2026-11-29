@@ -15,7 +15,7 @@ from typing import Optional, Tuple, List, Dict, Any
 from urllib.parse import quote
 
 from core.article_identity import article_identity_key, is_safe_article_url
-from db.llm_budget import account as account_llm_budget, limits as llm_budget_limits
+from db.llm_budget import account as account_llm_budget, status as llm_budget_status
 from db.first_rejection_evidence import (
     init_first_rejection_storage,
     safe_bounded_int,
@@ -6154,6 +6154,7 @@ def get_llm_cost_stats(
 ) -> Dict[str, Any]:
     """Recorded application usage in a fixed rolling window, not provider billing."""
     window_end = int(time.time())
+    budget_status = llm_budget_status(cfg)
     cutoff = window_end - hours * 3600
     with db_lock:
         with get_connection() as conn:
@@ -6200,7 +6201,8 @@ def get_llm_cost_stats(
         "window_start_utc": utc_naive_fromtimestamp(cutoff).isoformat() + "Z",
         "window_end_utc": utc_naive_fromtimestamp(window_end).isoformat() + "Z",
         "all_strategies": all_strategies,
-        "budget_enforced": any(llm_budget_limits(cfg)),
+        "budget_enforced": budget_status == "enabled",
+        "budget_status": budget_status,
         "by_model": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_model],
         "by_purpose": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_purpose],
     }

@@ -86,3 +86,13 @@ def test_sampling_preserves_blind_labels_caps_quota_and_separates_stage2():
                and "stratum" not in row and "stage2" not in row for row in output["blind"])
     assert output["high_value_stage2"]["crossed_aggregation_threshold"] == 1
     assert output["high_value_inputs"][0]["id"] == output["high_value_scores"][0]["id"]
+
+
+def test_summary_fallback_counts_costs_without_admitting_a_score_review_sample():
+    template = dict(timestamp=10, backend_name="backup", model_name="m", strategy_version="v1",
+                    attempt_kind="fallback", format_retry=0, success=1, error_type="")
+    calls = [dict(template, request_id=purpose, purpose=purpose, article_key=purpose)
+             for purpose in ("summary", "stage1", "stage2", "score")]
+    counts, reasons, articles = _summarize(calls, [])
+    assert sum(row["count"] for row in counts) == sum(row["count"] for row in reasons) == 4
+    assert articles == {"stage1", "stage2", "score"}

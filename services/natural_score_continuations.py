@@ -179,6 +179,8 @@ def _validate(data, *, key=None) -> dict:
     created, updated, due = (_now(data[name]) for name in time_fields)
     if updated < created or due < created:
         raise ContinuationInvalid("invalid journal time ordering")
+    if "budget_retry_at" in data:
+        _now(data["budget_retry_at"])
     if data["state"] in ACTIVE_STATES:
         _payload(data.get("payload"))
         if "link" in data["payload"] and data["payload"]["link"] != link:
@@ -299,6 +301,7 @@ class Record:
         if updated.get("state") in TERMINAL_STATES:
             updated.pop("payload", None)
             updated.pop("frozen_result", None)
+            updated.pop("budget_retry_at", None)
         elif updated.get("payload") != self._data["payload"]:
             raise ContinuationInvalid("frozen input cannot be replaced")
         if _now(updated.get("updated_at")) < self._data["updated_at"]:
@@ -329,7 +332,7 @@ def locked_record(strategy: str, link: str):
             record._open = False
 
 
-def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1) -> str:
+def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retry_at=None) -> str:
     """Freeze new input once; full/invalid never truncate or overwrite work."""
     try:
         strategy, link, key = identity(strategy, link)
@@ -340,39 +343,58 @@ def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1) -> str:
         data = {
             "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
             "created_at": now, "updated_at": now,
-            "next_attempt_at": now + 60 * max(1, initial_attempts),
+            "next_attempt_at": max(now + 60 * max(1, initial_attempts), _now(retry_at) if retry_at else now),
             "attempts": initial_attempts, "state": "pending", "payload": copy.deepcopy(payload),
         }
-        _validate(data, key=key)
-        directory = journal_directory()
-        _private_directory(directory)
-        with _lock(directory / ".lock"):
-            target = directory / f"{key}.json"
-            _check_quarantine(target)
-            if target.exists() or target.is_symlink():
-                _read(target)
-                return "duplicate"
-            paths = _paths(directory)
-            if len(paths) + len(_paths(directory / ".quarantine")) >= MAX_RECORDS:
-                return "full"
-            active = 0
-            for path in paths:
-                try:
-                    active += _read(path)["state"] in ACTIVE_STATES
-                except ContinuationInvalid:
-                    # The timer quarantines this identity; other admissions continue.
-                    continue
-            if active >= MAX_ACTIVE_RECORDS:
-                return "full"
-            _private_directory(directory / ".locks")
-            lock_path = directory / ".locks" / f"{key}.lock"
-            if not lock_path.exists() and sum(1 for _ in (directory / ".locks").iterdir()) >= MAX_RECORDS:
-                return "full"  # Failed initial writes must not leak unbounded lock files.
-            with _lock(lock_path):
-                _write(target, data)
-        return "stored"
+        if retry_at is not None:
+            data["budget_retry_at"] = data["next_attempt_at"]
+        return _insert_record(key, data)
     except ContinuationInvalid:
         return "invalid"
+
+
+def record_exhaustion(strategy: str, link: str) -> str:
+    """Record an exhausted arrival without admitting work for the timer."""
+    strategy, link, key = identity(strategy, link)
+    now = _now()
+    return _insert_record(key, {
+        "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
+        "created_at": now, "updated_at": now, "next_attempt_at": now,
+        "attempts": MAX_ATTEMPTS, "state": "exhausted",
+    })
+
+
+def _insert_record(key, data):
+    _validate(data, key=key)
+    directory = journal_directory()
+    _private_directory(directory)
+    with _lock(directory / ".lock"):
+        target = directory / f"{key}.json"
+        _check_quarantine(target)
+        if target.exists() or target.is_symlink():
+            existing = _read(target)
+            if data["state"] == "exhausted" and existing["state"] in ACTIVE_STATES:
+                return "active"
+            return "duplicate"
+        paths = _paths(directory)
+        if len(paths) + len(_paths(directory / ".quarantine")) >= MAX_RECORDS:
+            return "full"
+        active = 0
+        for path in paths:
+            try:
+                active += _read(path)["state"] in ACTIVE_STATES
+            except ContinuationInvalid:
+                # The timer quarantines this identity; other admissions continue.
+                continue
+        if data["state"] in ACTIVE_STATES and active >= MAX_ACTIVE_RECORDS:
+            return "full"
+        _private_directory(directory / ".locks")
+        lock_path = directory / ".locks" / f"{key}.lock"
+        if not lock_path.exists() and sum(1 for _ in (directory / ".locks").iterdir()) >= MAX_RECORDS:
+            return "full"  # Failed initial writes must not leak unbounded lock files.
+        with _lock(lock_path):
+            _write(target, data)
+    return "stored"
 
 
 def _terminalize(strategy: str, link: str, state: str, now: float) -> bool:
