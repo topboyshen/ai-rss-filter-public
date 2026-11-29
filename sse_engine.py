@@ -1105,6 +1105,14 @@ def _realtime_event_sql(has_event_identity, event_columns):
     return event_join, has_event_graph, event_graph_projection
 
 
+def _realtime_score_path_sql(columns: set[str]) -> tuple[str, list[str]]:
+    if "score_path" not in columns:
+        return "", []
+    paths = list(_PUBLIC_REALTIME_SCORE_PATHS)
+    placeholders = ",".join("?" for _ in paths)
+    return f"AND LOWER(TRIM(COALESCE(score_path, ''))) IN ({placeholders})", paths
+
+
 def _load_from_db(
     limit: int = 10,
     min_score: Optional[float] = None,
@@ -1160,18 +1168,7 @@ def _load_from_db(
         current_strategy = str(cfg.get("scoring_strategy_version") or "").strip()
         if current_strategy and not {"score_path", "strategy_version"}.issubset(columns):
             return []
-        public_score_path_filter = (
-            "AND LOWER(TRIM(COALESCE(score_path, ''))) IN ("
-            + ",".join("?" for _ in _PUBLIC_REALTIME_SCORE_PATHS)
-            + ")"
-            if "score_path" in columns
-            else ""
-        )
-        public_score_path_params = (
-            list(_PUBLIC_REALTIME_SCORE_PATHS)
-            if "score_path" in columns
-            else []
-        )
+        public_score_path_filter, public_score_path_params = _realtime_score_path_sql(columns)
         strategy_params: list[object] = []
         strategy_filter = (
             _strategy_clause(cfg, strategy_params)
