@@ -131,6 +131,7 @@ python -m pip install -r requirements.txt
 export AI_FILTER_ROLE=web
 export AI_FILTER_DB_PATH="$PWD/data/dev-cache.db"
 export AI_FILTER_API_KEY="$(openssl rand -hex 32)"
+export AI_FILTER_SESSION_SECRET="$(openssl rand -hex 32)"
 
 python app.py
 ```

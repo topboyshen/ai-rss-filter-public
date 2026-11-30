@@ -10,9 +10,11 @@ include:
 cache_rejected_entries: true
 cache_ttl: 1800
 # Example private evidence cohort; no raw samples are included in this repository.
-# Capture is bounded and never uploads or labels source/model text automatically.
+# Disabled in the public configuration. Enabling it writes source titles,
+# summaries and raw model output to local private files; obtain separate
+# authorization first (docs/public-distribution.md).
 score_evidence_capture:
-  enabled: true
+  enabled: false
   directory: /app/data/score_evidence/example-cohort
   max_records: 500
   max_record_bytes: 262144

@@ -1315,6 +1315,9 @@ def _finish_spooled_task(
             budget_delay = max(0.0, result.retry_at - time.time())
         elif result == _SCORE_TRANSPORT_RETRY:
             defer_error = _SCORE_TRANSPORT_RETRY
+        elif result == _SQLITE_LOCKED:
+            defer_error = _SQLITE_LOCKED
+            error = _SQLITE_LOCKED
         elif result == _DELIVERY_CONTRACT_CHANGED:
             defer_error = _DELIVERY_CONTRACT_CHANGED
         deferred = bool(defer_error)
@@ -2066,6 +2069,15 @@ def _score_in_background(task: dict) -> bool | str | _ScoreBudgetRetry:
                         process_kwargs["coordination_deadline"] = deadline
                     scored_entry, reason = process_entry(wrapper, **process_kwargs)
             except Exception as e:
+                if _is_sqlite_locked(e):
+                    # A busy writer is transient.  Hand it to the bounded lock
+                    # deferral instead of the ordinary attempt counter, so the
+                    # cursor and every committed entry stay in place.
+                    logger.warning(
+                        "[Webhook] SQLite busy while scoring '%s...'; deferring",
+                        title[:40],
+                    )
+                    return _SQLITE_LOCKED
                 logger.warning("[Webhook] process_entry failed for '%s...': %s", title[:40], e)
                 # The durable task is the retry boundary.  A partial batch must
                 # remain in the spool when any entry fails, otherwise a 202
@@ -2101,6 +2113,9 @@ def _score_in_background(task: dict) -> bool | str | _ScoreBudgetRetry:
             progress_callback(entry_index + 1, passed_count, filtered_count)
         return _finish_webhook_batch(feed_url, feed_name, passed_count, filtered_count, terminal_count)
     except Exception as e:
+        if _is_sqlite_locked(e):
+            logger.warning("[Webhook] SQLite busy outside an entry; deferring")
+            return _SQLITE_LOCKED
         logger.exception("[Webhook] background scorer crashed: %s", e)
         return False
     finally:

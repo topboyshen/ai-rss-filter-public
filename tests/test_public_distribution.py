@@ -17,7 +17,7 @@ def test_public_config_does_not_distribute_personal_holdings_or_capture_identity
     assert tier["keywords"] == ["990001", "990002", "990003"]
     assert tier["score"] == 8.5 and tier["skip_llm"] is False
     assert cfg["score_evidence_capture"] == {
-        "enabled": True, "directory": "/app/data/score_evidence/example-cohort",
+        "enabled": False, "directory": "/app/data/score_evidence/example-cohort",
         "max_records": 500, "max_record_bytes": 262144,
     }
 

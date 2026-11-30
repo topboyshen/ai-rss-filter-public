@@ -80,12 +80,14 @@ def refresh_execution_lock():
 
 def _incomplete_feed_reason(stats):
     missing = int(stats.get("source_unrecognized", 0))
+    invalid = int(stats.get("source_invalid", 0))
     deferred = int(stats.get("score_deferred", 0))
     terminal = int(stats.get("score_terminal_unscored", 0))
     errors = int(stats.get("entry_errors", 0))
     overflow = int(stats.get("rss_overflow_pending", 0))
-    if missing or deferred or terminal or errors or overflow:
+    if missing or invalid or deferred or terminal or errors or overflow:
         return (f"采集或评分未完整完成: source_unrecognized={missing}, "
+                f"source_invalid={invalid}, "
                 f"score_deferred={deferred}, score_deferred_unadmitted={stats.get('score_deferred_unadmitted', 0)}, "
                 f"score_terminal_unscored={terminal}, entry_errors={errors}, "
                 f"rss_overflow_pending={overflow}, rss_overflow_unadmitted={stats.get('rss_overflow_unadmitted', 0)}")
@@ -175,7 +177,9 @@ def _execute_feed_refresh():
     enabled_feeds = [feed for feed in feeds if feed.get("enabled", True)]
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
-    succeeded_sources = partial_sources = source_unrecognized = score_deferred = 0
+    succeeded_sources = partial_sources = source_unrecognized = source_invalid = 0
+    source_entries = usable_entries = 0
+    score_deferred = 0
     score_terminal_unscored = entry_errors = rss_overflow = rss_overflow_unadmitted = deferred_unadmitted = 0
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
@@ -188,6 +192,9 @@ def _execute_feed_refresh():
                 with processing_origin("natural_feed", refresh_id):
                     stats, error, incomplete = _refresh_one_feed(feed, cfg, name)
                 source_unrecognized += int(stats.get("source_unrecognized", 0))
+                source_invalid += int(stats.get("source_invalid", 0))
+                source_entries += int(stats.get("source_entries", 0))
+                usable_entries += int(stats.get("usable_entries", 0))
                 score_deferred += int(stats.get("score_deferred", 0))
                 deferred_unadmitted += int(stats.get("score_deferred_unadmitted", 0))
                 score_terminal_unscored += int(stats.get("score_terminal_unscored", 0))
@@ -231,6 +238,9 @@ def _execute_feed_refresh():
             "failed_sources": failed_sources,
             "partial_sources": partial_sources,
             "source_unrecognized_entries": source_unrecognized,
+            "source_invalid_entries": source_invalid,
+            "source_entries": source_entries,
+            "usable_entries": usable_entries,
             "score_deferred_entries": score_deferred,
             "score_deferred_unadmitted": deferred_unadmitted,
             "entry_errors": entry_errors,

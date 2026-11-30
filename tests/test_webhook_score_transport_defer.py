@@ -237,3 +237,82 @@ def test_delayed_retry_binds_the_original_envelope_receipt_clock(
     webhook_routes._execute_claimed_spooled_task(path, envelope)
 
     assert seen == [1_700_000_100]
+
+
+def test_sqlite_lock_during_article_scoring_returns_lock_marker(isolated_spool, monkeypatch):  # noqa: F811
+    import sqlite3
+
+    webhook_routes = isolated_spool
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(webhook_routes, "process_entry", locked)
+    monkeypatch.setattr(webhook_routes, "resolve_scoring_contract", lambda cfg, **_k: cfg)
+    monkeypatch.setattr(webhook_routes, "resolve_prompt", lambda *_a: ("p", "prompt"))
+    monkeypatch.setattr(webhook_routes, "_queue_committed_dashboard_inputs", lambda: None)
+    task = {
+        "feed_url": "https://example.com/feed",
+        "entries": [{
+            "title": "entry", "url": "https://example.com/1", "content": "c",
+        }],
+    }
+    webhook_routes._task_execution_context.deadline = time.monotonic() + 60
+    try:
+        assert webhook_routes._score_in_background(task) == webhook_routes._SQLITE_LOCKED
+    finally:
+        if hasattr(webhook_routes._task_execution_context, "deadline"):
+            delattr(webhook_routes._task_execution_context, "deadline")
+
+
+def test_lock_marker_from_article_worker_defers_without_attempt(isolated_spool):  # noqa: F811
+    webhook_routes = isolated_spool
+    assert webhook_routes._persist_webhook_task(_task(81)) == "stored"
+
+    persisted, started = _finish_outcome(webhook_routes, webhook_routes._SQLITE_LOCKED)
+
+    assert persisted["attempts"] == 0
+    assert persisted["lock_deferrals"] == 1
+    assert persisted["last_error"] == webhook_routes._SQLITE_LOCKED
+    assert int(persisted.get("next_entry_index") or 0) == 0
+    assert persisted["next_attempt_at"] >= started + 5.0 - 0.5
+
+
+def test_sqlite_lock_after_a_committed_entry_keeps_the_batch_cursor(isolated_spool, monkeypatch):  # noqa: F811
+    import sqlite3
+
+    webhook_routes = isolated_spool
+    seen, progress = [], []
+
+    def process(wrapper, **_kwargs):
+        seen.append(wrapper.link)
+        if wrapper.link.endswith("/2"):
+            raise sqlite3.OperationalError("database is locked")
+        return None, "filtered"
+
+    monkeypatch.setattr(webhook_routes, "process_entry", process)
+    monkeypatch.setattr(webhook_routes, "resolve_scoring_contract", lambda cfg, **_k: cfg)
+    monkeypatch.setattr(webhook_routes, "resolve_prompt", lambda *_a: ("p", "prompt"))
+    monkeypatch.setattr(webhook_routes, "_queue_committed_dashboard_inputs", lambda: None)
+    webhook_routes._task_execution_context.start_entry_index = 0
+    webhook_routes._task_execution_context.progress_callback = (
+        lambda index, _passed, _filtered: progress.append(index)
+    )
+    webhook_routes._task_execution_context.deadline = time.monotonic() + 60
+    task = {
+        "feed_url": "https://example.com/feed",
+        "entries": [
+            {"title": f"entry-{n}", "url": f"https://example.com/{n}", "content": "c"}
+            for n in (1, 2, 3)
+        ],
+    }
+    try:
+        assert webhook_routes._score_in_background(task) == webhook_routes._SQLITE_LOCKED
+    finally:
+        for name in ("start_entry_index", "progress_callback", "deadline"):
+            if hasattr(webhook_routes._task_execution_context, name):
+                delattr(webhook_routes._task_execution_context, name)
+
+    # Entry 1 is checkpointed; entry 2 stays at the cursor; entry 3 never ran.
+    assert seen == ["https://example.com/1", "https://example.com/2"]
+    assert progress == [1]

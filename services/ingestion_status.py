@@ -40,7 +40,9 @@ def _public_source_name(value: str) -> str | None:
 _PUBLIC_ATTEMPT_INTS = (
     "version", "started_at", "finished_at",
     "enabled_sources", "succeeded_sources", "failed_sources", "partial_sources",
-    "source_unrecognized_entries", "score_deferred_entries",
+    "source_unrecognized_entries", "source_invalid_entries",
+    "source_entries", "usable_entries",
+    "score_deferred_entries",
     "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
     "rss_overflow_pending", "rss_overflow_unadmitted",
 )
@@ -139,13 +141,15 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         return "unknown", _UNKNOWN
     total, succeeded, failed, started, finished = (attempt[field] for field in fields)
     extra = tuple(attempt.get(field, 0) for field in (
-        "partial_sources", "source_unrecognized_entries", "score_deferred_entries",
+        "partial_sources", "source_unrecognized_entries", "source_invalid_entries",
+        "score_deferred_entries",
         "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
         "rss_overflow_pending", "rss_overflow_unadmitted",
     ))
     if any(type(value) is not int or value < 0 for value in extra):
         return "unknown", _UNKNOWN
-    partial, unrecognized, deferred, terminal, errors, deferred_unadmitted, overflow, overflow_unadmitted = extra
+    (partial, unrecognized, invalid, deferred, terminal, errors,
+     deferred_unadmitted, overflow, overflow_unadmitted) = extra
     continuation = _continuation_gaps(attempt)
     if continuation is None:
         return "unknown", _UNKNOWN
@@ -176,7 +180,8 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
     if status == "success":
         return "complete", text + "；采集完整度与页面快照新鲜度分别统计。"
     if partial:
-        text += (f"；部分完成 {partial} 源（未识别内容 {unrecognized} 条、待评分 {deferred} 条"
+        text += (f"；部分完成 {partial} 源（未识别内容 {unrecognized} 条、"
+                 f"条目异常 {invalid} 条、待评分 {deferred} 条"
                  f"、终止未评分 {terminal} 条）"
                  f"，抓取／处理失败 {failed} 源")
     if overflow:

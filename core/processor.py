@@ -2273,6 +2273,7 @@ def feed_processing_complete(stats: dict, error=None) -> bool:
     return not (
         error or stats.get("entry_errors", 0)
         or stats.get("score_deferred", 0) or stats.get("source_unrecognized", 0)
+        or stats.get("source_invalid", 0)
         or stats.get("score_terminal_unscored", 0) or stats.get("rss_overflow_pending", 0)
     )
 
@@ -2286,6 +2287,10 @@ def _feed_health_warning(stats, entry_count, error):
         )[:300])
     if stats["source_unrecognized"]:
         warnings.append(f"来源内容缺口: {stats['source_unrecognized']}条未识别")
+    if stats.get("source_invalid", 0):
+        warnings.append(
+            f"来源条目异常: {stats['source_invalid']}条缺标题或链接，未进入评分"
+        )
     if stats.get("rss_overflow_pending"):
         warnings.append(f"RSS 超出本轮上限: {stats['rss_overflow_pending']}条待处理"
                         f"，其中{stats['rss_overflow_unadmitted']}条尚未入队")
@@ -2449,7 +2454,9 @@ def process_feed(
         "total": 0, "passed": 0, "cache_hits": 0,
         "similarity_hits": 0, "blacklist_hits": 0,
         "fast_pass_hits": 0, "api_calls": 0, "entry_errors": 0,
-        "duration_ms": 0, "score_deferred": 0, "score_terminal_unscored": 0, "source_unrecognized": 0,
+        "duration_ms": 0, "score_deferred": 0, "score_terminal_unscored": 0,
+        "source_unrecognized": 0, "source_invalid": 0,
+        "source_entries": 0, "usable_entries": 0,
     }
     error_msg = None
     passed_entries = []
@@ -2462,7 +2469,13 @@ def process_feed(
             target_url, cfg, cfg.get("rss_timeout", 10), attempts
         )
         feed = feedparser.parse(raw)
+        raw_entries = list(getattr(feed, "entries", None) or [])
         valid_entries = _validated_feed_entries(feed)
+        # Do not let malformed source items disappear from the accounting.
+        # A source is complete only when every published item was usable.
+        stats["source_entries"] = len(raw_entries)
+        stats["usable_entries"] = len(valid_entries)
+        stats["source_invalid"] = max(0, len(raw_entries) - len(valid_entries))
         from services.publisher_feeds import publisher_source_coverage
 
         stats.update(publisher_source_coverage(feed))
@@ -2560,7 +2573,8 @@ def process_feed(
     # complete refresh. Downstream consumers must also inspect completeness stats.
     error_msg = None
     DB.update_feed_health(
-        target_url, feed_name, rss_duration, not stats["source_unrecognized"],
+        target_url, feed_name, rss_duration,
+        not (stats["source_unrecognized"] or stats["source_invalid"]),
         stats["total"], stats["passed"], avg_score, health_warning
     )
 
