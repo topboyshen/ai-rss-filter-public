@@ -178,8 +178,7 @@ def _execute_feed_refresh():
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
     succeeded_sources = partial_sources = source_unrecognized = source_invalid = 0
-    source_entries = usable_entries = 0
-    score_deferred = 0
+    source_entries = usable_entries = score_deferred = 0
     score_terminal_unscored = entry_errors = rss_overflow = rss_overflow_unadmitted = deferred_unadmitted = 0
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
@@ -239,8 +238,7 @@ def _execute_feed_refresh():
             "partial_sources": partial_sources,
             "source_unrecognized_entries": source_unrecognized,
             "source_invalid_entries": source_invalid,
-            "source_entries": source_entries,
-            "usable_entries": usable_entries,
+            "source_entries": source_entries, "usable_entries": usable_entries,
             "score_deferred_entries": score_deferred,
             "score_deferred_unadmitted": deferred_unadmitted,
             "entry_errors": entry_errors,

@@ -2268,6 +2268,28 @@ def _validated_feed_entries(feed) -> list:
     return valid_entries
 
 
+def _feed_entry_accounting(feed):
+    """Return usable entries plus source-level counts, including malformed rows."""
+    raw_entries = list(getattr(feed, "entries", None) or [])
+    valid_entries = _validated_feed_entries(feed)
+    return valid_entries, {
+        "source_entries": len(raw_entries),
+        "usable_entries": len(valid_entries),
+        "source_invalid": max(0, len(raw_entries) - len(valid_entries)),
+    }
+
+
+def _new_feed_stats() -> dict:
+    return {
+        "total": 0, "passed": 0, "cache_hits": 0,
+        "similarity_hits": 0, "blacklist_hits": 0,
+        "fast_pass_hits": 0, "api_calls": 0, "entry_errors": 0,
+        "duration_ms": 0, "score_deferred": 0, "score_terminal_unscored": 0,
+        "source_unrecognized": 0, "source_invalid": 0,
+        "source_entries": 0, "usable_entries": 0,
+    }
+
+
 def feed_processing_complete(stats: dict, error=None) -> bool:
     """A pending score or missing publisher item cannot populate a full cache."""
     return not (
@@ -2450,14 +2472,7 @@ def process_feed(
                 "api_calls": 0, "duration_ms": 0
             }, None, None
 
-    stats = {
-        "total": 0, "passed": 0, "cache_hits": 0,
-        "similarity_hits": 0, "blacklist_hits": 0,
-        "fast_pass_hits": 0, "api_calls": 0, "entry_errors": 0,
-        "duration_ms": 0, "score_deferred": 0, "score_terminal_unscored": 0,
-        "source_unrecognized": 0, "source_invalid": 0,
-        "source_entries": 0, "usable_entries": 0,
-    }
+    stats = _new_feed_stats()
     error_msg = None
     passed_entries = []
     scores = []
@@ -2469,13 +2484,8 @@ def process_feed(
             target_url, cfg, cfg.get("rss_timeout", 10), attempts
         )
         feed = feedparser.parse(raw)
-        raw_entries = list(getattr(feed, "entries", None) or [])
-        valid_entries = _validated_feed_entries(feed)
-        # Do not let malformed source items disappear from the accounting.
-        # A source is complete only when every published item was usable.
-        stats["source_entries"] = len(raw_entries)
-        stats["usable_entries"] = len(valid_entries)
-        stats["source_invalid"] = max(0, len(raw_entries) - len(valid_entries))
+        valid_entries, entry_counts = _feed_entry_accounting(feed)
+        stats.update(entry_counts)
         from services.publisher_feeds import publisher_source_coverage
 
         stats.update(publisher_source_coverage(feed))

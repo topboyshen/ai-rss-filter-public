@@ -1203,6 +1203,20 @@ def _is_sqlite_locked(exc: BaseException | None) -> bool:
     return False
 
 
+def _defer_on_sqlite_lock(exc: BaseException, entry_title: str | None = None) -> bool:
+    """True when a busy writer must defer instead of spending an attempt."""
+    if not _is_sqlite_locked(exc):
+        return False
+    if entry_title is None:
+        logger.warning("[Webhook] SQLite busy outside an entry; deferring")
+    else:
+        logger.warning(
+            "[Webhook] SQLite busy while scoring '%s...'; deferring",
+            entry_title[:40],
+        )
+    return True
+
+
 class _DashboardAcknowledgeLocked(Exception):
     """Snapshots were rendered and published; only the revision ack was locked."""
 
@@ -2069,14 +2083,7 @@ def _score_in_background(task: dict) -> bool | str | _ScoreBudgetRetry:
                         process_kwargs["coordination_deadline"] = deadline
                     scored_entry, reason = process_entry(wrapper, **process_kwargs)
             except Exception as e:
-                if _is_sqlite_locked(e):
-                    # A busy writer is transient.  Hand it to the bounded lock
-                    # deferral instead of the ordinary attempt counter, so the
-                    # cursor and every committed entry stay in place.
-                    logger.warning(
-                        "[Webhook] SQLite busy while scoring '%s...'; deferring",
-                        title[:40],
-                    )
+                if _defer_on_sqlite_lock(e, title):
                     return _SQLITE_LOCKED
                 logger.warning("[Webhook] process_entry failed for '%s...': %s", title[:40], e)
                 # The durable task is the retry boundary.  A partial batch must
@@ -2113,8 +2120,7 @@ def _score_in_background(task: dict) -> bool | str | _ScoreBudgetRetry:
             progress_callback(entry_index + 1, passed_count, filtered_count)
         return _finish_webhook_batch(feed_url, feed_name, passed_count, filtered_count, terminal_count)
     except Exception as e:
-        if _is_sqlite_locked(e):
-            logger.warning("[Webhook] SQLite busy outside an entry; deferring")
+        if _defer_on_sqlite_lock(e):
             return _SQLITE_LOCKED
         logger.exception("[Webhook] background scorer crashed: %s", e)
         return False
