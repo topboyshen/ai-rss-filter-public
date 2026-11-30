@@ -1508,6 +1508,98 @@ class TestDigestEngine:
         assert "交叉验证" not in theme["insight"]
 
 
+class TestSourceEntryAccounting:
+    """Malformed source items stay visible in collection completeness."""
+
+    @staticmethod
+    def _process(monkeypatch, entries):
+        import core.processor as processor
+
+        feed = SimpleNamespace(
+            entries=entries,
+            feed={"title": "Source"},
+            version="rss20",
+            bozo=False,
+        )
+
+        class FakeScorer:
+            backends = [object()]
+
+        health = []
+        monkeypatch.setattr(processor, "_load_feed_bytes", lambda *_args: b"rss")
+        monkeypatch.setattr(processor.feedparser, "parse", lambda _raw: feed)
+        monkeypatch.setattr(processor, "max_entries_for_feed_url", lambda *_args: None)
+        monkeypatch.setattr(processor, "_repair_cached_feed_origins", lambda *_args: {})
+        monkeypatch.setattr(processor, "Scorer", FakeScorer)
+        monkeypatch.setattr(processor, "process_entry", lambda *_a, **_k: (None, "filtered"))
+        monkeypatch.setattr(processor.DB, "get_recent_entries", lambda **_kwargs: [])
+        monkeypatch.setattr(
+            processor.DB, "get_feed_thresholds", lambda *_args: {"notify": 9.0},
+        )
+        monkeypatch.setattr(
+            processor.DB, "update_feed_health", lambda *args: health.append(args),
+        )
+        monkeypatch.setattr(processor, "bump_stat", lambda *_args, **_kwargs: None)
+
+        passed, stats, error, _title = processor.process_feed(
+            "https://example.com/feed",
+            "prompt",
+            "Source",
+            {
+                "_blacklist_re": object(),
+                "rss_max_fetch_attempts": 1,
+                "rss_timeout": 1,
+                "max_entries": 15,
+                "few_shot_feedback": {"enabled": False},
+            },
+            check_output_cache=False,
+        )
+        return processor, passed, stats, error, health
+
+    def test_mixed_source_counts_invalid_entries_and_blocks_completion(self, monkeypatch):
+        entries = [
+            {"title": "Good item", "link": "https://example.com/good"},
+            {"title": "Missing link", "summary": "body"},
+            {"title": "  ", "link": "https://example.com/no-title"},
+        ]
+
+        processor, passed, stats, error, health = self._process(monkeypatch, entries)
+
+        assert error is None
+        assert passed == []
+        assert stats["source_entries"] == 3
+        assert stats["usable_entries"] == 1
+        assert stats["source_invalid"] == 2
+        assert stats["total"] == 1
+        assert processor.feed_processing_complete(stats) is False
+        assert health[-1][3] is False
+        assert "来源条目异常: 2条" in health[-1][7]
+
+    def test_all_invalid_source_is_not_a_complete_refresh(self, monkeypatch):
+        entries = [
+            {"title": "No link", "summary": "body"},
+            {"title": "", "link": "https://example.com/no-title"},
+        ]
+
+        processor, passed, stats, error, health = self._process(monkeypatch, entries)
+
+        assert error is None and passed == []
+        assert stats["total"] == 0
+        assert stats["source_invalid"] == stats["source_entries"] == 2
+        assert stats["usable_entries"] == 0
+        assert processor.feed_processing_complete(stats) is False
+        assert health[-1][3] is False
+
+    def test_genuinely_empty_source_stays_complete(self, monkeypatch):
+        processor, passed, stats, error, health = self._process(monkeypatch, [])
+
+        assert error is None and passed == []
+        assert stats["source_entries"] == stats["usable_entries"] == 0
+        assert stats["source_invalid"] == 0
+        assert processor.feed_processing_complete(stats) is True
+        assert health[-1][3] is True
+
+
 class TestScorer:
     """测试评分器（不调用真实 LLM）"""
 

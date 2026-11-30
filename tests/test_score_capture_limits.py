@@ -107,10 +107,10 @@ def test_full_cohort_skips_collection_but_not_scoring(tmp_path):
     assert len(list(directory.glob("*.json"))) == 1
 
 
-def test_enabled_config_is_bounded_and_does_not_change_score_contract(tmp_path):
+def test_public_config_keeps_capture_off_and_does_not_change_score_contract(tmp_path):
     cfg = load_config_file(ROOT / "config.yaml")
     options = cfg.pop("score_evidence_capture")
-    assert options == {"enabled": True, "directory": "/app/data/score_evidence/example-cohort",
+    assert options == {"enabled": False, "directory": "/app/data/score_evidence/example-cohort",
                        "max_records": 500, "max_record_bytes": 262144}
     assert _strategy_fingerprint(cfg) == _strategy_fingerprint({**cfg, "score_evidence_capture": options})
     assert all(value is None for value in blank_labels().values())

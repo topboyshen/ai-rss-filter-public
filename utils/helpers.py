@@ -1,3 +1,4 @@
+import logging
 import random
 import re
 import time
@@ -16,6 +17,8 @@ from urllib.request import Request, ProxyHandler, build_opener
 
 # 4xx 是永久失败，重试不会改变结果；只有超时与限流值得再试。
 _RETRYABLE_HTTP_STATUS = frozenset({408, 429})
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -205,6 +208,10 @@ class MemoryCache:
         self._max_size = max_size
 
     def get(self, url: str, ttl: int) -> Optional[str]:
+        entry = self.get_entry(url, ttl)
+        return entry[1] if entry else None
+
+    def get_entry(self, url: str, ttl: int) -> Optional[tuple]:
         with self._lock:
             if url not in self._store:
                 return None
@@ -212,7 +219,7 @@ class MemoryCache:
             if time.time() - ts >= ttl:
                 del self._store[url]
                 return None
-            return content
+            return ts, content
 
     def set(self, url: str, content: str) -> None:
         with self._lock:
@@ -264,12 +271,46 @@ def strategy_cache_key(key: str, cfg: dict) -> str:
     return f"{key}#strategy={version}" if version else key
 
 
+def _read_persisted_rss_round(url: str):
+    """Read the cross-process round; a missing table or file is a cache miss."""
+    try:
+        from db.database import get_rss_round
+
+        return get_rss_round(url)
+    except Exception as exc:
+        logger.debug("Persisted RSS round unavailable: %s", type(exc).__name__)
+        return None
+
+
 def get_cached(url: str, cache_ttl: int) -> Optional[str]:
-    return _cache.get(url, cache_ttl)
+    """Return the newest complete result, including results from other processes.
+
+    A worker process writes its completed round to SQLite.  The Web process
+    must prefer that newer row even when its own memory copy is still warm.
+    Otherwise a zero-selection round keeps serving the previous round forever
+    (or until the local TTL expires) and labels it as complete.
+    """
+    memory = _cache.get_entry(url, cache_ttl)
+    persisted = _read_persisted_rss_round(url)
+    if persisted is None:
+        return memory[1] if memory else None
+    _round_id, completed_at, xml = persisted
+    if time.time() - completed_at >= cache_ttl:
+        return memory[1] if memory else None
+    if memory is None or completed_at > memory[0]:
+        return xml
+    return memory[1]
 
 
 def set_cached(url: str, content: str) -> None:
+    now = time.time()
     _cache.set(url, content)
+    try:
+        from db.database import set_rss_round
+
+        set_rss_round(url, content, completed_at=now)
+    except Exception as exc:
+        logger.warning("Persisted RSS round write failed: %s", type(exc).__name__)
 
 
 def bump_stat(db_update_stats, **kwargs) -> None:

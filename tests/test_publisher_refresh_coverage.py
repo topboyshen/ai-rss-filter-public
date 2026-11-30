@@ -156,7 +156,7 @@ def test_source_gap_and_pending_score_count_one_partial_source_until_both_recove
     assert database.get_last_full_refresh_ts() == 123
     assert shared._staleness_info(cfg)["degraded"] is True
     state, text = describe_refresh_coverage(partial)
-    assert state == "incomplete" and "未识别内容 1 条、待评分 1 条" in text
+    assert state == "incomplete" and "未识别内容 1 条、条目异常 0 条、待评分 1 条" in text
 
     rows.pop(0)
     pending.clear()

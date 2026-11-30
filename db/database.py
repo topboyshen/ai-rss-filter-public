@@ -504,6 +504,7 @@ def init_db() -> None:
             conn.execute(_SQLITE_BUSY_TIMEOUT_PRAGMA)
             conn.execute("PRAGMA synchronous=NORMAL")
             _init_app_meta(cursor)
+            _init_rss_round_cache(cursor)
             _init_news_cache(cursor)
             _init_article_sources(cursor)
             _run_migrations(conn, cursor)
@@ -2434,6 +2435,27 @@ def _init_app_meta(cursor) -> None:
             v TEXT NOT NULL
         )
     """)
+
+
+def _init_rss_round_cache(cursor) -> None:
+    """Latest complete single-source RSS result, shared by all processes.
+
+    The in-process memory cache cannot invalidate another Gunicorn or worker
+    process.  This table keeps one bounded row per source and scoring strategy
+    so a completed empty round also replaces the previous round everywhere.
+    """
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS rss_round_cache (
+            cache_key TEXT PRIMARY KEY,
+            round_id TEXT NOT NULL,
+            completed_at REAL NOT NULL,
+            xml TEXT NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rss_round_cache_completed "
+        "ON rss_round_cache(completed_at)"
+    )
 
 
 def _init_article_feedback(cursor) -> None:
@@ -5805,6 +5827,51 @@ def set_app_meta(key: str, value: str) -> None:
             conn.commit()
 
 
+RSS_ROUND_RETENTION_SECONDS = 7 * 24 * 60 * 60
+
+
+def set_rss_round(
+    cache_key: str,
+    xml: str,
+    *,
+    round_id: Optional[str] = None,
+    completed_at: Optional[float] = None,
+) -> None:
+    """Persist the latest complete RSS result for one source and strategy."""
+    key = str(cache_key or "")
+    payload = str(xml or "")
+    if not key or not payload:
+        raise ValueError("rss round requires a cache key and XML")
+    stamp = time.time() if completed_at is None else float(completed_at)
+    identifier = str(round_id or uuid.uuid4().hex)
+    with db_lock:
+        with get_connection() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO rss_round_cache "
+                "(cache_key, round_id, completed_at, xml) VALUES (?, ?, ?, ?)",
+                (key, identifier, stamp, payload),
+            )
+            conn.execute(
+                "DELETE FROM rss_round_cache WHERE completed_at < ?",
+                (stamp - RSS_ROUND_RETENTION_SECONDS,),
+            )
+            conn.commit()
+
+
+def get_rss_round(cache_key: str) -> Optional[Tuple[str, float, str]]:
+    """Read the persisted round: ``(round_id, completed_at, xml)``."""
+    key = str(cache_key or "")
+    if not key:
+        return None
+    with get_read_only_connection() as conn:
+        row = conn.execute(
+            "SELECT round_id, completed_at, xml FROM rss_round_cache "
+            "WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+    return tuple(row) if row else None
+
+
 def get_last_full_refresh_ts() -> int:
     v = get_app_meta("last_full_refresh")
     try:
@@ -6749,6 +6816,8 @@ class DB:
     get_feed_health = staticmethod(get_feed_health)
     get_app_meta = staticmethod(get_app_meta)
     set_app_meta = staticmethod(set_app_meta)
+    get_rss_round = staticmethod(get_rss_round)
+    set_rss_round = staticmethod(set_rss_round)
     get_last_full_refresh_ts = staticmethod(get_last_full_refresh_ts)
     set_last_full_refresh_ts = staticmethod(set_last_full_refresh_ts)
     record_refresh_attempt = staticmethod(record_refresh_attempt)

@@ -1203,6 +1203,20 @@ def _is_sqlite_locked(exc: BaseException | None) -> bool:
     return False
 
 
+def _defer_on_sqlite_lock(exc: BaseException, entry_title: str | None = None) -> bool:
+    """True when a busy writer must defer instead of spending an attempt."""
+    if not _is_sqlite_locked(exc):
+        return False
+    if entry_title is None:
+        logger.warning("[Webhook] SQLite busy outside an entry; deferring")
+    else:
+        logger.warning(
+            "[Webhook] SQLite busy while scoring '%s...'; deferring",
+            entry_title[:40],
+        )
+    return True
+
+
 class _DashboardAcknowledgeLocked(Exception):
     """Snapshots were rendered and published; only the revision ack was locked."""
 
@@ -1315,6 +1329,9 @@ def _finish_spooled_task(
             budget_delay = max(0.0, result.retry_at - time.time())
         elif result == _SCORE_TRANSPORT_RETRY:
             defer_error = _SCORE_TRANSPORT_RETRY
+        elif result == _SQLITE_LOCKED:
+            defer_error = _SQLITE_LOCKED
+            error = _SQLITE_LOCKED
         elif result == _DELIVERY_CONTRACT_CHANGED:
             defer_error = _DELIVERY_CONTRACT_CHANGED
         deferred = bool(defer_error)
@@ -2066,6 +2083,8 @@ def _score_in_background(task: dict) -> bool | str | _ScoreBudgetRetry:
                         process_kwargs["coordination_deadline"] = deadline
                     scored_entry, reason = process_entry(wrapper, **process_kwargs)
             except Exception as e:
+                if _defer_on_sqlite_lock(e, title):
+                    return _SQLITE_LOCKED
                 logger.warning("[Webhook] process_entry failed for '%s...': %s", title[:40], e)
                 # The durable task is the retry boundary.  A partial batch must
                 # remain in the spool when any entry fails, otherwise a 202
@@ -2101,6 +2120,8 @@ def _score_in_background(task: dict) -> bool | str | _ScoreBudgetRetry:
             progress_callback(entry_index + 1, passed_count, filtered_count)
         return _finish_webhook_batch(feed_url, feed_name, passed_count, filtered_count, terminal_count)
     except Exception as e:
+        if _defer_on_sqlite_lock(e):
+            return _SQLITE_LOCKED
         logger.exception("[Webhook] background scorer crashed: %s", e)
         return False
     finally:

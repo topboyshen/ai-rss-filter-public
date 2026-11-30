@@ -22,9 +22,11 @@ evidence remain unchanged.
 - The three `99000x` watchlist values are synthetic test/example identifiers,
   not an owner's holdings or a recommendation. Their length, matching boundaries,
   scores and no-model-bypass protection remain covered by regression tests.
-- The capture directory is an example. No cohort is included. Article/model-text
-  retention needs separate authorization; capture bounds and private permissions
-  remain enforced, and capture does not upload data automatically.
+- The capture directory is an example. No cohort is included. The public
+  `config.yaml` keeps `score_evidence_capture.enabled` false. Article/model-text
+  retention needs separate authorization; the configuration example in
+  `docs/score-gold-set.md` is an explicit opt-in. Capture bounds and private
+  permissions remain enforced, and capture does not upload data automatically.
 - Runtime legacy correction approvals are empty. Nine synthetic examples are
   installed only inside tests; no production event, mapping, source URL or evidence
   identity is distributed as an executable correction approval.

@@ -20,6 +20,8 @@ def deferred_only_partial(attempt: dict | None) -> bool:
         return False
     if int(attempt.get("source_unrecognized_entries") or 0) != 0:
         return False
+    if int(attempt.get("source_invalid_entries") or 0) != 0:
+        return False
     if int(attempt.get("score_terminal_unscored_entries") or 0) != 0:
         return False
     continuation = attempt.get("score_continuations")

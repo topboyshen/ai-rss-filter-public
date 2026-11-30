@@ -328,3 +328,111 @@ def test_record_refresh_attempt_requires_collection_complete(isolate_ai_filter_d
         {"status": "partial", "collection_complete": False}, successful_at=456,
     )
     assert database.get_last_full_refresh_ts() == 123
+
+
+def test_newer_round_from_another_process_replaces_stale_local_cache(monkeypatch):
+    import time
+
+    from db import database
+    from utils import helpers
+
+    database.init_db()
+    key = "https://example.com/feed#strategy=v1"
+    old_xml = (
+        '<rss version="2.0"><channel><title>old</title>'
+        "<item><pubDate>Mon, 30 Nov 2026 00:00:00 GMT</pubDate></item>"
+        "</channel></rss>"
+    )
+    empty_xml = (
+        '<rss version="2.0"><channel><title>new</title>'
+        "<!-- ai-filter-round-complete --></channel></rss>"
+    )
+    # The worker finished the empty round after the Web process cached the old
+    # one.  The Web memory entry is warm but older than the persisted round.
+    web_cache = helpers.MemoryCache()
+    web_cache._store[key] = (time.time() - 10, old_xml)
+    database.set_rss_round(key, empty_xml, completed_at=time.time() - 1)
+    monkeypatch.setattr(helpers, "_cache", web_cache)
+
+    assert helpers.get_cached(key, 60) == empty_xml
+
+
+def test_cold_process_reads_the_persisted_zero_selection_round(monkeypatch):
+    import time
+
+    from db import database
+    from utils import helpers
+
+    database.init_db()
+    key = "https://example.com/feed#strategy=v1"
+    empty_xml = (
+        '<rss version="2.0"><channel><title>new</title>'
+        "<!-- ai-filter-round-complete --></channel></rss>"
+    )
+    database.set_rss_round(key, empty_xml, completed_at=time.time())
+    monkeypatch.setattr(helpers, "_cache", helpers.MemoryCache())
+
+    assert helpers.get_cached(key, 60) == empty_xml
+
+
+def test_set_cached_persists_the_round_for_other_processes():
+    from db import database
+    from utils import helpers
+
+    database.init_db()
+    key = "https://example.com/feed#strategy=v1"
+    xml = '<rss version="2.0"><channel></channel></rss>'
+    helpers.set_cached(key, xml)
+
+    round_id, completed_at, stored = database.get_rss_round(key)
+    assert stored == xml
+    assert round_id
+    assert completed_at > 0
+
+
+def test_invalid_source_entries_keep_refresh_partial_and_uncached(monkeypatch):
+    stats = {
+        "total": 0, "passed": 0, "api_calls": 0,
+        "source_invalid": 1, "source_entries": 1, "usable_entries": 0,
+    }
+    refresh, recorded = _configure_refresh(
+        monkeypatch, [([], stats, None, "source")]
+    )
+    cached = []
+    monkeypatch.setattr(refresh, "set_cached", lambda *args: cached.append(args))
+
+    result = refresh._execute_feed_refresh()
+
+    assert result["status"] == "partial"
+    assert result["partial_sources"] == 1
+    assert result["succeeded_sources"] == 0
+    assert result["source_invalid_entries"] == 1
+    assert result["source_entries"] == 1
+    assert result["usable_entries"] == 0
+    assert result["collection_complete"] is False
+    assert cached == []
+    assert recorded == [(result, None)]
+
+
+def test_invalid_source_entries_disable_the_deferred_only_shortcut():
+    from services.refresh_state import deferred_only_partial
+
+    attempt = {
+        "status": "partial",
+        "failed_sources": 0,
+        "entry_errors": 0,
+        "rss_overflow_unadmitted": 0,
+        "score_deferred_unadmitted": 0,
+        "source_unrecognized_entries": 0,
+        "source_invalid_entries": 1,
+        "score_terminal_unscored_entries": 0,
+        "score_deferred_entries": 1,
+        "score_continuations": {
+            "errors": 0,
+            "terminal_unscored": 0,
+            "deferred": 1,
+            "remaining": {"active": 0},
+        },
+    }
+
+    assert deferred_only_partial(attempt) is False

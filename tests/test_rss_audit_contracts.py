@@ -399,3 +399,66 @@ def test_briefing_rss_requires_configured_external_base(monkeypatch, base):
     monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", unavailable)
     response = app.test_client().get("/briefing?format=rss")
     assert response.status_code == 503
+
+
+def test_web_process_serves_the_worker_zero_selection_round_as_complete(monkeypatch):
+    """A warm Web cache must not survive a newer empty round in another process."""
+    import time
+
+    from db import database
+    from utils import helpers
+
+    database.init_db()
+    feed_url = "https://example.com/audit-feed"
+    cfg = {
+        "feeds": [{"url": feed_url, "name": "audit"}],
+        "output": {"max_items": 30},
+        "cache_ttl": 60,
+        "scoring_strategy_version": "audit-v1",
+    }
+    key = helpers.strategy_cache_key(feed_url, cfg)
+    old_xml = (
+        '<rss version="2.0"><channel><title>old round</title>'
+        "<item><title>old article</title><link>https://example.com/old</link>"
+        "<pubDate>Mon, 30 Nov 2026 00:00:00 GMT</pubDate></item>"
+        "</channel></rss>"
+    )
+    web_cache = helpers.MemoryCache()
+    web_cache._store[key] = (time.time() - 10, old_xml)
+    monkeypatch.setattr(helpers, "_cache", web_cache)
+
+    monkeypatch.setattr(refresh, "_cfg", lambda: cfg)
+    monkeypatch.setattr(refresh, "resolve_prompt", lambda *_a: ("default", "prompt"))
+    monkeypatch.setattr(
+        refresh,
+        "process_feed",
+        lambda *_a, **_k: (
+            [], {"total": 0, "passed": 0, "api_calls": 0}, None, "audit",
+        ),
+    )
+    stats, error, incomplete = refresh._refresh_one_feed(
+        {"url": feed_url}, cfg, "audit",
+    )
+    assert error is None and incomplete is None
+    assert stats["passed"] == 0
+
+    monkeypatch.setattr(feed_routes, "_cfg", lambda: cfg)
+    monkeypatch.setattr(
+        feed_routes, "resolve_scoring_contract", lambda value, **_kw: value,
+    )
+    monkeypatch.setattr(feed_routes, "validate_target_url", lambda *_a: (True, ""))
+    monkeypatch.setattr(feed_routes, "check_api_key", lambda: True)
+
+    def forbidden_refetch(*_args, **_kwargs):
+        raise AssertionError("Web re-fetched the source instead of reading the round")
+
+    monkeypatch.setattr(feed_routes, "process_feed", forbidden_refetch)
+    app = Flask(__name__)
+    app.register_blueprint(feed_routes.feed_bp)
+    response = app.test_client().get("/filter", query_string={"url": feed_url})
+
+    assert response.status_code == 200
+    assert response.headers["X-Filter-State"] == "complete"
+    assert b"<item>" not in response.data
+    assert b"ai-filter-round-complete" in response.data
+    assert b"old article" not in response.data
