@@ -121,6 +121,135 @@ def read_score_quality(hours: int, strategy_version: str) -> dict:
     }
 
 
+def _add_call_cost(total, value):
+    """Add one physical call's cost. A missing number makes the sum unknown."""
+    if total is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return total + float(value)
+
+
+def read_score_call_association(hours: int, strategy_version: str) -> dict:
+    """Aggregate one scoring window by llm_call_logs.id.
+
+    Uses the same cutoff, exact strategy version and score/stage1/stage2
+    purpose filter as ``read_score_quality``. Estimated cost is added once per
+    physical call. A call is accepted only when every linked validation row is
+    accepted, rejected only when every row is rejected, and mixed otherwise.
+    Rows with a null id, an id outside this filtered call set, or a database
+    that has no call_log_id column stay unknown and do not contribute cost.
+    Calls with no linked validation also stay unknown; their own cost is kept
+    once in the unvalidated bucket.
+    """
+    from db.database import get_read_only_connection
+    cutoff = int(time.time()) - max(1, min(168, hours)) * 3600
+    clause, contract_params = _exact_clause("strategy_version", strategy_version)
+    params = (cutoff, *contract_params)
+    with get_read_only_connection() as conn:
+        conn.execute('BEGIN')
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(score_validation_logs)")
+        }
+        column_present = "call_log_id" in columns
+        calls = conn.execute(
+            "SELECT id, estimated_cost FROM llm_call_logs WHERE timestamp>=?"
+            + clause
+            + "AND purpose IN ('score','stage1','stage2')",
+            params,
+        ).fetchall()
+        if column_present:
+            validations = conn.execute(
+                "SELECT call_log_id, accepted FROM score_validation_logs "
+                "WHERE timestamp>=?" + clause,
+                params,
+            ).fetchall()
+        else:
+            validations = conn.execute(
+                "SELECT accepted FROM score_validation_logs WHERE timestamp>=?"
+                + clause,
+                params,
+            ).fetchall()
+
+    call_costs = {}
+    physical_cost = 0.0
+    for row in calls:
+        call_costs[int(row["id"])] = row["estimated_cost"]
+        physical_cost = _add_call_cost(physical_cost, row["estimated_cost"])
+
+    linked = {}
+    legacy_rows = 0
+    dangling_rows = 0
+    if column_present:
+        for row in validations:
+            raw_id = row["call_log_id"]
+            if raw_id is None:
+                legacy_rows += 1
+                continue
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id not in call_costs:
+                dangling_rows += 1
+                continue
+            linked.setdefault(raw_id, []).append(int(row["accepted"]))
+    unknown_rows = len(validations) if not column_present else legacy_rows + dangling_rows
+
+    buckets = {
+        name: {"calls": 0, "rows": 0, "cost": 0.0}
+        for name in ("accepted", "rejected", "mixed")
+    }
+    multiple = 0
+    linked_rows = 0
+    for call_id, flags in linked.items():
+        linked_rows += len(flags)
+        if len(flags) > 1:
+            multiple += 1
+        if flags and all(flag == 1 for flag in flags):
+            name = "accepted"
+        elif flags and all(flag == 0 for flag in flags):
+            name = "rejected"
+        else:
+            name = "mixed"
+        buckets[name]["calls"] += 1
+        buckets[name]["rows"] += len(flags)
+        buckets[name]["cost"] = _add_call_cost(buckets[name]["cost"], call_costs[call_id])
+
+    unvalidated_cost = 0.0
+    unvalidated_calls = 0
+    for call_id, cost in call_costs.items():
+        if call_id in linked:
+            continue
+        unvalidated_calls += 1
+        unvalidated_cost = _add_call_cost(unvalidated_cost, cost)
+
+    return {
+        'available': True,
+        'hours': hours,
+        'strategy_version': strategy_version,
+        'unit': 'llm_call_logs.id',
+        'cost_rule': 'estimated_cost_once_per_physical_call',
+        'outcome_rule': 'all_accepted_or_all_rejected_or_mixed',
+        'column_present': column_present,
+        'physical_calls': len(call_costs),
+        'physical_estimated_cost': physical_cost,
+        'validation_rows': len(validations),
+        'linked_calls': len(linked),
+        'linked_validation_rows': linked_rows,
+        'calls_with_multiple_validations': multiple,
+        'accepted_calls': buckets['accepted']['calls'],
+        'rejected_calls': buckets['rejected']['calls'],
+        'mixed_calls': buckets['mixed']['calls'],
+        'accepted_estimated_cost': buckets['accepted']['cost'],
+        'rejected_estimated_cost': buckets['rejected']['cost'],
+        'mixed_estimated_cost': buckets['mixed']['cost'],
+        'unvalidated_calls': unvalidated_calls,
+        'unvalidated_outcome': 'unknown',
+        'unvalidated_estimated_cost': unvalidated_cost,
+        'legacy_validation_rows': legacy_rows if column_present else 0,
+        'dangling_validation_rows': dangling_rows if column_present else 0,
+        'unknown_validation_rows': unknown_rows,
+        'unknown_validation_estimated_cost': None,
+    }
+
+
 def read_score_quality_history(
     hours: int,
     strategy_version: str,
