@@ -198,13 +198,28 @@ def test_actual_shared_entry_blocks_parallel_tasks_but_other_backend_runs(cooldo
 
 
 def test_real_call_error_publishes_cooldown_then_scores_on_existing_fallback(cooldown, monkeypatch):
-    from openai import APIError
+    import httpx2
+    from openai import RateLimitError
 
-    class Limited(APIError):
-        status_code = 429
-
-    limited = Limited("temporary rate limit", None, body={"code": "slow_down"})
-    limited.response = SimpleNamespace(headers={"retry-after": "90"})
+    # openai 3.60 redacts APIError.request and reads request.headers. A None
+    # request crashes before cooldown runs. This response is built locally and
+    # is never sent.
+    request = httpx2.Request(
+        "POST",
+        "https://backend.invalid/v1/chat/completions",
+        headers={"Authorization": "Bearer test-only"},
+    )
+    response = httpx2.Response(
+        429,
+        headers={"retry-after": "90", "content-type": "application/json"},
+        content=b'{"error":{"message":"temporary rate limit","code":"slow_down"}}',
+        request=request,
+    )
+    limited = RateLimitError(
+        "temporary rate limit",
+        response=response,
+        body={"code": "slow_down"},
+    )
     first, other = backend(), backend("fallback", url="https://other.invalid/v1")
     calls = []
 
