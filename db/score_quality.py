@@ -38,33 +38,47 @@ def init_score_quality_storage(cursor) -> None:
         contract_valid INTEGER NOT NULL CHECK(contract_valid IN (0,1)),
         source_grounded INTEGER CHECK(source_grounded IN (0,1)),
         accepted INTEGER NOT NULL CHECK(accepted IN (0,1)),
-        reason TEXT NOT NULL
+        reason TEXT NOT NULL,
+        call_log_id INTEGER
     )""")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_score_validation_window "
                    "ON score_validation_logs(timestamp, strategy_version)")
+    # Existing databases keep the table created above without this column.
+    from db.database import _add_column
+    _add_column(cursor, "score_validation_logs", "call_log_id", "INTEGER")
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_score_validation_call_log "
+        "ON score_validation_logs(call_log_id) WHERE call_log_id IS NOT NULL"
+    )
 
 
 def record_score_validation(*, strategy_version, backend_name, model_name, stage,
-                            attempt, contract_valid, source_grounded, accepted, reason):
+                            attempt, contract_valid, source_grounded, accepted, reason,
+                            call_log_id=None):
     """Best-effort telemetry failure must not change the scoring decision.
 
     Store bounded labels only: no source text, raw model response, links or secrets.
     Use NULL when grounding did not run, including invalid and insufficient input.
+    ``call_log_id`` is ``llm_call_logs.id`` for the physical call that produced
+    this observation. ``request_id`` is reused by same-round fallback and format
+    retry, so it is not the physical-call key. An unknown id is stored as NULL.
     """
     if (stage not in {'score', 'stage1', 'stage2'} or attempt not in {'initial', 'repair'}
             or len(str(strategy_version)) > 255):
         return
+    row_id = call_log_id if type(call_log_id) is int and call_log_id > 0 else None
     try:
         from db.database import db_lock, get_connection
         with db_lock, get_connection() as conn:
             conn.execute(
                 "INSERT INTO score_validation_logs (timestamp,strategy_version,backend_name,"
-                "model_name,stage,attempt,contract_valid,source_grounded,accepted,reason) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "model_name,stage,attempt,contract_valid,source_grounded,accepted,reason,"
+                "call_log_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (int(time.time()), str(strategy_version), str(backend_name)[:80],
                  str(model_name)[:120], stage, attempt, int(bool(contract_valid)),
                  int(bool(source_grounded)) if contract_valid and source_grounded is not None else None,
-                 int(bool(accepted)), re.sub(r'[^a-z0-9_:]', '', reason)[:100]),
+                 int(bool(accepted)), re.sub(r'[^a-z0-9_:]', '', reason)[:100], row_id),
             )
             conn.commit()
     except Exception:

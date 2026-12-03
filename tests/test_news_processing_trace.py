@@ -307,6 +307,13 @@ def test_format_retry_diagnostics_bind_validation_to_last_physical_call(pipeline
     assert f"attempt_kind=initial format_retry=1 processing_id={row['processing_id']}" in rejection
     assert f"attempt_ordinal=2 call_log_id={second['id']}" in rejection
     assert f"call_log_id={third['id']}" not in rejection
+    with database.get_connection() as conn:
+        linked = [
+            row[0] for row in conn.execute(
+                "SELECT call_log_id FROM score_validation_logs ORDER BY id"
+            )
+        ]
+    assert linked == [second["id"], third["id"]]
     assert "http_status=200" not in caplog.text
 
 

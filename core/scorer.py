@@ -2379,6 +2379,14 @@ class Scorer:
         if dispatch_identity:
             dispatch_identity["call_log_id"] = call_log_id
             score_attempt.update(dispatch_identity, format_retry=bool(metadata.get("format_retry")))
+        elif isinstance(score_attempt, dict):
+            # News processing already copies the row id above. Outside that
+            # context the same score_attempt still has to name this physical
+            # call; request_id is shared by fallback and format retry.
+            if type(call_log_id) is int and call_log_id > 0:
+                score_attempt["call_log_id"] = call_log_id
+            else:
+                score_attempt.pop("call_log_id", None)
         logger.info(
             "[LLM] response_meta backend=%s purpose=%s finish_reason=%s response=%s%s",
             backend.name, purpose, result.finish_reason,
@@ -2419,6 +2427,7 @@ class Scorer:
         backend,
         cfg,
         messages=None,
+        call_log_id=None,
     ):
         parsed = self._parse_score_result(raw)
         detail = ""
@@ -2477,6 +2486,7 @@ class Scorer:
                 if insufficient_input and not reason
                 else reason + (":" + detail if detail else "")
             ),
+            call_log_id=call_log_id,
         )
         return parsed, reason, detail
 
@@ -2756,6 +2766,7 @@ class Scorer:
                 parsed, failure_reason, contract_detail = self._validate_scoring_attempt(
                     result, title, summary, "initial", "", stage, backend, cfg,
                     messages=messages,
+                    call_log_id=score_attempt.get("call_log_id"),
                 )
                 if not failure_reason:
                     return self._finish_valid_score(
