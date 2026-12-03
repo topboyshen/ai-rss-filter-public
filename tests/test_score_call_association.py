@@ -113,7 +113,7 @@ def test_physical_call_cost_is_counted_once_across_retry_fallback_and_timeout():
         _insert_validation(conn, stale, False)
         conn.commit()
 
-    data = score_quality.score_quality_snapshot(VERSION, 24)
+    data = score_quality.score_quality_snapshot(VERSION, 24, include_call_association=True)
     association = data["call_association"]
     assert data["available"] is True
     assert data["validation_status"] == "observed"
@@ -165,9 +165,20 @@ def test_physical_call_cost_is_counted_once_across_retry_fallback_and_timeout():
     assert 'ai_filter_score_safe_neutral_warning{window="24h",strategy_version="call-association"} 0' in text
 
 
+def test_regular_snapshot_and_prometheus_skip_call_association(monkeypatch):
+    database.init_db()
+
+    def unexpected_read(*args):
+        pytest.fail("Routine metrics must skip the call association query")
+
+    monkeypatch.setattr(score_quality, "read_score_call_association", unexpected_read)
+    assert "call_association" not in score_quality.score_quality_snapshot(VERSION, 24)
+    score_quality.score_quality_prometheus(VERSION)
+
+
 def test_empty_score_quality_association_is_zero_and_unknown():
     database.init_db()
-    data = score_quality.score_quality_snapshot(VERSION, 24)
+    data = score_quality.score_quality_snapshot(VERSION, 24, include_call_association=True)
     association = data["call_association"]
     assert data["transport"] == []
     assert data["validation"] == []
@@ -223,7 +234,7 @@ def test_missing_call_log_column_keeps_cost_and_validation_unknown():
         )
         conn.commit()
 
-    data = score_quality.score_quality_snapshot(VERSION, 24)
+    data = score_quality.score_quality_snapshot(VERSION, 24, include_call_association=True)
     association = data["call_association"]
     assert sum(row["observed"] for row in data["validation"]) == 1
     assert association["column_present"] is False

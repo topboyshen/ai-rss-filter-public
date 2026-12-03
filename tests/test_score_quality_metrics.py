@@ -175,9 +175,13 @@ def test_quality_route_is_authenticated_read_only_and_not_a_health_gate(monkeypa
         assert client.get('/score-quality').status_code == 401
     monkeypatch.setattr(admin_routes, 'check_api_key', lambda: True)
     monkeypatch.setattr(admin_routes, '_cfg', lambda: {'scoring_strategy_version': 'fixture'})
-    monkeypatch.setattr(admin_routes, 'score_quality_snapshot', lambda version, hours: {
-        'available': True, 'strategy_version': version, 'hours': hours, 'safe_neutral_warning': True,
-    })
+    def snapshot(version, hours, *, include_call_association):
+        assert include_call_association is True
+        return {
+            'available': True, 'strategy_version': version, 'hours': hours, 'safe_neutral_warning': True,
+        }
+
+    monkeypatch.setattr(admin_routes, 'score_quality_snapshot', snapshot)
     with app.test_client() as client:
         response = client.get('/score-quality')
         assert response.status_code == 200

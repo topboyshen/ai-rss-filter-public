@@ -1412,6 +1412,18 @@ def _record_llm_attempt(purpose: str) -> None:
     )
 
 
+def _bind_score_call_identity(score_attempt, dispatch_identity, call_log_id, format_retry):
+    if dispatch_identity:
+        dispatch_identity["call_log_id"] = call_log_id
+        score_attempt.update(dispatch_identity, format_retry=bool(format_retry))
+    elif isinstance(score_attempt, dict):
+        # The request ID is shared by fallback and format retry.
+        if type(call_log_id) is int and call_log_id > 0:
+            score_attempt["call_log_id"] = call_log_id
+        else:
+            score_attempt.pop("call_log_id", None)
+
+
 def _score_attempt_reference(attempt: dict) -> str:
     processing_id = attempt.get("processing_id")
     ordinal = attempt.get("attempt_ordinal")
@@ -2376,17 +2388,9 @@ class Scorer:
             output_tokens=usage.get("completion_tokens", 0),
         )
         call_log_id = self._log_llm_call(purpose, backend, result=result, success=True, cfg=cfg)
-        if dispatch_identity:
-            dispatch_identity["call_log_id"] = call_log_id
-            score_attempt.update(dispatch_identity, format_retry=bool(metadata.get("format_retry")))
-        elif isinstance(score_attempt, dict):
-            # News processing already copies the row id above. Outside that
-            # context the same score_attempt still has to name this physical
-            # call; request_id is shared by fallback and format retry.
-            if type(call_log_id) is int and call_log_id > 0:
-                score_attempt["call_log_id"] = call_log_id
-            else:
-                score_attempt.pop("call_log_id", None)
+        _bind_score_call_identity(
+            score_attempt, dispatch_identity, call_log_id, metadata.get("format_retry"),
+        )
         logger.info(
             "[LLM] response_meta backend=%s purpose=%s finish_reason=%s response=%s%s",
             backend.name, purpose, result.finish_reason,
