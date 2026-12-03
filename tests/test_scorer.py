@@ -3336,6 +3336,8 @@ def test_stage2_rejection_preserves_substantive_backup_with_real_call_logs(
     assert [row["accepted"] for row in validation] == [0, 1]
     assert [row["reason"] for row in validation] == [expected_rejection, ""]
     assert all(row["stage"] == "stage2" and row["attempt"] == "initial" for row in validation)
+    assert [row["call_log_id"] for row in validation] == [row["id"] for row in calls]
+    assert validation[0]["call_log_id"] != validation[1]["call_log_id"]
 
 
 def test_all_semantic_rejections_resolve_locally_after_each_backend_initial(

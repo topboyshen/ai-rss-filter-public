@@ -159,7 +159,10 @@ def score_quality():
         return Response(json.dumps({"error": "Unauthorized"}), status=401, mimetype="application/json")
     version = _quality_strategy_version(_cfg())
     response = Response(json.dumps({
-        "windows": [score_quality_snapshot(version, hours) for hours in (2, 24)]
+        "windows": [
+            score_quality_snapshot(version, hours, include_call_association=True)
+            for hours in (2, 24)
+        ]
     }, ensure_ascii=False), mimetype="application/json")
     response.headers["Cache-Control"] = "no-store"
     return response

@@ -4,7 +4,11 @@ from __future__ import annotations
 import json
 import logging
 
-from db.score_quality import read_score_quality, read_score_quality_history
+from db.score_quality import (
+    read_score_call_association,
+    read_score_quality,
+    read_score_quality_history,
+)
 from scoring_provenance import (
     INSUFFICIENT_INPUT_SCORE_PATHS,
     NON_SUBSTANTIVE_SCORE_PATHS,
@@ -53,7 +57,9 @@ def _zero_output_reason(final: dict, paths: dict, transport: list) -> str:
     return '；'.join(parts)
 
 
-def score_quality_snapshot(strategy_version: str, hours: int = 24) -> dict:
+def score_quality_snapshot(
+    strategy_version: str, hours: int = 24, *, include_call_association: bool = False,
+) -> dict:
     try:
         result = read_score_quality(hours, strategy_version)
     except Exception:
@@ -91,6 +97,19 @@ def score_quality_snapshot(strategy_version: str, hours: int = 24) -> dict:
     except Exception:
         logger.warning('[ScoreQuality] history unavailable', exc_info=False)
         result['history'] = {'hours': hours, 'versions': []}
+    if not include_call_association:
+        return result
+    try:
+        result['call_association'] = read_score_call_association(hours, strategy_version)
+    except Exception:
+        logger.warning('[ScoreQuality] call association unavailable', exc_info=False)
+        result['call_association'] = {
+            'available': False,
+            'hours': hours,
+            'strategy_version': strategy_version,
+            'unvalidated_outcome': 'unknown',
+            'unknown_validation_estimated_cost': None,
+        }
     return result
 
 
