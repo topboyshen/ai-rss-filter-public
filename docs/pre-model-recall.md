@@ -10,6 +10,9 @@
 
 ## 输入
 
+`ops/pre-model-snapshot.example.json` 是一个可运行的合成示例。复制它，再替换
+全部示例值。示例数据不是生产证据。
+
 输入是一个 JSON 文件。顶层字段：
 
 ```json

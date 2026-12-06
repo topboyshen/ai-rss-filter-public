@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "strategy_version": "manual:template",
+  "pass_threshold": 5.0,
+  "blacklist": [
+    "股东减持",
+    "减持"
+  ],
+  "local_reject_rules": {
+    "enabled": true,
+    "protect_keywords": [
+      "订单",
+      "资本开支"
+    ],
+    "rules": [
+      {
+        "pattern": "股东减持|减持计划|减持股份|被动减持",
+        "score": 2,
+        "tag": "减持噪音",
+        "logic": "个股减持公告"
+      }
+    ]
+  },
+  "upstream": [
+    {
+      "sample_id": "template-important",
+      "title": "证监会发布上市公司股东减持管理办法",
+      "summary": "示例摘要。请替换为真实条目。",
+      "link": "https://example.com/template-important",
+      "feed_url": "https://example.com/feed",
+      "published_at": 1767225600,
+      "pair_id": "template-reduction-pair"
+    },
+    {
+      "sample_id": "template-routine",
+      "title": "某公司股东减持计划实施完毕",
+      "summary": "示例摘要。请替换为真实条目。",
+      "link": "https://example.com/template-routine",
+      "feed_url": "https://example.com/feed",
+      "published_at": 1767225700,
+      "pair_id": "template-reduction-pair"
+    },
+    {
+      "sample_id": "template-model",
+      "title": "央行宣布降准0.5个百分点",
+      "summary": "示例摘要。请替换为真实条目。",
+      "link": "https://example.com/template-model",
+      "feed_url": "https://example.com/feed-b",
+      "published_at": 1767225800,
+      "pair_id": ""
+    }
+  ],
+  "decisions": [
+    {
+      "link": "https://example.com/template-important",
+      "selected": false,
+      "score_path": "blacklist",
+      "score": null,
+      "model_attempts": 0
+    },
+    {
+      "link": "https://example.com/template-routine",
+      "selected": false,
+      "score_path": "blacklist",
+      "score": null,
+      "model_attempts": 0
+    },
+    {
+      "link": "https://example.com/template-model",
+      "selected": true,
+      "score_path": "llm",
+      "score": 8.0,
+      "model_attempts": 1
+    }
+  ],
+  "population": {
+    "blacklist": 100,
+    "local_reject": 50,
+    "model_eligible": 200
+  }
+}
