@@ -45,20 +45,24 @@ PostgreSQL DSN reports 26 skips, which says nothing about those paths.
 
 ### Dashboard 巡检快照缺少 `trading_calendar`（2026-11-10）
 **Status**: Fixed（2026-11-10，`fix/dashboard-trading-calendar-20261110` 按方案 A 落地：producer 与
-consumer 两侧白名单同步加入 `trading_calendar`，两侧各补测试；2026-12 前的续期仍需补 2027 年休市安排）  
+consumer 两侧白名单同步加入 `trading_calendar`，两侧各补测试；2027 年休市安排已写入
+`config/trading_calendar.json`，来源为 国务院办公厅 国办发明电〔2026〕10号。下一次续期是 2028 年，须在
+2027-12-02 前补上）
+
 **Impact**: `ops/ai_filter_ops_check.py` 的 `CHECKS` 会执行交易日历覆盖检查，但写 dashboard 快照时
 `_DASHBOARD_CHECK_NAMES` 不含 `trading_calendar`，dashboard 读取端 `_HOST_CHECKS` 也没有这一项；
-日历缺年份的告警不会出现在页面与 attention 列表，只能从巡检日志/退出码看到。`_CHINA_HOLIDAYS_BY_YEAR`
-目前只有 2026，`check_trading_calendar` 会从 2026-12-02 起失败（horizon=+30 天进入 2027），
-而 2027-01-01 起收盘采集、事件结果与回测会因无法判断交易日而报错。  
+日历缺年份的告警不会出现在页面与 attention 列表，只能从巡检日志/退出码看到。该可见性问题已修。
+日历数据方面，`config/trading_calendar.json` 现已覆盖 2026 与 2027；`check_trading_calendar`
+会从 2027-12-02 起因 horizon=+30 天进入 2028 而失败，2028-01-01 起收盘采集、事件结果与回测会在
+未续期时因无法判断交易日而报错。
+
 **Root Cause**: producer 与 consumer 两份白名单在 `check_trading_calendar` 加入 `CHECKS` 之前维护，
 之后没有同步；且 consumer 遇到未知检查名会把整块服务状态降为 `unknown`，所以只改一侧不够。  
 **Possible Solutions**:
 - 方案 A: 同一提交内同时给 producer `_DASHBOARD_CHECK_NAMES` 与 consumer `_HOST_CHECKS` 加
   `trading_calendar`（标题「交易日历」），并补两侧测试
 - 方案 B: 抽一份共享检查清单，producer 与 consumer 都从它派生，避免再次漂移
-**Priority**: P1（本条「告警可见性」已修；**日历数据本身仍缺 2027 年休市安排**，`check_trading_calendar`
-会从 2026-12-02 起失败，需在这之前补 `_CHINA_HOLIDAYS_BY_YEAR[2027]`）
+**Priority**: P3（本条「告警可见性」已修；2027 年休市安排已补。下一次数据续期：2027-12-02 前写入 2028 年）
 
 ### 每周 VACUUM 失败只写主机日志，巡检与 dashboard 都看不到（2026-11-10）
 **Status**: Fixed（2026-11-10，`fix/db-maintenance-visibility-20261110`：巡检新增 `db_maintenance`

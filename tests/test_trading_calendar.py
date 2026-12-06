@@ -168,3 +168,109 @@ def test_loaders_reject_impossible_dates(tmp_path, monkeypatch, bad_date):
     monkeypatch.setattr(monitor, "_calendar_paths", lambda: iter([path]))
     assert database._load_trading_calendar() == {}
     assert monitor._load_calendar_file() == {}
+
+# Closures from 国务院办公厅 国办发明电〔2026〕10号 (2026-11-05),
+# https://www.gov.cn/zhengce/content/202611/content_7085101.htm
+# Weekend dates inside a holiday block are listed to match the notice;
+# they are no-ops because weekends are always closed.
+OFFICIAL_2027_CLOSURES = [
+    "2027-01-01",
+    "2027-01-02",
+    "2027-01-03",
+    "2027-02-05",
+    "2027-02-06",
+    "2027-02-07",
+    "2027-02-08",
+    "2027-02-09",
+    "2027-02-10",
+    "2027-02-11",
+    "2027-02-12",
+    "2027-02-13",
+    "2027-04-03",
+    "2027-04-04",
+    "2027-04-05",
+    "2027-05-01",
+    "2027-05-02",
+    "2027-05-03",
+    "2027-05-04",
+    "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01",
+    "2027-10-02",
+    "2027-10-03",
+    "2027-10-04",
+    "2027-10-05",
+    "2027-10-06",
+    "2027-10-07",
+]
+
+OFFICIAL_2027_WEEKDAY_CLOSURES = [
+    "2027-01-01",
+    "2027-02-05",
+    "2027-02-08",
+    "2027-02-09",
+    "2027-02-10",
+    "2027-02-11",
+    "2027-02-12",
+    "2027-04-05",
+    "2027-05-03",
+    "2027-05-04",
+    "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01",
+    "2027-10-04",
+    "2027-10-05",
+    "2027-10-06",
+    "2027-10-07",
+]
+
+# First weekday session after each official holiday block.
+OFFICIAL_2027_REOPEN_WEEKDAYS = [
+    "2027-01-04",
+    "2027-02-15",
+    "2027-04-06",
+    "2027-05-06",
+    "2027-06-10",
+    "2027-09-16",
+    "2027-10-08",
+]
+
+
+def test_repository_calendar_includes_official_2027_dates():
+    payload = json.loads(checker.DEFAULT_FILE.read_text(encoding="utf-8"))
+    assert payload["schema"] == 1
+    assert "国办发明电〔2026〕10号" in payload.get("source", "")
+    assert payload["years"]["2027"] == OFFICIAL_2027_CLOSURES
+    assert set(payload["years"]["2026"]) == database.CHINA_HOLIDAYS_2026
+
+
+def test_committed_calendar_classifies_official_2027_sessions():
+    assert 2027 in database.CHINA_HOLIDAYS_BY_YEAR
+    assert 2028 not in database.CHINA_HOLIDAYS_BY_YEAR
+    assert set(database.CHINA_HOLIDAYS_BY_YEAR[2027]) == set(OFFICIAL_2027_CLOSURES)
+    for day in OFFICIAL_2027_WEEKDAY_CLOSURES:
+        assert database._is_trading_day_local(day) is False, day
+    for day in OFFICIAL_2027_REOPEN_WEEKDAYS:
+        assert database._is_trading_day_local(day) is True, day
+    # Civil 调休 makeup days are weekends; A-share sessions stay closed.
+    for day in (
+        "2027-01-31",
+        "2027-02-14",
+        "2027-05-08",
+        "2027-09-26",
+        "2027-10-09",
+    ):
+        assert database._is_trading_day_local(day) is False, day
+
+
+def test_unsupported_year_after_2027_remains_fail_closed():
+    with pytest.raises(ValueError, match="交易日历尚未配置 2028"):
+        database._is_trading_day_local("2028-01-04")
+
+
+def test_validator_covers_2027_on_the_current_horizon_and_flags_2028():
+    assert checker.main(["--today", "2026-12-06", "--require-year", "2027"]) == 0
+    assert checker.main(["--today", "2027-12-01", "--require-year", "2027"]) == 0
+    assert checker.main(["--today", "2027-12-02", "--require-year", "2028"]) == 1

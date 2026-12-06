@@ -16,11 +16,20 @@ because the official notice includes them; they are harmless no-ops.
 | Year | Status |
 |---|---|
 | 2026 | Configured |
-| 2027 | **Not published by the exchange as of 2026-11-28** |
+| 2027 | Configured from 国务院办公厅 国办发明电〔2026〕10号 (2026-11-05), https://www.gov.cn/zhengce/content/202611/content_7085101.htm |
+| 2028 | Not configured |
 
-The ops preflight looks 30 days ahead. It starts failing on **2026-12-02**
-because the horizon reaches 2027. From **2026-12-04**, a T+20 target for a new
-article can fall in 2027 and become unavailable.
+As of 2026-12-06 the Shanghai Stock Exchange closed-list page still has no
+annual 2027 notice (latest annual notice there is the 2026 arrangement dated
+2025-12-22): https://www.sse.com.cn/disclosure/dealinstruc/closed/list/
+The 2027 table follows the State Council holiday blocks, which A-share
+closures have historically matched. Weekend makeup workdays in that notice
+remain closed here, because weekends are always closed.
+
+The ops preflight looks 30 days ahead. With 2027 configured, it starts
+failing on **2027-12-02** because the horizon reaches 2028. From
+**2027-12-04**, a T+20 target for a new article can fall in 2028 and become
+unavailable.
 
 ## Update procedure
 
@@ -42,7 +51,7 @@ article can fall in 2027 and become unavailable.
 3. Validate the file and the deadline:
 
    ```bash
-   python -I scripts/check_trading_calendar.py --require-year 2027
+   python -I scripts/check_trading_calendar.py --require-year 2028
    ```
 
    The command exits 0 only when the 30-day horizon and every required year
