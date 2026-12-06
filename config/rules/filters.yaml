@@ -99,6 +99,9 @@ local_reject_rules:
     score: 2
     tag: 公告噪音
     logic: 单一个股公告噪音
+    protect_keywords:
+    - 征求意见稿
+    - 公开征求意见
   - pattern: 市场传闻|小作文|网传|据传|借壳|概念炒作|热门概念|题材炒作|社交平台热议
     score: 1.5
     tag: 题材噪音
