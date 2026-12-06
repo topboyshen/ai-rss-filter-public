@@ -198,12 +198,17 @@ def _normalized_key(text: object) -> str:
 
 def _normalize_headline(text: object) -> str:
     """Width/case/punctuation-insensitive headline identity, numbers intact."""
-    return normalize_display_headline(text)
+    # Keep the daily helper path so report instrumentation and the text-cache
+    # can still monkeypatch ``_KEY_TOKEN_RE`` / ``_SIGN_TRANSLATION``. Semantics
+    # stay identical to ``normalize_display_headline``.
+    return " ".join(_KEY_TOKEN_RE.findall(_headline_key_text(text)))
 
 
 def _headline_key_text(text: object) -> str:
     """The exact common input to full and membership-only tokenization."""
     value = unicodedata.normalize("NFKC", plain_text_from_markup(text or ""))
+    # Sparse Unicode translation otherwise performs a Python table lookup for
+    # every character, even when a long headline contains no mapped signs.
     if any(sign in value for sign in _SIGN_TRANSLATION_CHARS):
         value = value.translate(_SIGN_TRANSLATION)
     return value.casefold()
