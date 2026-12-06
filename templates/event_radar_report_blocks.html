@@ -11,7 +11,10 @@
         {% for item in block.entries %}
         <article class="event-card" id="report-event-{{ item.event_id }}" data-event-id="{{ item.event_id }}">
           <h3 class="event-title">{{ item.title }}</h3>
-          <div class="event-badges">{{ item.event_type or '其他事件' }} · 事件评分 {{ item.priority_label }}{% if item.merged_group_count > 1 %} · 已合并 {{ item.merged_group_count }} 个同标题事件{% endif %}{% if item.report_count > 1 %} · {{ report_period|default('当日') }} {{ item.report_count }} 条报道已合并（数量不代表重要程度）{% endif %}</div>
+          <div class="event-badges">{{ item.event_type or '其他事件' }} · 事件评分 {{ item.priority_label }}{% if item.merged_group_count > 1 %} · 已合并 {{ item.merged_group_count }} 个同标题事件{% endif %}{% if item.report_count > 1 %} · {{ report_period|default('当日') }} {{ item.report_count }} 条报道已合并（数量不代表重要程度）{% endif %}{% if item.possible_same_note %} · {{ item.possible_same_note }}{% endif %}</div>
+          {% if item.possible_same_titles %}
+          <p class="assoc" data-testid="possible-same-titles">相近标题（未确认同一事件）：{% for title in item.possible_same_titles %}{{ title }}{% if not loop.last %}；{% endif %}{% endfor %}</p>
+          {% endif %}
           <dl class="chain">
             <dt>事件</dt><dd><a href="/dashboard/events?event_id={{ item.event_id|urlencode }}&amp;tab=overview#event-detail">{{ item.title }}</a></dd>
             <dt>相比上次的变化</dt>

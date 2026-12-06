@@ -42,6 +42,7 @@ from scoring_provenance import (
     PUBLIC_SCORE_PATHS,
     normalize_score_path,
 )
+from services.display_title_fold import fold_event_stream_items
 from utils.helpers import plain_text_from_markup
 from services.event_outcomes import (
     LEGACY_OUTCOME_DATA_VERSION_PREFIX,
@@ -69,6 +70,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PAGE_SIZE = 30
 MAX_PAGE_SIZE = 50
+# Display-only title fold overfetch (not a public query limit).
+_DISPLAY_TITLE_FOLD_OVERFETCH = 4
+_DISPLAY_TITLE_FOLD_FETCH_CAP = 120
 MAX_SOURCES = 30
 MAX_SOURCE_OBSERVATIONS = 5
 MAX_OUTCOMES = 50
@@ -2807,6 +2811,30 @@ def _load_detail(
     }
 
 
+
+def _fold_event_page_items(
+    items: list[dict[str, Any]],
+    *,
+    limit: int,
+    sql_has_more: bool,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    """Fold punctuation-equivalent titles, then refill to ``limit``.
+
+    Cursor is rebuilt from the last visible representative so a folded twin
+    does not consume a unique slot on compact cards. Stored events are intact.
+    """
+    folded = fold_event_stream_items(items)
+    has_more = sql_has_more or len(folded) > limit
+    visible = folded[:limit]
+    next_cursor = None
+    if has_more and visible:
+        final = visible[-1]
+        next_cursor = _encode_cursor(
+            final["occurred_at"], final["priority"], final["event_id"]
+        )
+    return visible, next_cursor, has_more
+
+
 def load_event_radar(
     event_id: object = None,
     cursor: object = None,
@@ -2836,12 +2864,19 @@ def load_event_radar(
             conn.execute("BEGIN")
             try:
                 read_at = _freeze_read_at()
+                fetch_limit = min(
+                    max(parsed_limit * _DISPLAY_TITLE_FOLD_OVERFETCH, parsed_limit),
+                    _DISPLAY_TITLE_FOLD_FETCH_CAP,
+                )
                 events, next_cursor, has_more = _load_event_page(
                     conn,
                     parsed_cursor,
-                    parsed_limit,
+                    fetch_limit,
                     parsed_has_stocks,
                     read_at,
+                )
+                events, next_cursor, has_more = _fold_event_page_items(
+                    events, limit=parsed_limit, sql_has_more=has_more,
                 )
                 selected_request = requested_event_id
                 if not selected_request and events:
@@ -2929,15 +2964,22 @@ def load_event_stream(
                 conn.execute("BEGIN")
                 try:
                     read_at = _freeze_read_at()
+                    fetch_limit = min(
+                        max(parsed_limit * _DISPLAY_TITLE_FOLD_OVERFETCH, parsed_limit),
+                        _DISPLAY_TITLE_FOLD_FETCH_CAP,
+                    )
                     events, next_cursor, has_more = _load_event_page(
                         conn,
                         None,
-                        parsed_limit,
+                        fetch_limit,
                         parsed_has_stocks,
                         read_at,
                         min_priority=parsed_min_priority,
                         require_non_concept_stock=require_non_concept_stock,
                         excluded_event_types=tuple(normalized_excluded_types),
+                    )
+                    events, next_cursor, has_more = _fold_event_page_items(
+                        events, limit=parsed_limit, sql_has_more=has_more,
                     )
                     result = {
                         "events": events,
