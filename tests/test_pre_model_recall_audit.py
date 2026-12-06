@@ -219,11 +219,70 @@ def test_report_counts_important_misses_and_routine_admissions():
     assert metrics["important_misses"]["numerator"] == 1
     assert metrics["important_misses"]["denominator"] == 2
     assert metrics["important_misses"]["by_stage"] == {"blacklist": 1}
+    assert metrics["important_misses"]["confirmed_over_all_important"]["estimate"] == 0.5
+    assert metrics["important_selection_known"]["estimate"] == 1.0
+    assert metrics["important_selection_unknown"] == 0
+    assert metrics["important_selection_unknown_reasons"] == {}
     assert metrics["routine_false_admissions"]["numerator"] == 0
     assert metrics["routine_false_admissions"]["denominator"] == 1
+    assert metrics["routine_selection_known"]["estimate"] == 1.0
+    assert metrics["routine_selection_unknown"] == 0
     assert metrics["stage_counts"] == {"blacklist": 2, "model_eligible": 1}
     assert result["consistency"]["conflicts"] == 0
     assert result["not_recall_proof"] is True
+
+
+def test_unknown_selection_is_excluded_from_the_miss_denominator():
+    value = snapshot()
+    value["decisions"] = [
+        row for row in value["decisions"]
+        if row["link"] != "https://example.com/regulatory"
+    ]
+    result = audit.report(audit.load_document(value), labels(value))
+
+    metrics = result["metrics"]
+    assert metrics["important"] == 2
+    assert metrics["important_misses"]["numerator"] == 0
+    assert metrics["important_misses"]["denominator"] == 1
+    assert metrics["important_misses"]["estimate"] == 0.0
+    assert metrics["important_misses"]["confirmed_over_all_important"]["estimate"] == 0.0
+    assert metrics["important_selection_known"] == {
+        "numerator": 1, "denominator": 2, "estimate": 0.5,
+    }
+    assert metrics["important_selection_unknown"] == 1
+    assert metrics["important_selection_unknown_reasons"] == {"decision_missing": 1}
+
+
+def test_all_unknown_selection_keeps_the_miss_rate_undefined():
+    value = snapshot(decisions=[])
+    result = audit.report(audit.load_document(value), labels(value))
+
+    metrics = result["metrics"]
+    assert metrics["important"] == 2
+    assert metrics["important_misses"]["denominator"] == 0
+    assert metrics["important_misses"]["estimate"] is None
+    assert metrics["important_misses"]["confirmed_over_all_important"]["estimate"] == 0.0
+    assert metrics["important_selection_known"]["estimate"] == 0.0
+    assert metrics["important_selection_unknown"] == 2
+    assert metrics["important_selection_unknown_reasons"] == {"decision_missing": 2}
+    assert metrics["routine"] == 1
+    assert metrics["routine_selection_unknown"] == 1
+    assert metrics["routine_selection_unknown_reasons"] == {"decision_missing": 1}
+
+
+def test_null_selection_is_unknown_and_not_counted_as_a_miss():
+    value = snapshot()
+    value["decisions"] = [dict(row) for row in value["decisions"]]
+    value["decisions"][0]["selected"] = None
+    result = audit.report(audit.load_document(value), labels(value))
+
+    metrics = result["metrics"]
+    assert metrics["important_misses"]["numerator"] == 0
+    assert metrics["important_misses"]["denominator"] == 1
+    assert metrics["important_misses"]["estimate"] == 0.0
+    assert metrics["important_selection_unknown_reasons"] == {
+        "decision_selected_null": 1,
+    }
 
 
 def test_paired_acceptance_separates_a_regulatory_rule_from_a_routine_notice():

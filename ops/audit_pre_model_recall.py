@@ -69,6 +69,7 @@ REPORT_LIMITATIONS = [
     "Offline replay is not proof that a historical refresh processed the item.",
     "The per-feed processing limit can drop entries before the blacklist check.",
     "Missing decisions remain unknown; they are not counted as rejected.",
+    "Miss and false-admission rates use rows with a known selection status; coverage is reported separately.",
     "Human labels are sample judgments; rates describe this sample.",
     "A proposal is a simulation and does not change runtime policy.",
     "Selection metrics are not investment accuracy or return evidence.",
@@ -519,6 +520,16 @@ def _by_stage(rows: list[dict], field: str) -> dict:
     return {stage: counts[stage] for stage in STAGE_ORDER if counts[stage]}
 
 
+def _unknown_reasons(rows: list[dict]) -> dict:
+    reasons = Counter()
+    for row in rows:
+        if row["decision_missing"]:
+            reasons["decision_missing"] += 1
+        elif row["decision"]["selected"] is None:
+            reasons["decision_selected_null"] += 1
+    return dict(reasons)
+
+
 def _label_metrics(rows: list[dict], labels: dict) -> dict:
     labeled = [row for row in rows if row["audit_id"] in labels]
     important = [
@@ -529,9 +540,12 @@ def _label_metrics(rows: list[dict], labels: dict) -> dict:
         row for row in labeled
         if labels[row["audit_id"]]["should_be_selected"] == 0
     ]
-    misses = [row for row in important if row["selected"] is False]
+    important_known = [row for row in important if row["selected"] is not None]
+    routine_known = [row for row in routine if row["selected"] is not None]
+    misses = [row for row in important_known if row["selected"] is False]
     unknown = [row for row in important if row["selected"] is None]
-    false_admissions = [row for row in routine if row["selected"] is True]
+    false_admissions = [row for row in routine_known if row["selected"] is True]
+    unselected = [row for row in routine if row["selected"] is None]
     return {
         "labeled": len(labeled),
         "unlabeled": len(rows) - len(labeled),
@@ -539,14 +553,21 @@ def _label_metrics(rows: list[dict], labels: dict) -> dict:
         "routine": len(routine),
         "selected": sum(row["selected"] is True for row in labeled),
         "important_misses": {
-            **_rate(len(misses), len(important)),
+            **_rate(len(misses), len(important_known)),
             "by_stage": _by_stage(misses, "stage"),
+            "confirmed_over_all_important": _rate(len(misses), len(important)),
         },
+        "important_selection_known": _rate(len(important_known), len(important)),
         "important_selection_unknown": len(unknown),
+        "important_selection_unknown_reasons": _unknown_reasons(unknown),
         "routine_false_admissions": {
-            **_rate(len(false_admissions), len(routine)),
+            **_rate(len(false_admissions), len(routine_known)),
             "by_stage": _by_stage(false_admissions, "stage"),
+            "confirmed_over_all_routine": _rate(len(false_admissions), len(routine)),
         },
+        "routine_selection_known": _rate(len(routine_known), len(routine)),
+        "routine_selection_unknown": len(unselected),
+        "routine_selection_unknown_reasons": _unknown_reasons(unselected),
         "stage_counts": _by_stage(labeled, "stage"),
     }
 
