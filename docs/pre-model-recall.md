@@ -117,15 +117,37 @@ python -m ops.audit_pre_model_recall report \
 
 - `metrics.important_misses`：`should_be_selected=1` 但 `selected=false` 的条数、
   比例和所在阶段。
+- `metrics.important_selection_known`：重要条中入选状态已知的条数和覆盖率。
+- `metrics.important_selection_unknown`：重要但入选状态未知的条数。
+  `important_selection_unknown_reasons` 说明原因：缺少 decision，或
+  decision 的 `selected` 为 null。
 - `metrics.routine_false_admissions`：`should_be_selected=0` 但
   `selected=true` 的条数、比例和所在阶段。
-- `metrics.important_selection_unknown`：重要但入选记录缺失的条数。
+- `metrics.routine_selection_known`、`metrics.routine_selection_unknown`、
+  `routine_selection_unknown_reasons`：例行条目的对应覆盖率和未知原因。
 - `proposal.newly_eligible`：提出保护规则后，从黑名单或本地拒绝进入模型路径的条数。
   报告按重要、例行分列。`sample_added_model_calls` 是样本内新增模型调用量。
   提议指标只统计已标注行；未标注行不计入新增调用量。
 - `population.added_model_calls`：只有 `population` 覆盖全部已标注阶段时才计算。
   它假设层内均匀抽样，不是置信区间。
 - `pairs`：按 `pair_id` 展示成对样本的标签、原阶段、提议阶段和入选状态。
+
+### 分母口径
+
+`important_misses` 和 `routine_false_admissions` 的分母只含入选状态已知的条目。
+未知条目不进入分母，也不当作漏读或误收。这样“已知状态中的漏读比例”不会被
+未知条目稀释。
+
+报告同时给出两个独立数字：
+
+- `important_selection_known.estimate`：已知状态覆盖率。
+- `important_misses.confirmed_over_all_important.estimate`：已确认漏读条数
+  除以全部重要条数。
+
+当重要条全部未知时，`important_misses.denominator` 为 0，
+`important_misses.estimate` 为 null。此时不要读取为“零漏读”。先看覆盖率。
+
+`routine_false_admissions.confirmed_over_all_routine` 给出对应的全样本占比。
 
 ## 提议规则
 
@@ -165,6 +187,7 @@ python -m ops.audit_pre_model_recall report \
 - 离线重放不证明历史刷新处理过该条。
 - 单源 `max_entries` 上限可能在黑名单检查前丢弃条目。
 - 缺少 decision 的条目保持未知。
+- 漏读和误收比例的分母只含入选状态已知的条目。覆盖率另行报告。
 - 人工标签是样本判断；比例只描述该样本。
 - 提议是模拟，不是运行时规则变更。
 - 入选指标不是投资准确率或收益证据。
