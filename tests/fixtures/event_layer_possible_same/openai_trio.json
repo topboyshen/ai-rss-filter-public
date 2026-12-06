@@ -1,0 +1,23 @@
+{
+  "id": "openai-anthropic-post-quantum-2026-12-06",
+  "description": "Daily first-screen differently-worded trio; display Phase-2 rejects (~0.37 ratio). Product expectation: possible-same relation, never hard-merge.",
+  "source_acceptance": "PROD-ACCEPTANCE-20261206 / SOURCE-ALIGN-AND-DAILY-ZERO-20261206",
+  "titles": [
+    "AI攻破密码？OpenAI、Anthropic齐发警告",
+    "OpenAI和Anthropic罕见联合确认“攻破密码学底层，研究成果已封存”，给出“后量子转移”6个月大限",
+    "Anthropic和OpenAI将把后量子密码技术迁移提前至2027年上半年"
+  ],
+  "expectations": {
+    "headlines_possibly_same_pairs": false,
+    "hard_merge_without_identical_snapshots": false,
+    "possible_same_after_impl": true,
+    "rewrite_event_id": false,
+    "scoring_main_path_change": false
+  },
+  "shared_claim_anchors_draft": [
+    "OpenAI",
+    "Anthropic",
+    "后量子",
+    "密码"
+  ]
+}
