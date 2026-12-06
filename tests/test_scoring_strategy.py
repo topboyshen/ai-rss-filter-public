@@ -80,6 +80,20 @@ def test_local_reject_rules_skip_protected_industry_signals():
     assert _match_local_reject("AI 公司业绩预告显示订单爆发", cfg) is None
 
 
+def test_insider_trading_rule_protects_regulatory_consultations():
+    cfg = load_config()
+    consultation = (
+        "中国证监会就《证券市场内幕交易案件行政处罚实施规则"
+        "（征求意见稿）》公开征求意见"
+    )
+    company_notice = "某公司因内幕交易被立案调查"
+    assert _match_local_reject(consultation, cfg) is None
+    hit = _match_local_reject(company_notice, cfg)
+    assert hit is not None
+    assert hit[0] == 2.0
+    assert hit[1] == "公告噪音"
+
+
 def test_quiet_mode_supports_slot_level_threshold_raise():
     cfg = {
         "quiet_mode": {
