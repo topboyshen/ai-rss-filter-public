@@ -33,6 +33,7 @@ from core.asset_mapping import is_direct_security_mention
 # Read-only publisher helpers shared with the digest; nothing here writes.
 from core.digest_engine import _SOURCE_PROVIDERS
 from db.database import get_read_only_connection
+from services import display_title_fold
 from services.event_radar_query import (
     _PUBLIC_SCORE_PATH_VALUES,
     EventRadarQueryError,
@@ -179,19 +180,13 @@ def _clock_label(timestamp: int | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
     return datetime.fromtimestamp(int(timestamp), REPORT_TZ).strftime(fmt)
 
 
-_SIGN_TRANSLATION = str.maketrans({
-    "\u2212": "-", "\u2013": "-", "\u2014": "-",
-    # Comparison variants that NFKC leaves apart.
-    "\u2266": "≤", "\u2267": "≥", "\u2a7d": "≤", "\u2a7e": "≥",
-})
+# Shared with stream/card/glance display folding. Numbers keep sign/decimals/
+# units ("1.5%" != "15%"); other punctuation is ignored for identity only.
+_KEY_TOKEN_RE = display_title_fold.KEY_TOKEN_RE
+_SIGN_TRANSLATION = display_title_fold.SIGN_TRANSLATION
 _SIGN_TRANSLATION_CHARS = tuple(map(chr, _SIGN_TRANSLATION))
-# Numbers keep their sign, decimal point and unit, and comparison symbols are
-# kept as tokens; other punctuation and whitespace are ignored.
-# "1.5%" != "15%", "-5%" != "+5%", "≤5亿" != "≥5亿".  Word forms such as
-# 不低于/不超过 are already kept as text tokens.
-_KEY_TOKEN_RE = re.compile(
-    r"[+-]?\d+(?:[.,]\d+)*(?:[%‰‱]|bp|bps)?|[^\W\d_]+|[%‰‱$¥€£°]|[<>=≤≥≠]"
-)
+fold_possible_same_report_entries = display_title_fold.fold_possible_same_report_entries
+normalize_display_headline = display_title_fold.normalize_display_headline
 
 
 def _normalized_key(text: object) -> str:
@@ -203,14 +198,12 @@ def _normalized_key(text: object) -> str:
 
 def _normalize_headline(text: object) -> str:
     """Width/case/punctuation-insensitive headline identity, numbers intact."""
-    return " ".join(_KEY_TOKEN_RE.findall(_headline_key_text(text)))
+    return normalize_display_headline(text)
 
 
 def _headline_key_text(text: object) -> str:
     """The exact common input to full and membership-only tokenization."""
     value = unicodedata.normalize("NFKC", plain_text_from_markup(text or ""))
-    # Sparse Unicode translation otherwise performs a Python table lookup for
-    # every character, even when a long headline contains no mapped signs.
     if any(sign in value for sign in _SIGN_TRANSLATION_CHARS):
         value = value.translate(_SIGN_TRANSLATION)
     return value.casefold()
@@ -1509,9 +1502,17 @@ def build_daily_report(
     )
     blocks = _page_daily_blocks(blocks, day.isoformat(), block)
     _materialize_daily_blocks(conn, blocks, candidates, members, metadata["cutoff"])
+    possible_same_folded = 0
+    for report_block in blocks:
+        folded_entries, folded_n = fold_possible_same_report_entries(
+            list(report_block.get("entries") or []),
+        )
+        report_block["entries"] = folded_entries
+        possible_same_folded += folded_n
     return {
         **metadata,
         "blocks": blocks,
+        "possible_same_groups_folded": possible_same_folded,
         "pagination_block": block,
         "pagination_notice": (
             "每次翻页按当前已有记录重建，排序可能变化；这不是固定快照。"

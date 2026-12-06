@@ -556,6 +556,13 @@ def _build_weekly_report(
     )
     blocks = _page_blocks(blocks, week_start.isoformat(), block)
     _materialize_blocks(conn, blocks, candidates, members, window["cutoff"], deadline)
+    possible_same_folded = 0
+    for report_block in blocks:
+        folded_entries, folded_n = daily.fold_possible_same_report_entries(
+            list(report_block.get("entries") or []),
+        )
+        report_block["entries"] = folded_entries
+        possible_same_folded += folded_n
     return {
         **_header(week_start, window, now),
         "data_state": state,
@@ -570,6 +577,7 @@ def _build_weekly_report(
         "evidence_count": len(rows),
         "event_group_count": len(groups),
         "duplicate_groups_folded": folded,
+        "possible_same_groups_folded": possible_same_folded,
         "repeat_event_count": repeats,
         "repeat_evidence_count": repeated_rows,
         "display_min_priority": daily.DISPLAY_MIN_PRIORITY,

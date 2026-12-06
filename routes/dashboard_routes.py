@@ -72,6 +72,7 @@ from core.digest_engine import (
     enrich_article_analysis,
 )
 from core.briefing_copies import display_copy_key
+from services.display_title_fold import fold_briefing_rows, normalize_display_headline
 from core.briefing_assembly import (
     assemble_briefing_candidates,
     briefing_candidate_multiplier,
@@ -1276,6 +1277,7 @@ def _get_dashboard_summary_articles(min_score=None, limit=12, hours=48):
     )
     clean_rows = []
     seen = set()
+    seen_headlines: set[str] = set()
     for row in rows:
         if not _is_clean_summary_article(row):
             continue
@@ -1285,7 +1287,14 @@ def _get_dashboard_summary_articles(min_score=None, limit=12, hours=48):
             if identity in seen:
                 continue
             seen.add(identity)
+        headline = normalize_display_headline(row[2] or row[1])
+        if headline:
+            if headline in seen_headlines:
+                continue
+            seen_headlines.add(headline)
         clean_rows.append(tuple(row))
+        if len(clean_rows) >= limit:
+            break
     return clean_rows[:limit]
 
 
@@ -2692,8 +2701,12 @@ def briefing():
 @dash_bp.route("/glance")
 def glance_widget():
     """A股情报卡片，专为 glance extension widget 设计"""
-    rows = _get_briefing_articles(limit=15, hours=48)
-    summary_articles = [tuple(row[:8]) for row in rows]
+    # Overfetch then fold punctuation/exact-normalized duplicates so a limit
+    # of 15 unique headlines is not eaten by comma/space twins.
+    rows = _get_briefing_articles(limit=60, hours=48)
+    summary_articles = fold_briefing_rows(
+        [tuple(row[:8]) for row in rows], limit=15,
+    )
 
     if not summary_articles:
         rsp = Response(
