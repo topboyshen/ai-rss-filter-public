@@ -340,8 +340,8 @@ def test_collector_rejects_invalid_or_historical_trade_date(monkeypatch):
 def test_trading_calendar_fails_closed_for_unsupported_year():
     from db import database
 
-    with pytest.raises(ValueError, match="交易日历尚未配置 2027"):
-        database._is_trading_day_local("2027-01-04")
+    with pytest.raises(ValueError, match="交易日历尚未配置 2028"):
+        database._is_trading_day_local("2028-01-04")
 
 
 @pytest.mark.parametrize(

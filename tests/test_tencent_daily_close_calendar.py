@@ -12,6 +12,8 @@ def _bar(day, close="100"):
     ("2026-07-10", "2026-07-13"),
     ("2026-09-24", "2026-09-28"),
     ("2026-09-30", "2026-10-08"),
+    # 2027-09-15 is a configured closure in the reviewed 2027 calendar.
+    ("2027-09-14", "2027-09-16"),
 ])
 def test_exact_previous_session_accepts_weekends_and_holidays(previous, target):
     # Unsorted provider rows retain their supported behavior.
@@ -27,7 +29,10 @@ def test_exact_previous_session_accepts_weekends_and_holidays(previous, target):
     ("2026-07-12", "2026-07-13"),
     ("2026-09-23", "2026-09-28"),
     ("2026-07-10", "2026-07-11"),
-    ("2027-07-12", "2027-07-13"),
+    # A supported year still rejects an unexplained session gap.
+    ("2027-09-10", "2027-09-14"),
+    # An unsupported year remains fail-closed.
+    ("2028-07-12", "2028-07-13"),
 ])
 def test_gap_or_unsupported_calendar_remains_unavailable(previous, target):
     assert _tencent_daily_record("sz399006", {
