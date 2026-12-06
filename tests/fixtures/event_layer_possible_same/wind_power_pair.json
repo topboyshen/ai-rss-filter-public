@@ -1,0 +1,25 @@
+{
+  "id": "china-offshore-wind-share-2026-12-06",
+  "description": "Punctuation twins are Phase-1 only. Half-sky vs 5000万 wording pair is the event-layer possible-same target.",
+  "source_acceptance": "PROD-ACCEPTANCE-20261206 / SOURCE-ALIGN-AND-DAILY-ZERO-20261206",
+  "titles": {
+    "wind_comma": "我国海上风电装机容量突破5000万千瓦，占全球比重超过一半",
+    "wind_space": "我国海上风电装机容量突破5000万千瓦 占全球比重超过一半",
+    "wind_half_sky": "中国海上风电拿下全球半壁江山"
+  },
+  "expectations": {
+    "phase1_comma_space_same_normalized": true,
+    "headlines_possibly_same_half_vs_5000": false,
+    "hard_merge_without_identical_snapshots": false,
+    "possible_same_half_vs_5000_after_impl": true,
+    "rewrite_event_id": false,
+    "scoring_main_path_change": false
+  },
+  "registered_claim_equivalence_draft": [
+    ["半壁江山", "占全球比重超过一半"],
+    ["半壁江山", "全球比重超过一半"]
+  ],
+  "shared_claim_anchors_draft": [
+    "海上风电"
+  ]
+}
