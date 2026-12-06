@@ -2257,8 +2257,27 @@ class Scorer:
                 **({"budget_reservation": metadata["budget_reservation"]}
                    if metadata.get("budget_reservation") else {}),
             )
-        except Exception:
-            logger.debug("[LLM] call logging failed")
+        except Exception as exc:
+            # Diagnosable and safe: stage token, class name, SQLite codes.
+            # The exception text, SQL and parameters stay out of the log.
+            stage = getattr(exc, "llm_call_log_stage", None)
+            if type(stage) is not str or stage not in {
+                "connect", "insert", "budget", "stats", "commit", "post_commit",
+            }:
+                stage = "unscoped"
+            import sqlite3
+            code = getattr(exc, "sqlite_errorcode", None) if isinstance(exc, sqlite3.Error) else None
+            if type(code) is int:
+                primary, extended = str(code & 0xFF), str(code)
+            else:
+                primary = extended = "none"
+            logger.warning(
+                "[LLM] call logging failed stage=%s error_type=%s sqlite_primary=%s sqlite_extended=%s",
+                stage,
+                type(exc).__name__,
+                primary,
+                extended,
+            )
             return None
 
     def _reserve_budget(self, cfg, request):
