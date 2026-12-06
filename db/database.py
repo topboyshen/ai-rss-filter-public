@@ -6130,38 +6130,54 @@ def log_llm_call(
     if bounded_usage_status not in {"complete", "partial", "unavailable", "legacy"}:
         bounded_usage_status = "legacy"
     timestamp = int(time.time())
+    # Fixed stage tokens only. Callers log the token and the exception class,
+    # never the exception text, so a trigger message cannot enter the warning.
+    stage = "connect"
     with db_lock:
-        with get_connection() as conn:
-            cursor = conn.execute(
-                "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
-                "prompt_tokens, completion_tokens, total_tokens, estimated_cost, latency_ms, "
-                "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
-                "format_retry, usage_status, processing_id, article_key, budget_day) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    timestamp, purpose, backend_name, model_name,
-                    int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
-                    float(estimated_cost or 0.0), int(latency_ms or 0), 1 if success else 0,
-                    error_type or "", strategy_version or "",
-                    str(request_id or "").strip()[:128], bounded_attempt_kind,
-                    bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
-                    str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
-                    budget_reservation.day if budget_reservation else None,
-                ),
-            )
-            # Keep the Dashboard's cumulative counter aligned with the
-            # authoritative attempt log for every application path (polling,
-            # webhook, digest, band, and preference extraction). Per-feed
-            # request_logs retain their own ContextVar-scoped count.
-            account_llm_budget(conn, timestamp, budget_reservation, bounded_usage_status,
-                               int(total_tokens or 0), float(estimated_cost or 0))
-            conn.execute(
-                "UPDATE api_stats SET api_calls_made=api_calls_made+1, "
-                "updated_at=? WHERE id=1",
-                (timestamp,),
-            )
-            conn.commit()
-            return cursor.lastrowid
+        try:
+            with get_connection() as conn:
+                stage = "insert"
+                cursor = conn.execute(
+                    "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
+                    "prompt_tokens, completion_tokens, total_tokens, estimated_cost, latency_ms, "
+                    "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
+                    "format_retry, usage_status, processing_id, article_key, budget_day) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        timestamp, purpose, backend_name, model_name,
+                        int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
+                        float(estimated_cost or 0.0), int(latency_ms or 0), 1 if success else 0,
+                        error_type or "", strategy_version or "",
+                        str(request_id or "").strip()[:128], bounded_attempt_kind,
+                        bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
+                        str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
+                        budget_reservation.day if budget_reservation else None,
+                    ),
+                )
+                stage = "budget"
+                # Keep the Dashboard's cumulative counter aligned with the
+                # authoritative attempt log for every application path (polling,
+                # webhook, digest, band, and preference extraction). Per-feed
+                # request_logs retain their own ContextVar-scoped count.
+                account_llm_budget(conn, timestamp, budget_reservation, bounded_usage_status,
+                                   int(total_tokens or 0), float(estimated_cost or 0))
+                stage = "stats"
+                conn.execute(
+                    "UPDATE api_stats SET api_calls_made=api_calls_made+1, "
+                    "updated_at=? WHERE id=1",
+                    (timestamp,),
+                )
+                stage = "commit"
+                conn.commit()
+                stage = "post_commit"
+                return cursor.lastrowid
+        except Exception as exc:
+            if type(getattr(exc, "llm_call_log_stage", None)) is not str:
+                try:
+                    exc.llm_call_log_stage = stage
+                except Exception:
+                    pass
+            raise
 
 
 def get_score_fallback_stats(hours: int = 24) -> Dict[str, Any]:
