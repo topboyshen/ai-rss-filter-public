@@ -98,9 +98,11 @@ llm_score_cache:
   enabled: true
   ttl_seconds: 3600
 llm_pricing:
+  # Public list-price proxy for Kimi Code. Actual billing may be a
+  # subscription; adjust to your contract.
   kimi-for-coding:
-    input_per_million: 0
-    output_per_million: 0
+    input_per_million: 6.50
+    output_per_million: 27.00
   Qwen/Qwen2.5-7B-Instruct:
     input_per_million: 0
     output_per_million: 0
