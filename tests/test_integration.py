@@ -39,10 +39,22 @@ def client():
 
 @pytest.fixture
 def collected_feed_client(client):
-    from db.database import set_last_full_refresh_ts
+    from core.user_feedback import resolve_scoring_contract
+    from db.database import set_last_full_refresh_ts, set_rss_round
+    from utils.helpers import strategy_cache_key
 
     # These cases exercise an empty but successfully completed collection.
     set_last_full_refresh_ts(int(time.time()))
+    # Production writes a round for every completed source, including a
+    # zero-selection one. /cached_feed reads this source-level evidence.
+    cache_key = strategy_cache_key(
+        "http://127.0.0.1:1200/cls/telegraph/watch",
+        resolve_scoring_contract(app_module.config.cfg, register_snapshot=False),
+    )
+    set_rss_round(
+        cache_key,
+        "<rss><channel><!-- ai-filter-round-complete --></channel></rss>",
+    )
     return client
 
 
