@@ -94,6 +94,19 @@ def test_insider_trading_rule_protects_regulatory_consultations():
     assert hit[1] == "公告噪音"
 
 
+def test_insider_trading_rule_protects_final_regulatory_documents():
+    cfg = load_config()
+    for title in (
+        "中国证监会发布《证券市场内幕交易案件行政处罚实施规则》",
+        "中国证监会发布《证券市场内幕交易案件行政处罚管理办法》",
+        "中国证监会发布《证券市场内幕交易案件行政处罚实施细则》",
+        "中国证监会发布《证券市场内幕交易案件行政处罚规范性文件》",
+    ):
+        assert _match_local_reject(title, cfg) is None
+    hit = _match_local_reject("某公司因内幕交易被立案调查", cfg)
+    assert hit is not None and hit[0] == 2.0
+
+
 def test_quiet_mode_supports_slot_level_threshold_raise():
     cfg = {
         "quiet_mode": {
