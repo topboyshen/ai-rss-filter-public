@@ -295,7 +295,7 @@ def test_frozen_result_json_is_bounded_and_cannot_include_configuration():
 
 
 def test_defaults_are_hard_limits():
-    assert journal.MAX_RECORDS == 4096 and journal.MAX_ACTIVE_RECORDS == 128
+    assert journal.MAX_RECORDS == 8192 and journal.MAX_ACTIVE_RECORDS == 128
     assert journal.MAX_ATTEMPTS == 3 and journal.MAX_RECORD_BYTES == 256 * 1024
     assert journal.TTL_SECONDS == 86400
     with pytest.raises(journal.ContinuationInvalid):
