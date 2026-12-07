@@ -57,6 +57,12 @@ def _complete_collection(*, with_article):
         },
         successful_at=now,
     )
+    # Production writes a round for every completed source, including a
+    # zero-selection one. Readiness reads that source-level evidence.
+    database.set_rss_round(
+        feed_routes.strategy_cache_key(FEED, feed_routes._cfg()),
+        "<rss><channel><!-- ai-filter-round-complete --></channel></rss>",
+    )
     shared.set_refresh_running(False)
 
 
@@ -152,10 +158,10 @@ def test_disabled_source_still_returns_valid_empty_rss(subscription):
 
 
 def test_readiness_failure_does_not_return_a_successful_empty_feed(subscription, monkeypatch):
-    def unavailable():
+    def unavailable(*_args, **_kwargs):
         raise RuntimeError("synthetic readiness read error")
 
-    monkeypatch.setattr(feed_routes.DB, "get_last_full_refresh_ts", unavailable)
+    monkeypatch.setattr(feed_routes.DB, "get_rss_round", unavailable)
     response = subscription()
 
     assert response.status_code == 503
