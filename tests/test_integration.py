@@ -37,6 +37,27 @@ def client():
         app_module.config.cfg.setdefault("security", {})["api_key"] = orig_key
 
 
+@pytest.fixture
+def collected_feed_client(client):
+    from core.user_feedback import resolve_scoring_contract
+    from db.database import set_last_full_refresh_ts, set_rss_round
+    from utils.helpers import strategy_cache_key
+
+    # These cases exercise an empty but successfully completed collection.
+    set_last_full_refresh_ts(int(time.time()))
+    # Production writes a round for every completed source, including a
+    # zero-selection one. /cached_feed reads this source-level evidence.
+    cache_key = strategy_cache_key(
+        "http://127.0.0.1:1200/cls/telegraph/watch",
+        resolve_scoring_contract(app_module.config.cfg, register_snapshot=False),
+    )
+    set_rss_round(
+        cache_key,
+        "<rss><channel><!-- ai-filter-round-complete --></channel></rss>",
+    )
+    return client
+
+
 def test_collect_only_never_touches_requested_external_database(tmp_path):
     """Collection must override caller paths before importing the Flask app."""
     project_root = Path(__file__).resolve().parents[1]
@@ -139,9 +160,9 @@ class TestSecurityControls:
         resp = client.get("/cached_feed?url=http://169.254.169.254/latest/meta-data/")
         assert resp.status_code == 400
 
-    def test_ssrf_allowed_rsshub_feed(self, client):
+    def test_ssrf_allowed_rsshub_feed(self, collected_feed_client):
         """config 中配置的 RSSHub 源应被放行"""
-        resp = client.get("/cached_feed?url=http://127.0.0.1:1200/cls/telegraph/watch")
+        resp = collected_feed_client.get("/cached_feed?url=http://127.0.0.1:1200/cls/telegraph/watch")
         # 即使返回空 RSS，也应是 200（不是 400 被 SSRF 拦截）
         assert resp.status_code == 200
         assert b"rss" in resp.data.lower() or b"xml" in resp.data.lower()
@@ -319,8 +340,8 @@ class TestRateLimit:
 
 
 class TestCachedFeedFallback:
-    def test_cached_feed_returns_rss_structure(self, client):
-        resp = client.get("/cached_feed?url=http://127.0.0.1:1200/cls/telegraph/watch")
+    def test_cached_feed_returns_rss_structure(self, collected_feed_client):
+        resp = collected_feed_client.get("/cached_feed?url=http://127.0.0.1:1200/cls/telegraph/watch")
         assert resp.status_code == 200
         data = resp.data.decode()
         assert "<rss" in data

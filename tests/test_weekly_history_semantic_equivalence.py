@@ -6,6 +6,7 @@ an unbounded internal deadline only in this test, never the public builder.
 """
 import sqlite3
 from datetime import date, datetime
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -205,12 +206,87 @@ def _large_history_reference(oracle, conn, owner, monkeypatch):
         assert config is registry
         return normalized
 
+    # Source identification is pure for one registry. The 60,000 history rows
+    # share one media host and one feed name, so keep the frozen resolver's
+    # exact pure sub-results instead of repeating host and registry work.
+    base_publisher_url = oracle.daily._publisher_url
+    base_resolve_publisher = oracle.daily.resolve_publisher
+    base_host = publisher["_host"]
+    base_internal_host = publisher["_is_internal_host"]
+    base_registrable_domain = publisher["_registrable_domain"]
+    base_domain_identity = publisher["_publisher_domain_identity"]
+    base_route_identity = publisher["_publisher_route_identity"]
+    resolved_publishers: dict[tuple[object, object, int], dict[str, object]] = {}
+    domain_identities: dict[tuple[str, int], dict[str, object] | None] = {}
+    route_identities: dict[tuple[str, tuple[str, ...], int], dict[str, object]] = {}
+
+    @lru_cache(maxsize=None)
+    def cached_publisher_url(value):
+        return base_publisher_url(value)
+
+    @lru_cache(maxsize=None)
+    def cached_host(value):
+        return base_host(value)
+
+    @lru_cache(maxsize=None)
+    def cached_internal_host(host):
+        return base_internal_host(host)
+
+    @lru_cache(maxsize=None)
+    def cached_registrable_domain(host):
+        return base_registrable_domain(host)
+
+    def cached_domain_identity(host, *, registry):
+        key = (host, id(registry))
+        if key not in domain_identities:
+            domain_identities[key] = base_domain_identity(host, registry=registry)
+        return domain_identities[key]
+
+    def cached_route_identity(host, trusted_routes, *, registry):
+        key = (host, trusted_routes, id(registry))
+        if key not in route_identities:
+            route_identities[key] = base_route_identity(
+                host, trusted_routes, registry=registry,
+            )
+        return route_identities[key]
+
+    def cached_resolve_publisher(source_uri, source_name="", *, config=None):
+        key = (source_uri, source_name, id(config))
+        try:
+            return resolved_publishers[key]
+        except KeyError:
+            identity = base_resolve_publisher(source_uri, source_name, config=config)
+            resolved_publishers[key] = identity
+            return identity
+
+    # The frozen classifier revisits each history row in several passes. The
+    # semantic key is pure, so compute it once per immutable evidence row.
+    base_semantic_key = oracle.daily._semantic_key
+    semantic_keys: dict[tuple[str, str, str], tuple[str, str]] = {}
+
+    def cached_semantic_key(item):
+        key = (item["evidence_id"], item["claim_text"], item["stance"])
+        try:
+            return semantic_keys[key]
+        except KeyError:
+            semantic_key = base_semantic_key(item)
+            semantic_keys[key] = semantic_key
+            return semantic_key
+
     # These three SQL values repeat in all 60,000 rows. Decode other fields
     # normally, including each distinct claim and source link.
     repeated = {text.encode(): text for text in (owner, "supports", "https://history.test/feed")}
     with monkeypatch.context() as patch:
         patch.setattr(conn, "text_factory", lambda value: repeated.get(value) or value.decode())
         patch.setitem(publisher, "_normalize_registry", fixed_registry)
+        patch.setitem(publisher, "_host", cached_host)
+        patch.setitem(publisher, "_is_internal_host", cached_internal_host)
+        patch.setitem(publisher, "_registrable_domain", cached_registrable_domain)
+        patch.setitem(publisher, "_publisher_domain_identity", cached_domain_identity)
+        patch.setitem(publisher, "_publisher_route_identity", cached_route_identity)
+        patch.setattr(oracle.daily, "_publisher_url", cached_publisher_url)
+        patch.setattr(oracle.daily, "resolve_publisher", cached_resolve_publisher)
+        patch.setattr(oracle.daily, "_semantic_key", cached_semantic_key)
         # The frozen classifier revisits the same headlines in several passes.
         # Keep its exact results for the history, current claim and event title.
         patch.setattr(oracle.daily, "_TEXT_CACHE_SIZE", 60_002)
@@ -252,16 +328,25 @@ def test_sixty_thousand_long_history_full_report_equals_frozen_oracle(old_report
     database.init_db()
     old = BEFORE - daily.REPEAT_LOOKBACK_SECONDS - 60001
     with database.get_connection() as conn:
+        # The database is disposable and the report never relies on durability.
+        conn.execute("PRAGMA synchronous=OFF")
         owner = resolve_or_create_event(
             conn, {"semantic-sixty-thousand": "root"}, title="甲公司项目最新进度", event_type="policy",
             priority=9, occurred_at=old, now=old,
         )
-        conn.executemany(
-            "INSERT INTO event_evidence (evidence_id,event_id,source_uri,source_name,claim_key,claim_text,"
-            "stance,observed_at,created_at,updated_at) VALUES (?, ?, ?, ?, ?, ?, 'supports', ?, ?, ?)",
-            ((f"{i:08x}-0000-4000-8000-000000000000", owner, f"https://history.test/{i}",
-              "https://history.test/feed", f"history:{i}", f"甲公司历史明细{i}，" + "项目描述" * 100,
-              old + i, old + i, old + i) for i in reversed(range(60000))),
+        # Generate the same 60,000 rows inside SQLite. Binding 60,000 Python
+        # strings costs seconds before the report under test even starts.
+        conn.execute(
+            "WITH RECURSIVE seq(i) AS ("
+            "SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i < 59999"
+            ") INSERT INTO event_evidence ("
+            "evidence_id,event_id,source_uri,source_name,claim_key,claim_text,"
+            "stance,observed_at,created_at,updated_at) "
+            "SELECT printf('%08x-0000-4000-8000-000000000000', i), ?, "
+            "'https://history.test/' || i, 'https://history.test/feed', 'history:' || i, "
+            "'甲公司历史明细' || i || '，' || replace(hex(zeroblob(100)), '00', '项目描述'), "
+            "'supports', ? + i, ? + i, ? + i FROM seq ORDER BY i DESC",
+            (owner, old, old, old),
         )
         upsert_event_evidence(
             conn, owner, source_uri="https://news.test/current", claim_key="current",
