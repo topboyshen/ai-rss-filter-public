@@ -1046,6 +1046,18 @@ def cached_feed():
         return feed_unavailable_response()
     if query_failed:
         return feed_unavailable_response()
+    configured_feed = DB.get_feed_config(cfg, target_url)
+    if configured_feed and configured_feed.get("enabled", True):
+        try:
+            # No selected items is a valid result only after the initial
+            # collection. A source can finish before the full refresh commits.
+            if DB.get_last_full_refresh_ts() <= 0:
+                source_key = resolve_feed_url_to_cache_key(target_url, cfg)
+                if DB.get_rss_round(strategy_cache_key(source_key, cfg)) is None:
+                    return feed_unavailable_response()
+        except Exception as exc:
+            logger.warning("[cached_feed] initial collection state unavailable: %s", type(exc).__name__)
+            return feed_unavailable_response()
     empty_rss = build_rss_xml(
         [], "AI-Filter 暂无高分情报", "", request.base_url, cfg,
         channel_description="当前源暂无达到阈值的高分情报",
