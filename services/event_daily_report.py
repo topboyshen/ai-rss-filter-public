@@ -34,6 +34,8 @@ from core.asset_mapping import is_direct_security_mention
 from core.digest_engine import _SOURCE_PROVIDERS
 from db.database import get_read_only_connection
 from services import display_title_fold
+from services.event_possible_same_display import fold_event_possible_same_entries
+from services.event_possible_same_read import active_possible_same_pairs
 from services.event_radar_query import (
     _PUBLIC_SCORE_PATH_VALUES,
     EventRadarQueryError,
@@ -1508,16 +1510,33 @@ def build_daily_report(
     blocks = _page_daily_blocks(blocks, day.isoformat(), block)
     _materialize_daily_blocks(conn, blocks, candidates, members, metadata["cutoff"])
     possible_same_folded = 0
+    try:
+        event_possible_same_pairs = [
+            tuple(pair["event_ids"]) for pair in active_possible_same_pairs(conn)
+        ]
+    except sqlite3.Error:
+        event_possible_same_pairs = []
+    event_possible_same_folded = 0
     for report_block in blocks:
         folded_entries, folded_n = fold_possible_same_report_entries(
             list(report_block.get("entries") or []),
         )
+        folded_entries, event_folded_n = fold_event_possible_same_entries(
+            folded_entries,
+            event_possible_same_pairs,
+        )
         report_block["entries"] = folded_entries
         possible_same_folded += folded_n
+        event_possible_same_folded += event_folded_n
     return {
         **metadata,
         "blocks": blocks,
         "possible_same_groups_folded": possible_same_folded,
+        **(
+            {"event_possible_same_groups_folded": event_possible_same_folded}
+            if event_possible_same_folded
+            else {}
+        ),
         "pagination_block": block,
         "pagination_notice": (
             "每次翻页按当前已有记录重建，排序可能变化；这不是固定快照。"
