@@ -62,6 +62,7 @@ def test_compose_projects_only_explicit_role_credentials_without_env_file():
         "ai-filter-api": {
             "PUBLIC_BASE_URL",
             "AI_FILTER_API_KEY",
+            "AI_FILTER_EVENT_WORKBENCH",
             "KIMI_CODE_API_KEY",
             "LLM_API_KEY",
             "MINIFLUX_WEBHOOK_SECRET",

@@ -24,7 +24,7 @@ from services.event_possible_same_display import fold_event_possible_same_entrie
 from services.event_possible_same_read import active_possible_same_pairs
 from services.event_radar_query import EventRadarQueryError, EventRadarUnavailableError
 from services.event_report_cache import SingleFlightReportCache
-from utils.report_paging import parse_weekly_paging
+from utils.report_paging import CORRECTION_PREVIEW_LIMITS, parse_weekly_paging
 
 logger = logging.getLogger(__name__)
 
@@ -498,7 +498,7 @@ def _page_blocks(blocks: list[dict[str, Any]], week: str, selected: str | None) 
 
 def _build_weekly_report(
     conn: sqlite3.Connection, week_start: date, now: int, deadline: float,
-    *, block: str | None = None, page: int = 1,
+    *, block: str | None = None, page: int = 1, workbench: bool = False,
 ) -> dict[str, Any]:
     week_start = parse_report_week(week_start.isoformat(), now=now)
     window = report_window(week_start, now)
@@ -521,7 +521,7 @@ def _build_weekly_report(
         rows, roots, members, history, daily._load_event_rows(conn, set(roots.values())),
         {},
     )
-    groups, folded = daily._merge_duplicate_groups(groups)
+    groups, folded = daily._merge_duplicate_groups(groups, keep_components=workbench)
     group_keys = [daily._matching_headline_keys(group) for group in groups]
     headline_keys = {key for keys in group_keys for key in keys}
     lookback = daily._lookback_index(lookback_rows, headline_keys=headline_keys)
@@ -553,6 +553,16 @@ def _build_weekly_report(
     state, label = _data_state(
         coverage, window, len(rows), missing_dates, truncated, lookback_truncated, history_truncated,
     )
+    overview_url = "/dashboard/events/weekly?" + urlencode({"week": week_start.isoformat()})
+    shown = CORRECTION_PREVIEW_LIMITS.get(block) if workbench else None
+    summary = daily._workbench_summary(
+        groups, candidates, members, lookback, _classify_week, overview_url, shown=shown, page=page,
+    ) if workbench else None
+    if shown is not None:
+        return {
+            **_header(week_start, window, now), "workbench": summary, "overview_url": overview_url,
+            "data_state": state, "data_state_label": label,
+        }
     blocks = daily._assemble_blocks(
         items, state, label, block_pages={block: page} if block else {},
     )
@@ -579,6 +589,7 @@ def _build_weekly_report(
         event_possible_same_folded += event_folded_n
     return {
         **_header(week_start, window, now),
+        **({"workbench": summary} if workbench else {}),
         "data_state": state,
         "data_state_label": label,
         "freshness": daily._freshness(coverage, window),
@@ -601,24 +612,24 @@ def _build_weekly_report(
         "repeat_evidence_count": repeated_rows,
         "display_min_priority": daily.DISPLAY_MIN_PRIORITY,
         "pagination_block": block,
-        "overview_url": "/dashboard/events/weekly?" + urlencode({"week": week_start.isoformat()}),
+        "overview_url": overview_url,
         "pagination_notice": "每次翻页按当前已有记录重建，排序可能变化；这不是固定快照。",
     }
 
 
 def build_weekly_report(
-    conn: sqlite3.Connection, week_start: date, now: int, *, block=None, page=None,
+    conn: sqlite3.Connection, week_start: date, now: int, *, block=None, page=None, workbench: bool = False,
 ) -> dict[str, Any]:
     """Apply a SQL/phase time budget, not a hard deadline inside Python loops."""
     try:
-        block, page = parse_weekly_paging(block, page)
+        block, page = parse_weekly_paging(block, page, workbench=workbench)
     except ValueError as exc:
         raise EventRadarQueryError("invalid weekly report paging") from exc
     deadline = time.monotonic() + MAX_REPORT_SECONDS
     conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
     try:
         with daily._report_text_cache():
-            result = _build_weekly_report(conn, week_start, now, deadline, block=block, page=page)
+            result = _build_weekly_report(conn, week_start, now, deadline, block=block, page=page, workbench=workbench)
         _check_deadline(deadline)
         return result
     finally:
@@ -629,14 +640,14 @@ def clear_weekly_cache() -> None:
     _REPORT_CACHE.clear()
 
 
-def _compute_weekly_report(week_start: date, block, page, now: int | None) -> dict[str, Any]:
+def _compute_weekly_report(week_start: date, block, page, now: int | None, *, workbench: bool = False) -> dict[str, Any]:
     """Read one fresh report; ``now`` is taken at build time unless fixed."""
     current = int(time.time()) if now is None else int(now)
     try:
         with get_read_only_connection() as conn:
             conn.execute("BEGIN")
             try:
-                return build_weekly_report(conn, week_start, current, block=block, page=page)
+                return build_weekly_report(conn, week_start, current, block=block, page=page, workbench=workbench)
             finally:
                 if conn.in_transaction:
                     conn.rollback()
@@ -680,12 +691,15 @@ def _data_marker(current_week: bool) -> tuple[int, ...]:
 
 
 def load_weekly_report(
-    week_value: object = None, *, now: int | None = None, block=None, page=None,
+    week_value: object = None, *, now: int | None = None, block=None, page=None, workbench: bool = False,
 ) -> dict[str, Any]:
     current = int(time.time()) if now is None else int(now)
-    week_start = parse_report_week(week_value, now=current)
+    week_start = (
+        _week_bounds(current)[1] if workbench and week_value is None
+        else parse_report_week(week_value, now=current)
+    )
     try:
-        selected, number = parse_weekly_paging(block, page)
+        selected, number = parse_weekly_paging(block, page, workbench=workbench)
         if selected is not None and week_value is None:
             raise ValueError("paging requires an explicit week")
     except ValueError as exc:
@@ -693,17 +707,17 @@ def load_weekly_report(
     page = number if selected else None
     if now is not None:
         # A caller-fixed clock is a deterministic reconstruction: never cached.
-        return _compute_weekly_report(week_start, selected, page, now)
+        return _compute_weekly_report(week_start, selected, page, now, workbench=workbench)
     is_current = week_start == _week_bounds(current)[1]
     key = (
-        database.DB_PATH, week_start.isoformat(), selected, page,
+        database.DB_PATH, week_start.isoformat(), selected, page, workbench,
         datetime.fromtimestamp(current, daily.REPORT_TZ).date().isoformat(),
     )
     return _REPORT_CACHE.get(
         key,
         ttl=CURRENT_WEEK_CACHE_SECONDS if is_current else PAST_WEEK_CACHE_SECONDS,
         marker=_data_marker(is_current),
-        build=lambda: _compute_weekly_report(week_start, selected, page, None),
+        build=lambda: _compute_weekly_report(week_start, selected, page, None, workbench=workbench),
     )
 
 

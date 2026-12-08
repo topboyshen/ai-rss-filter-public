@@ -85,6 +85,7 @@ services:
       AI_FILTER_RSSHUB_BASE_URL: http://rsshub:1200
       AI_FILTER_WEB_BASE_URL: http://ai-filter-web:5000
       AI_FILTER_ROLE: web
+      AI_FILTER_EVENT_WORKBENCH: ${AI_FILTER_EVENT_WORKBENCH:-preview}
       AI_FILTER_DASHBOARD_SNAPSHOTS: "1"
       AI_FILTER_DASHBOARD_SNAPSHOT_DIR: /app/data/dashboard_snapshots
       AI_FILTER_TRUSTED_PROXY_HOST: ai-filter-web

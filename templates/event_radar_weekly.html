@@ -7,6 +7,7 @@
   <title>事件周报 {{ report.start_date }} — {{ report.end_date }}{% if report.pagination_block %} · {{ report.blocks[0].label }} · 第 {{ report.blocks[0].pagination.page }} 页{% endif %} · AI-Filter</title>
   <style>
     {% include 'event_radar_report_styles.html' %}
+    {% if report.workbench %}{% include 'event_workbench_styles.html' %}{% endif %}
     .weekly-report .week-range { margin-top: 4px; color: var(--muted); }
     .weekly-report .report-highlights { padding-left: 1.3em; margin-bottom: 0; }
     .weekly-report .report-highlights li + li { margin-top: 14px; }
@@ -20,7 +21,8 @@
   </style>
 </head>
 <body class="event-report weekly-report">
-  <div class="page-shell">
+  <div class="page-shell{% if report.workbench %} workbench-shell{% endif %}">
+    {% set workbench_weekly = true %}
     <header class="topbar">
       <div>
         <h1>事件周报{% if report.pagination_block %} · {{ report.blocks[0].label }}{% endif %}</h1>
@@ -28,10 +30,16 @@
         <div class="historical-badge" data-testid="historical-badge">按历史入库记录重建的视图，非当周封存周报</div>
         <div class="meta-grid"><span>{{ report.cutoff_label }} · {{ report.generated_at_label }}{% if release_version %} · AI-Filter {{ release_version }}{% endif %}</span></div>
       </div>
+      {% if report.workbench %}{% include 'event_workbench_nav.html' %}{% endif %}
       <nav class="top-actions" aria-label="管理导航">
         <a class="top-link" href="/dashboard/events">返回事件雷达</a>
         <a class="top-link" href="/dashboard/events/daily">事件日报</a>
         <a class="top-link" href="/dashboard">管理总览</a>
+        {% if report.workbench %}
+        <a class="top-link" href="{{ url_for('event_radar.event_weekly_report_page', week=report.week, view='legacy') }}">旧版周报</a>
+        {% elif workbench_available and not report.pagination_block %}
+        <a class="top-link" href="{{ url_for('event_radar.event_weekly_report_page', week=report.week, view='workbench') }}">本周速览</a>
+        {% endif %}
         {% if auth and auth.kind == 'session' %}
         <form method="post" action="/dashboard/logout">
           <input type="hidden" name="csrf_token" value="{{ auth.csrf_token }}">
@@ -41,13 +49,16 @@
       </nav>
     </header>
 
+    {% if report.workbench %}{% include 'event_workbench_summary.html' %}{% endif %}
     <section class="panel" aria-label="报告范围与数据新鲜度" data-testid="report-scope">
       <form class="date-form" method="get" action="/dashboard/events/weekly">
-        {% if report.prev_week %}<a href="/dashboard/events/weekly?week={{ report.prev_week }}">← 前一周</a>{% endif %}
+        {% if report.prev_week %}<a href="/dashboard/events/weekly?week={{ report.prev_week }}{% if request.args.get('view') %}&amp;view={{ request.args.get('view') }}{% endif %}">← 前一周</a>{% endif %}
+        {% if request.args.get('view') %}<input type="hidden" name="view" value="{{ request.args.get('view') }}">{% endif %}
         <label>周一起始日期 <input type="date" name="week" value="{{ report.week }}" min="{{ report.min_week }}" max="{{ report.max_week }}" step="7" required></label>
         <button type="submit">查看</button>
-        {% if report.next_week %}<a href="/dashboard/events/weekly?week={{ report.next_week }}">后一周 →</a>{% endif %}
+        {% if report.next_week %}<a href="/dashboard/events/weekly?week={{ report.next_week }}{% if request.args.get('view') %}&amp;view={{ request.args.get('view') }}{% endif %}">后一周 →</a>{% endif %}
       </form>
+      {% if report.workbench %}<details><summary>逐日覆盖与报告口径</summary>{% endif %}
       <div class="meta-grid" style="margin-top:10px">
         <span><strong>{{ report.cutoff_label }}</strong></span>
         {% if report.is_current_week %}<span class="state-warning" data-testid="partial-week">本周尚未结束，仅展示截至当前已入库的记录。</span>{% endif %}
@@ -68,6 +79,7 @@
           {% for day in report.coverage_days %}<li>{{ day.date }}<br>{% if day.evidence_count is not none %}{{ day.evidence_count }} 条入库{% elif day.has_evidence %}已入库，计数不完整{% else %}无入库记录{% endif %}{% if day.partial %} · 当日未结束{% endif %}</li>{% endfor %}
         </ul>
       </div>
+      {% if report.workbench %}</details>{% endif %}
     </section>
 
     {% if report.pagination_block %}
@@ -75,7 +87,7 @@
       <a href="{{ report.overview_url }}">← 返回本周概览</a>
       <span>当前仅展示{{ report.blocks[0].label }} · 第 {{ report.blocks[0].pagination.page }} / {{ report.blocks[0].pagination.page_count }} 页</span>
     </nav>
-    {% else %}
+    {% elif not report.workbench %}
     <section class="panel" aria-labelledby="highlights-title" data-testid="weekly-highlights">
       <div class="block-head"><h2 id="highlights-title">本周关注条目</h2></div>
       <p class="assoc">{{ report.highlights_label }}；最多 5 条，以下文字来自对应事件的已有记录。</p>

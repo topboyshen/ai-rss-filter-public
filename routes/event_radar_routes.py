@@ -24,6 +24,8 @@ from routes.browser_auth import (
     get_dashboard_auth,
     request_prefers_html,
 )
+from routes.event_workbench_access import workbench_mode
+from routes.event_workbench_tracking_routes import tracking_button_state
 from routes.security import rate_limit
 from routes.shared import _cfg
 from services.event_radar_query import (
@@ -37,20 +39,21 @@ from services.event_daily_report import load_daily_report
 from services.event_home_digest import load_home_event_digest
 from services.event_possible_same_read import possible_same_peer_events
 from services.event_weekly_report import load_weekly_report
+from services.event_workbench_timeline import build_workbench_timeline
 from services.release_info import release_version
 from services.navigation_origins import dashboard_origin
-from utils.report_paging import parse_report_paging, parse_weekly_paging
+from utils.report_paging import CORRECTION_PREVIEW_LIMITS, parse_report_paging, parse_weekly_paging
 
 
 logger = logging.getLogger(__name__)
 event_radar_bp = Blueprint("event_radar", __name__)
 _MARKET_TZ = ZoneInfo("Asia/Shanghai")
 _ALLOWED_QUERY_KEYS = frozenset(
-    {"event_id", "cursor", "limit", "tab", "has_stocks"}
+    {"event_id", "cursor", "limit", "tab", "has_stocks", "view"}
 )
 _CARD_ALLOWED_QUERY_KEYS = frozenset({"limit"})
-_DAILY_ALLOWED_QUERY_KEYS = frozenset({"date", "block", "page"})
-_WEEKLY_ALLOWED_QUERY_KEYS = frozenset({"week", "block", "page"})
+_DAILY_ALLOWED_QUERY_KEYS = frozenset({"date", "block", "page", "view"})
+_WEEKLY_ALLOWED_QUERY_KEYS = frozenset({"week", "block", "page", "view"})
 _CARD_DEFAULT_LIMIT = 8
 _CARD_MAX_LIMIT = 30
 # 主页摘要卡只承担“高价值事件 -> 有原文证据的非概念个股映射”速览。低分事件、
@@ -347,6 +350,7 @@ def _source_view(raw: dict[str, Any], feed_names: dict[str, str]) -> dict[str, A
     observations = []
     for raw_observation in source.get("observations", []):
         observation = dict(raw_observation)
+        observation["publisher"] = _source_label(observation, feed_names)
         observed = _time_view(observation.get("observed_at"))
         observation["observed_at_label"] = observed["label"]
         observation["observed_at_iso"] = observed["iso"]
@@ -786,6 +790,8 @@ def _news_kind_view(detail: dict[str, Any]) -> dict[str, str]:
 
 
 def _render_model(model: dict[str, Any], auth: Any) -> Response:
+    view = request.args.get("view", "")
+    use_workbench = _use_workbench(view)
     events = [_event_view(item) for item in model["events"]]
     detail = model.get("detail") or {}
     selected = None
@@ -830,6 +836,7 @@ def _render_model(model: dict[str, Any], auth: Any) -> Response:
     has_stocks = bool((model.get("filters") or {}).get("has_stocks"))
     active_tab = "reaction" if model["tab"] == "market" else model["tab"]
     read_at = _time_view(model.get("read_at"))
+    tracked = tracking_button_state(auth, selected["event_id"]) if use_workbench and selected else None
     rendered = render_template(
         "event_radar.html",
         events=events,
@@ -847,6 +854,13 @@ def _render_model(model: dict[str, Any], auth: Any) -> Response:
         similarities=similarities,
         provenance_shadow=provenance_shadow,
         sources_truncated=bool(detail.get("sources_truncated")),
+        timeline=build_workbench_timeline(
+            sources, sources_truncated=bool(detail.get("sources_truncated")), format_time=_time_view,
+        ) if use_workbench and detail and active_tab == "overview" else None,
+        workbench_view=use_workbench,
+        display_view=view or ("workbench" if use_workbench else ""),
+        workbench_available=workbench_mode() != "off",
+        tracked=tracked,
         outcomes_truncated=bool(detail.get("outcomes_truncated")),
         similarities_truncated=bool(detail.get("similarities_truncated")),
         page_limit=int(pagination.get("limit") or 30),
@@ -1002,7 +1016,7 @@ def event_radar_page() -> Response:
             # ambiguous input instead of silently selecting one value.
             next_args = {
                 key: request.args.getlist(key)
-                for key in ("event_id", "has_stocks", "tab")
+                for key in ("event_id", "has_stocks", "tab", "view")
                 if key in request.args
             }
             return dashboard_login_redirect(
@@ -1012,6 +1026,10 @@ def event_radar_page() -> Response:
 
     try:
         values = _query_values()
+        view = _workbench_view()
+        use_workbench = _use_workbench(view)
+        if use_workbench and set(request.args) <= {"view"}:
+            return apply_browser_security_headers(redirect(url_for("event_radar.event_workbench_today")))
         model = load_event_radar(
             event_id=values["event_id"],
             cursor=values["cursor"],
@@ -1039,6 +1057,8 @@ def event_radar_page() -> Response:
             redirect_args["limit"] = model["pagination"]["limit"]
         if (model.get("filters") or {}).get("has_stocks"):
             redirect_args["has_stocks"] = 1
+        if view:
+            redirect_args["view"] = view
         target = url_for("event_radar.event_radar_page", **redirect_args)
         return apply_browser_security_headers(redirect(target, code=308))
     return _render_model(model, auth)
@@ -1046,25 +1066,38 @@ def event_radar_page() -> Response:
 
 def _daily_report_source_labels(report: dict[str, Any]) -> None:
     feed_names = _feed_name_map()
-    for block in report.get("blocks") or []:
+    for block in [*(report.get("blocks") or []), report.get("workbench") or {}]:
         for item in block.get("entries") or []:
-            for source in item.get("sources") or []:
+            sources = list(item.get("sources") or [])
+            sources.extend(
+                item[key] for key in ("initial_source", "correction_source") if item.get(key)
+            )
+            for source in sources:
                 source["publisher"] = _source_label(
                     {"source_name": source.get("source_name"), "url": source.get("url")},
                     feed_names,
                 )
 
 
-@event_radar_bp.route("/dashboard/events/daily", methods=["GET"])
-@rate_limit(max_requests=60, window_seconds=60)
-def event_daily_report_page() -> Response:
-    """Deterministic daily change report; no model call and no write."""
+def _workbench_view() -> str:
+    view = request.args.get("view", "")
+    if "view" in request.args and view not in {"legacy", "workbench"}:
+        raise EventRadarQueryError("invalid event workbench view")
+    return view
+
+
+def _use_workbench(view: str) -> bool:
+    mode = workbench_mode()
+    return mode != "off" and (view == "workbench" or mode == "on" and view != "legacy")
+
+
+def _serve_daily_report(*, landing: bool = False) -> Response:
     auth = get_dashboard_auth()
     supplied = request.args.getlist("date")
     if auth is None:
         if request.headers.get("X-API-Key") is None and request_prefers_html():
-            next_path = "/dashboard/events/daily"
-            if request.args:
+            next_path = request.path
+            if request.args and not landing:
                 candidate = f"{next_path}?{urlencode(list(request.args.items(multi=True)))}"
                 safe_candidate = _safe_next(candidate)
                 if safe_candidate != "/dashboard":
@@ -1077,14 +1110,21 @@ def event_daily_report_page() -> Response:
     ):
         return browser_error("Invalid event daily report query", 400)
     try:
-        block, page = parse_report_paging(request.args.get("block"), request.args.get("page"))
-    except ValueError:
+        view = _workbench_view()
+        block, page = parse_report_paging(
+            request.args.get("block"), request.args.get("page"),
+            workbench=view == "workbench" and workbench_mode() != "off",
+        )
+    except (ValueError, EventRadarQueryError):
         return browser_error("Invalid event daily report query", 400)
     if block is not None and not supplied:
         return browser_error("Invalid event daily report query", 400)
+    overflow = block in CORRECTION_PREVIEW_LIMITS
+    use_workbench = overflow or (block is None and _use_workbench("workbench" if landing else view))
     try:
+        options = {"workbench": True} if use_workbench else {}
         report = load_daily_report(
-            supplied[0] if supplied else None, block=block, page=page if block else None,
+            supplied[0] if supplied else None, block=block, page=page if block else None, **options,
         )
     except EventRadarQueryError:
         return browser_error("Invalid event daily report query", 400)
@@ -1093,12 +1133,30 @@ def event_daily_report_page() -> Response:
         return browser_error("Event daily report unavailable", 503)
     _daily_report_source_labels(report)
     rendered = render_template(
-        "event_radar_daily.html",
+        "event_workbench_corrections.html" if overflow else ("event_workbench.html" if landing else "event_radar_daily.html"),
         report=report,
         auth=auth,
+        workbench_available=workbench_mode() != "off",
         release_version=release_version(),
     )
     return apply_browser_security_headers(Response(rendered, mimetype="text/html"))
+
+
+@event_radar_bp.route("/dashboard/events/today", methods=["GET"])
+@rate_limit(max_requests=60, window_seconds=60)
+def event_workbench_today() -> Response:
+    if workbench_mode() == "off":
+        return apply_browser_security_headers(redirect(url_for("event_radar.event_radar_page")))
+    if request.args:
+        return browser_error("Invalid event workbench query", 400)
+    return _serve_daily_report(landing=True)
+
+
+@event_radar_bp.route("/dashboard/events/daily", methods=["GET"])
+@rate_limit(max_requests=60, window_seconds=60)
+def event_daily_report_page() -> Response:
+    """Deterministic daily change report."""
+    return _serve_daily_report()
 
 
 @event_radar_bp.route("/dashboard/events/weekly", methods=["GET"])
@@ -1123,17 +1181,22 @@ def event_weekly_report_page() -> Response:
     ):
         return browser_error("Invalid event weekly report query", 400)
     try:
-        block, page = parse_weekly_paging(request.args.get("block"), request.args.get("page"))
-    except ValueError:
+        view = _workbench_view()
+        block, page = parse_weekly_paging(
+            request.args.get("block"), request.args.get("page"),
+            workbench=view == "workbench" and workbench_mode() != "off",
+        )
+    except (ValueError, EventRadarQueryError):
         return browser_error("Invalid event weekly report query", 400)
     if block is not None and not supplied:
         return browser_error("Invalid event weekly report query", 400)
     try:
         week = supplied[0] if supplied else None
-        report = (
-            load_weekly_report(week, block=block, page=page)
-            if block is not None else load_weekly_report(week)
-        )
+        overflow = block in CORRECTION_PREVIEW_LIMITS
+        options = {"block": block, "page": page} if block else {}
+        if overflow or (block is None and _use_workbench(view)):
+            options["workbench"] = True
+        report = load_weekly_report(week, **options)
     except EventRadarQueryError:
         return browser_error("Invalid event weekly report query", 400)
     except EventRadarUnavailableError:
@@ -1143,7 +1206,8 @@ def event_weekly_report_page() -> Response:
         return response
     _daily_report_source_labels(report)
     rendered = render_template(
-        "event_radar_weekly.html", report=report, auth=auth,
+        "event_workbench_corrections.html" if overflow else "event_radar_weekly.html", report=report, auth=auth,
+        workbench_available=workbench_mode() != "off",
         release_version=release_version(),
     )
     return apply_browser_security_headers(Response(rendered, mimetype="text/html"))

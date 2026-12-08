@@ -107,6 +107,61 @@ def _event(database, title="本周入库检查事件", *, day=30, month=9, prior
     return event_id
 
 
+@pytest.mark.parametrize("mode,initial_status", [("preview", 200), ("on", 302), ("off", 200), ("invalid", 200)])
+def test_event_workbench_rollout_and_legacy_fallback(browser, monkeypatch, mode, initial_status):
+    client, _, database = browser
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", mode)
+    name = "甲公司正式披露收购方案"
+    event_id = _event(database, name, day=6, month=10)
+    root = _get(client, "/dashboard/events")
+    assert root.status_code == initial_status
+    if mode == "on":
+        assert root.location == "/dashboard/events/today"
+    legacy = _get(client, "/dashboard/events?view=legacy")
+    assert legacy.status_code == 200
+    assert "统一事件雷达" in legacy.get_data(as_text=True)
+    preview = _get(client, "/dashboard/events/today")
+    if mode in {"off", "invalid"}:
+        assert preview.status_code == 302
+        assert preview.location == "/dashboard/events"
+        return
+    assert preview.status_code == 200
+    assert "script-src 'none'" in preview.headers["Content-Security-Policy"]
+    html = preview.get_data(as_text=True)
+    assert 'data-testid="workbench-summary"' in html
+    assert name in html
+    assert f'href="https://news.example/{event_id}"' in html
+    # Browser history can reopen this event even when its position changes.
+    assert f'id="change-row-{event_id}" href="#change-evidence-{event_id}"' in html
+    assert f'id="change-evidence-{event_id}" tabindex="-1"' in html
+    assert f'href="#change-row-{event_id}">收起详情</a>' in html
+
+
+def test_workbench_report_modes_login_cutoff_and_paging(browser, monkeypatch):
+    client, auth, database = browser
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "on")
+    name = "乙公司公告完成资产交割"
+    event_id = _event(database, name)
+    target = SELECTED + "&view=workbench"
+    response = client.get(target, base_url=BASE, headers={"Accept": "text/html"})
+    assert response.status_code == 302
+    assert auth._safe_next(target) == target
+    assert _login(client, target).location == target
+    weekly = _get(client, target).get_data(as_text=True)
+    assert weekly.index("workbench-summary") < weekly.index('data-testid="report-scope"')
+    assert f'href="https://news.example/{event_id}"' in weekly
+    assert 'data-testid="workbench-summary"' not in _get(client, SELECTED + "&view=legacy").get_data(as_text=True)
+    assert 'data-testid="workbench-summary"' not in _get(client, SELECTED + "&block=new&page=1").get_data(as_text=True)
+    daily = "/dashboard/events/daily?date=2026-09-30&view=workbench"
+    assert auth._safe_next(daily) == daily
+    assert f'href="https://news.example/{event_id}"' in _get(client, daily).get_data(as_text=True)
+    assert auth._safe_next("/dashboard/events/today") == "/dashboard/events/today"
+    assert auth._safe_next("/dashboard/events?view=workbench") == "/dashboard/events?view=workbench"
+    assert auth._safe_next("/dashboard/events/daily?view=wrong") == "/dashboard"
+    assert _get(client, "/dashboard/events?view=wrong").status_code == 400
+    assert _get(client, "/dashboard/events/today?view=workbench").status_code == 400
+
+
 @pytest.mark.parametrize("target", [
     PATH, SELECTED, PATH + "?week=2026-10-05",
 ])
@@ -475,3 +530,29 @@ def test_report_mobile_layout_keeps_headings_and_evidence_readable():
         assert f'<body class="event-report {name}-report">' in page
         assert "include 'event_radar_report_blocks.html'" in page
         assert "include 'event_radar_report_styles.html'" in page
+
+
+@pytest.mark.parametrize("base", [
+    "/dashboard/events/daily?date=2026-09-30",
+    "/dashboard/events/weekly?week=2026-09-28",
+])
+def test_workbench_omitted_corrections_retain_period_and_login(browser, monkeypatch, base):
+    client, auth, database = browser
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "preview")
+    for i in range(7):
+        _event(database, f"甲{i}公司否认获得重大订单", priority=2 + i / 10)
+    overview = _get(client, base + "&view=workbench").get_data(as_text=True)
+    link = unescape(re.search(r'class="workbench-desktop" href="([^"]+)"', overview).group(1))
+    assert auth._safe_next(link) != "/dashboard"
+    assert client.get(link, base_url=BASE, headers={"Accept": "text/html"}).status_code == 302
+    assert _login(client, link).headers["Location"] == auth._safe_next(link)
+    response = client.get(link, base_url=BASE)
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "速览其余更正" in html and "共 2 条" in html
+    assert "甲1公司" in html and "甲0公司" in html and "甲2公司" not in html
+    assert html.count("查看更正原文") == 2
+    assert _get(client, link.replace("view=workbench", "view=legacy")).status_code == 400
+    assert _get(client, link.replace("after-5", "after-6")).status_code == 400
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "off")
+    assert _get(client, link).status_code == 400

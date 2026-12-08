@@ -233,27 +233,6 @@ def _home_group_key(group):
     return tuple(periods)
 
 
-def _confirmed_plan_update(state):
-    """Require a later publisher statement that changes only the plan's stage."""
-    if state["block"] != "pending":
-        return None
-    latest = max(state["fresh"], key=daily._ingest_order)
-    title = latest["claim_text"]
-    if (daily._PENDING_RE.search(title) or any(mark in title for mark in ("?", "？"))
-            or len(title) >= 1000 or title.endswith(("…", "..."))):
-        return None
-    # Compare the full text. All counterparties, amounts, dates and qualifiers
-    # must match. A later discussion of the same project cannot clear a plan.
-    earlier, count = re.subn(r"已(签约|签署|开工|投产)", r"拟\1", title)
-    if count != 1:
-        return None
-    unresolved = [row for row in state["fresh"] if daily._PENDING_RE.search(row["claim_text"])]
-    if unresolved and all(row["claim_text"] == earlier and row["observed_at"] < latest["observed_at"]
-                          for row in unresolved):
-        return title
-    return None
-
-
 def _build_home_event_digest(conn: sqlite3.Connection, now: int, deadline: float) -> dict[str, Any]:
     day = datetime.fromtimestamp(now, daily.REPORT_TZ).date()
     metadata, items, candidates, members = daily.prepare_daily_report(conn, day, now, group_key=_home_group_key)
@@ -261,7 +240,7 @@ def _build_home_event_digest(conn: sqlite3.Connection, now: int, deadline: float
     completed_plans = {}
     for item in items:
         state = candidates[item["event_id"]][1]
-        completed = _confirmed_plan_update(state)
+        completed = daily.confirmed_plan_update(state)
         if completed:
             item["block"] = state["block"] = "advanced"
             state["pending_language"] = False

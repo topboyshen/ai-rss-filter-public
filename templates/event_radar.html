@@ -917,7 +917,7 @@
   {%- endmacro %}
 
   {% macro event_url(event_id, tab_name='overview', cursor='') -%}
-    /dashboard/events?event_id={{ event_id|urlencode }}&amp;tab={{ tab_name|urlencode }}{% if cursor %}&amp;cursor={{ cursor|urlencode }}{% endif %}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if has_stocks %}&amp;has_stocks=1{% endif %}#event-detail
+    /dashboard/events?event_id={{ event_id|urlencode }}&amp;tab={{ tab_name|urlencode }}{% if cursor %}&amp;cursor={{ cursor|urlencode }}{% endif %}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if has_stocks %}&amp;has_stocks=1{% endif %}{% if display_view %}&amp;view={{ display_view }}{% endif %}#event-detail
   {%- endmacro %}
 
   <a class="skip-link" href="#event-detail">跳到事件详情</a>
@@ -929,6 +929,10 @@
         <div class="top-meta">读取快照 {{ read_at.label }}{% if release_version %} · AI-Filter {{ release_version }}{% endif %}</div>
       </div>
       <nav class="top-actions" aria-label="管理导航">
+        {% if workbench_available %}
+        <a class="top-link" href="/dashboard/events/today">今日</a>
+        {% if auth and auth.kind == 'session' %}<a class="top-link" href="/dashboard/events/tracking">追踪</a>{% endif %}
+        {% endif %}
         <a class="top-link" href="/dashboard">管理总览</a>
         <a class="top-link" href="/dashboard/events/daily">事件日报</a>
         <a class="top-link" href="/dashboard/events/weekly">事件周报</a>
@@ -953,9 +957,9 @@
         </div>
 
         <nav class="stream-filters" aria-label="事件流筛选">
-          <a class="stream-filter" href="/dashboard/events?tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}"
+          <a class="stream-filter" href="/dashboard/events?tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if display_view %}&amp;view={{ display_view }}{% endif %}"
             {% if not has_stocks %}aria-current="true"{% endif %}>全部事件</a>
-          <a class="stream-filter" href="/dashboard/events?has_stocks=1&amp;tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}"
+          <a class="stream-filter" href="/dashboard/events?has_stocks=1&amp;tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if display_view %}&amp;view={{ display_view }}{% endif %}"
             {% if has_stocks %}aria-current="true"{% endif %}>有相关股票</a>
         </nav>
 
@@ -1008,10 +1012,10 @@
         {% if current_cursor or next_cursor %}
         <nav class="stream-footer" aria-label="事件流分页">
           {% if current_cursor %}
-          <a class="pager-link" href="/dashboard/events?tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if has_stocks %}&amp;has_stocks=1{% endif %}">返回最新</a>
+          <a class="pager-link" href="/dashboard/events?tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if has_stocks %}&amp;has_stocks=1{% endif %}{% if display_view %}&amp;view={{ display_view }}{% endif %}">返回最新</a>
           {% else %}<span></span>{% endif %}
           {% if next_cursor %}
-          <a class="pager-link" href="/dashboard/events?cursor={{ next_cursor|urlencode }}&amp;tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if has_stocks %}&amp;has_stocks=1{% endif %}">更早事件</a>
+          <a class="pager-link" href="/dashboard/events?cursor={{ next_cursor|urlencode }}&amp;tab={{ active_tab or 'overview' }}{% if page_limit and page_limit != 30 %}&amp;limit={{ page_limit }}{% endif %}{% if has_stocks %}&amp;has_stocks=1{% endif %}{% if display_view %}&amp;view={{ display_view }}{% endif %}">更早事件</a>
           {% endif %}
         </nav>
         {% endif %}
@@ -1027,6 +1031,14 @@
             <span class="priority"><small>事件重要度</small>{{ selected.priority_label or selected.priority or 0 }}<small>/10</small></span>
           </div>
           <h2 class="detail-title" id="event-detail-title">{{ selected.title or '未命名事件' }}</h2>
+          {% if tracked is not none and workbench_view %}
+          <form method="post" action="/dashboard/events/tracking/follow">
+            <input type="hidden" name="csrf_token" value="{{ auth.csrf_token }}">
+            <input type="hidden" name="event_id" value="{{ selected.event_id }}">
+            <input type="hidden" name="return_to" value="radar">
+            <button class="logout-button" type="submit" name="action" value="{{ 'unfollow' if tracked else 'follow' }}">{{ '取消关注' if tracked else '关注此事件' }}</button>
+          </form>
+          {% endif %}
           <div class="detail-meta">
             <time{% if selected.occurred_at_iso %} datetime="{{ selected.occurred_at_iso }}"{% endif %}>
               发生于 {{ selected.occurred_at_label or selected.time_label or selected.occurred_at or '未知时间' }}
@@ -1232,6 +1244,7 @@
           {% endif %}
 
           {% else %}
+          {% if timeline is not none and workbench_view %}{% include 'event_workbench_timeline.html' %}{% endif %}
           <section class="content-section" aria-labelledby="provenance-shadow-title">
             <div class="section-heading">
               <h3 id="provenance-shadow-title">证据拓扑（影子）</h3>
