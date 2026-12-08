@@ -98,7 +98,7 @@ def test_daily_report_shows_and_hides_event_layer_group(database):
 
     _retract(database, event_a, event_b)
     report = _report(5, _ts(5, 14))
-    assert report["event_possible_same_groups_folded"] == 0
+    assert report.get("event_possible_same_groups_folded", 0) == 0
     assert _event_layer_entries(report) == []
     titles = [
         entry["title"]
@@ -120,7 +120,7 @@ def test_weekly_report_shows_and_hides_event_layer_group(database):
 
     _retract(database, event_a, event_b)
     report = load_weekly_report("2026-10-05", now=_ts(5, 14))
-    assert report["event_possible_same_groups_folded"] == 0
+    assert report.get("event_possible_same_groups_folded", 0) == 0
     assert _event_layer_entries(report) == []
 
 

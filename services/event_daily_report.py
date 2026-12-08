@@ -1532,7 +1532,11 @@ def build_daily_report(
         **metadata,
         "blocks": blocks,
         "possible_same_groups_folded": possible_same_folded,
-        "event_possible_same_groups_folded": event_possible_same_folded,
+        **(
+            {"event_possible_same_groups_folded": event_possible_same_folded}
+            if event_possible_same_folded
+            else {}
+        ),
         "pagination_block": block,
         "pagination_notice": (
             "每次翻页按当前已有记录重建，排序可能变化；这不是固定快照。"

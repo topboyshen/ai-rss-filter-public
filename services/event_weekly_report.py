@@ -592,7 +592,11 @@ def _build_weekly_report(
         "event_group_count": len(groups),
         "duplicate_groups_folded": folded,
         "possible_same_groups_folded": possible_same_folded,
-        "event_possible_same_groups_folded": event_possible_same_folded,
+        **(
+            {"event_possible_same_groups_folded": event_possible_same_folded}
+            if event_possible_same_folded
+            else {}
+        ),
         "repeat_event_count": repeats,
         "repeat_evidence_count": repeated_rows,
         "display_min_priority": daily.DISPLAY_MIN_PRIORITY,
