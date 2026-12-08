@@ -271,3 +271,95 @@ def test_durably_admitted_overflow_allows_collection_clock_to_advance():
         "status": "partial", "rss_overflow_pending": 2, "rss_overflow_unadmitted": 0,
         "score_continuations": {},
     })
+
+
+def _overflow_attempt(**overrides):
+    attempt = {
+        "status": "partial",
+        "failed_sources": 0,
+        "entry_errors": 0,
+        "source_unrecognized_entries": 0,
+        "source_invalid_entries": 0,
+        "score_terminal_unscored_entries": 0,
+        "score_deferred_entries": 0,
+        "score_deferred_unadmitted": 0,
+        "rss_overflow_pending": 3,
+        "rss_overflow_unadmitted": 2,
+        "score_continuations": {
+            "errors": 0,
+            "terminal_unscored": 0,
+            "deferred": 0,
+            "remaining": {"active": 0},
+        },
+    }
+    attempt.update(overrides)
+    return attempt
+
+
+def _staleness_with(monkeypatch, attempt, cfg):
+    from routes import shared
+
+    monkeypatch.setattr(shared, "get_last_full_refresh_ts", lambda: 123)
+    monkeypatch.setattr(
+        shared.DB,
+        "get_app_meta",
+        lambda key: json.dumps(attempt) if key == "last_refresh_result" else "0",
+    )
+    return shared._staleness_info(cfg)
+
+
+def test_bounded_rss_overflow_is_sampling_only_when_configured(monkeypatch):
+    base = {
+        "feeds": [{"enabled": True}],
+        "staleness_warn_seconds": 10**9,
+    }
+    rejected = _staleness_with(monkeypatch, _overflow_attempt(), dict(base))
+    accepted = _staleness_with(
+        monkeypatch,
+        _overflow_attempt(),
+        {**base, "readiness": {"accept_rss_overflow": True}},
+    )
+
+    assert rejected["degraded"] is True
+    assert rejected["warnings"] == []
+    assert accepted["degraded"] is False
+    assert accepted["warnings"] == ["rss_overflow_sampled"]
+
+
+def test_rss_overflow_acceptance_does_not_hide_unadmitted_scoring(monkeypatch):
+    info = _staleness_with(
+        monkeypatch,
+        _overflow_attempt(score_deferred_unadmitted=1),
+        {
+            "feeds": [{"enabled": True}],
+            "staleness_warn_seconds": 10**9,
+            "readiness": {"accept_rss_overflow": True},
+        },
+    )
+
+    assert info["degraded"] is True
+    assert info["warnings"] == ["rss_overflow_sampled"]
+
+
+def test_rss_overflow_sampling_flag_defaults_off():
+    from services.refresh_state import rss_overflow_sampling_enabled
+
+    assert rss_overflow_sampling_enabled(None) is False
+    assert rss_overflow_sampling_enabled({}) is False
+    assert rss_overflow_sampling_enabled({"readiness": {}}) is False
+    assert rss_overflow_sampling_enabled({
+        "readiness": {"accept_rss_overflow": True},
+    }) is True
+
+
+def test_rss_overflow_metrics_are_informational():
+    from routes.admin_routes import _rss_overflow_metrics
+
+    lines = _rss_overflow_metrics({
+        "rss_overflow_pending": 3,
+        "rss_overflow_unadmitted": 2,
+    })
+
+    assert "ai_filter_rss_overflow_pending 3" in lines
+    assert "ai_filter_rss_overflow_unadmitted 2" in lines
+    assert "ai_filter_rss_overflow_pending 0" in _rss_overflow_metrics({})

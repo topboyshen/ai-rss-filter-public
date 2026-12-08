@@ -149,6 +149,10 @@ security:
   - https://ai.example.invalid
 similarity_window_hours: 72
 staleness_warn_seconds: 14400
+# Per-source entry caps are sampling. Refused entries stay visible in
+# rss_overflow metrics and readiness warnings, but do not degrade readiness.
+readiness:
+  accept_rss_overflow: false
 few_shot_feedback:
   enabled: false
   positive_examples: 3

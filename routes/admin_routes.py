@@ -551,6 +551,7 @@ def readiness():
         "staleness_threshold_seconds": si["staleness_threshold_seconds"],
         "stale": si["stale"],
         "degraded": si["degraded"],
+        "warnings": si.get("warnings", []),
         "last_attempt": last_attempt,
         "last_ingestion_at": si["last_ingestion_at"],
     }
@@ -601,6 +602,23 @@ def _worker_queue_prometheus(worker_queue):
     ]
 
 
+def _rss_overflow_metrics(last_attempt: dict) -> list[str]:
+    """Informational overflow gauges; never red on their own."""
+    try:
+        pending = int(last_attempt.get("rss_overflow_pending") or 0)
+        unadmitted = int(last_attempt.get("rss_overflow_unadmitted") or 0)
+    except (TypeError, ValueError):
+        pending = unadmitted = 0
+    return [
+        "# HELP ai_filter_rss_overflow_pending Entries refused by configured per-source caps in the last attempt",
+        "# TYPE ai_filter_rss_overflow_pending gauge",
+        f"ai_filter_rss_overflow_pending {pending}",
+        "# HELP ai_filter_rss_overflow_unadmitted Refused entries not admitted to scoring in the last attempt",
+        "# TYPE ai_filter_rss_overflow_unadmitted gauge",
+        f"ai_filter_rss_overflow_unadmitted {unadmitted}",
+    ]
+
+
 @admin_bp.route("/metrics")
 def metrics():
     """Authenticated, read-only Prometheus metrics endpoint."""
@@ -644,8 +662,7 @@ def metrics():
         last_succeeded_sources = int(last_attempt.get("succeeded_sources") or 0)
         last_failed_sources = int(last_attempt.get("failed_sources") or 0)
     except (TypeError, ValueError):
-        last_succeeded_sources = 0
-        last_failed_sources = 0
+        last_succeeded_sources = last_failed_sources = 0
 
     lines = [
         "# HELP ai_filter_requests_total Total number of filter requests",
@@ -700,6 +717,7 @@ def metrics():
         "# HELP ai_filter_refresh_sources_failed Sources that failed in the last attempt",
         "# TYPE ai_filter_refresh_sources_failed gauge",
         f"ai_filter_refresh_sources_failed {last_failed_sources}",
+        *_rss_overflow_metrics(last_attempt),
         "# HELP ai_filter_score_fallback_local_24h Scores degraded to local fallback in 24 hours",
         "# TYPE ai_filter_score_fallback_local_24h gauge",
         f"ai_filter_score_fallback_local_24h {int(score_fallback.get('fallback_local') or 0)}",

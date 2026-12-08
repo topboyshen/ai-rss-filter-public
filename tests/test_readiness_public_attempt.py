@@ -225,3 +225,33 @@ def test_readiness_does_not_open_database_when_attempt_is_patched(monkeypatch):
         response = client.get("/readiness")
 
     assert response.status_code == 200
+
+
+def test_readiness_exposes_bounded_rss_overflow_warning(monkeypatch):
+    import routes.admin_routes as admin_routes
+    from app import app
+
+    monkeypatch.setattr(admin_routes, "check_api_key", lambda: True)
+    monkeypatch.setattr(admin_routes, "_cfg", lambda: {})
+    monkeypatch.setattr(admin_routes, "is_refresh_job_running", lambda: False)
+    monkeypatch.setattr(
+        admin_routes,
+        "_staleness_info",
+        lambda _cfg: {
+            "last_full_refresh_at": None,
+            "seconds_since_full_refresh": 60,
+            "staleness_threshold_seconds": 14400,
+            "stale": False,
+            "degraded": False,
+            "warnings": ["rss_overflow_sampled"],
+            "last_attempt": _attempt(),
+            "last_ingestion_at": None,
+        },
+    )
+    with app.test_client() as client:
+        response = client.get("/readiness")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["degraded"] is False
+    assert payload["warnings"] == ["rss_overflow_sampled"]
