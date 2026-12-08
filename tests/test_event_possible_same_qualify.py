@@ -250,7 +250,7 @@ def test_shadow_scan_respects_max_events():
     assert result.scanned_events == 2
 
 
-def test_shadow_sample_script_passes_end_to_end():
+def test_shadow_sample_script_passes_end_to_end(tmp_path):
     path = (
         Path(__file__).resolve().parent.parent
         / "scripts"
@@ -263,3 +263,38 @@ def test_shadow_sample_script_passes_end_to_end():
     assert report["checks"]["evidence_unchanged"] is True
     assert len(report["active_pairs"]) == 5
     assert len(report["components"]) == 2
+
+    output = tmp_path / "shadow-sample.json"
+    assert module["main"](["--output", str(output)]) == 0
+    assert json.loads(output.read_text(encoding="utf-8"))["passed"] is True
+
+
+def test_shadow_scan_cli_dry_run_guard_and_write(tmp_path, capsys):
+    scan_path = (
+        Path(__file__).resolve().parent.parent
+        / "scripts"
+        / "possible_same_shadow_scan.py"
+    )
+    module = runpy.run_path(str(scan_path), run_name="possible_same_shadow_scan")
+    with pytest.raises(SystemExit):
+        module["main"](["--write"])
+
+    db_path = tmp_path / "scan.sqlite"
+    conn = sqlite3.connect(db_path)
+    event_core.init_event_core_schema(conn)
+    event_ids = _events(conn, _load("openai_trio.json")["titles"])
+    conn.commit()
+    conn.close()
+
+    assert module["main"](
+        ["--db", str(db_path), "--now", str(NOW), "--write", "--max-events", "10"]
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["scanned_events"] == 3
+    assert payload["written_pairs"] == 3
+
+    with sqlite3.connect(db_path) as check:
+        assert len(stored_pairs(check)) == 3
+        assert {row[0] for row in check.execute("SELECT event_id FROM events")} == set(
+            event_ids
+        )
