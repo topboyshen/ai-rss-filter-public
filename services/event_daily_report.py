@@ -732,7 +732,9 @@ def _ingest_order(item: dict[str, Any]) -> tuple[int, str]:
     return (item["observed_at"], item["evidence_id"])
 
 
-def _merge_duplicate_groups(groups: list[dict[str, Any]], group_key=None) -> tuple[list[dict[str, Any]], int]:
+def _merge_duplicate_groups(
+    groups: list[dict[str, Any]], group_key=None, *, keep_components: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
     """Merge display groups whose headline identity is the same.
 
     The stable resolver already merges exact normalized titles inside fixed
@@ -750,6 +752,17 @@ def _merge_duplicate_groups(groups: list[dict[str, Any]], group_key=None) -> tup
             merged[key] = group
             continue
         folded += 1
+        if keep_components:
+            # Only copy on the first actual display fold. The compact view
+            # may need to compare the original histories behind its one card.
+            if "components" not in existing:
+                existing = {
+                    **existing,
+                    **{field: list(existing[field]) for field in ("root_ids", "today", "prior", "associations")},
+                    "components": [existing],
+                }
+                merged[key] = existing
+            existing["components"].append(group)
         if group["priority"] > existing["priority"]:
             existing["title"], existing["event_type"] = group["title"], group["event_type"]
         existing["priority"] = max(existing["priority"], group["priority"])
@@ -1274,6 +1287,168 @@ def eligible_report_items(items: list[dict[str, Any]], key: str) -> list[dict[st
     return sorted(eligible, key=lambda item: (-item["priority"], -item["latest_at"], item["event_id"]))
 
 
+def confirmed_plan_update(state: dict[str, Any]) -> str | None:
+    """Require a later publisher statement that changes only the plan's stage."""
+    if state["block"] != "pending":
+        return None
+    latest = max(state["fresh"], key=_ingest_order)
+    title = latest["claim_text"]
+    if (_PENDING_RE.search(title) or any(mark in title for mark in ("?", "？"))
+            or len(title) >= 1000 or title.endswith(("…", "..."))):
+        return None
+    # Compare the full text. All counterparties, amounts, dates and qualifiers
+    # must match. A later discussion of the same project cannot clear a plan.
+    earlier, count = re.subn(r"已(签约|签署|开工|投产)", r"拟\1", title)
+    if count != 1:
+        return None
+    unresolved = [row for row in state["fresh"] if _PENDING_RE.search(row["claim_text"])]
+    if unresolved and all(row["claim_text"] == earlier and row["observed_at"] < latest["observed_at"]
+                          for row in unresolved):
+        return title
+    return None
+
+
+def _workbench_group_key(group: dict[str, Any]):
+    """Share a display slot only for identical, complete, standalone reports.
+
+    A matching first headline cannot join later, divergent facts. Each real
+    event already includes its audited merge members as of the report cutoff.
+    """
+    first = group["today"][0]
+    title = first["claim_text"]
+    if (group["prior"] or not title or len(title) >= 1000 or title.endswith(("…", "..."))
+            or any(row["claim_text"] != title or row["stance"] != first["stance"]
+                   for row in group["today"])):
+        return None
+    return title, first["stance"]
+
+
+def _latest_change(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Rows are in ingestion order. A repost must not become a new change."""
+    if len(rows) == 1:
+        return rows[0]
+    first_by_claim = {}
+    for row in rows:
+        first_by_claim.setdefault(_semantic_key(row), row)
+    return max(first_by_claim.values(), key=_ingest_order)
+
+
+def _workbench_states(groups, candidates, lookback, classify):
+    for group in groups:
+        if "components" in group:
+            # Keep the normal report's fold intact. Reclassify only when that
+            # fold combines roots with different evidence or prior history.
+            distinct, _ = _merge_duplicate_groups(group["components"], _workbench_group_key)
+            if len(distinct) > 1:
+                for part in distinct:
+                    state = classify(part, lookback)
+                    if state["block"] != "repeat":
+                        yield part, state
+                continue
+        candidate = candidates.get(group["root_ids"][0])
+        if candidate is not None:
+            yield candidate
+
+
+def _workbench_entry(group, state, primary, members):
+    # The lookback also contains matching headlines from unrelated roots.
+    # Only the actual event's records can establish a timeline baseline.
+    root = next(root for root in group["root_ids"] if primary["event_id"] in members[root])
+    history = sorted(group["prior"], key=_ingest_order)
+    observations = [row for row in group["today"] if row["event_id"] in members[root]]
+    prior = history[-1] if history else None
+    first = observations[0]
+    initial = prior or first
+    initial_label = "期初已有记录" if prior else "本期首次记录"
+    if state.get("plan_evidence"):
+        initial = state["plan_evidence"]
+        initial_label = "此前的计划"
+    has_initial = initial["evidence_id"] != primary["evidence_id"]
+    initial_source = _source_views([initial], [])[0][0] if has_initial else None
+    sources, _ = _source_views(observations, history, primary_source_id=primary["evidence_id"])
+    publisher_summary = _publisher_summary(chain(observations, history))
+    kind = _correction_kind(primary)
+    correction_source = None
+    if state["denials"] and kind != "denial":
+        correction = _latest_change(state["denials"])
+        correction_source = _source_views([correction], [])[0][0]
+    if kind == "denial":
+        change = "原文出现否认或更正"
+    elif kind == "request":
+        change = "原文记录了问询或澄清要求"
+    elif state.get("plan_evidence"):
+        change = "原文更新了计划阶段"
+    elif prior or first["evidence_id"] != primary["evidence_id"]:
+        change = "同一事件有后续报道"
+    else:
+        change = "本期首次收录这条报道"
+    if correction_source:
+        change = "本期出现否认或更正，随后有问询" if kind == "request" else "本期出现否认或更正，随后有新报道"
+    # A regulatory request can be followed by a reply in the same period.
+    # The original block remains accessible; don't tell readers to await
+    # a reply when a later source already exists.
+    check_state = {
+        **state,
+        "prior_support": [row for row in state["prior_support"] if row["event_id"] in members[root]],
+        "background_corrections": [row for row in state["background_corrections"] if row["event_id"] in members[root]],
+    }
+    if state["block"] == "correction" and not kind:
+        check_state["block"] = "advanced"
+    next_check = (
+        "对照更正与后续原文，核实两者所指事项" if correction_source
+        else _next_check(check_state, publisher_summary[0])
+    )
+    return {
+        "event_id": root, "block": state["block"] if correction_source else check_state["block"],
+        "correction_kind": "denial" if correction_source else kind,
+        "correction_source": correction_source,
+        "priority": group["priority"], "latest_at": primary["observed_at"],
+        "title": primary["claim_text"], "current": primary["claim_text"], "change": change,
+        "initial": initial["claim_text"] if has_initial else "", "initial_source": initial_source,
+        "initial_label": initial_label,
+        "previous": {"claim_text": prior["claim_text"], "time_label": _clock_label(prior["observed_at"])} if prior else None,
+        "earliest": {"claim_text": first["claim_text"], "time_label": _clock_label(first["observed_at"])},
+        "sources": sources, "next_check": next_check,
+        "uncertainties": _uncertainties(group, check_state, publisher_summary=publisher_summary),
+    }
+
+
+def _workbench_summary(groups, candidates, members, lookback, classify, overview_url):
+    """Select across the entire report before page caps and possible-same folds."""
+    ranked = []
+    pending_count = denial_count = 0
+    for group, state in _workbench_states(groups, candidates, lookback, classify):
+        denial = bool(state["denials"])
+        if not denial and group["priority"] < DISPLAY_MIN_PRIORITY:
+            continue
+        primary = _latest_change(state["fresh"])
+        plan_update = False
+        if state["block"] == "pending":
+            if confirmed_plan_update(state) != primary["claim_text"]:
+                pending_count += 1
+                continue
+            plan = next(row for row in state["fresh"] if _PENDING_RE.search(row["claim_text"]))
+            state = {**state, "block": "advanced", "pending_language": False, "plan_evidence": plan}
+            plan_update = True
+        if not primary["claim_text"].strip():
+            continue
+        denial_count += denial
+        rank = (not denial, not plan_update, -group["priority"], -primary["observed_at"], group["root_ids"][0])
+        ranked.append((rank, group, state, primary))
+    ranked.sort(key=lambda candidate: candidate[0])
+    entries = [
+        _workbench_entry(group, state, primary, members)
+        for _, group, state, primary in ranked[:5]
+    ]
+    return {
+        "entries": entries, "pending_count": pending_count,
+        "more_corrections": denial_count - sum(entry["correction_kind"] == "denial" for entry in entries),
+        "mobile_more_corrections": denial_count - sum(entry["correction_kind"] == "denial" for entry in entries[:3]),
+        "correction_url": overview_url + "&block=correction&page=1",
+        "pending_url": overview_url + "&block=pending&page=1",
+    }
+
+
 def _assemble_blocks(
     items: list[dict[str, Any]], state: str, state_label: str,
     *, block_pages: dict[str, int] | None = None,
@@ -1446,7 +1621,9 @@ def _report_header(day: date, window: dict[str, Any], now: int) -> dict[str, Any
     }
 
 
-def prepare_daily_report(conn: sqlite3.Connection, day: date, now: int, *, group_key=None) -> tuple:
+def prepare_daily_report(
+    conn: sqlite3.Connection, day: date, now: int, *, group_key=None, workbench: bool = False,
+) -> tuple:
     """Classify bounded daily evidence without materializing display cards.
 
     The authenticated report and worker-published homepage use the same
@@ -1470,7 +1647,7 @@ def prepare_daily_report(conn: sqlite3.Connection, day: date, now: int, *, group
         _load_event_rows(conn, set(roots.values())),
         {},
     )
-    groups, folded = _merge_duplicate_groups(groups, group_key)
+    groups, folded = _merge_duplicate_groups(groups, group_key, keep_components=workbench)
     # Include every classified group, including low-score/repeated groups and
     # historical identities. Event IDs or only the five visible home cards
     # would miss cross-root reposts and change correction/background semantics.
@@ -1495,14 +1672,18 @@ def prepare_daily_report(conn: sqlite3.Connection, day: date, now: int, *, group
         "display_min_priority": DISPLAY_MIN_PRIORITY,
         "overview_url": f"/dashboard/events/daily?date={day.isoformat()}",
     }
+    if workbench:
+        metadata["workbench"] = _workbench_summary(
+            groups, candidates, members, lookback, _classify, metadata["overview_url"],
+        )
     return metadata, items, candidates, members
 
 
 def build_daily_report(
-    conn: sqlite3.Connection, day: date, now: int, *, block=None, page=1,
+    conn: sqlite3.Connection, day: date, now: int, *, block=None, page=1, workbench: bool = False,
 ) -> dict[str, Any]:
     """Aggregate one Beijing day from a read-only snapshot (no writes)."""
-    metadata, items, candidates, members = prepare_daily_report(conn, day, now)
+    metadata, items, candidates, members = prepare_daily_report(conn, day, now, workbench=workbench)
     blocks = _assemble_blocks(
         items, metadata["data_state"], metadata["data_state_label"],
         block_pages={block: page} if block else {},
@@ -1547,7 +1728,7 @@ def build_daily_report(
 
 
 def load_daily_report(
-    date_value: object = None, *, now: int | None = None, block=None, page=None,
+    date_value: object = None, *, now: int | None = None, block=None, page=None, workbench: bool = False,
 ) -> dict[str, Any]:
     """Open one read-only snapshot and build the report for ``date_value``."""
     current = int(time.time()) if now is None else int(now)
@@ -1567,7 +1748,7 @@ def load_daily_report(
             try:
                 return build_daily_report(
                     conn, day, current,
-                    block=selected, page=number if selected else 1,
+                    block=selected, page=number if selected else 1, workbench=workbench,
                 )
             finally:
                 if conn.in_transaction:

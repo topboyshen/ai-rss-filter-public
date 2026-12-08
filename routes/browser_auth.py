@@ -46,12 +46,13 @@ _SESSION_STORE_PREFIX = "ai-filter:dashboard-session"
 _ALLOWED_NEXT_PATHS = frozenset(
     {"/dashboard", "/dashboard/events", "/dashboard/events/daily",
      "/dashboard/events/weekly", "/dashboard/neutral-records",
-     "/dashboard/rejections"}
+     "/dashboard/rejections", "/dashboard/events/today", "/dashboard/events/tracking"}
 )
 _STOCK_NEXT_PATH_RE = re.compile(
     r"/dashboard/stocks/(?:SSE|SZSE|BSE)/[0-9]{6}\Z"
 )
-_EVENT_NEXT_QUERY_KEYS = ("event_id", "has_stocks", "tab")
+_EVENT_NEXT_QUERY_KEYS = ("event_id", "has_stocks", "tab", "view")
+_EVENT_NEXT_VIEWS = frozenset({"legacy", "workbench"})
 _EVENT_NEXT_ID_RE = re.compile(
     r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z"
 )
@@ -213,6 +214,8 @@ def _safe_event_next_query(query: str) -> str | None:
             return None
         if key == "tab" and value not in _EVENT_NEXT_TABS:
             return None
+        if key == "view" and value not in _EVENT_NEXT_VIEWS:
+            return None
     return urlencode([(key, values[key]) for key in _EVENT_NEXT_QUERY_KEYS if key in values])
 
 
@@ -224,7 +227,7 @@ def _safe_daily_next(value: str) -> str | None:
         parts = urlsplit(value)
         pairs = parse_qsl(
             parts.query, keep_blank_values=True, strict_parsing=True,
-            max_num_fields=3, errors="strict",
+            max_num_fields=4, errors="strict",
         )
     except (ValueError, UnicodeError):
         return None
@@ -233,11 +236,13 @@ def _safe_daily_next(value: str) -> str | None:
     values = dict(pairs)
     if (
         len(values) != len(pairs)
-        or set(values) - {"date", "block", "page"}
-        or "date" not in values
+        or set(values) - {"date", "block", "page", "view"}
+        or ("view" in values and values["view"] not in _EVENT_NEXT_VIEWS)
     ):
         return None
-    selected = values["date"]
+    selected = values.get("date")
+    if selected is None:
+        return f"{_DAILY_NEXT_PATH}?{urlencode(values)}" if set(values) == {"view"} else None
     if not _DAILY_NEXT_DATE_RE.fullmatch(selected):
         return None
     try:
@@ -248,6 +253,8 @@ def _safe_daily_next(value: str) -> str | None:
     query = {"date": selected}
     if block is not None:
         query.update(block=block, page=str(page))
+    if "view" in values:
+        query["view"] = values["view"]
     return f"{_DAILY_NEXT_PATH}?{urlencode(query)}"
 
 
@@ -284,7 +291,7 @@ def _safe_weekly_next(value: str) -> str | None:
         parts = urlsplit(value)
         pairs = parse_qsl(
             parts.query, keep_blank_values=True, strict_parsing=True,
-            max_num_fields=3, errors="strict",
+            max_num_fields=4, errors="strict",
         )
     except (ValueError, UnicodeError):
         return None
@@ -293,11 +300,13 @@ def _safe_weekly_next(value: str) -> str | None:
     values = dict(pairs)
     if (
         len(values) != len(pairs)
-        or set(values) - {"week", "block", "page"}
-        or "week" not in values
+        or set(values) - {"week", "block", "page", "view"}
+        or ("view" in values and values["view"] not in _EVENT_NEXT_VIEWS)
     ):
         return None
-    selected = values["week"]
+    selected = values.get("week")
+    if selected is None:
+        return f"{_WEEKLY_NEXT_PATH}?{urlencode(values)}" if set(values) == {"view"} else None
     if not _DAILY_NEXT_DATE_RE.fullmatch(selected):
         return None
     try:
@@ -309,6 +318,8 @@ def _safe_weekly_next(value: str) -> str | None:
     query = {"week": selected}
     if block is not None:
         query.update(block=block, page=str(page))
+    if "view" in values:
+        query["view"] = values["view"]
     return f"{_WEEKLY_NEXT_PATH}?{urlencode(query)}"
 
 

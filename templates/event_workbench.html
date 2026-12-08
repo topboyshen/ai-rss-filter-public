@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>事件工作台 · AI-Filter</title>
+  <style>
+    {% include 'event_radar_report_styles.html' %}
+    {% include 'event_workbench_styles.html' %}
+  </style>
+</head>
+<body class="event-report workbench-landing">
+  <main class="page-shell workbench-shell">
+    {% set landing = true %}
+    <header class="topbar">
+      <h1>事件工作台</h1>
+      {% include 'event_workbench_nav.html' %}
+    </header>
+    {% include 'event_workbench_summary.html' %}
+    <nav class="workbench-nav workbench-after" aria-label="详细报告与切换">
+      <a class="top-link" href="{{ url_for('event_radar.event_daily_report_page', date=report.date, view='workbench') }}">打开当日日报</a>
+      <a class="top-link" href="{{ url_for('event_radar.event_radar_page', view='legacy') }}">切到旧视图</a>
+    </nav>
+  </main>
+</body>
+</html>

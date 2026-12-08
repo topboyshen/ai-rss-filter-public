@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>事件追踪 · AI-Filter</title>
+  <style>
+    {% include 'event_radar_report_styles.html' %}
+    .tracking-form { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
+    .tracking-form label { display: grid; gap: 4px; min-width: 0; color: var(--muted); }
+    .tracking-form select, .tracking-button {
+      max-width: 100%; padding: 7px 10px;
+      border: 1px solid var(--border); border-radius: 8px;
+      background: var(--surface-raised); color: var(--text); font: inherit;
+    }
+    .tracking-button { cursor: pointer; }
+    .tracking-filter-reset { margin-bottom: 7px; }
+    .tracking-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
+    .tracking-row > form { align-self: start; }
+    .tracking-claim { margin: 2px 0; }
+    .tracking-list .event-title { margin-bottom: 4px; }
+    .tracking-list .assoc { margin: 4px 0; }
+    @media (max-width: 600px) {
+      .tracking-row { grid-template-columns: minmax(0, 1fr); }
+      .tracking-row > form { justify-self: start; }
+    }
+  </style>
+</head>
+<body class="event-report">
+  <div class="page-shell">
+    <header class="topbar">
+      <div>
+        <h1>事件追踪</h1>
+        <div class="meta-grid">
+          <span>关注清单随此浏览器保留。</span>
+        </div>
+      </div>
+      <nav class="top-actions" aria-label="工作台导航">
+        <a class="top-link" href="/dashboard/events/today">今日</a>
+        <a class="top-link" href="/dashboard/events/weekly?view=workbench">本周</a>
+        <a class="top-link" href="/dashboard/events?tab=overview&amp;view=workbench">完整雷达</a>
+        <form method="post" action="/dashboard/logout">
+          <input type="hidden" name="csrf_token" value="{{ auth.csrf_token }}">
+          <button class="top-link tracking-button" type="submit">安全退出</button>
+        </form>
+      </nav>
+    </header>
+
+    {% if view.total or view.filters %}
+    <section class="panel" aria-label="筛选关注事件">
+      <form class="tracking-form" method="get" action="{{ url_for('event_workbench_tracking.tracking_page') }}">
+        <label>原文点名公司
+          <select name="company">
+            <option value="">全部公司</option>
+            {% for company in view.companies %}
+            <option value="{{ company.id }}"{% if view.filters.get('company') == company.id %} selected{% endif %}>{{ company.name }}（{{ company.ticker }}）</option>
+            {% endfor %}
+            {% if view.company_filter_missing %}<option value="{{ view.filters.company }}" selected>所选公司（暂无匹配）</option>{% endif %}
+          </select>
+        </label>
+        <label>点名公司的所属行业
+          <select name="industry">
+            <option value="">全部行业</option>
+            {% for industry in view.industry_names %}
+            <option value="{{ industry }}"{% if view.filters.get('industry') == industry %} selected{% endif %}>{{ industry }}</option>
+            {% endfor %}
+            {% if view.industry_filter_missing %}<option value="{{ view.filters.industry }}" selected>{{ view.filters.industry }}（暂无匹配）</option>{% endif %}
+            {% if view.unknown_industry or view.filters.get('industry') == ':unknown' %}
+            <option value=":unknown"{% if view.filters.get('industry') == ':unknown' %} selected{% endif %}>行业未知</option>
+            {% endif %}
+          </select>
+        </label>
+        <button class="tracking-button" type="submit">筛选</button>
+        {% if view.filters %}<a class="tracking-filter-reset" href="{{ url_for('event_workbench_tracking.tracking_page') }}">清除筛选</a>{% endif %}
+      </form>
+    </section>
+    {% endif %}
+
+    <section class="panel tracking-list" aria-labelledby="tracking-list-title">
+      <div class="block-head">
+        <h2 id="tracking-list-title">关注事件</h2>
+        <span class="block-count">显示 {{ view.entries|length }} 件 · 关注 {{ view.total }} 件</span>
+      </div>
+      {% for item in view.entries %}
+      <article class="event-card tracking-row" data-event-id="{{ item.event_id }}">
+        <div>
+          {% if item.unavailable %}
+          <h3 class="event-title">暂不可查看的事件</h3>
+          <p class="assoc">{{ item.event_id }}</p>
+          {% else %}
+          <h3 class="event-title">
+            <a href="{{ url_for('event_radar.event_radar_page', event_id=item.event_id, tab='overview', view='workbench', _anchor='event-detail') }}">{{ item.title }}</a>
+          </h3>
+          {% if item.latest %}
+          <p class="tracking-claim{% if item.latest.stance == 'contradicts' %} denial{% endif %}">
+            <span class="assoc">最近收录{% if item.latest.stance == 'contradicts' %} · 否认／更正记录{% endif %}</span>
+            {{ item.latest.claim }}
+          </p>
+          <div class="assoc">
+            {% if item.latest.url %}<a href="{{ item.latest.url }}" target="_blank" rel="noopener noreferrer">{{ item.latest.source_name or '查看原文' }}</a>{% endif %}
+            {% if item.latest.published %}<span> · 发布 {{ item.latest.published }}</span>{% endif %}
+            {% if item.latest.observed %}<span> · 收录 {{ item.latest.observed }}（北京时间）</span>{% endif %}
+          </div>
+          {% else %}<p class="assoc">暂无可展示的原文记录。</p>{% endif %}
+          <p class="assoc">
+            原文点名
+            {% for company in item.companies %}
+            {{ company.name }}（{{ company.industry or '行业未知' }}）{% if not loop.last %}、{% endif %}
+            {% else %}暂无 · 行业未知{% endfor %}
+            {% if item.rule_count %} · 另有 {{ item.rule_count }} 项主题或规则关联{% endif %}
+            {% if item.evidence_truncated %} · 点名筛选使用最近收录的原文{% endif %}
+          </p>
+          {% endif %}
+        </div>
+        <form method="post" action="{{ url_for('event_workbench_tracking.tracking_follow') }}">
+          <input type="hidden" name="csrf_token" value="{{ auth.csrf_token }}">
+          <input type="hidden" name="event_id" value="{{ item.event_id }}">
+          <input type="hidden" name="action" value="unfollow">
+          {% for name, value in view.filters.items() %}
+          <input type="hidden" name="{{ name }}" value="{{ value }}">
+          {% endfor %}
+          <button class="tracking-button" type="submit">取消关注</button>
+        </form>
+      </article>
+      {% else %}
+      {% if view.total %}
+      <p class="empty-block">暂无符合筛选条件的关注事件。</p>
+      {% else %}
+      <p class="empty-block">暂无关注事件。可在<a href="/dashboard/events?tab=overview&amp;view=workbench">事件详情</a>选择「关注此事件」。</p>
+      {% endif %}
+      {% endfor %}
+    </section>
+  </div>
+</body>
+</html>

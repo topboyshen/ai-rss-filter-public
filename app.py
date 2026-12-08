@@ -7,6 +7,7 @@ from routes.feed_routes import feed_bp
 from routes.admin_routes import admin_bp
 from routes.dashboard_routes import dash_bp
 from routes.event_radar_routes import event_radar_bp
+from routes.event_workbench_tracking_routes import event_workbench_tracking_bp
 from routes.security_history_routes import security_history_bp
 from routes.browser_auth import browser_auth_bp
 from routes.integration_routes import integration_bp
@@ -129,6 +130,7 @@ app.register_blueprint(feed_bp)
 app.register_blueprint(admin_bp)
 app.register_blueprint(dash_bp)
 app.register_blueprint(event_radar_bp)
+app.register_blueprint(event_workbench_tracking_bp)
 app.register_blueprint(security_history_bp)
 app.register_blueprint(browser_auth_bp)
 app.register_blueprint(integration_bp)
