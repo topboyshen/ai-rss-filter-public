@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>速览其余更正 · {{ report.date or report.week }} · AI-Filter</title>
+  <style>{% include 'event_radar_report_styles.html' %}</style>
+</head>
+<body class="event-report">
+  {% set corrections = report.workbench %}
+  <main class="page-shell">
+    <header class="topbar">
+      <div>
+        <h1>速览其余更正</h1>
+        <p>{{ report.date or report.week }}{% if report.week %} 当周{% endif %} · {{ report.cutoff_label }}</p>
+        {% if report.data_state != 'ok' %}<p class="state-warning">{{ report.data_state_label }}</p>{% endif %}
+      </div>
+      <a class="top-link" href="{{ report.overview_url }}&amp;view=workbench">返回当期速览</a>
+    </header>
+    <section class="panel" aria-label="其余更正">
+      <p>共 {{ corrections.total }} 条 · 第 {{ corrections.page }} / {{ corrections.page_count }} 页</p>
+      <ol>
+        {% for item in corrections.entries %}
+        {% set source = item.sources[0] %}
+        <li data-event-id="{{ item.event_id }}">
+          <p><strong>{{ source.claim_text }}</strong></p>
+          <p>{{ source.publisher }} · {{ source.observed_label }} · {{ source.published_label }}</p>
+          {% if source.url %}<a href="{{ source.url }}" target="_blank" rel="noopener noreferrer">查看更正原文</a>{% endif %}
+          <a href="{{ url_for('event_radar.event_radar_page', event_id=item.event_id, tab='overview', view='workbench') }}#event-detail">事件详情</a>
+        </li>
+        {% endfor %}
+      </ol>
+      <nav aria-label="更正分页">
+        {% if corrections.previous_url %}<a href="{{ corrections.previous_url }}">上一页</a>{% endif %}
+        {% if corrections.next_url %}<a href="{{ corrections.next_url }}">下一页</a>{% endif %}
+      </nav>
+    </section>
+  </main>
+</body>
+</html>

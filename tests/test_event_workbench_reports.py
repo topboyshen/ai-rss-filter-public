@@ -33,7 +33,25 @@ def test_corrections_selected_before_page_cutoff_and_pending_kept_separate(datab
     assert [item["event_id"] for item in summary["entries"]] == list(reversed(denials))[:5]
     assert summary["pending_count"] == 1
     assert (summary["more_corrections"], summary["mobile_more_corrections"]) == (2, 4)
-    assert summary["correction_url"].endswith("2026-10-05&block=correction&page=1")
+    assert summary["correction_url"].endswith("2026-10-05&view=workbench&block=corrections-after-5&page=1")
+    for shown, expected in [(5, denials[1::-1]), (3, denials[3::-1])]:
+        block = f"corrections-after-{shown}"
+        overflow = load("2026-10-05", now=_ts(12, 0), workbench=True, block=block, page=1)["workbench"]
+        assert overflow["total"] == len(expected)
+        assert [item["event_id"] for item in overflow["entries"]] == expected[:2]
+        assert [item["sources"][0]["url"] for item in overflow["entries"]] == [
+            f"https://test.example/d{denials.index(event_id)}" for event_id in expected[:2]
+        ]
+        if shown == 3:
+            assert overflow["next_url"].endswith("block=corrections-after-3&page=2")
+            last = load("2026-10-05", now=_ts(12, 0), workbench=True, block=block, page=2)["workbench"]
+            assert [item["event_id"] for item in last["entries"]] == expected[2:]
+            assert not last["next_url"]
+            assert last["previous_url"] == summary["mobile_correction_url"]
+        else:
+            assert not overflow["next_url"]
+        with pytest.raises(daily.EventRadarQueryError):
+            load("2026-10-05", now=_ts(12, 0), workbench=True, block=block, page=99)
     assert all(item["current"] == item["sources"][0]["claim_text"] for item in summary["entries"])
     assert "workbench" not in load("2026-10-05", now=_ts(12, 0))
 

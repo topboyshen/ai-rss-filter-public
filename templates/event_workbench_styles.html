@@ -21,6 +21,7 @@
       border: 1px solid var(--border); min-width: 0; overflow-wrap: anywhere;
     }
     .workbench-choice:checked ~ .workbench-detail { display: block; }
+    .workbench-open, .workbench-close { display: none; }
     .workbench-detail p { margin: 4px 0 10px; }
     .workbench-detail h3 { font-size: 16px; margin: 0 0 4px; }
     .workbench-detail summary { cursor: pointer; color: var(--muted); font-size: 13px; }
@@ -36,6 +37,17 @@
       }
       .workbench-label { grid-column: 1; grid-row: var(--event-row); }
       .workbench-detail { grid-column: 2; grid-row: 1 / -1; align-self: start; }
+    }
+    @media (width < 860px) {
+      .workbench-choice, .workbench-choice + label,
+      .workbench-choice:checked ~ .workbench-detail { display: none; }
+      .workbench-open { display: block; color: inherit; text-decoration: none; }
+      .workbench-option > .workbench-detail:target { display: block; }
+      .workbench-close { display: inline-block; margin-bottom: 8px; }
+      .workbench-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .workbench-option:has(> .workbench-detail:target) .workbench-open {
+        background: var(--surface-raised); border-color: var(--accent);
+      }
     }
     @media (max-width: 600px) {
       .workbench-landing .workbench-option:nth-child(n + 4),

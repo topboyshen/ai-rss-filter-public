@@ -24,7 +24,7 @@ from services.event_possible_same_display import fold_event_possible_same_entrie
 from services.event_possible_same_read import active_possible_same_pairs
 from services.event_radar_query import EventRadarQueryError, EventRadarUnavailableError
 from services.event_report_cache import SingleFlightReportCache
-from utils.report_paging import parse_weekly_paging
+from utils.report_paging import CORRECTION_PREVIEW_LIMITS, parse_weekly_paging
 
 logger = logging.getLogger(__name__)
 
@@ -554,9 +554,15 @@ def _build_weekly_report(
         coverage, window, len(rows), missing_dates, truncated, lookback_truncated, history_truncated,
     )
     overview_url = "/dashboard/events/weekly?" + urlencode({"week": week_start.isoformat()})
+    shown = CORRECTION_PREVIEW_LIMITS.get(block) if workbench else None
     summary = daily._workbench_summary(
-        groups, candidates, members, lookback, _classify_week, overview_url,
+        groups, candidates, members, lookback, _classify_week, overview_url, shown=shown, page=page,
     ) if workbench else None
+    if shown is not None:
+        return {
+            **_header(week_start, window, now), "workbench": summary, "overview_url": overview_url,
+            "data_state": state, "data_state_label": label,
+        }
     blocks = daily._assemble_blocks(
         items, state, label, block_pages={block: page} if block else {},
     )
@@ -616,7 +622,7 @@ def build_weekly_report(
 ) -> dict[str, Any]:
     """Apply a SQL/phase time budget, not a hard deadline inside Python loops."""
     try:
-        block, page = parse_weekly_paging(block, page)
+        block, page = parse_weekly_paging(block, page, workbench=workbench)
     except ValueError as exc:
         raise EventRadarQueryError("invalid weekly report paging") from exc
     deadline = time.monotonic() + MAX_REPORT_SECONDS
@@ -693,7 +699,7 @@ def load_weekly_report(
         else parse_report_week(week_value, now=current)
     )
     try:
-        selected, number = parse_weekly_paging(block, page)
+        selected, number = parse_weekly_paging(block, page, workbench=workbench)
         if selected is not None and week_value is None:
             raise ValueError("paging requires an explicit week")
     except ValueError as exc:

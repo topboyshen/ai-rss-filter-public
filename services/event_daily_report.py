@@ -50,7 +50,7 @@ from services.provenance_shadow import (
     _resolve_publisher_identity,
     resolve_publisher,
 )
-from utils.report_paging import parse_report_paging
+from utils.report_paging import CORRECTION_PREVIEW_LIMITS, parse_report_paging
 from utils.helpers import plain_text_from_markup
 
 logger = logging.getLogger(__name__)
@@ -1413,7 +1413,35 @@ def _workbench_entry(group, state, primary, members):
     }
 
 
-def _workbench_summary(groups, candidates, members, lookback, classify, overview_url):
+def _corrections_url(overview_url, shown, page):
+    return overview_url + "&" + urlencode({
+        "view": "workbench", "block": f"corrections-after-{shown}", "page": page,
+    })
+
+
+def _workbench_corrections(ranked, members, overview_url, shown, page, denial_count):
+    # Denials sort first in the same ranking as the overview. Skip precisely
+    # the rows already displayed, even when the full report groups them differently.
+    total = max(0, denial_count - shown)
+    pages = max(1, (total + MAX_ITEMS_PER_BLOCK - 1) // MAX_ITEMS_PER_BLOCK)
+    if page > pages:
+        raise EventRadarQueryError("workbench correction page no longer exists")
+    start = shown + (page - 1) * MAX_ITEMS_PER_BLOCK
+    stop = min(start + MAX_ITEMS_PER_BLOCK, denial_count)
+    entries = []
+    for _, group, state, _ in ranked[start:stop]:
+        correction = _latest_change(state["denials"])
+        root = next(root for root in group["root_ids"] if correction["event_id"] in members[root])
+        sources, _ = _source_views([correction], [])
+        entries.append({"event_id": root, "sources": sources})
+    return {
+        "entries": entries, "page": page, "page_count": pages, "total": total,
+        "previous_url": _corrections_url(overview_url, shown, page - 1) if page > 1 else "",
+        "next_url": _corrections_url(overview_url, shown, page + 1) if page < pages else "",
+    }
+
+
+def _workbench_summary(groups, candidates, members, lookback, classify, overview_url, *, shown=None, page=1):
     """Select across the entire report before page caps and possible-same folds."""
     ranked = []
     pending_count = denial_count = 0
@@ -1436,6 +1464,8 @@ def _workbench_summary(groups, candidates, members, lookback, classify, overview
         rank = (not denial, not plan_update, -group["priority"], -primary["observed_at"], group["root_ids"][0])
         ranked.append((rank, group, state, primary))
     ranked.sort(key=lambda candidate: candidate[0])
+    if shown is not None:
+        return _workbench_corrections(ranked, members, overview_url, shown, page, denial_count)
     entries = [
         _workbench_entry(group, state, primary, members)
         for _, group, state, primary in ranked[:5]
@@ -1444,7 +1474,8 @@ def _workbench_summary(groups, candidates, members, lookback, classify, overview
         "entries": entries, "pending_count": pending_count,
         "more_corrections": denial_count - sum(entry["correction_kind"] == "denial" for entry in entries),
         "mobile_more_corrections": denial_count - sum(entry["correction_kind"] == "denial" for entry in entries[:3]),
-        "correction_url": overview_url + "&block=correction&page=1",
+        "correction_url": _corrections_url(overview_url, 5, 1),
+        "mobile_correction_url": _corrections_url(overview_url, 3, 1),
         "pending_url": overview_url + "&block=pending&page=1",
     }
 
@@ -1623,6 +1654,7 @@ def _report_header(day: date, window: dict[str, Any], now: int) -> dict[str, Any
 
 def prepare_daily_report(
     conn: sqlite3.Connection, day: date, now: int, *, group_key=None, workbench: bool = False,
+    shown: int | None = None, page: int = 1,
 ) -> tuple:
     """Classify bounded daily evidence without materializing display cards.
 
@@ -1674,7 +1706,7 @@ def prepare_daily_report(
     }
     if workbench:
         metadata["workbench"] = _workbench_summary(
-            groups, candidates, members, lookback, _classify, metadata["overview_url"],
+            groups, candidates, members, lookback, _classify, metadata["overview_url"], shown=shown, page=page,
         )
     return metadata, items, candidates, members
 
@@ -1683,7 +1715,12 @@ def build_daily_report(
     conn: sqlite3.Connection, day: date, now: int, *, block=None, page=1, workbench: bool = False,
 ) -> dict[str, Any]:
     """Aggregate one Beijing day from a read-only snapshot (no writes)."""
-    metadata, items, candidates, members = prepare_daily_report(conn, day, now, workbench=workbench)
+    shown = CORRECTION_PREVIEW_LIMITS.get(block) if workbench else None
+    metadata, items, candidates, members = prepare_daily_report(
+        conn, day, now, workbench=workbench, shown=shown, page=page,
+    )
+    if shown is not None:
+        return metadata
     blocks = _assemble_blocks(
         items, metadata["data_state"], metadata["data_state_label"],
         block_pages={block: page} if block else {},
@@ -1733,7 +1770,7 @@ def load_daily_report(
     """Open one read-only snapshot and build the report for ``date_value``."""
     current = int(time.time()) if now is None else int(now)
     try:
-        selected, number = parse_report_paging(block, page)
+        selected, number = parse_report_paging(block, page, workbench=workbench)
         if selected is not None and (
             not isinstance(date_value, str)
             or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_value)

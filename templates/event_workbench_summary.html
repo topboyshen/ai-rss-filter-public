@@ -14,25 +14,28 @@
       <a class="workbench-desktop" href="{{ summary.correction_url }}">另有 {{ summary.more_corrections }} 条更正</a>
       {% endif %}
       {% if landing and summary.mobile_more_corrections %}
-      <a class="workbench-mobile" href="{{ summary.correction_url }}">另有 {{ summary.mobile_more_corrections }} 条更正</a>
+      <a class="workbench-mobile" href="{{ summary.mobile_correction_url }}">另有 {{ summary.mobile_more_corrections }} 条更正</a>
       {% endif %}
       {% if summary.pending_count %}
       <a href="{{ summary.pending_url }}">{{ summary.pending_count }} 项待验证</a>
       {% endif %}
     </div>
     {% if summary.entries %}
-    <div class="workbench-picker" role="radiogroup" aria-label="选择事件以查看证据">
+    <div class="workbench-picker" role="group" aria-label="选择事件以查看证据">
       {% for item in summary.entries %}
       {% set source = item.sources[0] %}
       <div class="workbench-option" style="--event-row: {{ loop.index }}">
-        <input class="workbench-choice" type="radio" name="change" id="change-{{ loop.index }}" aria-controls="change-evidence-{{ loop.index }}"{% if loop.first %} checked{% endif %}>
-        <label class="workbench-label" id="change-label-{{ loop.index }}" for="change-{{ loop.index }}">
+        {% set row_label %}
           <span class="assoc{% if item.correction_kind == 'denial' %} denial{% elif item.correction_kind == 'request' %} request{% endif %}">{{ item.change }}{% if source.observed_label %} · {{ source.observed_label }}{% endif %}</span>
           {% if workbench_weekly and item.initial %}<span class="assoc" style="display:block">{{ item.initial_label }} · {{ item.initial }}</span>{% endif %}
           <strong>{{ item.current or item.title }}</strong>
           {% if workbench_weekly and item.next_check %}<span class="assoc">{{ item.next_check }}</span>{% endif %}
-        </label>
-        <article class="workbench-detail" id="change-evidence-{{ loop.index }}" aria-labelledby="change-label-{{ loop.index }}">
+        {% endset %}
+        <input class="workbench-choice" type="radio" name="change" value="{{ item.event_id }}" id="change-{{ item.event_id }}" aria-controls="change-evidence-{{ item.event_id }}"{% if loop.first %} checked{% endif %}>
+        <label class="workbench-label" id="change-label-{{ item.event_id }}" for="change-{{ item.event_id }}">{{ row_label }}</label>
+        <a class="workbench-label workbench-open" id="change-row-{{ item.event_id }}" href="#change-evidence-{{ item.event_id }}">{{ row_label }}</a>
+        <article class="workbench-detail" id="change-evidence-{{ item.event_id }}" tabindex="-1" aria-labelledby="change-label-{{ item.event_id }}">
+          <a class="workbench-close" href="#change-row-{{ item.event_id }}">收起详情</a>
           <h3>变化依据</h3>
           <p>{{ source.claim_text }}</p>
           <p class="assoc">{{ source.publisher or source.source_name or '来源' }}{% if source.published_label %} · {{ source.published_label }}{% endif %}{% if source.observed_label %} · {{ source.observed_label }}{% endif %}</p>

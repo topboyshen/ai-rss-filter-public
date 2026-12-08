@@ -107,7 +107,7 @@ def followed_event(key: str, event_id: str) -> bool:
         raise TrackingUnavailableError("tracking identity read failed") from exc
 
 
-def _write_follow(key: str, root: str, aliases: list[str], action: str) -> None:
+def _write_follow(key: str, root: str, roots: dict[str, str], action: str) -> None:
     """Update one browser's set atomically, including capacity and alias removal."""
     try:
         with closing(_tracking_store()) as client:
@@ -115,15 +115,22 @@ def _write_follow(key: str, root: str, aliases: list[str], action: str) -> None:
                 try:
                     with client.pipeline() as transaction:
                         transaction.watch(key)
-                        ordered = dict(transaction.zrevrange(key, 0, MAX_FOLLOWS - 1, withscores=True))
-                        members = [root, *aliases]
-                        prior = [ordered[item] for item in members if item in ordered]
-                        if action == "follow" and not prior and len(ordered) >= MAX_FOLLOWS:
-                            raise TrackingLimitError(f"每个浏览器最多关注 {MAX_FOLLOWS} 件事件")
-                        transaction.multi()
-                        transaction.zrem(key, *members)
+                        members = transaction.zrevrange(key, 0, MAX_FOLLOWS - 1, withscores=True)
+                        canonical = {}
+                        for member, score in members:
+                            identity = roots.get(member, member)
+                            canonical[identity] = max(score, canonical.get(identity, score))
                         if action == "follow":
-                            transaction.zadd(key, {root: max(prior) if prior else time.time()})
+                            if root not in canonical and len(canonical) >= MAX_FOLLOWS:
+                                raise TrackingLimitError(f"每个浏览器最多关注 {MAX_FOLLOWS} 件事件")
+                            canonical.setdefault(root, time.time())
+                        else:
+                            canonical.pop(root, None)
+                        transaction.multi()
+                        if members:
+                            transaction.zrem(key, *(member for member, _ in members))
+                        if canonical:
+                            transaction.zadd(key, canonical)
                         transaction.expire(key, RETENTION_SECONDS)
                         transaction.execute()
                     return
@@ -146,8 +153,7 @@ def update_follow(key: str, event_id: str, *, action: str) -> str:
     if action == "follow" and event_id not in roots:
         raise EventRadarNotFoundError("event was not found")
     root = roots.get(event_id, event_id)
-    aliases = [item for item in follows if item != root and roots.get(item) == root]
-    _write_follow(key, root, aliases, action)
+    _write_follow(key, root, roots, action)
     return root
 
 

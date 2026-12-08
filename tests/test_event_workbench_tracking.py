@@ -8,9 +8,11 @@ import pytest
 from redis.exceptions import RedisError, WatchError
 from werkzeug.datastructures import MultiDict
 
+import test_dashboard_browser_auth as browser_auth_tests
 from test_event_radar import _cache_evidence_source, _event, _evidence, _security
 
 
+dashboard_browser = browser_auth_tests.dashboard_browser
 TRACKING = "/dashboard/events/tracking"
 BASE_URL = "https://dashboard.example.invalid"
 SECRET = "tracking-test-secret-in-an-isolated-database"
@@ -356,3 +358,56 @@ def test_tracking_company_and_industry_filters_match_same_company(setup_tracking
         disjoint = urlencode({"company": first, "industry": ":unknown"})
         assert f'data-event-id="{event}"' in _page(client, "?" + matched).get_data(as_text=True)
         assert f'data-event-id="{event}"' not in _page(client, "?" + disjoint).get_data(as_text=True)
+
+
+def test_confirmed_merge_frees_capacity_for_an_independent_follow(setup_tracking, monkeypatch):
+    from db.event_core import merge_events
+    from services import event_workbench_tracking as tracking
+
+    app, database, store, _auth = setup_tracking
+    monkeypatch.setattr(tracking, "MAX_FOLLOWS", 2)
+    root = _event(database, "capacity-merged-root")
+    child = _event(database, "capacity-merged-child")
+    new = _event(database, "capacity-independent")
+    with app.test_client() as client:
+        assert _follow(client, root).status_code == 303
+        assert _follow(client, child).status_code == 303
+        scores = next(iter(store.sets.values()))
+        most_recent = max(scores[root], scores[child])
+        with database.get_connection() as conn:
+            merge_events(conn, child, root, reason="confirmed", now=800)
+        assert _follow(client, new).status_code == 303
+        assert set(scores) == {root, new}
+        assert scores[root] == most_recent
+        assert _page(client).get_data(as_text=True).count('data-event-id="') == 2
+
+
+def test_relogin_restores_tracking_and_accepts_only_the_new_session_csrf(dashboard_browser, monkeypatch):
+    import db.database as database
+    from services import event_workbench_tracking
+
+    client, _auth, _settings = dashboard_browser
+    store = TrackingRedis()
+    monkeypatch.setattr(event_workbench_tracking, "redis_client", lambda: store)
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "on")
+    base = browser_auth_tests.BASE_URL
+    event = _event(database, "tracking-relogin", title="甲甲科技项目公告")
+    direct, _ = _security(database, event, "600121", name="甲甲科技")
+    _evidence(database, event, "https://news.example/follow", "甲甲科技披露项目进展")
+    assert browser_auth_tests._login(client, next_path=TRACKING).status_code == 303
+    page = client.get(f"/dashboard/events?view=workbench&event_id={event}", base_url=base)
+    assert page.status_code == 200 and 'name="action" value="follow"' in page.get_data(as_text=True)
+    csrf = browser_auth_tests._csrf_from_login(page)
+    form = {"event_id": event, "action": "follow", "csrf_token": csrf}
+    assert client.post(TRACKING + "/follow", base_url=base, data=form).status_code == 303
+    assert client.post("/dashboard/logout", base_url=base, data={"csrf_token": csrf}).status_code == 303
+    assert client.get(TRACKING, base_url=base, headers={"Accept": "text/html"}).status_code == 302
+
+    assert browser_auth_tests._login(client, next_path=TRACKING).status_code == 303
+    reopened = client.get(TRACKING, base_url=base, query_string={"company": direct})
+    assert reopened.status_code == 200 and f'data-event-id="{event}"' in reopened.get_data(as_text=True)
+    form["action"] = "unfollow"
+    assert client.post(TRACKING + "/follow", base_url=base, data=form).status_code == 403
+    form["csrf_token"] = browser_auth_tests._csrf_from_login(reopened)
+    assert client.post(TRACKING + "/follow", base_url=base, data=form).status_code == 303
+    assert f'data-event-id="{event}"' not in client.get(TRACKING, base_url=base).get_data(as_text=True)

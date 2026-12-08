@@ -131,6 +131,10 @@ def test_event_workbench_rollout_and_legacy_fallback(browser, monkeypatch, mode,
     assert 'data-testid="workbench-summary"' in html
     assert name in html
     assert f'href="https://news.example/{event_id}"' in html
+    # Browser history can reopen this event even when its position changes.
+    assert f'id="change-row-{event_id}" href="#change-evidence-{event_id}"' in html
+    assert f'id="change-evidence-{event_id}" tabindex="-1"' in html
+    assert f'href="#change-row-{event_id}">收起详情</a>' in html
 
 
 def test_workbench_report_modes_login_cutoff_and_paging(browser, monkeypatch):
@@ -526,3 +530,29 @@ def test_report_mobile_layout_keeps_headings_and_evidence_readable():
         assert f'<body class="event-report {name}-report">' in page
         assert "include 'event_radar_report_blocks.html'" in page
         assert "include 'event_radar_report_styles.html'" in page
+
+
+@pytest.mark.parametrize("base", [
+    "/dashboard/events/daily?date=2026-09-30",
+    "/dashboard/events/weekly?week=2026-09-28",
+])
+def test_workbench_omitted_corrections_retain_period_and_login(browser, monkeypatch, base):
+    client, auth, database = browser
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "preview")
+    for i in range(7):
+        _event(database, f"甲{i}公司否认获得重大订单", priority=2 + i / 10)
+    overview = _get(client, base + "&view=workbench").get_data(as_text=True)
+    link = unescape(re.search(r'class="workbench-desktop" href="([^"]+)"', overview).group(1))
+    assert auth._safe_next(link) != "/dashboard"
+    assert client.get(link, base_url=BASE, headers={"Accept": "text/html"}).status_code == 302
+    assert _login(client, link).headers["Location"] == auth._safe_next(link)
+    response = client.get(link, base_url=BASE)
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "速览其余更正" in html and "共 2 条" in html
+    assert "甲1公司" in html and "甲0公司" in html and "甲2公司" not in html
+    assert html.count("查看更正原文") == 2
+    assert _get(client, link.replace("view=workbench", "view=legacy")).status_code == 400
+    assert _get(client, link.replace("after-5", "after-6")).status_code == 400
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "off")
+    assert _get(client, link).status_code == 400

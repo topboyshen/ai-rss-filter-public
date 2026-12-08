@@ -247,7 +247,9 @@ def _safe_daily_next(value: str) -> str | None:
         return None
     try:
         date.fromisoformat(selected)
-        block, page = parse_report_paging(values.get("block"), values.get("page"))
+        block, page = parse_report_paging(
+            values.get("block"), values.get("page"), workbench=values.get("view") == "workbench",
+        )
     except ValueError:
         return None
     query = {"date": selected}
@@ -312,7 +314,9 @@ def _safe_weekly_next(value: str) -> str | None:
     try:
         if date.fromisoformat(selected).weekday() != 0:
             return None
-        block, page = parse_weekly_paging(values.get("block"), values.get("page"))
+        block, page = parse_weekly_paging(
+            values.get("block"), values.get("page"), workbench=values.get("view") == "workbench",
+        )
     except ValueError:
         return None
     query = {"week": selected}

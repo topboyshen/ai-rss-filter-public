@@ -23,15 +23,19 @@
   {% if timeline.truncated %}<p class="mapping-note">来源或历史观察已截断，此处仅列出已加载的记录。</p>{% endif %}
   {% if timeline.has_conflict %}<p class="conflict-note">同一来源链接留有不同立场，请对照各次记录。</p>{% endif %}
   {% if timeline.entries %}
-  {{ timeline_entry(timeline.entries[0]) }}
-  {% if timeline.entries|length > 1 %}
-  <details>
-    <summary>更早收录的证据 · {{ timeline.entries|length - 1 }} 条{% if timeline.earlier_denials %}，含 {{ timeline.earlier_denials }} 条更正／否认线索{% endif %}</summary>
-    <ol class="source-list">
-      {% for item in timeline.entries[1:] %}<li>{{ timeline_entry(item) }}</li>{% endfor %}
-    </ol>
-  </details>
-  {% endif %}
+  <ol class="source-list">
+    {% for item in timeline.entries %}
+    <li>
+      {{ timeline_entry(item) }}
+      {% if item.repeats %}
+      <details>
+        <summary>相同标题快照 · 另 {{ item.repeats|length }} 条来源记录</summary>
+        <ul>{% for repeat in item.repeats|reverse %}<li>{{ timeline_entry(repeat) }}</li>{% endfor %}</ul>
+      </details>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
   {% else %}
   <p class="mapping-note">尚无可展示的来源记录。</p>
   {% endif %}

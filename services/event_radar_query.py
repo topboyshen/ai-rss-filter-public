@@ -36,6 +36,7 @@ from db.event_core import (
     EventCoreConflictError,
     canonical_event_group,
     canonical_event_id,
+    snapshot_digest,
 )
 from scoring_provenance import (
     FORMAL_SIGNAL_SCORE_PATHS,
@@ -912,6 +913,16 @@ def _source_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _radar_source_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """Attach the frozen title digest only to validated publisher-title records."""
+    source = _source_dict(row)
+    digest = row["snapshot_hash"]
+    if (digest and row["claim_text"] and row["claim_key"] == ARTICLE_CLAIM_PREFIX + digest
+            and snapshot_digest(row["claim_text"]) == digest):
+        source["_title_snapshot"] = digest
+    return source
+
+
 def _load_sources(
     conn: sqlite3.Connection, root_event_id: str, read_at: int
 ) -> tuple[list[dict[str, Any]], int, bool, str]:
@@ -936,7 +947,7 @@ def _load_sources(
         + public_evidence_predicate
         + "), deduplicated AS ("
         " SELECT *, COUNT(*) OVER () AS total_sources FROM ranked WHERE source_rank = 1"
-        ") SELECT evidence_id, source_uri, source_name, claim_key, claim_text, excerpt, stance, "
+        ") SELECT evidence_id, source_uri, source_name, claim_key, claim_text, snapshot_hash, excerpt, stance, "
         " reliability, announcement_at, observed_at, version, observation_count, total_sources, "
         " has_supports, has_contradicts "
         " FROM deduplicated ORDER BY "
@@ -953,7 +964,7 @@ def _load_sources(
     ).fetchall()
     total = int(rows[0]["total_sources"]) if rows else 0
     truncated = total > MAX_SOURCES
-    sources = [_source_dict(row) for row in rows[:MAX_SOURCES]]
+    sources = [_radar_source_dict(row) for row in rows[:MAX_SOURCES]]
     observations = _load_source_observations(
         conn, root_event_id, read_at,
         [str(row["source_uri"]) for row in rows[:MAX_SOURCES] if row["observation_count"] > 1],
@@ -1003,7 +1014,7 @@ def _load_source_observations(
     ).fetchall()
     histories: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        histories.setdefault(str(row["source_uri"]), []).append(_source_dict(row))
+        histories.setdefault(str(row["source_uri"]), []).append(_radar_source_dict(row))
     return histories
 
 

@@ -42,7 +42,7 @@ from services.event_weekly_report import load_weekly_report
 from services.event_workbench_timeline import build_workbench_timeline
 from services.release_info import release_version
 from services.navigation_origins import dashboard_origin
-from utils.report_paging import parse_report_paging, parse_weekly_paging
+from utils.report_paging import CORRECTION_PREVIEW_LIMITS, parse_report_paging, parse_weekly_paging
 
 
 logger = logging.getLogger(__name__)
@@ -350,6 +350,7 @@ def _source_view(raw: dict[str, Any], feed_names: dict[str, str]) -> dict[str, A
     observations = []
     for raw_observation in source.get("observations", []):
         observation = dict(raw_observation)
+        observation["publisher"] = _source_label(observation, feed_names)
         observed = _time_view(observation.get("observed_at"))
         observation["observed_at_label"] = observed["label"]
         observation["observed_at_iso"] = observed["iso"]
@@ -1109,13 +1110,17 @@ def _serve_daily_report(*, landing: bool = False) -> Response:
     ):
         return browser_error("Invalid event daily report query", 400)
     try:
-        block, page = parse_report_paging(request.args.get("block"), request.args.get("page"))
         view = _workbench_view()
+        block, page = parse_report_paging(
+            request.args.get("block"), request.args.get("page"),
+            workbench=view == "workbench" and workbench_mode() != "off",
+        )
     except (ValueError, EventRadarQueryError):
         return browser_error("Invalid event daily report query", 400)
     if block is not None and not supplied:
         return browser_error("Invalid event daily report query", 400)
-    use_workbench = block is None and _use_workbench("workbench" if landing else view)
+    overflow = block in CORRECTION_PREVIEW_LIMITS
+    use_workbench = overflow or (block is None and _use_workbench("workbench" if landing else view))
     try:
         options = {"workbench": True} if use_workbench else {}
         report = load_daily_report(
@@ -1128,7 +1133,7 @@ def _serve_daily_report(*, landing: bool = False) -> Response:
         return browser_error("Event daily report unavailable", 503)
     _daily_report_source_labels(report)
     rendered = render_template(
-        "event_workbench.html" if landing else "event_radar_daily.html",
+        "event_workbench_corrections.html" if overflow else ("event_workbench.html" if landing else "event_radar_daily.html"),
         report=report,
         auth=auth,
         workbench_available=workbench_mode() != "off",
@@ -1176,21 +1181,22 @@ def event_weekly_report_page() -> Response:
     ):
         return browser_error("Invalid event weekly report query", 400)
     try:
-        block, page = parse_weekly_paging(request.args.get("block"), request.args.get("page"))
         view = _workbench_view()
+        block, page = parse_weekly_paging(
+            request.args.get("block"), request.args.get("page"),
+            workbench=view == "workbench" and workbench_mode() != "off",
+        )
     except (ValueError, EventRadarQueryError):
         return browser_error("Invalid event weekly report query", 400)
     if block is not None and not supplied:
         return browser_error("Invalid event weekly report query", 400)
     try:
         week = supplied[0] if supplied else None
-        report = (
-            load_weekly_report(week, block=block, page=page)
-            if block is not None else (
-                load_weekly_report(week, workbench=True) if _use_workbench(view)
-                else load_weekly_report(week)
-            )
-        )
+        overflow = block in CORRECTION_PREVIEW_LIMITS
+        options = {"block": block, "page": page} if block else {}
+        if overflow or (block is None and _use_workbench(view)):
+            options["workbench"] = True
+        report = load_weekly_report(week, **options)
     except EventRadarQueryError:
         return browser_error("Invalid event weekly report query", 400)
     except EventRadarUnavailableError:
@@ -1200,7 +1206,7 @@ def event_weekly_report_page() -> Response:
         return response
     _daily_report_source_labels(report)
     rendered = render_template(
-        "event_radar_weekly.html", report=report, auth=auth,
+        "event_workbench_corrections.html" if overflow else "event_radar_weekly.html", report=report, auth=auth,
         workbench_available=workbench_mode() != "off",
         release_version=release_version(),
     )
