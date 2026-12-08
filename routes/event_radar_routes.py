@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import sqlite3
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -13,6 +14,8 @@ from zoneinfo import ZoneInfo
 from flask import Blueprint, Response, redirect, render_template, request, url_for
 
 from core.digest_engine import article_source_key
+from db.database import get_read_only_connection
+from db.event_core import EventCoreSchemaError
 from routes.browser_auth import (
     _safe_next,
     apply_browser_security_headers,
@@ -32,6 +35,7 @@ from services.event_radar_query import (
 )
 from services.event_daily_report import load_daily_report
 from services.event_home_digest import load_home_event_digest
+from services.event_possible_same_read import possible_same_peer_events
 from services.event_weekly_report import load_weekly_report
 from services.release_info import release_version
 from services.navigation_origins import dashboard_origin
@@ -806,6 +810,21 @@ def _render_model(model: dict[str, Any], auth: Any) -> Response:
         mentions_unspecified_etf = bool(detail.get("mentions_unspecified_etf"))
         outcomes = _outcome_views(detail.get("outcomes") or [])
         similarities = _similarity_views(detail.get("similar_events") or [])
+        try:
+            with get_read_only_connection() as conn:
+                possible_peers = possible_same_peer_events(
+                    conn, event_id=selected["event_id"]
+                )
+        except (sqlite3.Error, EventCoreSchemaError):
+            possible_peers = []
+        known_similarity_ids = {
+            str(item.get("event_id") or "") for item in similarities
+        }
+        similarities.extend(
+            peer
+            for peer in possible_peers
+            if peer["event_id"] not in known_similarity_ids
+        )
 
     pagination = model["pagination"]
     has_stocks = bool((model.get("filters") or {}).get("has_stocks"))

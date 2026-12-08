@@ -1,6 +1,6 @@
 # 事件层：硬归并 vs 可逆「可能为同一事件」（设计稿）
 
-- **状态：** 设计 + 测试骨架；**不含**完整实现、**不含**部署、**不含**合并为 ready。
+- **状态：** 第一期存储、第二期资格判定与有界影子扫描、第三期日报/周报/雷达详情接线已实现，合同见 §9–§11；主流折叠与 Glance 开关仍属可选项。保留以下 2026-12-06 设计背景；**不含**部署。
 - **起草：** 2026-12-06 北京时间（Asia/Shanghai）；公开仓分支基于当时 `master` HEAD `4417f79`。
 - **对齐 README：** 「满足严格合并条件的报道归并为稳定事件；未满足硬归并条件但达到相似门槛的关系可逆保留。」
 - **触发背景（已证实，今晚只读验收）：** 今日日报 Phase-2「可能为同一事件」= 0 组；首屏两两最大 `SequenceMatcher.ratio` ≈ 0.37；OpenAI/Anthropic 不同措辞三连与「半壁江山」vs「5000万千瓦」按现有展示折叠守卫拒绝。周报嘉事堂更正对能过是因为准同文 + 对称「更正」标记，不能 retroactively 当作应放宽 0.90 的理由。
@@ -67,16 +67,16 @@
 1. 两侧 `merge_state='active'`，且 `event_id` 不同。
 2. `normalize_event_identity_key` **不同**（相同则交给现有精确标题硬归并/相似路径，避免双写）。
 3. `occurred_at` 差在有界窗口内（初值建议 72h；**未测量**，上线前用金标校准）。
-4. **主张锚点**命中：从标题/冻结摘录抽出的封闭集合中，共享足够信号，例如  
-   - 具名主体（OpenAI、Anthropic、具体公司名）；  
-   - 领域事件名词（海上风电）；  
-   - **登记过的**定量/定性等价（如「半壁江山」↔「占全球比重超过一半」/「全球比重超过一半」），**不是**裸 `SequenceMatcher`。  
+4. **主张锚点**命中：从标题/冻结摘录抽出的封闭集合中，共享足够信号，例如
+   - 具名主体（OpenAI、Anthropic、具体公司名）；
+   - 领域事件名词（海上风电）；
+   - **登记过的**定量/定性等价（如「半壁江山」↔「占全球比重超过一半」/「全球比重超过一半」），**不是**裸 `SequenceMatcher`。
    锚点抽取以确定性规则为主；若引入模型，只能作为**附加**证据并写入 `method_version`，**不能**单独建边。
 5. 否认/更正标记对称（复用展示层 denial 词表思想；一侧「更正/否认…」另一侧没有 → 拒绝）。
 6. 数字 token 政策：**默认**集合相等才过；若走「登记等价主张」分支，允许一侧无数字、另一侧有已登记等价表述——此分支必须显式 reason code，禁止静默。
 7. 不因 possible-same 改 priority / 评分 / 通知。
 
-**OpenAI 三连（设计期望）：** 共享 OpenAI+Anthropic + 「后量子/密码」主张族 + 窗口内 → 连通分量上的 possible-same 边；**不是**硬归并。  
+**OpenAI 三连（设计期望）：** 共享 OpenAI+Anthropic + 「后量子/密码」主张族 + 窗口内 → 连通分量上的 possible-same 边；**不是**硬归并。
 **风电对（设计期望）：** 「海上风电」+ 全球占比主张等价登记 → 一条 possible-same；标点孪生仍只走 Phase-1。
 
 ### 3.3 存储与可逆
@@ -116,7 +116,7 @@
 
 ## 5. 测试骨架合同（见 `tests/test_event_layer_possible_same_skeleton.py`）
 
-骨架测试在实现前 `pytest.mark.skip`；实现后摘 skip 即应成为门禁。合同包括：
+第一期已把身份、评分隔离、存储查询可逆用例改成实测，并补充幂等与事务测试。仅第二期资格用例继续 `pytest.mark.skip`；报告接线仍属第三期。完整目标合同包括：
 
 1. **身份不变：** 建立 / 撤销 possible-same 后，两侧 `events.event_id`、`merge_state`、`merged_into` 与操作前快照一致；且测试进程内未调用 `merge_events`（或 spy 断言零次）。
 2. **评分主路径不变：** 导入/调用 possible-same API 不修改 `core.scorer` / `core.processor` 的指纹相关模块属性；无评分写入。
@@ -127,15 +127,15 @@
 
 ---
 
-## 6. 实现分期（本 PR 只做 0）
+## 6. 实现分期（PR #145 只做 0；第一期补丁见 §9）
 
-| 期 | 内容 | 今晚 |
+| 期 | 内容 | 状态 |
 |---|---|---|
-| 0 | 本设计文档 + skip 骨架测试 + 夹具 | **是**（draft PR） |
-| 1 | 表/迁移 + `upsert`/`retract` API + 单测转正 | 否 |
-| 2 | 确定性锚点抽取 + 等价登记表 + 资格函数 | 否 |
-| 3 | 日报/周报装配接线 + 文案；雷达详情只读展示 | 否 |
-| 4 | （可选）主流角标、Glance 开关、相似边镜像 | 否 |
+| 0 | 本设计文档 + skip 骨架测试 + 夹具 | 已在 PR #145 合并 |
+| 1 | 表/迁移 + `upsert`/`retract` API + 单测转正 | 本次实现 |
+| 2 | 确定性锚点抽取 + 等价登记表 + 资格函数 | 本次实现（影子，不接线） |
+| 3 | 日报/周报装配接线 + 文案；雷达详情只读展示 | 本次实现 |
+| 4 | （可选）主流角标、Glance 开关、相似边镜像 | 未实现 |
 
 每期单独 PR；每期禁止部署到 JD，除非用户另批。
 
@@ -164,3 +164,183 @@
 - 展示 Phase-2 的 0.90 守卫一行未改；评分与 Telegram 行为无感。
 - 没有任何一对仅因「看起来像」被硬归并。
 
+---
+
+## 9. 第一期存储合同（2026-12-08）
+
+### 9.1 独立增量初始化
+
+模块为 `db/event_possible_same.py`。在已有、有效的事件核心 schema 上显式调用
+`init_event_possible_same_schema(conn)`，只增加 `event_possible_same_relations`
+及活动关系索引。重复调用幂等；同名但不兼容的对象会报 `EventCoreSchemaError`。
+初始化可随调用者事务一起回滚。它不执行事件核心迁移，不修改核心版本标记。
+
+导入模块、upsert、retract、查询均不隐式创建 schema。应用启动、采集、评分、通知、
+日报/周报和雷达没有接入此模块。部署旧代码时可以保留附加表，核心 schema 校验仍成立。
+
+### 9.2 接口
+
+```python
+from db.event_possible_same import (
+    active_possible_same_pairs,
+    init_event_possible_same_schema,
+    retract_possible_same,
+    upsert_possible_same,
+)
+
+# conn 已完成事件核心初始化；left_id/right_id 为真实、独立的 active event_id。
+init_event_possible_same_schema(conn)
+key = upsert_possible_same(
+    conn,
+    left_id,
+    right_id,
+    reason_codes=["shared_anchor:海上风电", "claim_equiv:半壁江山"],
+    evidence_fingerprint=evidence_sha256,
+    actor="reviewer",
+    method_version="possible-same-v1",
+)
+pairs = active_possible_same_pairs(conn, method_version="possible-same-v1")
+retract_possible_same(conn, left_id, right_id, actor="reviewer")
+```
+
+- `upsert` / `retract` 返回 `(event_id_lo, event_id_hi, method_version)`。
+- `method_version` 默认 `possible-same-v1`；`actor` 必填。可传非负 Unix 秒 `now` 以便可复现测试。
+- `reason_codes` 是非空字符串集合，按 NFC/去首尾空白规范化、去重、排序后存 JSON。
+- `evidence_fingerprint` 必填 64 位小写 SHA-256 十六进制，由调用者提供真实证据的摘要。
+  存储层只检查格式，不证明证据内容或两事件具有同一事实资格。
+- 活动查询返回排序、去重后的原始 ID 对。省略方法版本时，任一版本仍 active 即可保留该对。
+
+### 9.3 身份、幂等和撤销
+
+主键为 `(event_id_lo, event_id_hi, method_version)`，数据库检查 `lo < hi`，
+两个端点外键均为 `ON DELETE RESTRICT`。每个方法版本仅保留一条当前状态行。
+
+| 操作 | 行为 |
+|---|---|
+| 反向传入两个 ID | 仅排序关系键，不改事件 ID、不解析归并链 |
+| upsert 自关联、未知事件、已 merged 事件 | 分别抛冲突/未知 ID 错误；不创建或改写事件 |
+| 相同方法、原因集合和指纹重复 upsert | 不执行关系写入；actor 和时间戳也保持不变 |
+| 原因或指纹变化 | 更新当前关系证据及 actor；保留 created_at，updated_at 不倒退 |
+| retract 已有关系 | 保留原因与证据，设置 retracted、actor、retracted_at |
+| 重复 retract | 完全不写，保留首次撤销信息 |
+| retract 尚不存在的关系 | 两端事件必须存在；插入 retracted 墓碑，原因 `[]`、指纹空，表示没有先前证据 |
+| 再次 upsert 已撤销关系 | 原键恢复 active，清空 retracted_at；仍须两端 active |
+| 不同 method_version | 独立记录；撤销一个版本不会撤销另一个版本 |
+| 关系创建后发生硬归并 | 活动查询隐藏该旧关系；仍可用原始 ID 撤销，绝不重定向到归并目标 |
+
+此表保留当前状态与最近一次实际变更的 actor，不是追加式历史账本。
+再激活会清空上一轮的撤销时间；完整历史审计留给后续需求。
+本模块从不调用 `merge_events`，不写 `events`、`event_identities`、
+`event_merge_history`、`event_similarities` 或任何评分表。
+
+### 9.4 事务与验证范围
+
+- 无调用者事务：`BEGIN IMMEDIATE`；成功提交，写入或提交异常均回滚。
+- 已有调用者事务：使用独立 SAVEPOINT；失败只回滚本次操作，保留外层已有写入。
+  成功也不提交外层事务；调用者后续 rollback 会撤回本次 API/初始化。
+- 写操作的 schema 检查、事件状态检查和关系写入在同一事务中。
+  外键禁用且已在事务内时拒绝操作，不假装外键已生效。
+- 故障测试用 AFTER INSERT/UPDATE 触发器写入 probe 后 `RAISE(FAIL)`，实际检查关系及
+  probe 都回滚；另覆盖 commit 失败、DDL 失败、文件数据库重开和双方法隔离。
+- 原骨架验证真实事件全行不变、禁止硬归并、禁止非关系表 DML、评分/通知入口和指纹不变。
+  OpenAI/风电金标继续被展示 Phase-2 和硬归并拒绝。第二期实现后，原资格 skip 已移除。
+
+相关回归入口（使用项目 CPython 3.11 环境）：
+
+```bash
+python -m pytest tests/test_event_possible_same.py \
+  tests/test_event_layer_possible_same_skeleton.py \
+  tests/test_display_title_fold.py tests/test_event_core_db.py \
+  tests/test_event_core_migration.py tests/test_event_enrichment.py -ra
+```
+
+通过这些测试只证明首期存储合同及相关现有边界；不代表二期资格准确率、日报归组、
+Mac 实机验收、公开 PR CI 或 JD 发布门禁已经完成。
+
+---
+
+## 10. 第二期资格判定与影子扫描（2026-12-08）
+
+### 10.1 确定性资格
+
+模块为 `services/event_possible_same_qualify.py`。一对事件只有同时满足以下条件才建边：
+
+1. 两侧都是 `merge_state='active'`，且 `event_id` 不同。
+2. 完整身份键 `normalize_event_identity_key` 不同；相同则交给原精确标题路径。
+3. 否认/更正标记对称。
+4. `occurred_at` 差不超过 72 小时。
+5. 共享拉丁实体和共享中文领域锚点达到门槛，例如 OpenAI + Anthropic + 后量子/密码。
+6. 定量数字集合相等；时间数字（年、月、日、季度）先剔除。
+   若一侧无数字、另一侧有数字，只允许命中登记等价主张，例如“半壁江山”与“占全球比重超过一半”。
+7. 不使用裸 `SequenceMatcher`。不放宽展示 Phase-2 的 0.90、0.75、0.85 常量。
+
+金标结果：
+
+- OpenAI/Anthropic 三连：3 对全部通过。
+- 海上风电“半壁江山”对“5000万千瓦”：2 对通过。
+- 海上风电标点孪生：拒绝，原因 `identity:equal`。
+
+### 10.2 模块
+
+- `services/event_possible_same_qualify.py`：`qualify_possible_same_pair`、`qualify_possible_same_events`、`record_possible_same`、`possible_same_evidence_fingerprint`。
+  `record_possible_same` 计算证据指纹后调用第一期 `upsert_possible_same`。第一期 schema 必须显式初始化。
+- `services/event_possible_same_shadow.py`：`scan_possible_same_shadow`。有界扫描最近活跃事件，逐对资格判定，可选写入。
+  默认 dry-run。`write=True` 时先显式初始化第一期表。扫描上限默认 200 个事件。
+  扫描只新增合格边，不自动撤销不再合格的边；撤销仍是显式评审动作。
+- `services/event_possible_same_read.py`：活跃对、连通分量、邻居、对端事件视图。只读，不折叠报告。
+- `scripts/possible_same_shadow_sample.py`：金标影子样本。5 条边、2 个分量、撤销 1 条、再激活。
+- `scripts/possible_same_shadow_scan.py`：扫描 CLI。默认 dry-run；写入必须同时提供 `--write` 和 `--db`。
+
+### 10.3 边界
+
+- 不接入日报、周报、雷达或 Glance。
+- 不接入应用启动、采集、评分、通知或调度器。
+- 不调用 `merge_events`，不写 `events`、`event_identities`、`event_merge_history`、`event_similarities` 或评分表。
+- 扫描只读事件与证据；建边、撤销、再激活不删除来源记录。
+- 第一期表仍是当前状态行，不是追加式历史账本。
+
+### 10.4 验证
+
+- 相关回归：259 passed（第一期存储、第二期资格、展示 Phase-2、事件核心、迁移、富化）。
+- 影子样本：6 对中 5 对建边、1 对拒绝；活跃 5 条、分量 2 个；撤销后 4 条、再激活后 5 条。
+- 事件行、证据行和来源 URI 不变。
+- 这只证明离线资格和影子存储。日报/周报/雷达的可见、撤销后消失由 §11 的展示接线和端到端测试覆盖。
+
+---
+
+## 11. 第三期展示接线（2026-12-08）
+
+### 11.1 日报与周报
+
+- 在现有 Phase-1（同标题）和 Phase-2（标题相似）折叠之后执行事件层折叠。
+- 只折叠有活跃 `event_possible_same_relations` 边的条目。
+- 代表条目保留原 `event_id`；对端标题和 ID 存在 `event_possible_same_titles` 与 `event_possible_same_event_ids`。
+- 文案：`事件层可能同一事件（不是已确认的事件身份）`。与 Phase-2 的“按标题相似归并”分开。
+- 页眉计数：`event_possible_same_groups_folded`，与 `possible_same_groups_folded` 分列。
+- 已被 Phase-2 折叠的条目不再叠加事件层文案，避免同一张卡出现两种“可能同一事件”标签。
+- 撤销关系后，下一次报表物化不再分组；事件行不删除。
+
+### 11.2 雷达详情
+
+- 在“历史相似事件”区块追加事件层对端卡片。
+- 卡片标签：`事件层可能同一事件（未确认身份）`。
+- 理由：`事件层可能同一事件，不是已确认的事件身份。`
+- 已存在于原相似列表的同一 `event_id` 不重复追加。
+- 雷达主流、卡片和 Glance 不因事件层关系折叠。
+
+### 11.3 边界
+
+- 展示层只读。折叠不写数据库，不改事件身份。
+- 报表和雷达读取活跃边；撤销后活动查询为空。
+- 没有放宽展示 Phase-2 常量。
+- 未接入 Glance 角标、雷达主流角标或 `event_similarities` 镜像。
+
+### 11.4 验证
+
+- `tests/test_event_possible_same_display.py` 用同一组 OpenAI 事件验证：
+  - 日报建边后只剩一个事件层分组，撤销后恢复两条。
+  - 周报同样。
+  - 雷达详情建边后出现事件层对端卡片，撤销后消失。
+- 相关回归：511 passed（第一期、第二期、展示接线、日报、周报、雷达、标题折叠、首页摘要）。
+- 全部事件测试：1932 passed。
+- 这只证明离线展示接线；未做公开 PR CI、Mac 实机浏览器验收或 JD 发布门禁。
