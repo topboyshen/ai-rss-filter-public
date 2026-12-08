@@ -1752,3 +1752,13 @@ def test_process_entry_passes_the_receipt_clock_to_the_cache_writer(
             scorer=MagicMock(backends=[]), feed_url="u",
         )
     assert set_cached.call_args.kwargs["first_seen_at"] == 1_700_000_100
+
+
+def test_journal_capacity_is_outside_strategy_code_fingerprint():
+    path = "services/natural_score_continuations.py"
+    before = b"MAX_ACTIVE_RECORDS = 128\nMAX_RECORDS = 4096\n"
+    after = b"MAX_ACTIVE_RECORDS = 128\nMAX_RECORDS = 8192\n"
+    assert config_module._strategy_file_content(
+        path, before,
+    ) == config_module._strategy_file_content(path, after)
+    assert config_module._strategy_file_content("core/scorer.py", after) == after

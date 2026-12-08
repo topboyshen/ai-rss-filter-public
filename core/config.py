@@ -302,6 +302,17 @@ def load_config_file(path) -> dict:
     return _merge_config_file(Path(path), ())
 
 
+def _strategy_file_content(rel_path: str, content: bytes) -> bytes:
+    # 容量上限只约束保留证据，不改变评分输入或输出。归一化到审计基线，
+    # 避免容量调整作废已缓存分数或续评身份。
+    if rel_path == "services/natural_score_continuations.py":
+        content = re.sub(rb"(?m)^MAX_ACTIVE_RECORDS = [0-9]+$",
+                         b"MAX_ACTIVE_RECORDS = 128", content)
+        content = re.sub(rb"(?m)^MAX_RECORDS = [0-9]+$",
+                         b"MAX_RECORDS = 4096", content)
+    return content
+
+
 def _strategy_code_fingerprint() -> str:
     """把核心评分代码纳入指纹，防止代码改了但配置没变时复用旧分数。"""
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -322,7 +333,7 @@ def _strategy_code_fingerprint() -> str:
         try:
             with open(path, "rb") as f:
                 h.update(rel_path.encode("utf-8"))
-                h.update(f.read())
+                h.update(_strategy_file_content(rel_path, f.read()))
         except OSError:
             continue
     return h.hexdigest()[:12]
