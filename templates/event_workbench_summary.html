@@ -1,0 +1,70 @@
+  {% set summary = report.workbench %}
+  <section class="panel" data-testid="workbench-summary" aria-labelledby="workbench-summary-title">
+    <div class="block-head"><h2 id="workbench-summary-title">{% if workbench_weekly %}本周关注条目{% elif landing %}今日变化{% else %}日报速览{% endif %}</h2></div>
+    <div class="workbench-status">
+      <span>{{ report.cutoff_label }}</span>
+      {% if report.data_state != 'ok' %}
+      <strong>{{ report.data_state_label }}</strong>
+      {% elif workbench_weekly and not report.coverage_complete %}
+      <strong>{% if report.is_current_week %}本周尚未结束{% else %}周内覆盖不完整{% endif %}</strong>
+      {% endif %}
+      {% if report.missing_dates %}<strong>无入库记录：{{ report.missing_dates|join('、') }}</strong>{% endif %}
+      <span>最近入库 {{ report.freshness.latest_label }}</span>
+      {% if summary.more_corrections %}
+      <a class="workbench-desktop" href="{{ summary.correction_url }}">另有 {{ summary.more_corrections }} 条更正</a>
+      {% endif %}
+      {% if landing and summary.mobile_more_corrections %}
+      <a class="workbench-mobile" href="{{ summary.correction_url }}">另有 {{ summary.mobile_more_corrections }} 条更正</a>
+      {% endif %}
+      {% if summary.pending_count %}
+      <a href="{{ summary.pending_url }}">{{ summary.pending_count }} 项待验证</a>
+      {% endif %}
+    </div>
+    {% if summary.entries %}
+    <div class="workbench-picker" role="radiogroup" aria-label="选择事件以查看证据">
+      {% for item in summary.entries %}
+      {% set source = item.sources[0] %}
+      <div class="workbench-option" style="--event-row: {{ loop.index }}">
+        <input class="workbench-choice" type="radio" name="change" id="change-{{ loop.index }}" aria-controls="change-evidence-{{ loop.index }}"{% if loop.first %} checked{% endif %}>
+        <label class="workbench-label" id="change-label-{{ loop.index }}" for="change-{{ loop.index }}">
+          <span class="assoc{% if item.correction_kind == 'denial' %} denial{% elif item.correction_kind == 'request' %} request{% endif %}">{{ item.change }}{% if source.observed_label %} · {{ source.observed_label }}{% endif %}</span>
+          {% if workbench_weekly and item.initial %}<span class="assoc" style="display:block">{{ item.initial_label }} · {{ item.initial }}</span>{% endif %}
+          <strong>{{ item.current or item.title }}</strong>
+          {% if workbench_weekly and item.next_check %}<span class="assoc">{{ item.next_check }}</span>{% endif %}
+        </label>
+        <article class="workbench-detail" id="change-evidence-{{ loop.index }}" aria-labelledby="change-label-{{ loop.index }}">
+          <h3>变化依据</h3>
+          <p>{{ source.claim_text }}</p>
+          <p class="assoc">{{ source.publisher or source.source_name or '来源' }}{% if source.published_label %} · {{ source.published_label }}{% endif %}{% if source.observed_label %} · {{ source.observed_label }}{% endif %}</p>
+          {% if source.url %}<p><a href="{{ source.url }}" target="_blank" rel="noopener noreferrer">打开这条原文 ↗</a></p>{% else %}<p class="assoc">原始链接不可用</p>{% endif %}
+          {% if item.initial and item.initial != source.claim_text %}
+          <h3>{{ item.initial_label }}</h3>
+          <p>{{ item.initial }}</p>
+          {% if item.initial_source and item.initial_source.observed_label %}<p class="assoc">{{ item.initial_source.observed_label }}</p>{% endif %}
+          {% if item.initial_source and item.initial_source.url %}<p><a href="{{ item.initial_source.url }}" target="_blank" rel="noopener noreferrer">打开此前原文 ↗</a></p>{% endif %}
+          {% endif %}
+          {% if item.correction_source %}
+          <h3 class="denial">本期更正依据</h3>
+          <p>{{ item.correction_source.claim_text }}</p>
+          <p class="assoc">{{ item.correction_source.publisher or item.correction_source.source_name }} · {{ item.correction_source.observed_label }}</p>
+          {% if item.correction_source.url %}<p><a href="{{ item.correction_source.url }}" target="_blank" rel="noopener noreferrer">打开更正原文 ↗</a></p>{% endif %}
+          {% endif %}
+          {% if item.next_check %}<p class="assoc">下一验证点 · {{ item.next_check }}</p>{% endif %}
+          {% if item.uncertainties or item.sources|length > 1 %}
+          <details>
+            <summary>其余证据与待核实信息</summary>
+            <ul>
+              {% for note in item.uncertainties %}<li>{{ note }}</li>{% endfor %}
+              {% for other in item.sources[1:] %}<li>{% if other.url %}<a href="{{ other.url }}" target="_blank" rel="noopener noreferrer">{{ other.claim_text }}</a>{% else %}{{ other.claim_text }}{% endif %} · {{ other.observed_label }}</li>{% endfor %}
+            </ul>
+          </details>
+          {% endif %}
+          <p class="workbench-after"><a href="{{ url_for('event_radar.event_radar_page', event_id=item.event_id, tab='overview', view='workbench') }}#event-detail">打开事件详情 →</a></p>
+        </article>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty-block">{{ report.data_state_label if report.data_state != 'ok' else '未发现可核实的新变化。' }}</p>
+    {% endif %}
+  </section>

@@ -1,0 +1,8 @@
+  <nav class="workbench-nav" aria-label="事件工作台">
+    <a class="top-link" href="{{ url_for('event_radar.event_workbench_today') }}"{% if landing %} aria-current="page"{% endif %}>今日</a>
+    <a class="top-link" href="{{ url_for('event_radar.event_weekly_report_page', view='workbench') }}"{% if workbench_weekly %} aria-current="page"{% endif %}>本周</a>
+    <a class="top-link" href="{{ url_for('event_radar.event_radar_page', tab='overview', view='workbench') }}">完整雷达</a>
+    {% if auth and auth.kind == 'session' %}
+    <a class="top-link" href="{{ url_for('event_workbench_tracking.tracking_page') }}">追踪</a>
+    {% endif %}
+  </nav>

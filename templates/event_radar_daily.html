@@ -7,10 +7,11 @@
   <title>事件日报 {{ report.date }}{% if report.pagination_block %} · {{ report.blocks[0].label }} · 第 {{ report.blocks[0].pagination.page }} 页{% endif %} · AI-Filter</title>
   <style>
     {% include 'event_radar_report_styles.html' %}
+    {% if report.workbench %}{% include 'event_workbench_styles.html' %}{% endif %}
   </style>
 </head>
 <body class="event-report daily-report">
-  <div class="page-shell">
+  <div class="page-shell{% if report.workbench %} workbench-shell{% endif %}">
     <header class="topbar">
       <div>
         <h1>事件日报{% if report.pagination_block %} · {{ report.blocks[0].label }}{% endif %} · {{ report.date }}</h1>
@@ -23,15 +24,22 @@
         <a class="top-link" href="/dashboard/events">返回事件雷达</a>
         <a class="top-link" href="/dashboard/events/weekly">事件周报</a>
         <a class="top-link" href="/dashboard">管理总览</a>
+        {% if report.workbench %}
+        <a class="top-link" href="{{ url_for('event_radar.event_daily_report_page', date=report.date, view='legacy') }}">旧版日报</a>
+        {% elif workbench_available and not report.pagination_block %}
+        <a class="top-link" href="{{ url_for('event_radar.event_daily_report_page', date=report.date, view='workbench') }}">日报速览</a>
+        {% endif %}
       </nav>
     </header>
 
+    {% if report.workbench %}{% include 'event_workbench_summary.html' %}{% endif %}
     <section class="panel" aria-label="报告范围与数据新鲜度" data-testid="report-scope">
       <form class="date-form" method="get" action="/dashboard/events/daily">
-        <a href="/dashboard/events/daily?date={{ report.prev_date }}">← 前一天</a>
+        <a href="/dashboard/events/daily?date={{ report.prev_date }}{% if request.args.get('view') %}&amp;view={{ request.args.get('view') }}{% endif %}">← 前一天</a>
+        {% if request.args.get('view') %}<input type="hidden" name="view" value="{{ request.args.get('view') }}">{% endif %}
         <label>查看日期 <input type="date" name="date" value="{{ report.date }}" min="{{ report.min_date }}" max="{{ report.max_date }}"></label>
         <button type="submit">查看</button>
-        {% if report.next_date %}<a href="/dashboard/events/daily?date={{ report.next_date }}">后一天 →</a>{% endif %}
+        {% if report.next_date %}<a href="/dashboard/events/daily?date={{ report.next_date }}{% if request.args.get('view') %}&amp;view={{ request.args.get('view') }}{% endif %}">后一天 →</a>{% endif %}
       </form>
       <div class="meta-grid" style="margin-top:10px">
         <span><strong>{{ report.cutoff_label }}</strong></span>

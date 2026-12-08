@@ -107,6 +107,57 @@ def _event(database, title="本周入库检查事件", *, day=30, month=9, prior
     return event_id
 
 
+@pytest.mark.parametrize("mode,initial_status", [("preview", 200), ("on", 302), ("off", 200), ("invalid", 200)])
+def test_event_workbench_rollout_and_legacy_fallback(browser, monkeypatch, mode, initial_status):
+    client, _, database = browser
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", mode)
+    name = "甲公司正式披露收购方案"
+    event_id = _event(database, name, day=6, month=10)
+    root = _get(client, "/dashboard/events")
+    assert root.status_code == initial_status
+    if mode == "on":
+        assert root.location == "/dashboard/events/today"
+    legacy = _get(client, "/dashboard/events?view=legacy")
+    assert legacy.status_code == 200
+    assert "统一事件雷达" in legacy.get_data(as_text=True)
+    preview = _get(client, "/dashboard/events/today")
+    if mode in {"off", "invalid"}:
+        assert preview.status_code == 302
+        assert preview.location == "/dashboard/events"
+        return
+    assert preview.status_code == 200
+    assert "script-src 'none'" in preview.headers["Content-Security-Policy"]
+    html = preview.get_data(as_text=True)
+    assert 'data-testid="workbench-summary"' in html
+    assert name in html
+    assert f'href="https://news.example/{event_id}"' in html
+
+
+def test_workbench_report_modes_login_cutoff_and_paging(browser, monkeypatch):
+    client, auth, database = browser
+    monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "on")
+    name = "乙公司公告完成资产交割"
+    event_id = _event(database, name)
+    target = SELECTED + "&view=workbench"
+    response = client.get(target, base_url=BASE, headers={"Accept": "text/html"})
+    assert response.status_code == 302
+    assert auth._safe_next(target) == target
+    assert _login(client, target).location == target
+    weekly = _get(client, target).get_data(as_text=True)
+    assert weekly.index("workbench-summary") < weekly.index('data-testid="report-scope"')
+    assert f'href="https://news.example/{event_id}"' in weekly
+    assert 'data-testid="workbench-summary"' not in _get(client, SELECTED + "&view=legacy").get_data(as_text=True)
+    assert 'data-testid="workbench-summary"' not in _get(client, SELECTED + "&block=new&page=1").get_data(as_text=True)
+    daily = "/dashboard/events/daily?date=2026-09-30&view=workbench"
+    assert auth._safe_next(daily) == daily
+    assert f'href="https://news.example/{event_id}"' in _get(client, daily).get_data(as_text=True)
+    assert auth._safe_next("/dashboard/events/today") == "/dashboard/events/today"
+    assert auth._safe_next("/dashboard/events?view=workbench") == "/dashboard/events?view=workbench"
+    assert auth._safe_next("/dashboard/events/daily?view=wrong") == "/dashboard"
+    assert _get(client, "/dashboard/events?view=wrong").status_code == 400
+    assert _get(client, "/dashboard/events/today?view=workbench").status_code == 400
+
+
 @pytest.mark.parametrize("target", [
     PATH, SELECTED, PATH + "?week=2026-10-05",
 ])
