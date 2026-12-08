@@ -3,7 +3,17 @@
 from __future__ import annotations
 
 
-def deferred_only_partial(attempt: dict | None) -> bool:
+def rss_overflow_sampling_enabled(config: dict | None) -> bool:
+    """Whether configured per-source RSS caps are accepted as sampling."""
+    readiness = (config or {}).get("readiness")
+    if not isinstance(readiness, dict):
+        return False
+    return bool(readiness.get("accept_rss_overflow", False))
+
+
+def deferred_only_partial(
+    attempt: dict | None, *, accept_rss_overflow: bool = False
+) -> bool:
     """A partial refresh caused only by durably queued scoring is not degraded.
 
     Deferred entries are retried by the continuation worker.  They remain
@@ -11,12 +21,18 @@ def deferred_only_partial(attempt: dict | None) -> bool:
     they should not page as a failed collection while no terminal or source
     error exists.  The full source pull did complete, so the refresh timestamp
     may advance even though the scoring status stays partial.
+
+    ``accept_rss_overflow`` treats the configured per-source entry cap as
+    sampling: refused entries stay visible in ``rss_overflow_unadmitted`` and
+    readiness warnings, but they do not make the collection incomplete.  An
+    unadmitted scoring deferral still does.
     """
     if not isinstance(attempt, dict) or attempt.get("status") != "partial":
         return False
-    if any(int(attempt.get(key) or 0) for key in (
-        "failed_sources", "entry_errors", "rss_overflow_unadmitted", "score_deferred_unadmitted",
-    )):
+    rejected = ["failed_sources", "entry_errors", "score_deferred_unadmitted"]
+    if not accept_rss_overflow:
+        rejected.append("rss_overflow_unadmitted")
+    if any(int(attempt.get(key) or 0) for key in rejected):
         return False
     if int(attempt.get("source_unrecognized_entries") or 0) != 0:
         return False
