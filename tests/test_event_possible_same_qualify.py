@@ -160,6 +160,14 @@ def test_missing_schema_fails_closed_and_read_model_is_empty():
         record_possible_same(conn, event_ids[0], event_ids[1], actor="test", now=NOW)
 
 
+def test_filing_boilerplate_and_st_prefix_do_not_qualify():
+    left = "*ST雅博：关于拟聘任年度审计机构变更项目质量控制复核人的公告"
+    right = "ST三木：关于部分债务逾期暨担保进展的公告"
+    result = qualify_possible_same_pair(left, right)
+    assert not result.qualified
+    assert result.rejection_reason == "anchors:insufficient"
+
+
 def test_qualification_rejects_denial_window_number_and_merged_state():
     openai = _load("openai_trio.json")["titles"]
     left = openai[0]
