@@ -40,6 +40,7 @@ PLAN_KEYS = {"schema", "operation_id", "revision", "sources", "approved_by", "no
 
 def sources():
     names = ("scripts/production_receiver_bootstrap.py", "scripts/production_legacy_takeover.py",
+             "scripts/legacy_delivery_custody.py", "scripts/legacy_sender_idle.py",
              "scripts/independent_drain_inventory.py", "scripts/observe_handoff_capacity.py",
              "scripts/production_sender_driver.py", "scripts/sender_drain_inventory.py",
              "services/production_release_lock.py", "services/production_migration.py")

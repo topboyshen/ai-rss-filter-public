@@ -54,7 +54,7 @@ def container(index, role):
                   "Paused": False, "Restarting": False, "Dead": False, "OOMKilled": False, "ExitCode": 0},
         "Mounts": [{"Source": "/synthetic/retained/data", "Destination": "/app/data", "RW": True}],
         "NetworkSettings": {"Networks": {"retained": {}}},
-        "HostConfig": {"NetworkMode": "retained", "PortBindings": {}, "Memory": 768 * 1024**2,
+        "HostConfig": {"NetworkMode": "retained", "PortBindings": {}, "RestartPolicy": {"Name": "no"}, "Memory": 768 * 1024**2,
                        "MemorySwap": 768 * 1024**2, "PidsLimit": 256, "NanoCpus": 1000000000}}
 
 
@@ -95,6 +95,7 @@ def case(tmp_path, monkeypatch):
     save(path, plan)
     state = SimpleNamespace(cron=before, rows=rows, calls=[], children=[])
     monkeypatch.setattr(legacy.NativeTransport, "host_boot", lambda _self: "synthetic-boot")
+    monkeypatch.setattr(legacy.NativeTransport, "handover", lambda _self, plan, phase: (gate._hash(plan), gate._hash(phase)))
     monkeypatch.setattr(legacy.NativeTransport, "cron_read", lambda _self, binary: state.cron)
     monkeypatch.setattr(legacy.NativeTransport, "cron_children", lambda _self, daemon: state.children)
     monkeypatch.setattr(legacy.NativeTransport, "cron_generation", lambda _self, _after: hashlib.sha256(state.cron).hexdigest())
@@ -602,3 +603,121 @@ def test_cron_drift_between_signals_blocks_the_next_term(case, monkeypatch, chan
     assert [c[0] for c in case.state.calls] == ["cron_install", "TERM"]
     assert not (case.evidence / "gateway.term.intent.json").exists()
     assert (case.evidence / "STOP.json").is_file()
+
+
+@pytest.mark.parametrize("policy", ["always", "unless-stopped", "on-failure", "", None])
+@pytest.mark.parametrize("role", legacy.ROLES)
+def test_restart_policy_blocks_before_cron_or_term(case, policy, role):
+    case.state.rows[role]["HostConfig"]["RestartPolicy"]["Name"] = policy
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        with pytest.raises(gate.AdmissionError, match="can restart"):
+            session.stop()
+    assert case.state.calls == [] and not list(case.evidence.iterdir())
+
+
+@pytest.mark.parametrize("blocked", ["preflight", *legacy.ROLES])
+def test_handover_requires_live_observation_at_every_boundary(case, blocked):
+    phases = []
+    def observe(plan, phase):
+        phases.append(phase)
+        gate._require(phase != blocked, "observer lost")
+        return gate._hash(plan), gate._hash(phase)
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        session.transport.handover = observe
+        with pytest.raises(gate.AdmissionError, match="observer lost"):
+            session.stop()
+    expected = [] if blocked == "preflight" else list(legacy.ROLES[:legacy.ROLES.index(blocked)])
+    assert phases == ["preflight"] + expected + ([] if blocked == "preflight" else [blocked])
+    assert [c[1] for c in case.state.calls if c[0] == "TERM"] == [case.state.rows[r]["Id"] for r in expected]
+    if blocked == "preflight":
+        assert case.state.calls == [] and case.state.cron == case.before
+
+
+@pytest.mark.parametrize("role", legacy.ROLES)
+def test_handover_evidence_cannot_be_replaced_after_term(case, role):
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        session.stop()
+        path = case.evidence / (role + ".handover.json")
+        save(path, dict(gate._read(path), proof="e" * 64))
+        with pytest.raises(gate.AdmissionError, match="TERM intent changed"):
+            session.check_stopped()
+        assert len(case.state.calls) == 5
+
+
+@pytest.mark.parametrize("exit_code", [1, 137, 143, False, None])
+def test_abnormal_exit_cannot_authorize_next_signal(case, exit_code):
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        def terminate(binary, identifier):
+            case.term(session.transport, binary, identifier)
+            case.state.rows["sender"]["State"]["ExitCode"] = exit_code
+        session.transport.term = terminate
+        with pytest.raises(gate.AdmissionError, match="abnormal legacy exit"):
+            session.stop()
+    assert len(case.state.calls) == 2 and not (case.evidence / "stopped.json").exists()
+
+
+@pytest.mark.parametrize("phase", ["worker", "closed", "retained"])
+def test_lost_or_changed_barrier_cannot_authorize_bootstrap(case, phase):
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        def observe(plan, name):
+            return ("c" * 64 if name == phase else gate._hash(plan)), gate._hash(name)
+        session.transport.handover = observe
+        if phase == "retained":
+            session.stop()
+            with pytest.raises(gate.AdmissionError, match="closing evidence changed"):
+                session.check_stopped()
+        else:
+            with pytest.raises(gate.AdmissionError, match="changed"):
+                session.stop()
+            assert not (case.evidence / "stopped.json").exists()
+        assert len(case.state.calls) == (4 if phase == "worker" else 5)
+
+
+def test_each_term_binds_its_own_observation_and_preserves_first_close(case):
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        session.stop()
+        sealed = (case.evidence / "stopped.json").read_bytes()
+        session.query()
+        assert (case.evidence / "stopped.json").read_bytes() == sealed
+        observations = [gate._read(case.evidence / (role + ".handover.json"))["observation_sha256"]
+                        for role in legacy.ROLES]
+        assert len(set(observations)) == len(legacy.ROLES)
+        path = case.evidence / "sender.handover.json"
+        save(path, dict(gate._read(path), observation_sha256=observations[-1]))
+        with pytest.raises(gate.AdmissionError, match="TERM intent changed"):
+            session.check_stopped()
+
+
+@pytest.mark.parametrize("fault", ["ok", "shadow", "mismatch", "readonly", "no_key", "escape"])
+def test_native_observer_uses_both_actual_receiver_mounts_and_api_key(tmp_path, monkeypatch, fault):
+    root = tmp_path.resolve()
+    rows = {}
+    for i, role in enumerate(("api", "worker"), 1):
+        row = rows[role] = container(i, role)
+        row["Mounts"] = [{"Type": "bind", "Source": str(root), "RW": True, "Destination": "/app/data"}]
+        row["Config"]["Env"] = ["MINIFLUX_WEBHOOK_SECRET= fixture "] if role == "api" else []
+    worker = rows["worker"]
+    if fault == "shadow":
+        worker["Mounts"].append({"Destination": "/app/data/webhook_spool"})
+    if fault == "mismatch":
+        worker["Mounts"][0]["Source"] = str(root / "unrelated")
+    if fault == "readonly":
+        worker["Mounts"][0]["RW"] = False
+    if fault == "no_key":
+        rows["api"]["Config"]["Env"] = []
+    if fault == "escape":
+        worker["Config"]["Env"] = ["WEBHOOK_SPOOL_DIR=/app/data/../other"]
+    plan = {"docker": {"path": "fixture"}, "containers": {k: legacy.container_identity(v) for k, v in rows.items()},
+            "handover": {"supervisor": {}, "spool": str(root / "webhook_spool")}}
+    native = legacy.NativeTransport()
+    monkeypatch.setattr(legacy, "_approved_observer", lambda *_args: None)
+    monkeypatch.setattr(native, "inspect", lambda _, identifier: next(r for r in rows.values() if r["Id"] == identifier))
+    def confirm(actual, phase, _process, key, sender):
+        assert actual is plan and phase == "gateway" and key == b"fixture" and sender is None
+        return gate._hash(actual), gate._hash(phase)
+    monkeypatch.setattr(legacy.custody, "confirm", confirm)
+    if fault == "ok":
+        assert native.handover(plan, "gateway")[0] == gate._hash(plan)
+    else:
+        with pytest.raises(gate.AdmissionError):
+            native.handover(plan, "gateway")

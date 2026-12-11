@@ -44,7 +44,8 @@ PG_SQL = """SELECT current_database(),current_schema(),(SELECT system_identifier
 
 
 def source_sha256():
-    names = ("scripts/production_sender_bootstrap.py", "scripts/production_legacy_takeover.py", "scripts/private_release_contract.py",
+    names = ("scripts/production_sender_bootstrap.py", "scripts/production_legacy_takeover.py",
+             "scripts/legacy_delivery_custody.py", "scripts/legacy_sender_idle.py", "scripts/private_release_contract.py",
              "scripts/sender_host_loopback_pg.py",
              "scripts/production_sender_driver.py", "scripts/sender_namespace_http.py", "scripts/sender_drain_inventory.py",
              "scripts/handoff_runtime_adapter.py", "scripts/miniflux_handoff_adapter.py", "ops/miniflux/Dockerfile",
