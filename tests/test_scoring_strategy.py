@@ -659,9 +659,9 @@ def test_read_models_match_manual_prefix_but_similarity_requires_exact_strategy(
 
 @pytest.fixture
 def no_same_strategy_ledger(monkeypatch):
-    lookup = MagicMock(return_value="")
+    lookup = MagicMock(return_value=None)
     monkeypatch.setattr(
-        "core.processor.DB.get_latest_signal_score_path",
+        "core.processor.DB.get_latest_signal_verdict",
         lookup,
     )
     return lookup
@@ -1510,7 +1510,7 @@ def test_explicit_quality_repair_keeps_invalid_or_non_model_results_quarantined(
     with (
         patch("core.processor.DB.get_cached_entry", return_value=_quarantined_cache_row()),
         patch(
-            "core.processor.DB.get_latest_signal_score_path",
+            "core.processor.DB.get_latest_signal_verdict",
             side_effect=AssertionError(
                 "quality repair must not use the ordinary ledger freeze preflight"
             ),
@@ -1754,11 +1754,9 @@ def test_process_entry_passes_the_receipt_clock_to_the_cache_writer(
     assert set_cached.call_args.kwargs["first_seen_at"] == 1_700_000_100
 
 
-def test_journal_capacity_is_outside_strategy_code_fingerprint():
+def test_journal_capacity_is_outside_strategy_code_digest():
     path = "services/natural_score_continuations.py"
     before = b"MAX_ACTIVE_RECORDS = 128\nMAX_RECORDS = 4096\n"
     after = b"MAX_ACTIVE_RECORDS = 128\nMAX_RECORDS = 8192\n"
-    assert config_module._strategy_file_content(
-        path, before,
-    ) == config_module._strategy_file_content(path, after)
+    assert config_module._strategy_file_content(path, before) == config_module._strategy_file_content(path, after)
     assert config_module._strategy_file_content("core/scorer.py", after) == after

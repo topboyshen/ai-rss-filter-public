@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import time
+
 
 def rss_overflow_sampling_enabled(config: dict | None) -> bool:
     """Whether configured per-source RSS caps are accepted as sampling."""
@@ -14,7 +17,7 @@ def rss_overflow_sampling_enabled(config: dict | None) -> bool:
 def deferred_only_partial(
     attempt: dict | None, *, accept_rss_overflow: bool = False
 ) -> bool:
-    """A partial refresh caused only by durably queued scoring is not degraded.
+    """A partial refresh caused only by queued work or bounded sampling is not degraded.
 
     Deferred entries are retried by the continuation worker.  They remain
     visible in ``score_deferred_entries`` and the continuation journal, but
@@ -23,9 +26,9 @@ def deferred_only_partial(
     may advance even though the scoring status stays partial.
 
     ``accept_rss_overflow`` treats the configured per-source entry cap as
-    sampling: refused entries stay visible in ``rss_overflow_unadmitted`` and
-    readiness warnings, but they do not make the collection incomplete.  An
-    unadmitted scoring deferral still does.
+    sampling: articles refused by the cap remain visible in
+    ``rss_overflow_unadmitted`` and readiness warnings, but they do not make
+    the collection incomplete.  An unadmitted scoring deferral still does.
     """
     if not isinstance(attempt, dict) or attempt.get("status") != "partial":
         return False
@@ -55,3 +58,174 @@ def deferred_only_partial(
         or int(continuation.get("deferred") or 0)
         or active
     )
+
+# ---------------------------------------------------------------------------
+# Live queue view
+#
+# ``last_refresh_result`` is a snapshot written once per refresh.  The
+# continuation worker keeps draining (or dropping) work for hours afterwards, so
+# readiness derived from the snapshot alone both over- and under-reports.  The
+# worker and the refresh writer therefore also publish a small live record, and
+# readiness combines the two.  The live record can only ADD reasons to be
+# degraded; it never clears a snapshot reason.  An unadmitted article is not in
+# the journal, so draining the queue says nothing about it: it is resolved only
+# by a later refresh that re-reads the feed and reports ``unadmitted == 0``.
+# ---------------------------------------------------------------------------
+
+LIVE_QUEUE_META_KEY = "score_continuation_live"
+# Three worker intervals (600s) plus slack; a longer silence with active work
+# means nothing is draining.
+LIVE_QUEUE_STALE_SECONDS = 2400
+_LIVE_INT_FIELDS = (
+    "total", "active", "due", "terminal", "unscored_terminal", "quarantined", "max_active",
+)
+
+
+def parse_live_queue(raw) -> dict | None:
+    """Validate the stored live record; anything malformed is treated as absent."""
+    try:
+        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    as_of = data.get("as_of")
+    if type(as_of) not in (int, float) or as_of <= 0:
+        return None
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        return None
+    for field in _LIVE_INT_FIELDS:
+        if type(summary.get(field)) is not int or summary[field] < 0:
+            return None
+    last = summary.get("last_unscored_at")
+    if last is not None and (type(last) not in (int, float) or last <= 0):
+        return None
+    return {"as_of": float(as_of), "summary": summary}
+
+
+def record_live_queue(set_meta, summary, *, now=None) -> bool:
+    """Persist one live record through ``set_meta(key, json)``; never raises."""
+    if not isinstance(summary, dict):
+        return False
+    payload = {"as_of": time.time() if now is None else now, "summary": summary}
+    if parse_live_queue(payload) is None:
+        return False
+    try:
+        set_meta(LIVE_QUEUE_META_KEY, json.dumps(payload, sort_keys=True))
+    except Exception:
+        return False
+    return True
+
+
+def snapshot_degraded(
+    attempt: dict | None, has_feeds: bool, *, accept_rss_overflow: bool = False
+) -> bool:
+    status = str((attempt or {}).get("status") or "unknown")
+    return bool(
+        has_feeds
+        and (
+            status == "failed"
+            or (
+                status == "partial"
+                and not deferred_only_partial(
+                    attempt, accept_rss_overflow=accept_rss_overflow
+                )
+            )
+        )
+    )
+
+
+def unadmitted_count(
+    attempt: dict | None, *, accept_rss_overflow: bool = False
+) -> int:
+    """Count unadmitted work that must still degrade readiness.
+
+    ``accept_rss_overflow`` excludes the bounded per-source RSS cap, which is
+    reported as a warning instead.  Unadmitted scoring stays in the count.
+    """
+    if not isinstance(attempt, dict):
+        return 0
+    keys = ("score_deferred_unadmitted",)
+    if not accept_rss_overflow:
+        keys = ("rss_overflow_unadmitted", "score_deferred_unadmitted")
+    return sum(max(0, int(attempt.get(key) or 0)) for key in keys)
+
+
+def queue_assessment(
+    attempt, live, *, has_feeds=True, now=None, refresh_running=False,
+    accept_rss_overflow: bool = False,
+) -> dict:
+    """Combine the refresh snapshot with the live queue into one verdict.
+
+    ``degraded`` is true when the snapshot is degraded OR the live queue shows a
+    condition the snapshot cannot know about.  Reasons are stable identifiers.
+    ``accept_rss_overflow`` turns bounded per-source cap overflow into the
+    ``rss_overflow_sampled`` warning instead of a degraded reason.
+    """
+    now = time.time() if now is None else now
+    reasons = []
+    warnings = []
+    status = str((attempt or {}).get("status") or "unknown")
+    if has_feeds and status == "failed":
+        reasons.append("last_refresh_failed")
+    elif snapshot_degraded(
+        attempt, has_feeds, accept_rss_overflow=accept_rss_overflow
+    ):
+        reasons.append("last_refresh_partial")
+    unadmitted = unadmitted_count(
+        attempt, accept_rss_overflow=accept_rss_overflow
+    )
+    if has_feeds and unadmitted and status in ("partial", "failed"):
+        reasons.append("unadmitted_unresolved")
+    rss_unadmitted = max(
+        0, int((attempt or {}).get("rss_overflow_unadmitted") or 0)
+    )
+    if (
+        accept_rss_overflow
+        and has_feeds
+        and rss_unadmitted
+        and status in ("partial", "failed")
+    ):
+        warnings.append("rss_overflow_sampled")
+
+    view = {"available": False}
+    started = (attempt or {}).get("started_at")
+    parsed = parse_live_queue(live)
+    # A live record older than the attempt describes a superseded journal.
+    if parsed is not None and not (type(started) is int and parsed["as_of"] < started):
+        summary, as_of = parsed["summary"], parsed["as_of"]
+        age = max(0, int(now - as_of))
+        fresh = age <= LIVE_QUEUE_STALE_SECONDS
+        view = {
+            "available": True, "as_of": int(as_of), "age_seconds": age, "fresh": fresh,
+            "active": summary["active"], "due": summary["due"],
+            "max_active": summary["max_active"],
+            "unscored_terminal": summary["unscored_terminal"],
+            "oldest_active_age_seconds": summary.get("oldest_active_age_seconds"),
+        }
+        if summary["active"] >= summary["max_active"]:
+            reasons.append("queue_at_capacity")
+        if not fresh and summary["active"] > 0 and not refresh_running:
+            reasons.append("continuation_worker_stalled")
+        last = summary.get("last_unscored_at")
+        if (last is not None and type(started) is int and last >= started
+                and summary["unscored_terminal"] > 0):
+            reasons.append("work_ended_unscored_after_refresh")
+    deferred_unadmitted = max(
+        0, int((attempt or {}).get("score_deferred_unadmitted") or 0)
+    )
+    if rss_unadmitted:
+        view["rss_overflow_unadmitted"] = rss_unadmitted
+    if deferred_unadmitted:
+        view["score_deferred_unadmitted"] = deferred_unadmitted
+    total_unadmitted = rss_unadmitted + deferred_unadmitted
+    if total_unadmitted:
+        view["unadmitted_at_last_refresh"] = total_unadmitted
+        view["unadmitted_resolves_on"] = "next_refresh"
+    return {
+        "degraded": bool(reasons),
+        "reasons": list(dict.fromkeys(reasons)),
+        "warnings": list(dict.fromkeys(warnings)),
+        "live_queue": view,
+    }

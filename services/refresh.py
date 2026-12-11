@@ -15,7 +15,12 @@ from core.prompts import resolve_prompt
 from core.scorer import capture_llm_calls
 from core.processor import process_feed, process_entry, build_rss_xml
 from services.natural_scoring import remaining_overview, resume_continuations
-from services.refresh_state import deferred_only_partial
+from services.queue_live_state import live_overview
+from services.refresh_state import (
+    deferred_only_partial,
+    record_live_queue,
+    rss_overflow_sampling_enabled,
+)
 from services.news_processing_trace import processing_origin
 from services.admission_fence import guarded
 from db.database import (
@@ -102,6 +107,17 @@ def _record_remaining(cfg, continuations):
         # The batch started with a readable journal; never reuse its stale counts.
         continuations["remaining"] = None
         continuations["errors"] = continuations.get("errors", 0) + 1
+    publish_live_queue(cfg)
+
+
+def publish_live_queue(cfg) -> bool:
+    """Publish the journal's current state for readiness; failures only log."""
+    try:
+        summary = live_overview(cfg)
+        return summary is not None and record_live_queue(DB.set_app_meta, summary)
+    except Exception:
+        logger.warning("[Refresh] live queue state not published", exc_info=True)
+        return False
 
 
 def run_continuations_batch(cfg, *, refresh_id=None):
@@ -157,6 +173,16 @@ def _refresh_status(enabled, succeeded, partial, continuations):
             or (continuations.get("remaining") or {}).get("active", 0)):
         return "partial"
     return "success"
+
+
+def _collection_complete(status, result, cfg):
+    """A full source round, including bounded sampling, advances freshness."""
+    return status == "success" or (
+        status == "partial"
+        and deferred_only_partial(
+            result, accept_rss_overflow=rss_overflow_sampling_enabled(cfg),
+        )
+    )
 
 
 @guarded("execute_feed_refresh", kind="inherit")
@@ -249,9 +275,7 @@ def _execute_feed_refresh():
         # The source pull can be complete while scoring is still queued.  Keep
         # the partial status for scoring, but advance the full-refresh clock
         # so a deferred-only round does not alert as a stale collection.
-        collection_complete = status == "success" or (
-            status == "partial" and deferred_only_partial(result)
-        )
+        collection_complete = _collection_complete(status, result, cfg)
         result["collection_complete"] = collection_complete
         DB.record_refresh_attempt(
             result,

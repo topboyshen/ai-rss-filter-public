@@ -476,13 +476,13 @@ class TestProcessor:
             "core.processor.DB.canonical_feed_url",
             lambda _cfg, value: value,
         )
-        ledger_lookup = MagicMock(return_value=ledger_path)
+        ledger_lookup = MagicMock(return_value={"score_path": ledger_path, "score": 4.0})
         set_cached = MagicMock()
         store_signal = MagicMock()
         record_score = MagicMock()
         find_similar = MagicMock()
         monkeypatch.setattr(
-            "core.processor.DB.get_latest_signal_score_path",
+            "core.processor.DB.get_latest_signal_verdict",
             ledger_lookup,
         )
         monkeypatch.setattr("core.processor.DB.set_cached_entry", set_cached)

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from db.database import canonical_feed_url
 from utils.helpers import format_article_display_title, safe_http_url
 from services.navigation_origins import dashboard_origin
+from services.score_fidelity import format_score_fidelity_plain, score_fidelity_view
 
 
 NEUTRAL_RECORDS_PATH = "/dashboard/neutral-records"
@@ -60,7 +61,15 @@ def present_neutral_records(records: list[dict], cfg: dict) -> list[dict]:
             "link": safe_http_url(row["link"], fallback=""),
             "source": sources.get(canonical_feed_url(cfg, row["feed_url"])) or "订阅来源未记录或配置已变更",
             "cache_entry_time": _cache_entry_time(row["created_at"]),
-            "explanation": NEUTRAL_REASON_TEXT.get(row["safe_neutral_reason"], NEUTRAL_REASON_TEXT[""]),
+            "explanation": format_score_fidelity_plain(
+                score_fidelity_view(
+                    score=row.get("score"),
+                    score_path=row.get("score_path"),
+                    safe_neutral_reason=row.get("safe_neutral_reason"),
+                    raw_score=row.get("raw_score"),
+                )
+            )
+            or NEUTRAL_REASON_TEXT.get(row["safe_neutral_reason"], NEUTRAL_REASON_TEXT[""]),
         }
         for row in records
     ]

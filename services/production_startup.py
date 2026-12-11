@@ -336,16 +336,46 @@ def pre_fork(server, worker):
     worker.production_slot = server._production_slot
 
 
+def verify_worker_heartbeat(payload):
+    """Cross-check the health subprocess's observation against this container's original, still-held PID 1 slot."""
+    from services import production_activation as activation
+
+    gate._require(os.environ.get("AI_FILTER_ROLE") == "worker" and payload["pid"] == 1,
+                  "closed worker heartbeat role differs")
+    root, descriptor = load(verify_database=False)
+    slot, attempt = "worker-1", payload["attempt"]
+    if attempt == 0:
+        replacement = root / "worker-1.1.grant.json"
+        gate._require(not gate._present(replacement) and not gate._present(replacement.with_suffix(".json.pending")),
+                      "worker slot was superseded")
+    grant = _grant(root, descriptor, slot, attempt)
+    gate._require(not gate._present(root / f"{slot}.{attempt}.grant.json.pending"),
+                  "closed worker grant durability uncertain")
+    state = Path(descriptor["state_path"])
+    receipt = activation._live_receipt(state, slot, {"attempt": attempt, "receipt_sha256": payload["receipt_sha256"]})
+    gate._require(all(receipt.get(k) == v for k, v in grant.items())
+                  and receipt["status"] == "closed_initialized" and receipt["business_open"] is False
+                  and receipt["owner"] == receipt["master"] == process_identity(1), "closed worker owner differs")
+    failed = activation.paths(descriptor, slot, attempt)["failed"]
+    gate._require(not gate._present(failed) and not gate._present(failed.with_suffix(".json.pending")),
+                  "worker activation failed")
+
+
 def closed_worker_loop():
     """Stay closed until the exact retained owner receives one prepare grant."""
     import signal
     from services import production_activation as activation
+    from services.worker_health import HEALTH_WRITE_INTERVAL_SECONDS, write_closed_worker_health
     stop = threading.Event()
+    next_health = 0.0
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     while not stop.wait(1):
         gate._require(len(_OWNERS) == 1, "closed worker owner absent")
-        check_owner(next(iter(_OWNERS)))
+        owner = check_owner(next(iter(_OWNERS)))
+        if time.monotonic() >= next_health:
+            write_closed_worker_health(owner)
+            next_health = time.monotonic() + HEALTH_WRITE_INTERVAL_SECONDS
         if activation.permission_present():
             from worker_main import run_business
             permission = activation.RuntimeActivation()

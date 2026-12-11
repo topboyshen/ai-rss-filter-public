@@ -45,7 +45,7 @@ def cached_entry(monkeypatch):
     monkeypatch.setattr(processor, "_persisted_event_identity", lambda _entry: ("", 0))
     monkeypatch.setattr(
         processor.DB,
-        "get_latest_signal_score_path",
+        "get_latest_signal_verdict",
         Mock(side_effect=AssertionError("a cache hit must not reach ledger replay")),
     )
     return SimpleNamespace(

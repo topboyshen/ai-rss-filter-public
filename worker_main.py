@@ -119,6 +119,7 @@ def run_business(*, activation=None) -> int:
         HEALTH_WRITE_INTERVAL_SECONDS,
         close_worker_health_resources,
         write_worker_health,
+        write_closed_worker_health,
     )
     from services.quant_market_context import (
         start_quant_market_context_poller,
@@ -148,7 +149,11 @@ def run_business(*, activation=None) -> int:
     }
     if activation is not None:
         activation.prepared(business_threads, {"redis": True})
+        next_closed_health = 0.0
         while not activation.opened():
+            if time.monotonic() >= next_closed_health:
+                write_closed_worker_health(activation.receipt)
+                next_closed_health = time.monotonic() + HEALTH_WRITE_INTERVAL_SECONDS
             if stop.wait(1):
                 raise RuntimeError("activated worker stopped before confirmed opening")
             activation.pulse()

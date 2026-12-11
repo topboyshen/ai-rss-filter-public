@@ -289,3 +289,68 @@ def test_custody_mime_profile_cannot_cross_sealed_plan_source_or_review(custody_
     from services import admission_fence as gate
     with pytest.raises((ValueError, gate.AdmissionError)):
         load(f)
+
+
+def with_dependencies(f):
+    review = f["review_data"]
+    redis, rsshub = [record(str(n) * 64, name, review["project"], review["project_directory"])
+                     for n, name in ((7, "redis"), (8, "rsshub"))]
+    redis["Mounts"] = [{"Type": "volume", "Name": review["project"] + "_redis-data", "Destination": "/data", "RW": True}]
+    rsshub["HostConfig"]["PortBindings"] = {"1200/tcp": [
+        {"HostIp": ip, "HostPort": "1200"} for ip in ("127.0.0.1", "172.17.0.1")]}
+    pins = {}
+    for row in (redis, rsshub):
+        row["State"].update(Running=True, Status="running", Health={"Status": "healthy"})
+        row["HostConfig"].update(Privileged=False, IpcMode="private")
+        row["NetworkSettings"]["Ports"] = deepcopy(row["HostConfig"]["PortBindings"])
+        pins[row["Config"]["Labels"]["com.docker.compose.service"]] = custody.dependency_fingerprint(row)
+    f["rows"][0:0] = [redis, rsshub]
+    review["existing_topology"] = private.runtime_topology(f["rows"])
+    review[custody.KEY]["retained_dependencies"] = pins
+    reseal_inputs(f)
+    return f
+
+
+def test_retained_dependencies_are_verified_separately_from_application_resources(custody_case, monkeypatch):
+    f = with_dependencies(custody_case)
+    path = private.seal(**{k: f[k] for k in ("root", "config", "manifest", "environment", "review", "output")})
+    contract, manifest, _ = private.load(path, f["root"])
+    monkeypatch.setattr(private, "inspect_project", lambda _: deepcopy(f["rows"]))
+    monkeypatch.setattr(private, "run", lambda _: json.dumps([{"Name": "retained-net", "Id": "b"*64}]).encode())
+    private.preflight(contract, manifest)
+    assert load(f)["dependencies"] == {"redis": "7"*64, "rsshub": "8"*64}
+    f["rows"][0]["State"]["Health"]["Status"] = "unhealthy"
+    with pytest.raises(private.ContractError, match="retained gateway runtime"):
+        private.preflight(contract, manifest)
+
+
+@pytest.mark.parametrize("change", [
+    lambda f: f["rows"][0].update(RestartCount=1),
+    lambda f: f["rows"][0]["Config"].update(Cmd=["other"]),
+    lambda f: f["rows"][1]["NetworkSettings"].update(Ports={}),
+    lambda f: f["rows"][0]["State"].update(Paused=True),
+    lambda f: f["rows"][1]["HostConfig"].update(Privileged=True),
+    lambda f: f["rows"].append(deepcopy(f["rows"][0])),
+    lambda f: f["rows"].pop(1),
+])
+def test_retained_service_drift_stops_verification(custody_case, change):
+    f = with_dependencies(custody_case)
+    held = load(f)
+    change(f)
+    with pytest.raises(ValueError):
+        custody.verify_records(held, f["review_data"], f["rows"])
+
+
+@pytest.mark.parametrize("change", [
+    lambda review: review[custody.KEY]["retained_dependencies"].pop("redis"),
+    lambda review: review[custody.KEY]["retained_dependencies"].update(sidecar="4"*64),
+    lambda review: review["existing_topology"]["redis"][0]["mounts"][0].update(target="/app/data"),
+    lambda review: review["existing_topology"]["rsshub"][0]["ports"][0].update(host_ip="0.0.0.0"),
+    lambda review: review["existing_topology"]["rsshub"][0].update(id="7"*64),
+    lambda review: review["existing_topology"]["rsshub"][0].update(networks=["other"]),
+])
+def test_no_generic_service_exclusion(custody_case, change):
+    f = with_dependencies(custody_case)
+    change(f["review_data"])
+    with pytest.raises(ValueError):
+        load(f)

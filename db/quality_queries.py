@@ -112,6 +112,15 @@ def get_score_fallback_stats(hours: int = 24) -> Dict[str, Any]:
     }
 
 
+# A call has a known cost only when a price was measured.  NULL is unknown, and
+# a legacy 0 that consumed tokens is a placeholder price, not a zero cost.
+_COST_KNOWN_SQL = (
+    "(estimated_cost IS NOT NULL AND "
+    "(estimated_cost > 0 OR cost_known = 1 "
+    "OR (cost_known IS NULL AND COALESCE(total_tokens, 0) = 0)))"
+)
+
+
 def get_llm_cost_stats(
     hours: int = 24, cfg: Optional[Dict] = None, *, all_strategies: bool = False,
 ) -> Dict[str, Any]:
@@ -123,35 +132,54 @@ def get_llm_cost_stats(
         params: List[Any] = [cutoff, window_end]
         strategy_clause = "" if all_strategies else _strategy_where_clause(cfg, params)
         summary = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(estimated_cost), 0), "
+            "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), "
+            "COALESCE(SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN estimated_cost END), 0), "
             "COALESCE(AVG(latency_ms), 0), COALESCE(SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN COALESCE(usage_status, 'legacy') "
             "NOT IN ('complete', 'partial') THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN usage_status='partial' THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN success=0 AND COALESCE(usage_status, 'legacy') "
             "!='complete' THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0) "
+            "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), "
+            "COALESCE(SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN 1 ELSE 0 END), 0) "
             "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause,
             tuple(params),
         ).fetchone()
         by_model = conn.execute(
             "SELECT COALESCE(NULLIF(model_name, ''), backend_name) AS model, COUNT(*), "
-            "COALESCE(SUM(total_tokens), 0), COALESCE(SUM(estimated_cost), 0) "
+            "COALESCE(SUM(total_tokens), 0), "
+            "SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN estimated_cost END) "
             "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause +
             " GROUP BY model ORDER BY COUNT(*) DESC LIMIT 10",
             tuple(params),
         ).fetchall()
         by_purpose = conn.execute(
             "SELECT COALESCE(NULLIF(purpose, ''), 'unknown'), COUNT(*), "
-            "COALESCE(SUM(total_tokens), 0), COALESCE(SUM(estimated_cost), 0) "
+            "COALESCE(SUM(total_tokens), 0), "
+            "SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN estimated_cost END) "
             "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause +
             " GROUP BY purpose ORDER BY COUNT(*) DESC LIMIT 10",
             tuple(params),
         ).fetchall()
+    total_calls = int(summary[0] or 0) if summary else 0
+    priced_calls = int(summary[10] or 0) if summary else 0
+    unpriced_calls = total_calls - priced_calls
+    if total_calls == 0 or unpriced_calls == 0:
+        cost_status = "known"
+    elif priced_calls == 0:
+        cost_status = "unknown"
+    else:
+        cost_status = "partial"
     return {
         "calls": summary[0] if summary else 0,
         "total_tokens": int(summary[1] or 0) if summary else 0,
-        "estimated_cost": round(float(summary[2] or 0.0), 6) if summary else 0.0,
+        # Sum of calls with a measured price only; None when none were priced.
+        "estimated_cost": (
+            round(float(summary[2] or 0.0), 6) if summary and priced_calls else None
+        ),
+        "priced_calls": priced_calls,
+        "unpriced_calls": unpriced_calls,
+        "cost_status": cost_status,
         "avg_latency_ms": round(float(summary[3] or 0.0), 1) if summary else 0.0,
         "failures": int(summary[4] or 0) if summary else 0,
         "unknown_usage_calls": int(summary[5] or 0) if summary else 0,
@@ -165,8 +193,14 @@ def get_llm_cost_stats(
         "all_strategies": all_strategies,
         "budget_enforced": budget_status == "enabled",
         "budget_status": budget_status,
-        "by_model": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_model],
-        "by_purpose": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_purpose],
+        "by_model": [
+            (r[0], r[1], int(r[2] or 0), None if r[3] is None else round(float(r[3]), 6))
+            for r in by_model
+        ],
+        "by_purpose": [
+            (r[0], r[1], int(r[2] or 0), None if r[3] is None else round(float(r[3]), 6))
+            for r in by_purpose
+        ],
     }
 
 

@@ -93,6 +93,38 @@ def test_freeze_timeout_leaves_closing_intent_then_query_after_completion(instal
     assert installed.query_operation("3" * 64)["phase"] == "frozen"
 
 
+def test_score_tick_holds_lease_through_last_queue_write(installed, monkeypatch, tmp_path):
+    from services import score_continuation_worker as worker
+
+    environment(monkeypatch, installed)
+    writing, finish = threading.Event(), threading.Event()
+    output = tmp_path / "queue-marker"
+    monkeypatch.setattr(worker, "_refresh_running", lambda: False)
+    monkeypatch.setattr("services.refresh.run_continuations_batch", lambda cfg, refresh_id: {"attempted": 0})
+
+    def publish(cfg):
+        writing.set()
+        assert finish.wait(3)
+        output.write_text("completed", encoding="utf-8")
+
+    monkeypatch.setattr(worker, "_publish_live_queue", publish)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        tick = executor.submit(worker.run_once, cfg={})
+        try:
+            assert writing.wait(2)
+            installed.stop_new("2" * 64, 1, "stop intake during existing tick")
+            with pytest.raises(fence.AdmissionBusy):
+                installed.freeze("3" * 64, 2, "wait for final write", wait_seconds=0.02)
+            assert not output.exists()
+        finally:
+            finish.set()
+        assert tick.result() == {"attempted": 0}
+    assert installed.query_operation("3" * 64)["activity_drained"]
+    assert output.read_text(encoding="utf-8") == "completed"
+    with pytest.raises(fence.AdmissionClosed):
+        worker.run_once(cfg={})
+
+
 def test_concurrent_capacity_reservation_is_atomic(tmp_path):
     root, binding = tmp_path / "fence", identity()
     fence.provision(root, binding, policy(max_admissions=4, max_bytes=40))

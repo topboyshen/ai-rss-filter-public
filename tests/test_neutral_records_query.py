@@ -95,7 +95,7 @@ def test_reason_is_whitelisted_and_consistent_with_persisted_path(cache, path, r
     assert row["safe_neutral_reason"] == (reason if reason in allowed else "")
     assert set(row) == {
         "title", "raw_title", "link", "feed_url", "created_at", "score_path",
-        "safe_neutral_reason",
+        "safe_neutral_reason", "score", "raw_score",
     }
 
 

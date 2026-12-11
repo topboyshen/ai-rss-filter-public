@@ -25,7 +25,9 @@ from db.database import (
     get_last_full_refresh_ts,
 )
 from services.refresh_state import (
+    LIVE_QUEUE_META_KEY,
     deferred_only_partial,
+    queue_assessment,
     rss_overflow_sampling_enabled,
 )
 # These names are shared compatibility exports used by routes and workers.
@@ -220,41 +222,26 @@ def _staleness_info(cfg: dict) -> dict:
         logger.warning("Invalid last ingestion timestamp")
     except Exception:
         logger.warning("Could not read last ingestion timestamp", exc_info=True)
-    last_attempt_status = str((last_attempt or {}).get("status") or "unknown")
-    accept_rss_overflow = rss_overflow_sampling_enabled(cfg)
-    degraded = bool(
-        has_feeds
-        and (
-            last_attempt_status == "failed"
-            or (
-                last_attempt_status == "partial"
-                and not _deferred_only_partial(
-                    last_attempt, accept_rss_overflow=accept_rss_overflow
-                )
-            )
-        )
-    )
-    warnings = []
+    live_raw = None
     try:
-        rss_unadmitted = int(
-            (last_attempt or {}).get("rss_overflow_unadmitted") or 0
-        )
-    except (TypeError, ValueError):
-        rss_unadmitted = 0
-    if (
-        accept_rss_overflow
-        and has_feeds
-        and rss_unadmitted
-        and last_attempt_status in ("partial", "failed")
-    ):
-        warnings.append("rss_overflow_sampled")
+        live_raw = DB.get_app_meta(LIVE_QUEUE_META_KEY)
+    except Exception:
+        logger.warning("Could not read live continuation state", exc_info=True)
+    assessment = queue_assessment(
+        last_attempt, live_raw, has_feeds=has_feeds, now=now,
+        refresh_running=is_refresh_job_running(),
+        accept_rss_overflow=rss_overflow_sampling_enabled(cfg),
+    )
+    degraded = assessment["degraded"]
     return {
         "last_full_refresh_at": beijing_fromtimestamp(last_ts).isoformat() if last_ts else None,
         "seconds_since_full_refresh": age,
         "staleness_threshold_seconds": sec,
         "stale": stale,
         "degraded": degraded,
-        "warnings": warnings,
+        "degraded_reasons": assessment["reasons"],
+        "warnings": assessment["warnings"],
+        "live_queue": assessment["live_queue"],
         "last_attempt": last_attempt,
         "last_ingestion_at": (
             beijing_fromtimestamp(last_ingestion_ts).isoformat()

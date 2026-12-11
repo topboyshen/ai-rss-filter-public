@@ -141,6 +141,7 @@ quiet_mode:
 rss_timeout: 20
 security:
   allow_query_api_key: false
+  allow_public_web_ingress: false
   api_key: ''
   cors_allowed_origins:
   - http://127.0.0.1:9998

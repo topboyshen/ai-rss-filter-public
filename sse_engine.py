@@ -21,6 +21,10 @@ from scoring_provenance import (
     PUBLIC_SCORE_PATHS,
 )
 from services.intelligence_query import IRRELEVANT_TAGS
+from services.score_fidelity import (
+    format_score_fidelity_plain,
+    score_fidelity_view,
+)
 from services.news_reading import (
     attach_score_contract_labels,
     render_evidence_context,
@@ -272,6 +276,10 @@ NEUTRAL_EVIDENCE_HINTS = {
 
 def _neutral_evidence_note(entry: dict) -> str:
     """Record-backed note for safe-neutral cards; never generated text."""
+    view = score_fidelity_view(entry)
+    plain = format_score_fidelity_plain(view)
+    if plain:
+        return plain
     path = str(entry.get("score_path") or "").strip().casefold()
     if path not in NON_SUBSTANTIVE_SCORE_PATHS:
         return ""
@@ -771,6 +779,7 @@ def _cache_column_projections(columns, event_columns=()) -> tuple:
         "cache.safe_neutral_reason AS safe_neutral_reason"
         if "safe_neutral_reason" in columns
         else "'' AS safe_neutral_reason",
+        "cache.raw_score AS raw_score" if "raw_score" in columns else "NULL AS raw_score",
         _cache_score_source_projection(columns, event_columns),
         "cache.summary AS summary" if "summary" in columns else "'' AS summary",
     )
@@ -873,6 +882,7 @@ def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, f
         "source": source,
         "score_path": str(row["score_path"] or ""),
         "safe_neutral_reason": _row_safe_neutral_reason(row),
+        "raw_score": row["raw_score"] if "raw_score" in row.keys() else None,
         "strategy_version": str(row["strategy_version"] or ""),
         "_copy_evidence": copy_evidence,
     }
@@ -1031,6 +1041,7 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
                    fresh.first_seen_at, fresh.feed_url,
                    semantic.direction, semantic.event_id, semantic.event_version,
                    semantic.score_path, semantic.strategy_version, semantic.safe_neutral_reason,
+                   semantic.raw_score,
                    semantic.display_score_strategy_version, semantic.display_direction_strategy_version,
                    semantic.display_logic_strategy_version, semantic.canonical_id,
                    semantic.canonical_version, semantic.selection_identity, fresh.fresh_window,
@@ -1143,7 +1154,7 @@ def _load_from_db(
             raw_title_projection,
             score_path_projection,
             strategy_projection,
-            safe_neutral_projection,
+            safe_neutral_projection, raw_score_projection,
             score_sources_projection,
             summary_projection,
         ) = _cache_column_projections(columns, event_columns)
@@ -1182,7 +1193,7 @@ def _load_from_db(
                    {direction_projection},
                    {event_projection},
                    {score_path_projection}, {strategy_projection},
-                   {safe_neutral_projection}, {score_sources_projection},
+                   {safe_neutral_projection}, {raw_score_projection}, {score_sources_projection},
                    {summary_projection},
                    {event_graph_projection}
             FROM (

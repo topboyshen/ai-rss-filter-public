@@ -139,7 +139,11 @@ def test_same_slots_prepare_confirm_resume_without_initializer_or_grant_replacem
         handles = prepare_runtime(p)
         assert session.query()["status"] == "business_prepared"
         assert p["fence"].snapshot()["phase"] == "frozen"
+        assert runtime.observed_state(p["runtime_root"], p["descriptor"]) == ("closed-by-intent", "pre-resume")
+        with pytest.raises(gate.AdmissionClosed):
+            p["fence"].reserve_lease("closed_handoff_intake")
         session.confirm()
+        assert runtime.observed_state(p["runtime_root"], p["descriptor"]) == ("closed-by-intent", "pre-resume")
         opened = session.resume()
         assert opened["phase"] == "open" and opened["action"] == "resume"
         assert session.storage is None and len(session.shadow.fds) == 3

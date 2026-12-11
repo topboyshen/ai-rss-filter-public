@@ -347,6 +347,27 @@ def cron_command(path):
             + " fd=os.open(p.parent,os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)\n").encode()
 
 
+def bind_file_cron_fixture(cap, directory, daemon):
+    """Only the isolated native lab has a file setter and a sleeping test daemon."""
+    current = directory / "cron.current"
+    command = cap.plan["cron"]["binary"]
+    gate._require(cap.plan["approved_by"] == "owned-synthetic-file-cron-only"
+                  and command["path"] == str(directory / "crontab-fixture")
+                  and command["sha256"] == hashlib.sha256(cron_command(current)).hexdigest()
+                  and daemon.args == [sys.executable, "-I", "-B", "-c", "import time; time.sleep(600)"]
+                  and cap.plan["cron"]["daemon"] == legacy._process(daemon.pid)
+                  and daemon.poll() is None, "file-only cron fixture identity changed")
+    legacy._bound(command, executable=True)
+
+    def generation(expected):
+        record, raw = legacy._record(current)
+        gate._require(raw == expected, "synthetic cron bytes changed")
+        return gate._hash(record)
+
+    cap.transport.cron_generation = generation
+    cap.transport.cron_reload = lambda *_args: {"source": "synthetic_file_only_no_system_cron"}
+
+
 def prepare_legacy(harness, directory, daemon, receiver_data):
     operation, now = gate._hash({"synthetic-legacy": harness.owner}), int(time.time())
     route = _record(directory / "gateway.conf", b"# owned synthetic original gateway\n")
@@ -701,6 +722,7 @@ def exercise_locked(harness, binding, daemon, records, receiver, release):
     old.mkdir(mode=0o700)
     path = prepare_legacy(harness, directory, daemon, receiver["data"])
     with legacy.locked_takeover(path, old) as cap:
+        bind_file_cron_fixture(cap, directory, daemon)
         stopped = cap.stop()
         _save(root / "LEGACY_STOP.json", stopped)
         plan = prepare_bootstrap(harness, directory, stopped, binding, records)

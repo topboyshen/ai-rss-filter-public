@@ -17,7 +17,7 @@ def phases(monkeypatch):
     state = SimpleNamespace(
         calls=calls,
         cached=None,
-        latest_path="",
+        verdict=None,
         similar=None,
         writes=[],
         snapshots=[],
@@ -47,7 +47,7 @@ def phases(monkeypatch):
 
     def ledger(*_args):
         call("ledger")
-        return state.latest_path
+        return state.verdict
 
     def similar(*_args):
         call("similarity")
@@ -84,7 +84,7 @@ def phases(monkeypatch):
 
     monkeypatch.setattr(processor.DB, "canonical_feed_url", lambda _cfg, url: url)
     monkeypatch.setattr(processor.DB, "get_cached_entry", cached)
-    monkeypatch.setattr(processor.DB, "get_latest_signal_score_path", ledger)
+    monkeypatch.setattr(processor.DB, "get_latest_signal_verdict", ledger)
     monkeypatch.setattr(processor.DB, "record_score", lambda _score: call("record"))
     monkeypatch.setattr(processor.DB, "set_cached_entry", write)
     monkeypatch.setattr(
@@ -269,10 +269,28 @@ def test_similarity_writes_then_notifies_before_setting_metadata(
 def test_expired_cache_with_frozen_ledger_never_reaches_similarity_or_scoring(
     phases, path
 ):
-    phases.latest_path = path
+    phases.verdict = {"score": 4.0, "score_path": path}
 
     assert run(phases) == (None, "similarity" if path == "similarity" else "filtered")
     assert phases.calls == ["cache", "ledger"]
+    assert phases.scorer.mock_calls == []
+
+
+def test_expired_cache_with_passing_ledger_verdict_is_reused(phases):
+    phases.verdict = {
+        "score": 8.0,
+        "score_path": "llm",
+        "score_confidence": 0.75,
+        "direction": "看多",
+        "event_id": "",
+        "event_version": 0,
+    }
+
+    result, reason = run(phases)
+
+    assert result is phases.entry and reason == "cache"
+    assert phases.entry.title == "[⭐8.0 📈] 原始政策标题"
+    assert phases.calls == ["cache", "ledger", "meta"]
     assert phases.scorer.mock_calls == []
 
 

@@ -147,6 +147,7 @@ def _feed_entry_from_cached_row(row: tuple) -> FeedEntry:
     display_title = plain_text_from_markup(
         format_article_display_title(title, raw_title)
     ) or "未命名情报"
+    # summary may carry the shared fidelity plain text written at persist time.
     entry = FeedEntry(
         display_title,
         link,
@@ -181,6 +182,8 @@ def _cached_feed_entry(row: tuple, *, observation: bool = False) -> FeedEntry:
             f"{direction_emoji(normalize_direction(text=title))} "
             f"{score_text}｜{display_title}"
         )
+    # Filtered safe-neutral rows persist the shared fidelity plain text into
+    # summary so RSS/Miniflux/Glance descriptions match body evidence notes.
     return FeedEntry(
         compact_title,
         link,
@@ -727,6 +730,10 @@ def filter_rss():
 
     if error and not passed_entries:
         return feed_unavailable_response()
+    if not passed_entries and not feed_processing_complete(stats, error):
+        # No cache and an unfinished first pass: an empty 200 would read as
+        # "this source has nothing" and be cached by clients. Retry instead.
+        return feed_unavailable_response()
     _sort_entries_by_timeline(passed_entries)
     max_items = cfg.get("output", {}).get("max_items", 0)
     if max_items > 0:
@@ -916,6 +923,7 @@ def filter_multi():
         return _multi_source_response(cached_xml, complete=True)
 
     all_passed, pending, complete, available = _multi_source_warm_entries(urls, cfg)
+    warm_available = available
     if pending:
         if not _try_acquire_cold_filter_slot():
             return _cold_filter_busy_response()
@@ -927,7 +935,9 @@ def filter_multi():
         finally:
             _release_cold_filter_slot()
 
-    if not available:
+    if not available or (not warm_available and not all_passed and not complete):
+        # No XML cache or stored rows and the first pass is unfinished: retry
+        # instead of an empty 200. A resolved cache or stored rows keep 200.
         return feed_unavailable_response()
     all_passed = _dedupe_multi_source_entries(all_passed)
 

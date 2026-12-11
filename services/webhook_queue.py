@@ -1082,9 +1082,9 @@ def _complete_spooled_task(
                 logger.error("[Webhook] partial task cannot receive a success receipt: %s", digest)
                 return False
             if current and "receipt_context" in current:
-                # An empty batch never advances the cursor. A stored boolean is not an index.
-                progress = current.get("next_entry_index", 0)
-                if "archive_pending" in current or type(progress) is not int or progress != len(current["task"]["entries"]):
+                # A delivery has no saved cursor until the first entry is processed.
+                cursor = current.get("next_entry_index", 0)
+                if "archive_pending" in current or type(cursor) is not int or cursor != len(current["task"]["entries"]):
                     return False
                 _record_delivery_outcome(directory, current, "completed")
             else:

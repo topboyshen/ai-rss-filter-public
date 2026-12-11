@@ -73,13 +73,20 @@ def _resolve_cfg():
     return resolve_scoring_contract(_cfg(), register_snapshot=False)
 
 
-@guarded("score_continuations_timer", kind="intake")
 def _run_batch(cfg):
     from services.refresh import run_continuations_batch
 
     return run_continuations_batch(cfg, refresh_id=uuid.uuid4().hex)
 
 
+def _publish_live_queue(cfg) -> None:
+    """Record the journal as it is after this tick so readiness is not frozen."""
+    from services.refresh import publish_live_queue
+
+    publish_live_queue(cfg)
+
+
+@guarded("score_continuations_timer", kind="intake")
 def run_once(*, cfg=None):
     """Run one bounded batch unless a full refresh currently owns the lane."""
     if _refresh_running():
@@ -87,6 +94,7 @@ def run_once(*, cfg=None):
     if cfg is None:
         cfg = _resolve_cfg()
     result = _run_batch(cfg)
+    _publish_live_queue(cfg)
     logger.info(
         "[ScoreContinuation] attempted=%d completed=%d deferred=%d "
         "terminal_unscored=%d errors=%d remaining=%s",

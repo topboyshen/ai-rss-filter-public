@@ -167,7 +167,9 @@ def test_cache_then_ledger_reuse_does_not_change_frozen_signal_or_add_calls(pipe
     with database.get_connection() as conn:
         conn.execute("DELETE FROM news_cache WHERE link=?", (LINK,))
         conn.commit()
-    assert _process(state.scorer, state.cfg) == (None, "filtered")
+    reused, reason = _process(state.scorer, state.cfg)
+    assert reason == "cache" and reused is not None
+    assert reused.link == LINK and "⭐" in reused.title
     assert _table("backtest_signals") == [signal_before]
     assert len(state.requests) == len(_table("llm_call_logs")) == 1
     rows = _table("news_processing_logs")

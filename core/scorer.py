@@ -119,7 +119,14 @@ _SCORE_RESPONSE_SCHEMA = {
     "required": ["score", "tag", "logic", "sentiment"],
     "properties": {
         "score": {"type": "number", "minimum": 0, "maximum": 10},
-        "tag": {"type": "string", "minLength": 1, "maxLength": 10},
+        # Alphanumeric taxonomy only; joiners like + / are normalized at parse,
+        # not accepted as final tag text.
+        "tag": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10,
+            "pattern": "^[A-Za-z0-9\u4e00-\u9fff]+$",
+        },
         "logic": {"type": "string", "minLength": 1, "maxLength": 80},
         "sentiment": {"type": "string", "enum": ["看多", "看空", "中性"]},
     },
@@ -140,9 +147,12 @@ _SCORE_JSON_OUTPUT_INSTRUCTION = """
 禁止 Markdown、代码块、解释或额外字段。
 对象必须且只能包含 score、tag、logic、sentiment 四个键；不得复制固定主题或逻辑。
 score 必须是 0-10 的 JSON 数字；tag 和 logic 必须是非空纯文本；
-tag 最多十个字符，logic 最多八十个字符；
+tag 最多十个字符，且只能含中文、英文字母或数字，禁止 + / - · 空格等分隔符；
+多主题合并为一个词，例如用“AI网安”而不是“AI+网安”；
+logic 最多八十个字符；
 sentiment 只能是“看多”“看空”“中性”，禁止英文、emoji或其他同义词；不确定时使用“中性”。
-logic 优先定性解释，不新增数字；如需数字，逐字引用来源的完整事实短句，与解读分句书写。
+logic 优先定性解释，不新增数字；如需数字，逐字引用来源中带同一主体词的连续事实短句，与解读分句书写。
+产品型号（如 S5000、RTX4090、P-256）不是行情数字，不要当成金额或数量来解读。
 保持事实主体、单位、同比/环比、计划/已完成及否定关系，不把上限、意向或否认写成事实。
 """
 
@@ -156,9 +166,11 @@ _SCORE_COMPACT_JSON_OUTPUT_INSTRUCTION = """
 
 【输出】只输出一个 JSON 对象。禁止 Markdown、代码块、解释、额外字段。
 键只能是 score、tag、logic、sentiment。
-score 必须是 0-10 的 JSON 数字；tag 最多十个字符；logic 最多八十个字符。
+score 必须是 0-10 的 JSON 数字；tag 最多十个字符，且只能含中文、英文字母或数字，禁止 + / - · 空格；
+多主题写成一个词（如“AI网安”）；logic 最多八十个字符。
 sentiment 只能是“看多”“看空”“中性”。
-logic 优先定性，不新增数字；需要数字时逐字引用来源短句，保持主体、单位、同比/环比、计划/已完成和否定。
+logic 优先定性，不新增数字；需要数字时逐字引用带同一主体词的来源短句，保持主体、单位、同比/环比、计划/已完成和否定。
+产品型号（如 S5000、RTX4090）不是行情数字。
 标题或摘要无法识别主体或事件时，不要猜，也不要给 4 分；输出 score=0、tag="信息不足"、logic 说明缺少什么、sentiment="中性"。
 """
 _SCORE_UNTRUSTED_PREAMBLE = (
@@ -400,19 +412,26 @@ _SCORE_EXAMPLE_GROUNDING_RULES: Dict[Tuple[str, str], Tuple[str, ...]] = {
 }
 _ASCII_THEME_MARKER_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$", re.IGNORECASE)
 
+# Market/quantity facts only. Latin-letter product/model tokens (S5000,
+# RTX4090, P-256, 3nm) are not independent arabic market facts; they stay in
+# surrounding text as entity anchors. Invented amounts still fail bipartite
+# context matching unchanged.
 _NUMERIC_FACT_RE = re.compile(
-    r"(?<!\d)(?P<number>[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+))"
+    r"(?<![A-Za-z0-9])(?<![A-Za-z]-)"
+    r"(?P<number>[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+))"
+    r"(?!\d)"
     r"\s*(?P<unit>万亿元|千亿元|百亿元|亿元|万元|个百分点|个基点|"
     r"个交易日|交易日|个月期|个季度|天期|人民币|美元|港元|欧元|日元|英镑|"
     r"基点|bps?|%|亿|万|元|个月|季度|月|年|日|天|点|倍|家|只|股|手|吨|桶|"
-    r"阶段|项|笔|次|起|轮|名|位|款|份|批|条|种|个|期|座|人|例|台|辆|套|件|户|所|级|届)?",
+    r"阶段|项|笔|次|起|轮|名|位|款|份|批|条|种|个|期|座|人|例|台|辆|套|件|户|所|级|届|卡)?"
+    r"(?![A-Za-z])",
     re.IGNORECASE,
 )
 _CHINESE_NUMERIC_FACT_RE = re.compile(
     r"(?P<number>[负正零〇一二两三四五六七八九十百千]+)"
     r"(?P<unit>万亿元|亿元|万元|个百分点|个基点|个交易日|交易日|"
     r"个月期|个季度|天期|基点|亿|万|元|个月|季度|月|年|日|天|点|倍|家|只|股|手|吨|桶|"
-    r"阶段|项|笔|次|起|轮|名|位|款|份|批|条|种|个|期|座|人|例|台|辆|套|件|户|所|级|届)"
+    r"阶段|项|笔|次|起|轮|名|位|款|份|批|条|种|个|期|座|人|例|台|辆|套|件|户|所|级|届|卡)"
 )
 _ORDINAL_NUMERIC_FACT_RE = re.compile(
     r"第(?P<number>\d+|[零〇一二两三四五六七八九十百千万]+)"
@@ -439,7 +458,7 @@ _SUSPECT_NUMERIC_EXPRESSION_RE = re.compile(
     r"(?:个|余|多)?(?:万亿元|千亿元|百亿元|亿元|万元|个百分点|个基点|"
     r"个交易日|交易日|个月期|天期|人民币|美元|港元|欧元|日元|英镑|"
     r"基点|bps?|%|％|亿|万|元|个月|季度|月|年|日|天|点|倍|家|只|股|手|吨|桶|"
-    r"阶段|项|笔|次|起|轮|名|位|款|份|批|条|种|个|期|座|人|例|台|辆|套|件|户|所|级|届)"
+    r"阶段|项|笔|次|起|轮|名|位|款|份|批|条|种|个|期|座|人|例|台|辆|套|件|户|所|级|届|卡)"
 )
 _UNSUPPORTED_RATIO_EXPRESSION_RE = re.compile(
     r"(?:百分之|千分之|万分之)(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)"
@@ -508,6 +527,19 @@ def _normalize_finish_reason(value: object) -> str:
     if not normalized:
         return "missing"
     return normalized if normalized in _FINISH_REASON_ALLOWLIST else "other"
+
+
+def _rejected_model_score(reason: str, parsed) -> float | None:
+    """Keep a reported score only for the grounding failure that owns this verdict."""
+    if reason not in {"ungrounded_score_theme", "ungrounded_score_facts"}:
+        return None
+    if not isinstance(parsed, tuple) or len(parsed) != 4:
+        return None
+    try:
+        value = float(parsed[0])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and 0.0 <= value <= 10.0 else None
 
 
 def _semantic_repair_enabled(cfg: Optional[dict]) -> bool:
@@ -996,6 +1028,31 @@ def _has_meaningful_text(value: Any) -> bool:
     if not value or "\ufffd" in value:
         return False
     return any(char.isalpha() for char in value)
+
+
+# Audited multi-label joiners only. Stripping these does not widen taxonomy:
+# length and isalnum gates still apply after compaction.
+_TAG_JOINER_RE = re.compile(r"[+＋/／·・‧\-–—\s]+")
+
+
+def _normalize_contract_tag(value: Any) -> str:
+    """Compact joiner-separated tags into one alphanumeric taxonomy token.
+
+    "AI+网安" becomes "AI网安". Callers must reject surrounding whitespace
+    before invoking this helper so "其他 " stays invalid. Garbage, emoji,
+    overlong, or foreign punctuation tags stay rejected by
+    `_has_valid_tag_structure`.
+    """
+    if not isinstance(value, str):
+        return ""
+    # Do not strip here: surrounding whitespace is a contract failure that
+    # callers reject before compaction. Only remove whitelist joiners.
+    if _has_valid_tag_structure(value):
+        return value
+    compacted = _TAG_JOINER_RE.sub("", value)
+    if _has_valid_tag_structure(compacted):
+        return compacted
+    return value
 
 
 def _has_valid_tag_structure(value: Any) -> bool:
@@ -1508,6 +1565,9 @@ class ScoringResult:
     # Local scoring is disabled, so the tuple carries no verdict.
     retryable_no_verdict: bool = False
     budget_retry_at: float | None = None
+    # Distinct pre-degrade model score for contract/grounding safe-neutral.
+    # None when the rejecting attempt had no usable numeric score.
+    original_model_score: float | None = None
 
     @property
     def input_status(self) -> str:
@@ -1527,6 +1587,12 @@ class ScoringResult:
             raise ValueError("unsupported semantic resolution")
         if self.neutral_reason and self.neutral_reason not in NEUTRAL_EVIDENCE_REASONS:
             raise ValueError("unsupported neutral evidence reason")
+        if self.original_model_score is not None:
+            score = self.original_model_score
+            if isinstance(score, bool) or not isinstance(score, (int, float)):
+                raise ValueError("original_model_score must be a finite 0-10 number")
+            if not math.isfinite(float(score)) or not 0.0 <= float(score) <= 10.0:
+                raise ValueError("original_model_score must be a finite 0-10 number")
         if self.model_name == "local_safe_neutral" and self.semantic_resolution not in {
             SEMANTIC_RESOLUTION_SAFE_NEUTRAL_CONTRACT,
             SEMANTIC_RESOLUTION_SAFE_NEUTRAL_GROUNDING,
@@ -2593,12 +2659,14 @@ class Scorer:
         cache_key: str,
         stage: str,
         neutral_reason: str = "",
+        original_model_score: float | None = None,
     ) -> ScoringResult:
         scored = ScoringResult(
             SAFE_NEUTRAL_CONTRACT_VALUES,
             model_name,
             resolution,
             neutral_reason,
+            original_model_score=original_model_score,
         )
         if cache_cfg.get("enabled", False):
             self._set_cached_score(cache_key, scored)
@@ -2610,7 +2678,9 @@ class Scorer:
         )
         return scored
 
-    def _unverdicted_local_neutral(self, failure_reason, stage, unverdicted):
+    def _unverdicted_local_neutral(
+        self, failure_reason, stage, unverdicted, original_model_score=None,
+    ):
         """Semantic rejection plus a backend without verdict: retryable, uncached.
 
         The tuple is the same fixed safe-neutral, but it is never written to the
@@ -2629,10 +2699,12 @@ class Scorer:
             _semantic_resolution_from_trigger(failure_reason),
             _neutral_reason_from_trigger(failure_reason),
             transport_unverdicted=True,
+            original_model_score=original_model_score,
         )
 
     def _exhausted_local_neutral(
         self, failure_reason, cache_cfg, cache_key, stage,
+        original_model_score=None,
     ):
         """Freeze the adopted result with the reason of the same trigger."""
         return self._exhausted_safe_neutral_score(
@@ -2640,6 +2712,7 @@ class Scorer:
             _semantic_resolution_from_trigger(failure_reason),
             cache_cfg, cache_key, stage,
             _neutral_reason_from_trigger(failure_reason),
+            original_model_score=original_model_score,
         )
 
     def _score_with_identity(
@@ -2751,6 +2824,7 @@ class Scorer:
     ) -> ScoringResult:
         """评分：按优先级尝试所有 LLM 后端，全部失败后本地降级"""
         exhausted_semantic = None
+        exhausted_original = None
         unverdicted = 0
         request_id = uuid.uuid4().hex
         attempted_backends = 0
@@ -2767,11 +2841,7 @@ class Scorer:
             try:
                 requested_tokens = 128 if stage == "stage2" else 100
                 messages = _score_request_messages(
-                    title,
-                    summary,
-                    prompt_text,
-                    few_shot_context,
-                    backend,
+                    title, summary, prompt_text, few_shot_context, backend,
                 )
                 attempt_kind = "initial" if attempted_backends == 0 else "fallback"
                 attempted_backends += 1
@@ -2804,6 +2874,7 @@ class Scorer:
                 )
                 if _semantic_repair_enabled(cfg):
                     exhausted_semantic = failure_reason
+                    exhausted_original = _rejected_model_score(failure_reason, parsed)
             except IncompleteCompletion:
                 unverdicted += 1
             except DailyBudgetBlocked as exc:
@@ -2838,11 +2909,13 @@ class Scorer:
 
         if exhausted_semantic is not None and unverdicted:
             return self._unverdicted_local_neutral(
-                exhausted_semantic, stage, unverdicted
+                exhausted_semantic, stage, unverdicted,
+                original_model_score=exhausted_original,
             )
         if exhausted_semantic is not None:
             return self._exhausted_local_neutral(
-                exhausted_semantic, cache_cfg, key, stage
+                exhausted_semantic, cache_cfg, key, stage,
+                original_model_score=exhausted_original,
             )
         if not cfg.get("local_scoring", {}).get("enabled", False):
             logger.warning(
@@ -3070,11 +3143,10 @@ class Scorer:
                 or not isinstance(json_sentiment, str)
             ):
                 return _INVALID_SCORE_RESULT, "wrong_types"
-            if (
-                json_tag != json_tag.strip()
-                or _has_control_characters(json_tag)
-                or not _has_valid_tag_structure(json_tag)
-            ):
+            if json_tag != json_tag.strip() or _has_control_characters(json_tag):
+                return _INVALID_SCORE_RESULT, "invalid_tag"
+            json_tag = _normalize_contract_tag(json_tag)
+            if not _has_valid_tag_structure(json_tag):
                 return _INVALID_SCORE_RESULT, "invalid_tag"
             if (
                 json_logic != json_logic.strip()
@@ -3148,7 +3220,7 @@ class Scorer:
 
             raw_tag_val = tag_val
             raw_logic_val = logic_val
-            tag_val = _clean_tag(tag_val)
+            tag_val = _normalize_contract_tag(_clean_tag(tag_val))
             logic_val = _clean_logic(logic_val)
             if not _has_valid_tag_structure(tag_val) or (
                 tag_val == "未知" and raw_tag_val.strip() != "未知"
@@ -3198,7 +3270,7 @@ class Scorer:
         if not _has_meaningful_text(raw_logic):
             return _INVALID_SCORE_RESULT, "invalid_logic"
 
-        tag = _clean_tag(raw_tag)
+        tag = _normalize_contract_tag(_clean_tag(raw_tag))
         logic = _clean_logic(raw_logic)
         if not _has_valid_tag_structure(tag) or (
             tag == "未知" and raw_tag.strip() != "未知"

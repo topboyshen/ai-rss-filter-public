@@ -736,3 +736,31 @@ def test_only_duplicate_initialize_selects_specific_cutover_rejection():
                 ("expected_cutover_message", "DUPLICATE_INITIALIZE_MESSAGE")]
             selected.append(action)
     assert selected == ["initialize"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native cron fixture reads Linux process identity")
+@pytest.mark.parametrize("name", ["inputs", "legacy"])
+def test_native_cron_reload_isolated_to_exact_file_setter_and_sleeping_daemon(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(native.legacy, "ROOT_UID", os.geteuid())
+    root = tmp_path.resolve() / name
+    root.mkdir(mode=0o700)
+    current = root / "cron.current"
+    native._save(current, b"# before\n")
+    command = native._record(root / "crontab-fixture", native.cron_command(current), 0o700)
+    with subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(600)"]) as daemon:
+        try:
+            plan = {"approved_by": "owned-synthetic-file-cron-only",
+                    "cron": {"binary": command, "daemon": native.legacy._process(daemon.pid)}}
+            cap = SimpleNamespace(plan=plan, transport=native.legacy.NativeTransport())
+            native.bind_file_cron_fixture(cap, root, daemon)
+            previous = cap.transport.cron_generation(b"# before\n")
+            native._save(root / "after", b"# after\n")
+            cap.transport.cron_install(command["path"], root / "after")
+            assert cap.transport.cron_generation(b"# after\n") != previous
+            assert cap.transport.cron_reload()["source"] == "synthetic_file_only_no_system_cron"
+            assert "cron_reload" not in vars(native.legacy.NativeTransport())
+            Path(command["path"]).write_bytes(b"#!/bin/sh\nexit 0\n")
+            with pytest.raises(gate.AdmissionError, match="bound file changed"):
+                native.bind_file_cron_fixture(cap, root, daemon)
+        finally:
+            daemon.terminate()

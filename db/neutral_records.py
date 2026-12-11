@@ -31,8 +31,9 @@ _MAX_READ_STEPS = 2_000_000
 _REQUIRED_COLUMNS = {"title", "link", "created_at", "score_path", "strategy_version"}
 _OUTPUT_COLUMNS = (
     "title", "raw_title", "link", "feed_url", "created_at", "score_path",
-    "safe_neutral_reason",
+    "safe_neutral_reason", "score", "raw_score",
 )
+_NULLABLE_NUMBER_COLUMNS = frozenset({"score", "raw_score"})
 _REASONS_BY_RESOLUTION = {
     SEMANTIC_RESOLUTION_SAFE_NEUTRAL_CONTRACT: {NEUTRAL_REASON_CONTRACT},
     SEMANTIC_RESOLUTION_SAFE_NEUTRAL_GROUNDING: {
@@ -99,7 +100,13 @@ def read_neutral_records(strategy_version: str, *, now: float | None = None) -> 
             if not _REQUIRED_COLUMNS.issubset(columns):
                 return result
             projection = ", ".join(
-                name if name in columns else f"'' AS {name}"
+                name
+                if name in columns
+                else (
+                    f"NULL AS {name}"
+                    if name in _NULLABLE_NUMBER_COLUMNS
+                    else f"'' AS {name}"
+                )
                 for name in _OUTPUT_COLUMNS
             )
             paths = tuple(sorted(NON_SUBSTANTIVE_SCORE_PATHS))

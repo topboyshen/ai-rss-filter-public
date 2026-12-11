@@ -35,7 +35,9 @@ def active_case(activation_case, monkeypatch):  # noqa: F811
               "durable": True, "pending_slots": [], "containers": created["containers"]}
     for name, value in (("create.intent", intent), ("created", created), ("closed", closed)):
         gate._write(evidence / (name + ".json"), value)
-    monkeypatch.setattr(lifecycle.private, "load", lambda *a, **kw: (contract, {"services": {}}, "e" * 64))
+    manifest = {"services": {name: {"environment": {"AI_FILTER_ROLE": role}}
+                             for role, name in intent["roles"].items()}}
+    monkeypatch.setattr(lifecycle.private, "load", lambda *a, **kw: (contract, manifest, "e" * 64))
     monkeypatch.setattr(lifecycle.private, "inspect_project", lambda *a: deepcopy(rows))
     verified = []
     monkeypatch.setattr(lifecycle.private, "_verify_runtime_records", lambda *args: verified.append(args[-1]))
@@ -58,7 +60,7 @@ def test_active_verify_requires_real_capability_and_retains_previous(active_case
     assert [row["Id"] for row in p["verified"][0]] == ["a" * 64, "b" * 64]
 
 
-@pytest.mark.parametrize("drift", ["old_running", "new_id", "extra", "descriptor", "old_image"])
+@pytest.mark.parametrize("drift", ["old_running", "new_id", "extra", "descriptor", "old_image", "undeclared_alias"])
 def test_active_verify_rejects_drift_before_runtime_probe(active_case, drift):
     p = active_case
     if drift == "old_running":
@@ -67,6 +69,8 @@ def test_active_verify_rejects_drift_before_runtime_probe(active_case, drift):
         p["rows"][2]["Id"] = "d" * 64
     elif drift == "extra":
         p["rows"].append(container("d" * 64, "foreign", "web", "sha256:" + "c" * 64))
+    elif drift == "undeclared_alias":
+        p["rows"][3]["HostConfig"]["ExtraHosts"] = ["unexpected:host-gateway"]
     elif drift == "old_image":
         p["rows"][0]["Image"] = "sha256:" + "d" * 64
     else:

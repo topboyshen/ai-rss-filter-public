@@ -202,14 +202,20 @@ def observed_state(root, descriptor):
         # No activation was ever attempted; the retained initial-closed fence
         # is the reason business stays closed.
         return "closed-by-intent", "pre-activation"
-    try:
+    freeze = descriptor["freeze"]
+    state = gate._read(Path(freeze["root"]) / "state.json")
+    if (state["phase"] == "frozen" and state["generation"] == freeze["generation"]
+            and not state["pending_operation"]):
+        startup._frozen(descriptor)
+        return "closed-by-intent", "pre-resume"
+    phase = resume_phase(root, descriptor)
+    if phase == "open":
         readiness(root, descriptor)
-    except Exception:
+        # The owner may have been asked to close while its pulses were read.
         phase = resume_phase(root, descriptor)
-        if phase == "open":
-            raise
+    if phase != "open":
         return ("resuming" if phase == "resuming" else "closing"), phase
-    return "open", "open"
+    return "open", phase
 
 
 def require_business_ready():

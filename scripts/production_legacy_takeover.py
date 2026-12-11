@@ -29,6 +29,7 @@ ROLES = ("sender", "gateway", "api", "worker")
 MAX_CRON = 256 * 1024
 MAX_QUERIES = 32
 MAX_PROCESSES = 4096
+CRON_RELOAD_SECONDS = 75  # Ubuntu cron checks for a new table once a minute.
 ARCHIVE_KIND = "retained_container_config_archive"
 _CONTAINER_IDENTITY_ERRORS = {
     "id": "old container identity changed: id",
@@ -233,6 +234,41 @@ class NativeTransport:
     def cron_install(self, binary, path):
         self._run([binary, "-u", "root", str(path)])
 
+    def cron_generation(self, after):
+        # Debian crontab -l omits the three generated comment lines.
+        record, raw = _record(Path("/var/spool/cron/crontabs/root"))
+        header = raw[:len(raw) - len(after)].splitlines()
+        gate._require(record["mode"] == 0o600 and raw.endswith(after) and len(header) == 3
+                      and all(line.startswith(b"#") for line in header), "installed root cron bytes differ")
+        return gate._hash(record)
+
+    def cron_reload(self, daemon, boot_id, boundary):
+        """A journal receipt must come from the registered daemon, after readback."""
+        pid = daemon["pid"]
+        gate._require(_process(pid) == daemon, "root cron daemon identity changed")
+        match = {"_PID": str(pid), "_UID": "0", "_EXE": "/usr/sbin/cron", "_SYSTEMD_UNIT": "cron.service",
+                 "_TRANSPORT": "syslog", "MESSAGE": "(root) RELOAD (crontabs/root)"}
+        raw = self._run(["/usr/bin/journalctl", "--quiet", "--no-pager", "--boot=0", "--lines=1", "--output=json",
+                         "--output-fields=" + ",".join([*match, "_SOURCE_REALTIME_TIMESTAMP"]),
+                         *(k + "=" + v for k, v in match.items())])
+        if not raw.strip():
+            return None
+        row = gate._parsed(raw.decode())
+        gate._require(all(row.get(k) == v for k, v in match.items()) and row.get("_BOOT_ID") == boot_id.replace("-", ""),
+                      "cron reload journal identity differs")
+        # A buffered pre-install event can reach journald after the new table.
+        event = (int(row["_SOURCE_REALTIME_TIMESTAMP"]), int(row["__MONOTONIC_TIMESTAMP"]))
+        if any(a <= b for a, b in zip(event, boundary)):
+            return None
+        gate._require(event[0] <= time.time_ns() // 1000 and event[1] <= time.monotonic_ns() // 1000,
+                      "cron reload clock uncertain")
+        # RELOAD is logged before parsing. Require this daemon to be back
+        # in the minute scheduler sleep before inspecting its children.
+        if (Path("/proc") / str(pid) / "wchan").read_text().strip() != "hrtimer_nanosleep":
+            return None
+        gate._require(_process(pid) == daemon, "root cron daemon identity changed")
+        return {"source": "cron.service", "event_us": list(event), "journal_sha256": gate._hash(row)}
+
     def term(self, binary, identifier):
         value = self._run([binary, "kill", "--signal", "TERM", identifier])
         gate._require(value.decode().strip() == identifier, "container TERM acknowledgment unknown")
@@ -281,6 +317,7 @@ class NativeTransport:
             if not found:
                 break
             children.update(found)
+        gate._require(_process(daemon["pid"]) == daemon, "root cron daemon identity changed")
         return [processes[pid] for pid in sorted(children - {daemon["pid"]})]
 
 
@@ -401,19 +438,62 @@ class LegacyTakeover:
             time.sleep(min(0.25, max(0, deadline - time.monotonic())))
         raise gate.AdmissionUncertain("legacy natural stop or cron child completion unconfirmed")
 
+    def _cron_barrier(self, generation, *, active):
+        cron = self.plan["cron"]
+        self.check(active=active)
+        gate._require(self.transport.cron_read(cron["binary"]["path"]) == self.after
+                      and self.transport.cron_generation(self.after) == generation,
+                      "installed root cron generation changed")
+        children = self.transport.cron_children(cron["daemon"])
+        self.check(active=active)
+        return not children
+
+    def _await_reload(self, generation):
+        # Separate from individual TERM deadlines. Even the longest allowed
+        # TERM wait (30 seconds) cannot cover a complete scheduler cycle.
+        boundary = (time.time_ns() // 1000, time.monotonic_ns() // 1000)
+        deadline = time.monotonic() + CRON_RELOAD_SECONDS
+        for remaining in reversed(range(self.plan["max_polls"])):
+            self.check(active=True)
+            event = self.transport.cron_reload(self.plan["cron"]["daemon"], self.plan["host_boot_id"], boundary)
+            idle = self._cron_barrier(generation, active=True)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if event and idle:
+                return {"after_sha256": self.plan["cron"]["after_sha256"], "generation": generation,
+                        "plan_sha256": gate._hash(self.plan), "boundary_us": list(boundary), "reload": event}
+            if remaining:
+                time.sleep(min(left / (remaining + 1), max(0, self.plan["expires_at"] - time.time())))
+        raise gate.AdmissionUncertain("cron reload or old child completion unconfirmed")
+
+    def _check_reload(self, *, active=False):
+        from services.controlled_startup import _read_complete
+        receipt = _read_complete(self.root / "cron.confirmed.json")
+        gate._require(receipt["plan_sha256"] == gate._hash(self.plan)
+                      and receipt["after_sha256"] == self.plan["cron"]["after_sha256"]
+                      and receipt["reload"] and self._cron_barrier(receipt["generation"], active=active),
+                      "cron reload or old child completion unconfirmed")
+        return gate._hash(receipt)
+
     def _cron_stop(self):
         binary = self.plan["cron"]["binary"]["path"]
         gate._require(self.transport.cron_read(binary) == self.before, "root crontab changed before stop")
+        before_generation = self.transport.cron_generation(self.before)
         _raw_once(self.root / "cron.before", self.before)
         _raw_once(self.root / "cron.after", self.after)
         gate._write(self.root / "cron.intent.json", {"operation_id": self.plan["operation_id"],
             "before_sha256": hashlib.sha256(self.before).hexdigest(), "after_sha256": hashlib.sha256(self.after).hexdigest()})
         self.check(active=True)
-        gate._require(self.transport.cron_read(binary) == self.before, "root cron concurrent writer before install")
+        gate._require(self.transport.cron_read(binary) == self.before
+                      and self.transport.cron_generation(self.before) == before_generation,
+                      "root cron concurrent writer before install")
         self.transport.cron_install(binary, self.root / "cron.after")
         gate._require(self.transport.cron_read(binary) == self.after, "root cron result unknown or concurrent writer")
-        gate._write(self.root / "cron.confirmed.json", gate._read(self.root / "cron.intent.json"))
-        self._wait(lambda: self.transport.cron_children(self.plan["cron"]["daemon"]), lambda value: not value)
+        generation = self.transport.cron_generation(self.after)
+        confirmation = self._await_reload(generation)
+        gate._write(self.root / "cron.confirmed.json", confirmation)
+        return gate._hash(confirmation)
 
     def _gateway_original(self, *, retain=False):
         route = self.plan["gateway"]
@@ -437,14 +517,16 @@ class LegacyTakeover:
         gate._write(self.root / "intent.json", {"schema": 1, "operation_id": self.plan["operation_id"],
             "plan_sha256": gate._hash(self.plan), "observed_containers": rows, "gateway": self.plan["gateway"]})
         try:
-            self._cron_stop()
+            confirmed = self._cron_stop()
             for role in ROLES:
                 self.check(active=True)
                 rows = self._containers()
                 gate._require(rows[role]["running"], "old process ended before its original TERM")
                 identifier = self.plan["containers"][role]["id"]
+                gate._require(self._check_reload(active=True) == confirmed, "cron reload evidence changed")
                 gate._write(self.root / (role + ".term.intent.json"), {"operation_id": self.plan["operation_id"],
-                            "identity": self.plan["containers"][role], "signal": "TERM"})
+                            "identity": self.plan["containers"][role], "signal": "TERM",
+                            "cron_reload_sha256": confirmed})
                 self.transport.term(self.plan["docker"]["path"], identifier)
                 self._wait(self._containers, lambda current: not current[role]["running"] and current[role]["status"] == "exited")
             return self.query()
@@ -488,12 +570,16 @@ class LegacyTakeover:
     def _term_intents(self):
         from services.controlled_startup import _read_complete
         attempted = True
+        reload_sha = None
         for role in ROLES:
             path = self.root / (role + ".term.intent.json")
             if not gate._present(path) and not gate._present(path.with_suffix(".json.pending")):
                 attempted = False
                 continue
-            expected = {"operation_id": self.plan["operation_id"], "identity": self.plan["containers"][role], "signal": "TERM"}
+            if reload_sha is None:
+                reload_sha = self._check_reload()
+            expected = {"operation_id": self.plan["operation_id"], "identity": self.plan["containers"][role], "signal": "TERM",
+                        "cron_reload_sha256": reload_sha}
             gate._require(_read_complete(path) == expected, "original TERM intent changed")
         return attempted
 

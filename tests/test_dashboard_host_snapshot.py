@@ -28,6 +28,7 @@ CHECK_NAMES = (
     "backup",
     "restore_drill",
     "offsite_upload",
+    "web_ingress",
 )
 
 

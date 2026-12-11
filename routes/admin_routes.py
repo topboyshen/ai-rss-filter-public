@@ -551,7 +551,9 @@ def readiness():
         "staleness_threshold_seconds": si["staleness_threshold_seconds"],
         "stale": si["stale"],
         "degraded": si["degraded"],
+        "degraded_reasons": si.get("degraded_reasons", []),
         "warnings": si.get("warnings", []),
+        "live_queue": si.get("live_queue", {"available": False}),
         "last_attempt": last_attempt,
         "last_ingestion_at": si["last_ingestion_at"],
     }
@@ -602,6 +604,17 @@ def _worker_queue_prometheus(worker_queue):
     ]
 
 
+def _empty_degraded_feed_sources(cfg) -> int:
+    empty = set()
+    for row in DB.get_feed_health():
+        feed_cfg = DB.get_feed_config(cfg, row[0])
+        if not feed_cfg or not feed_cfg.get("enabled", True):
+            continue
+        if feed_data_health(row, cfg)["data_degraded"]:
+            empty.add(str(feed_cfg.get("url") or row[0]))
+    return len(empty)
+
+
 def _rss_overflow_metrics(last_attempt: dict) -> list[str]:
     """Informational overflow gauges; never red on their own."""
     try:
@@ -645,14 +658,7 @@ def metrics():
     worker_queue = _worker_queue_metrics()
     cold_filter = _cold_filter_metrics()
     score_fallback = _score_fallback_metrics()
-    empty_degraded_urls = set()
-    for row in DB.get_feed_health():
-        feed_cfg = DB.get_feed_config(c, row[0])
-        if not feed_cfg or not feed_cfg.get("enabled", True):
-            continue
-        if feed_data_health(row, c)["data_degraded"]:
-            empty_degraded_urls.add(str(feed_cfg.get("url") or row[0]))
-    empty_degraded_sources = len(empty_degraded_urls)
+    empty_degraded_sources = _empty_degraded_feed_sources(c)
     last_attempt = si.get("last_attempt") or {}
     last_attempt_status = str(last_attempt.get("status") or "unknown")
     seconds_since_refresh = si.get("seconds_since_full_refresh")
@@ -662,7 +668,8 @@ def metrics():
         last_succeeded_sources = int(last_attempt.get("succeeded_sources") or 0)
         last_failed_sources = int(last_attempt.get("failed_sources") or 0)
     except (TypeError, ValueError):
-        last_succeeded_sources = last_failed_sources = 0
+        last_succeeded_sources = 0
+        last_failed_sources = 0
 
     lines = [
         "# HELP ai_filter_requests_total Total number of filter requests",

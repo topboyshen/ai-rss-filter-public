@@ -22,6 +22,7 @@ from db.article_queries import (
     get_cached_entries_by_links,
     get_article_sources,
     get_latest_signal_score,
+    get_latest_signal_verdict,
     get_latest_signal_score_path,
     get_direct_equity_mentions_batch as get_direct_equity_mentions_batch,
     get_similarity_identity_rows,
@@ -2298,6 +2299,7 @@ def _init_llm_call_logs(cursor) -> None:
         ("processing_id", "TEXT NOT NULL DEFAULT ''"),
         ("article_key", "TEXT NOT NULL DEFAULT ''"),
         ("budget_day", "INTEGER"),
+        ("cost_known", "INTEGER"),
     ):
         _add_column(cursor, "llm_call_logs", column, definition)
     cursor.execute(
@@ -5345,6 +5347,57 @@ def cleanup_old_entries(conn: sqlite3.Connection, cfg: Optional[Dict] = None) ->
     conn.commit()
 
 
+def _configured_pricing_known(model_name: str) -> bool:
+    """True when the runtime config explicitly prices this model."""
+    try:
+        from core.config import config
+
+        pricing = (config.cfg or {}).get("llm_pricing", {}) or {}
+    except Exception:
+        return False
+    price = pricing.get(model_name) or pricing.get(model_name.split("/")[-1])
+    return (
+        isinstance(price, dict)
+        and "input_per_million" in price
+        and "output_per_million" in price
+    )
+
+
+def _recorded_estimated_cost(
+    estimated_cost: Optional[float], prompt_tokens, completion_tokens,
+    total_tokens, usage_status: str, success: bool = True,
+    pricing_known: bool = False,
+) -> tuple[Optional[float], int]:
+    """Return (cost, cost_known) for one physical call.
+
+    None keeps the cost unknown. A configured zero price stores 0.0 with
+    cost_known=1, so a free tier is not confused with a missing price. Partial
+    usage and a successful answer without usage stay unknown.
+    """
+    if estimated_cost is None:
+        return None, 0
+    try:
+        cost = float(estimated_cost)
+    except (TypeError, ValueError):
+        return None, 0
+    if not math.isfinite(cost) or cost < 0:
+        return None, 0
+    if cost > 0:
+        return cost, 1
+    if usage_status == "partial":
+        return None, 0
+    if usage_status == "unavailable" and success:
+        return None, 0  # a returned answer without usage is unmeasured, not free
+    if pricing_known:
+        return 0.0, 1
+    tokens = (
+        int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
+    )
+    if any(tokens):
+        return None, 0
+    return 0.0, 1
+
+
 def log_llm_call(
     purpose: str,
     backend_name: str,
@@ -5352,7 +5405,7 @@ def log_llm_call(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     total_tokens: int = 0,
-    estimated_cost: float = 0.0,
+    estimated_cost: Optional[float] = 0.0,
     latency_ms: int = 0,
     success: bool = True,
     error_type: str = "",
@@ -5385,16 +5438,22 @@ def log_llm_call(
         try:
             with get_connection() as conn:
                 stage = "insert"
+                pricing_known = _configured_pricing_known(model_name)
+                recorded_cost, recorded_cost_known = _recorded_estimated_cost(
+                    estimated_cost, prompt_tokens, completion_tokens,
+                    total_tokens, bounded_usage_status, success, pricing_known,
+                )
                 cursor = conn.execute(
                     "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
-                    "prompt_tokens, completion_tokens, total_tokens, estimated_cost, latency_ms, "
+                    "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
                     "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
                     "format_retry, usage_status, processing_id, article_key, budget_day) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         timestamp, purpose, backend_name, model_name,
                         int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
-                        float(estimated_cost or 0.0), int(latency_ms or 0), 1 if success else 0,
+                        recorded_cost, recorded_cost_known,
+                        int(latency_ms or 0), 1 if success else 0,
                         error_type or "", strategy_version or "",
                         str(request_id or "").strip()[:128], bounded_attempt_kind,
                         bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
@@ -5574,6 +5633,7 @@ class DB:
     get_cached_entry_meta = staticmethod(get_cached_entry_meta)
     get_latest_signal_score_path = staticmethod(get_latest_signal_score_path)
     get_latest_signal_score = staticmethod(get_latest_signal_score)
+    get_latest_signal_verdict = staticmethod(get_latest_signal_verdict)
     get_event_identity_for_link = staticmethod(get_event_identity_for_link)
     get_canonical_event = staticmethod(get_canonical_event)
     get_cached_entries_by_links = staticmethod(get_cached_entries_by_links)

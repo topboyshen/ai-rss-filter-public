@@ -10,7 +10,7 @@ from scripts import production_legacy_takeover as legacy
 from scripts import retained_gateway_configuration as configuration
 from services import admission_fence as gate
 import test_production_legacy_takeover as legacy_fixtures
-from test_retained_gateway_configuration import archive_map
+from test_retained_gateway_configuration import archive_map, bound_mime_case
 
 case, save = legacy_fixtures.case, legacy_fixtures.save
 
@@ -153,6 +153,24 @@ def test_explicit_mime_route_rechecks_exact_two_before_and_after_stop(archive_ca
     retained = gate._read(p.evidence / "gateway.configuration.original.json")
     assert retained["profile"] == configuration.MIME_ONLY_PROFILE
     assert set(retained["archives"]) == set(configuration.MIME_ONLY_PATHS)
+
+
+def test_sealed_main_bind_is_rechecked_after_legacy_stop(archive_case):
+    p = archive_case
+    proof, row, p.data = bound_mime_case(p.path.parent, p.state.rows["gateway"], "e" * 64)
+    p.plan["containers"]["gateway"] = legacy.container_identity(row)
+    p.plan["gateway"].update(original=proof, config_target=configuration.FILE_PATHS[0])
+    save(p.path, p.plan)
+    with legacy.locked_takeover(p.path, p.evidence) as session:
+        assert session.stop()["status"] == "registered_legacy_runtime_stopped"
+        assert session.check_stopped()["writer_lock_held"] is True
+        assert p.archive_calls == [True, False, False]
+        assert gate._read(p.evidence / "gateway.configuration.original.json") == proof
+        before = list(p.state.calls)
+        Path(proof["bind_source"]["path"]).chmod(0o600)
+        with pytest.raises(gate.AdmissionError, match="bind metadata"):
+            session.check_stopped()
+        assert p.state.calls == before
 
 
 @pytest.mark.parametrize("profile", [configuration.DEFAULT_PROFILE, configuration.MIME_ONLY_PROFILE])
