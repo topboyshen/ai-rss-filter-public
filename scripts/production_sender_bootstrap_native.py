@@ -371,6 +371,18 @@ def bind_file_cron_fixture(cap, directory, daemon):
     cap.transport.cron_generation = generation
     cap.transport.cron_reload = lambda *_args: {"source": "synthetic_file_only_no_system_cron"}
 
+    def synthetic_handover(plan, phase):
+        row = cap.transport.inspect(plan["docker"]["path"], plan["containers"]["sender"]["id"])
+        owner = row["Config"]["Labels"].get(LABEL)
+        gate._require(owner and row["Config"].get("Cmd") == ["python", "-I", "-B", "-c", OLD_PROCESS]
+                      and not row["Config"].get("Entrypoint") and plan is cap.plan
+                      and plan["operation_id"] in {gate._hash({k: owner}) for k in
+                                                   ("synthetic-legacy", "synthetic-legacy-custody")}
+                      and daemon.poll() is None, "owned sleeping synthetic sender required")
+        return gate._hash(["synthetic", plan["operation_id"]]), gate._hash(["fixture", phase])
+
+    cap.transport.handover = synthetic_handover
+
 
 def prepare_legacy(harness, directory, daemon, receiver_data):
     operation, now = gate._hash({"synthetic-legacy": harness.owner}), int(time.time())
