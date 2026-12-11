@@ -50,8 +50,7 @@ def test_cache_reader_preserves_frozen_diagnostics_and_nulls(monkeypatch, explan
             + ")",
             tuple(row.values()),
         )
-        monkeypatch.setattr(backtest, "db_lock", nullcontext())
-        monkeypatch.setattr(backtest, "get_connection", lambda: connection)
+        monkeypatch.setattr("db.backtest_queries.locked_read_connection", lambda: connection)
         articles = backtest._load_articles(2, 0, {"scoring_strategy_version": "test"})
     assert len(articles) == 1
     assert {field: articles[0][field] for field in EXPLANATION_FIELDS} == explanation

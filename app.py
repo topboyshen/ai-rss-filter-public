@@ -19,9 +19,9 @@ from routes.shared import (
     init_db as _init_db,
     _allowed_cors_origin,
     _security_cfg,
-    check_api_key,
+    check_api_key as check_api_key,
 )
-from core.config import config as config_holder
+from core.config import config as config
 from routes.security import verify_miniflux_signature
 from services.admission_http import install_http_admission
 from services.controlled_startup import initialize_runtime_database
@@ -44,13 +44,6 @@ def _gate_webhook():
 
 # Keep the original signature check first; admission does not replace auth.
 install_http_admission(app)
-
-# ============================================================
-
-# 向测试兼容暴露原有接口
-config = config_holder
-check_api_key = check_api_key
-_allowed_cors_origin = _allowed_cors_origin
 
 
 def initialize_app(*, slot=None, attempt=0) -> None:
@@ -109,15 +102,7 @@ def _handle_options():
             resp = Response(status=405)
             resp.headers["Allow"] = "GET, POST"
             return resp
-        resp = Response()
-        origin = _allowed_cors_origin()
-        if origin:
-            resp.headers["Access-Control-Allow-Origin"] = origin
-            if origin != "*":
-                _append_vary(resp, "Origin")
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-API-Key"
-        return resp
+        return Response()  # _add_cors_headers also runs for preflight responses.
 
 if not (_security_cfg().get("api_key") or "").strip():
     logger.warning(

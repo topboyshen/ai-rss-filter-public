@@ -19,9 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from services import webhook_tasks
+from utils.environment import bounded_env_int
 from services.webhook_tasks import (
     _DELIVERY_CONTRACT_CHANGED, _SCORE_TRANSPORT_RETRY, _WEBHOOK_PARTIAL,
-    _bounded_env_int, _is_sqlite_locked, _SQLITE_LOCKED, _ScoreBudgetRetry, _SCORE_BUDGET_RETRY,
+    _is_sqlite_locked, _SQLITE_LOCKED, _ScoreBudgetRetry, _SCORE_BUDGET_RETRY,
 )
 from services.webhook_receipts import ReceiptError, ReceiptStore, public_record
 from services import webhook_receipts as receipt_storage
@@ -39,25 +40,25 @@ _refresh_executor_lock = threading.Lock()
 _briefing_executor: ThreadPoolExecutor | None = None
 _briefing_executor_lock = threading.Lock()
 
-_webhook_executor_max_workers = _bounded_env_int("WEBHOOK_WORKERS", 2, 1, 8)
-_webhook_pending_max = _bounded_env_int("WEBHOOK_PENDING", 32, 0, 128)
+_webhook_executor_max_workers = bounded_env_int("WEBHOOK_WORKERS", 2, 1, 8)
+_webhook_pending_max = bounded_env_int("WEBHOOK_PENDING", 32, 0, 128)
 _webhook_slots = threading.BoundedSemaphore(
     _webhook_executor_max_workers + _webhook_pending_max
 )
 
 # Receipt pruning bound.  Replay suppression itself is owned by the durable
 # spool receipt check, so there is no second in-memory replay cache.
-_webhook_replay_max = _bounded_env_int("WEBHOOK_REPLAY_MAX_ENTRIES", 2048, 128, 8192)
+_webhook_replay_max = bounded_env_int("WEBHOOK_REPLAY_MAX_ENTRIES", 2048, 128, 8192)
 
 # Durable outbox.  The default lives under the bind-mounted data directory so
 # accepted webhooks survive both Gunicorn worker and container restarts.
-_webhook_spool_max_tasks = _bounded_env_int("WEBHOOK_SPOOL_MAX_TASKS", 128, 1, 128)
-_briefing_spool_max_tasks = _bounded_env_int("BRIEFING_SPOOL_MAX_TASKS", 1, 1, 4)
-_refresh_busy_delay_seconds = _bounded_env_int("REFRESH_BUSY_DELAY_SECONDS", 5, 1, 60)
+_webhook_spool_max_tasks = bounded_env_int("WEBHOOK_SPOOL_MAX_TASKS", 128, 1, 128)
+_briefing_spool_max_tasks = bounded_env_int("BRIEFING_SPOOL_MAX_TASKS", 1, 1, 4)
+_refresh_busy_delay_seconds = bounded_env_int("REFRESH_BUSY_DELAY_SECONDS", 5, 1, 60)
 _dashboard_snapshot_retry_delay_seconds = 5
-_webhook_max_attempts = _bounded_env_int("WEBHOOK_MAX_ATTEMPTS", 5, 1, 20)
-_webhook_lease_seconds = _bounded_env_int("WEBHOOK_LEASE_SECONDS", 120, 30, 3600)
-_webhook_dlq_max_tasks = _bounded_env_int("WEBHOOK_DLQ_MAX_TASKS", 256, 16, 4096)
+_webhook_max_attempts = bounded_env_int("WEBHOOK_MAX_ATTEMPTS", 5, 1, 20)
+_webhook_lease_seconds = bounded_env_int("WEBHOOK_LEASE_SECONDS", 120, 30, 3600)
+_webhook_dlq_max_tasks = bounded_env_int("WEBHOOK_DLQ_MAX_TASKS", 256, 16, 4096)
 _webhook_spool_dir = Path(
     os.environ.get(
         "WEBHOOK_SPOOL_DIR",

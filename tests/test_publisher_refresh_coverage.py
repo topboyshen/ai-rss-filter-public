@@ -62,7 +62,6 @@ def _configure_real_chain(monkeypatch, rows, *, deleted=()):
     monkeypatch.setattr(refresh, "_cfg", lambda: cfg)
     monkeypatch.setattr(refresh, "resolve_scoring_contract", lambda cfg, **kwargs: cfg)
     monkeypatch.setattr(refresh, "process_feed", real_process)
-    monkeypatch.setattr(refresh, "get_metrics", lambda: None)
     monkeypatch.setattr(refresh, "flush_stats", lambda *args: None)
     monkeypatch.setattr(refresh, "cleanup_old_entries", lambda *args: None)
     monkeypatch.setattr(refresh, "set_cached", lambda *args: cached.append(args))

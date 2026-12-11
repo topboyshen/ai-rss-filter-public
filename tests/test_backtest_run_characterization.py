@@ -119,7 +119,8 @@ def _install_fixture(monkeypatch, case, inputs, calls):
         "themes", {"主题": {"gross_return": -3.0, "missing": None}}))
     preview = None if case == "empty" else {"status": "preview", "count": 3}
     monkeypatch.setattr(backtest, "load_bridge_preview", record("bridge", preview))
-    monkeypatch.setattr(backtest, "get_connection", fail_database)
+    monkeypatch.setattr("db.database.get_connection", fail_database)
+    monkeypatch.setattr("db.database.get_read_only_connection", fail_database)
 
 
 @pytest.mark.parametrize("case", tuple(_GOLDEN))

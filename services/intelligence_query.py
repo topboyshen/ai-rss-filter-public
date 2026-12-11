@@ -7,7 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 
-from db.database import DB, db_lock, get_connection
+from db.database import DB
+from db.query_support import article_source_clause, locked_read_connection
 from db.event_core import canonical_event_id
 from scoring_provenance import (
     PUBLIC_SCORE_PATHS,
@@ -279,6 +280,67 @@ def _first_seen_projection(conn) -> str:
     )
 
 
+def _normalize_theme_terms(theme_terms: Iterable[str] | None) -> list[str]:
+    raw_theme_terms = (
+        [theme_terms] if isinstance(theme_terms, str) else (theme_terms or [])
+    )
+    terms: list[str] = []
+    seen_theme_terms: set[str] = set()
+    for raw_term in raw_theme_terms:
+        term = str(raw_term or "").strip()
+        key = term.casefold()
+        if not term or len(term) > 100 or key in seen_theme_terms:
+            continue
+        seen_theme_terms.add(key)
+        terms.append(term)
+        if len(terms) >= 64:
+            break
+    return terms
+
+
+def _read_candidates(
+    cfg: dict, where: list[str], params: list, order: str, sql_limit: int,
+) -> list[IntelligenceItem]:
+    """Read items and resolve any merged event identities on the same connection."""
+    strategy_params: list = []
+    strategy_clause = _strategy_clause(cfg, strategy_params)
+    order_clause = "created_at DESC, score DESC" if order == "recent" else "score DESC, created_at DESC"
+    with locked_read_connection() as conn:
+        columns = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(news_cache)").fetchall()
+        }
+        # Keep rolling upgrades readable: the additive columns may not yet
+        # exist on an old replica, but consumers must never synthesize an
+        # event identity to fill the gap.
+        event_projection = (
+            "event_id, event_version"
+            if {"event_id", "event_version"}.issubset(columns)
+            else "'' AS event_id, 0 AS event_version"
+        )
+        public_where = list(where)
+        public_params = list(params)
+        if "score_path" in columns:
+            placeholders = ",".join(
+                "?" for _ in _PUBLIC_INTELLIGENCE_SCORE_PATHS
+            )
+            public_where.append(
+                "LOWER(TRIM(COALESCE(score_path, ''))) "
+                f"IN ({placeholders})"
+            )
+            public_params.extend(_PUBLIC_INTELLIGENCE_SCORE_PATHS)
+        public_params.extend(strategy_params)
+        public_params.append(sql_limit)
+        sql = (
+            "SELECT link, title, raw_title, score, tag, logic, summary, "
+            f"created_at, feed_url, direction, {event_projection}, {_first_seen_projection(conn)} "
+            f"FROM news_cache WHERE {' AND '.join(public_where)} {strategy_clause}"
+            f"ORDER BY {order_clause} LIMIT ?"
+        )
+        rows = conn.execute(sql, tuple(public_params)).fetchall()
+        return _rows_to_items(rows, conn=conn)
+
+
 def query_intelligence_items(
     cfg: dict,
     *,
@@ -309,20 +371,7 @@ def query_intelligence_items(
         min_score = float(min_score)
         if not math.isfinite(min_score) or not 0 <= min_score <= 10:
             raise ValueError("min_score must be a finite number in 0..10")
-    raw_theme_terms = (
-        [theme_terms] if isinstance(theme_terms, str) else (theme_terms or [])
-    )
-    normalized_theme_terms: list[str] = []
-    seen_theme_terms: set[str] = set()
-    for raw_term in raw_theme_terms:
-        term = str(raw_term or "").strip()
-        key = term.casefold()
-        if not term or len(term) > 100 or key in seen_theme_terms:
-            continue
-        seen_theme_terms.add(key)
-        normalized_theme_terms.append(term)
-        if len(normalized_theme_terms) >= 64:
-            break
+    normalized_theme_terms = _normalize_theme_terms(theme_terms)
     now_ts = int(time.time())
     cutoff = int(start_ts) if start_ts is not None else now_ts - max(1, int(hours)) * 3600
     upper_ts = int(end_ts) if end_ts is not None else None
@@ -340,18 +389,7 @@ def query_intelligence_items(
         where.append(f"COALESCE(tag, '') NOT IN ({placeholders})")
         params.extend(IRRELEVANT_TAGS)
     if feed_urls:
-        placeholders = ",".join("?" for _ in feed_urls)
-        # news_cache.feed_url is intentionally a stable primary-source field.
-        # Source-specific views must also match later sightings, while the OR
-        # keeps compatibility with rows inserted by legacy/direct SQL callers.
-        where.append(
-            f"(feed_url IN ({placeholders}) OR EXISTS ("
-            "SELECT 1 FROM article_sources AS source_sighting "
-            "WHERE source_sighting.link = news_cache.link "
-            f"AND source_sighting.feed_url IN ({placeholders})))"
-        )
-        params.extend(feed_urls)
-        params.extend(feed_urls)
+        where.append(article_source_clause(feed_urls, params))
     if normalized_theme_terms:
         searchable = (
             "LOWER(COALESCE(raw_title, '') || ' ' || "
@@ -392,45 +430,8 @@ def query_intelligence_items(
         )
         where.append("score >= ?")
         params.append(feed_threshold)
-    strategy_params: list = []
-    strategy_clause = _strategy_clause(cfg, strategy_params)
-    order_clause = "created_at DESC, score DESC" if order == "recent" else "score DESC, created_at DESC"
     sql_limit = limit if view == "feed_preview" else max(limit * candidate_multiplier, limit)
-    with db_lock:
-        with get_connection() as conn:
-            columns = {
-                str(row[1])
-                for row in conn.execute("PRAGMA table_info(news_cache)").fetchall()
-            }
-            # Keep rolling upgrades readable: the additive columns may not yet
-            # exist on an old replica, but consumers must never synthesize an
-            # event identity to fill the gap.
-            event_projection = (
-                "event_id, event_version"
-                if {"event_id", "event_version"}.issubset(columns)
-                else "'' AS event_id, 0 AS event_version"
-            )
-            public_where = list(where)
-            public_params = list(params)
-            if "score_path" in columns:
-                placeholders = ",".join(
-                    "?" for _ in _PUBLIC_INTELLIGENCE_SCORE_PATHS
-                )
-                public_where.append(
-                    "LOWER(TRIM(COALESCE(score_path, ''))) "
-                    f"IN ({placeholders})"
-                )
-                public_params.extend(_PUBLIC_INTELLIGENCE_SCORE_PATHS)
-            public_params.extend(strategy_params)
-            public_params.append(sql_limit)
-            sql = (
-                "SELECT link, title, raw_title, score, tag, logic, summary, "
-                f"created_at, feed_url, direction, {event_projection}, {_first_seen_projection(conn)} "
-                f"FROM news_cache WHERE {' AND '.join(public_where)} {strategy_clause}"
-                f"ORDER BY {order_clause} LIMIT ?"
-            )
-            rows = conn.execute(sql, tuple(public_params)).fetchall()
-            items = _rows_to_items(rows, conn=conn)
+    items = _read_candidates(cfg, where, params, order, sql_limit)
     if view == "feed_preview":
         return items[:limit]
 

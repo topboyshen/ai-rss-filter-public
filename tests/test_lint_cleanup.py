@@ -145,3 +145,22 @@ def test_ruff_version_has_a_single_source_of_truth():
         ".github/workflows/ci.yml",
     ):
         assert version not in (ROOT / relative).read_text(encoding="utf-8"), relative
+
+
+def test_worker_settings_import_without_loading_feed_helpers():
+    subprocess.run(
+        [sys.executable, "-c", "import sys, utils.environment; assert 'utils.helpers' not in sys.modules"],
+        cwd=ROOT, check=True,
+    )
+
+
+@pytest.mark.parametrize("raw,expected", [(None, 5), ("bad", 5), ("-8", 2), (" 7 ", 7), ("99", 9)])
+def test_bounded_env_int(monkeypatch, raw, expected):
+    from utils.environment import bounded_env_int
+
+    key = "TEST_BOUNDED_ENV_INT"
+    if raw is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, raw)
+    assert bounded_env_int(key, 5, 2, 9) == expected

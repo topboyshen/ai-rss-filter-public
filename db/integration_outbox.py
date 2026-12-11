@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import re
 import secrets
 import time
@@ -24,6 +23,7 @@ from scoring_provenance import (
     RECOGNIZED_SCORE_PATHS,
     normalize_score_path,
 )
+from utils.environment import bounded_env_int
 
 
 LEDGER_ID_META = "integration_outbox_ledger_id"
@@ -430,16 +430,8 @@ def _bounded_number(value: object, name: str, minimum: float, maximum: float) ->
     return parsed
 
 
-def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
 def configured_max_rows() -> int:
-    return _bounded_env_int(
+    return bounded_env_int(
         "AI_FILTER_INTEGRATION_OUTBOX_MAX_ROWS",
         DEFAULT_MAX_ROWS,
         MIN_MAX_ROWS,
@@ -448,7 +440,7 @@ def configured_max_rows() -> int:
 
 
 def configured_retention_days() -> int:
-    return _bounded_env_int(
+    return bounded_env_int(
         "AI_FILTER_INTEGRATION_OUTBOX_RETENTION_DAYS",
         DEFAULT_RETENTION_DAYS,
         7,

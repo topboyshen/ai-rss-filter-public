@@ -14,6 +14,7 @@ on:
       - 'services/market_quotes.py'
       - 'services/admission_fence.py'
       - 'services/receiver_handoff_control.py'
+      - 'utils/environment.py'
       - 'scripts/production_receiver_driver.py'
       - 'scripts/verify_production_receiver_native.py'
       - 'scripts/handoff_runtime_adapter.py'

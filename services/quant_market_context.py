@@ -28,6 +28,7 @@ from urllib.request import (
 )
 
 from services.shared_cache import get_shared_json, set_shared_json
+from utils.environment import bounded_env_int
 
 
 logger = logging.getLogger(__name__)
@@ -84,19 +85,6 @@ class QuantContextError(ValueError):
     """Expected configuration, transport, or contract failure."""
 
 
-def _bounded_int(
-    name: str,
-    default: int,
-    minimum: int,
-    maximum: int,
-) -> int:
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
 def _bounded_float(
     name: str,
     default: float,
@@ -113,7 +101,7 @@ def _bounded_float(
 
 
 def _poll_interval_seconds() -> int:
-    return _bounded_int(
+    return bounded_env_int(
         "AI_FILTER_QUANT_CONTEXT_POLL_SECONDS",
         _DEFAULT_POLL_SECONDS,
         _POLL_MIN_SECONDS,
@@ -122,7 +110,7 @@ def _poll_interval_seconds() -> int:
 
 
 def _cache_ttl_seconds() -> int:
-    return _bounded_int(
+    return bounded_env_int(
         "AI_FILTER_QUANT_CONTEXT_CACHE_TTL_SECONDS",
         _DEFAULT_CACHE_TTL_SECONDS,
         60,
@@ -131,7 +119,7 @@ def _cache_ttl_seconds() -> int:
 
 
 def _context_max_age_seconds() -> int:
-    return _bounded_int(
+    return bounded_env_int(
         "AI_FILTER_QUANT_CONTEXT_MAX_AGE_SECONDS",
         _DEFAULT_CONTEXT_MAX_AGE_SECONDS,
         60,
@@ -233,7 +221,7 @@ def _reject_duplicate_keys(pairs):
 
 
 def _fetch_payload(url: str, token: str, *, opener=None) -> dict[str, Any]:
-    max_bytes = _bounded_int(
+    max_bytes = bounded_env_int(
         "AI_FILTER_QUANT_CONTEXT_MAX_BYTES",
         _DEFAULT_MAX_RESPONSE_BYTES,
         4096,
@@ -378,6 +366,30 @@ def _audit_count(value: Any, maximum: int = 10_000) -> int | None:
     return value if 0 <= value <= maximum else None
 
 
+def _empty_daily_audit(state: str) -> dict[str, Any]:
+    return {
+        "state": state,
+        "decision_date": "",
+        "data_date": "",
+        "run_status": "unknown",
+        "decision_outcome": "unknown",
+        "signal_count": 0,
+        "allowed_signal_count": 0,
+        "blocked_signal_count": 0,
+        "target_count": 0,
+        "evaluated_count": 0,
+        "failed_count": 0,
+        "reason_codes": [],
+        "is_stuck": False,
+        "decision_eligible": False,
+        "eligibility_reason": "legacy_assumed" if state == "legacy" else "invalid_time",
+        "target_decisions": {
+            "available": False,
+            **{state: 0 for state in _DECISION_STATES},
+        },
+    }
+
+
 def _sanitize_daily_audit(
     value: Any,
     *,
@@ -391,27 +403,7 @@ def _sanitize_daily_audit(
     # stays idempotent; all fields are still re-parsed below.
     normalized_state = _short_text(value.get("state"), 16)
     if normalized_state == "legacy":
-        return {
-            "state": "legacy",
-            "decision_date": "",
-            "data_date": "",
-            "run_status": "unknown",
-            "decision_outcome": "unknown",
-            "signal_count": 0,
-            "allowed_signal_count": 0,
-            "blocked_signal_count": 0,
-            "target_count": 0,
-            "evaluated_count": 0,
-            "failed_count": 0,
-            "reason_codes": [],
-            "is_stuck": False,
-            "decision_eligible": False,
-            "eligibility_reason": "legacy_assumed",
-            "target_decisions": {
-                "available": False,
-                **{state: 0 for state in _DECISION_STATES},
-            },
-        }
+        return _empty_daily_audit("legacy")
     if normalized_state == "invalid":
         return None
     if normalized_state == "valid":
@@ -731,7 +723,7 @@ def validate_market_context(
         if market_as_of_valid and market_as_of_date is not None
         else None
     )
-    hard_max_age_days = _bounded_int(
+    hard_max_age_days = bounded_env_int(
         "AI_FILTER_QUANT_MARKET_HARD_MAX_AGE_DAYS",
         _DEFAULT_MARKET_HARD_MAX_AGE_DAYS,
         14,
@@ -819,49 +811,9 @@ def validate_market_context(
             current=current,
         )
         if daily_audit is None:
-            daily_audit = {
-                "state": "invalid",
-                "decision_date": "",
-                "data_date": "",
-                "run_status": "unknown",
-                "decision_outcome": "unknown",
-                "signal_count": 0,
-                "allowed_signal_count": 0,
-                "blocked_signal_count": 0,
-                "target_count": 0,
-                "evaluated_count": 0,
-                "failed_count": 0,
-                "reason_codes": [],
-                "is_stuck": False,
-                "decision_eligible": False,
-                "eligibility_reason": "invalid_time",
-                "target_decisions": {
-                    "available": False,
-                    **{state: 0 for state in _DECISION_STATES},
-                },
-            }
+            daily_audit = _empty_daily_audit("invalid")
     else:
-        daily_audit = {
-            "state": "legacy",
-            "decision_date": "",
-            "data_date": "",
-            "run_status": "unknown",
-            "decision_outcome": "unknown",
-            "signal_count": 0,
-            "allowed_signal_count": 0,
-            "blocked_signal_count": 0,
-            "target_count": 0,
-            "evaluated_count": 0,
-            "failed_count": 0,
-            "reason_codes": [],
-            "is_stuck": False,
-            "decision_eligible": False,
-            "eligibility_reason": "legacy_assumed",
-            "target_decisions": {
-                "available": False,
-                **{state: 0 for state in _DECISION_STATES},
-            },
-        }
+        daily_audit = _empty_daily_audit("legacy")
     audit_inconsistent = False
     if (
         daily_audit.get("state") == "valid"
@@ -870,8 +822,6 @@ def validate_market_context(
         run_status = daily_audit.get("run_status")
         decision_outcome = daily_audit.get("decision_outcome")
         if current_signals and decision_outcome not in {"emitted", "blocked"}:
-            audit_inconsistent = True
-        if decision_outcome == "no_signal" and current_signals:
             audit_inconsistent = True
         if (
             run_status == "success"
@@ -914,7 +864,7 @@ def validate_market_context(
         else math.inf
     )
     risk_reported_age = _finite_number(risk_raw.get("age_seconds"))
-    risk_max_age = _bounded_int(
+    risk_max_age = bounded_env_int(
         "AI_FILTER_QUANT_RISK_MAX_AGE_SECONDS",
         _DEFAULT_RISK_MAX_AGE_SECONDS,
         300,

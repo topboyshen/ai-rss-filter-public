@@ -67,7 +67,7 @@ def test_briefing_batches_event_resolution_before_returning_twelve_rows(
     def connection():
         yield conn
 
-    monkeypatch.setattr(intelligence_query, "get_connection", connection)
+    monkeypatch.setattr(intelligence_query, "locked_read_connection", connection)
     statements = []
     conn.set_trace_callback(statements.append)
     rows = intelligence_query.query_briefing_tuples(
@@ -156,7 +156,7 @@ def test_briefing_tuple_keeps_publish_time_and_adds_first_sighting(
     def connection():
         yield conn
 
-    monkeypatch.setattr(intelligence_query, "get_connection", connection)
+    monkeypatch.setattr(intelligence_query, "locked_read_connection", connection)
     rows = intelligence_query.query_briefing_tuples(
         {"threshold": {"pass": 7}}, min_score=7, limit=5
     )

@@ -6,7 +6,6 @@ import calendar
 import json
 import logging
 import math
-import os
 import re
 import threading
 import feedparser
@@ -38,6 +37,7 @@ from core.theme_rules import (
     resolve_configured_theme,
 )
 from core.user_feedback import resolve_scoring_contract
+from utils.environment import bounded_env_int
 from utils.helpers import (
     direction_emoji,
     format_article_display_title,
@@ -297,18 +297,10 @@ def _event_feed_unavailable_response(format_type: str, cfg: dict) -> Response:
     return response
 
 
-def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
 # A cache miss can synchronously fetch RSSHub and invoke multiple LLM stages.
 # Keep most Gunicorn threads available for Dashboard and cached read routes even
 # when authenticated callers issue several cold requests at once.
-_COLD_FILTER_LIMIT = _bounded_env_int(
+_COLD_FILTER_LIMIT = bounded_env_int(
     "AI_FILTER_COLD_FILTER_MAX_CONCURRENCY", 2, 1, 4
 )
 _COLD_FILTER_SLOTS = threading.BoundedSemaphore(_COLD_FILTER_LIMIT)

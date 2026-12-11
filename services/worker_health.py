@@ -16,33 +16,25 @@ import time
 from pathlib import Path
 from typing import Any
 
-
-def _bounded_env_int(
-    name: str, default: int, minimum: int, maximum: int
-) -> int:
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
+from utils.environment import bounded_env_int
 
 
 HEALTH_PATH = Path(
     os.environ.get("AI_FILTER_WORKER_HEALTH_PATH", "/tmp/ai-filter-worker-health.json")
 )
-HEALTH_WRITE_INTERVAL_SECONDS = _bounded_env_int(
+HEALTH_WRITE_INTERVAL_SECONDS = bounded_env_int(
     "AI_FILTER_WORKER_HEALTH_INTERVAL", 10, 5, 30
 )
-MAX_AGE_SECONDS = _bounded_env_int(
+MAX_AGE_SECONDS = bounded_env_int(
     "AI_FILTER_WORKER_HEALTH_MAX_AGE", 35, 20, 120
 )
-DEPENDENCY_PROBE_INTERVAL_SECONDS = _bounded_env_int(
+DEPENDENCY_PROBE_INTERVAL_SECONDS = bounded_env_int(
     "AI_FILTER_WORKER_DEPENDENCY_PROBE_INTERVAL", 30, 10, 60
 )
-QUEUE_MAX_AGE_SECONDS = _bounded_env_int(
+QUEUE_MAX_AGE_SECONDS = bounded_env_int(
     "AI_FILTER_WORKER_QUEUE_MAX_AGE", 1800, 60, 86400
 )
-STARTUP_GRACE_SECONDS = _bounded_env_int(
+STARTUP_GRACE_SECONDS = bounded_env_int(
     "AI_FILTER_WORKER_STARTUP_GRACE", 60, 0, 300
 )
 

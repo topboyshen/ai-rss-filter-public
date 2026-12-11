@@ -96,7 +96,6 @@ def _configure_refresh(monkeypatch, p, entries):
     monkeypatch.setattr(processor, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
     monkeypatch.setattr(refresh, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
     monkeypatch.setattr(refresh, "_cfg", lambda: p.cfg)
-    monkeypatch.setattr(refresh, "get_metrics", lambda: None)
     monkeypatch.setattr(refresh, "flush_stats", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "cleanup_old_entries", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "set_cached", lambda *_a, **_kw: None)

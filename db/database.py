@@ -10,12 +10,54 @@ import logging
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from utils.beijing_time import beijing_now, utc_naive_fromtimestamp
+from utils.beijing_time import beijing_now
 from typing import Optional, Tuple, List, Dict, Any
 from urllib.parse import quote
 
 from core.article_identity import article_identity_key, is_safe_article_url
-from db.llm_budget import account as account_llm_budget, status as llm_budget_status
+from db.llm_budget import account as account_llm_budget
+from db.article_queries import (
+    get_cached_entry,
+    get_cached_entry_meta,
+    get_cached_entries_by_links,
+    get_article_sources,
+    get_latest_signal_score,
+    get_latest_signal_score_path,
+    get_direct_equity_mentions_batch as get_direct_equity_mentions_batch,
+    get_similarity_identity_rows,
+    get_recent_entries,
+    get_entries_for_cached_rss,
+    get_recent_entries_for_feed_preview,
+    get_high_score_articles_with_summary,
+)
+from db.event_queries import (
+    get_event_identity_for_link,
+    get_canonical_event,
+    get_events,
+    get_event_articles,
+)
+from db.backtest_queries import (
+    get_future_price,
+    get_latest_market_price as get_latest_market_price,
+    get_event_quote_universe as get_event_quote_universe,
+    get_backtest_signals,
+    get_backtest_signal_stats,
+    get_backtest_base_scores,
+    get_backtest_signal_states,
+    get_backtest_cluster_signal_states,
+)
+from db.quality_queries import (
+    get_stats,
+    get_score_distribution,
+    get_feed_health,
+    get_app_meta,
+    get_last_full_refresh_ts,
+    get_score_fallback_stats,
+    get_llm_cost_stats,
+    get_quality_metrics,
+    get_feedback_contract_profile,
+    get_scoring_contract_snapshot,
+)
 from db.first_rejection_evidence import (
     init_first_rejection_storage,
     safe_bounded_int,
@@ -47,7 +89,7 @@ from db.integration_outbox import (
     trim_integration_signal_outbox,
 )
 from db.score_explanation import (
-    EXPLANATION_COLUMNS, SCHEMA_COLUMNS,
+    SCHEMA_COLUMNS,
     bind_cache_score_explanation, bind_revised_score_explanation,
     check_cached_score_explanation_replay, check_score_explanation_replay,
     init_score_explanation_storage, prepare_signal_score_explanation,
@@ -61,21 +103,15 @@ from db.event_mapping_gate import (
     require_event_mapping_write_authorized,
 )
 from scoring_provenance import (
-    FORMAL_SIGNAL_SCORE_PATHS,
     INSUFFICIENT_INPUT_SCORE_PATHS,
-    NON_EXPORTABLE_SCORE_PATHS,
     NON_SUBSTANTIVE_SCORE_PATHS,
-    PUBLIC_SCORE_PATHS,
-    RECOGNIZED_SCORE_PATHS,
     SAFE_NEUTRAL_CONTRACT_VALUES,
     SAFE_NEUTRAL_SCORE_PATH_METADATA,
     SEMANTIC_RESOLUTION_INSUFFICIENT_INPUT,
     SEMANTIC_RESOLUTION_SAFE_NEUTRAL_INITIAL,
-    is_fixed_safe_neutral_fields,
     is_insufficient_input_fields,
     is_recognized_score_path,
     normalize_score_path,
-    scoring_contract_bucket,
 )
 from db.event_core import (
     EVENT_CORE_BACKFILL_META_KEY,
@@ -84,7 +120,6 @@ from db.event_core import (
     EVENT_CORE_TABLE_NAMES,
     EventCoreConflictError,
     EventCoreSchemaError,
-    canonical_event_group,
     canonical_event_id,
     count_unresolved_event_core_outbox_references,
     init_event_core_schema,
@@ -2083,71 +2118,6 @@ def store_future_prices(prices: List[Dict[str, Any]]) -> None:
             conn.commit()
 
 
-def get_future_price(symbol: str, trade_date: str) -> Optional[Dict[str, Any]]:
-    """Return the exact date-keyed close snapshot, if present."""
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM future_prices WHERE symbol = ? AND trade_date = ? LIMIT 1",
-                (symbol, trade_date),
-            ).fetchone()
-            return dict(row) if row else None
-
-
-def get_event_quote_universe(
-    *,
-    since: Optional[int] = None,
-    limit: int = 500,
-) -> List[Dict[str, str]]:
-    """Return the bounded real-equity universe referenced by recent events."""
-    cutoff = int(since or (time.time() - 120 * 86400))
-    bounded_limit = max(1, min(5_000, int(limit)))
-    with db_lock:
-        with get_connection() as conn:
-            try:
-                rows = conn.execute(
-                    "SELECT security.security_id, security.exchange, security.ticker, "
-                    "security.name, security.asset_type, MAX(mapping.relevance) relevance, "
-                    "MAX(mapping.created_at) mapped_at, "
-                    "MAX(event.available_at) latest_event_available_at "
-                    "FROM event_securities AS mapping "
-                    "JOIN securities AS security ON security.security_id = mapping.security_id "
-                    "JOIN events AS event ON event.event_id = mapping.event_id "
-                    "WHERE mapping.is_current = 1 AND event.available_at >= ? "
-                    "AND lower(mapping.relation_type) <> 'benchmark_proxy' "
-                    "AND security.is_active = 1 AND lower(security.asset_type) = 'equity' "
-                    "GROUP BY security.security_id, security.exchange, security.ticker, "
-                    "security.name, security.asset_type "
-                    "ORDER BY latest_event_available_at DESC, relevance DESC, mapped_at DESC, "
-                    "security.security_id LIMIT ?",
-                    (cutoff, bounded_limit),
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                # Standalone collector/unit-test databases can predate the
-                # stable event core.  The four mandatory indices remain a
-                # complete fallback universe in that case.
-                if "no such table" not in str(exc).casefold():
-                    raise
-                rows = []
-    prefixes = {"SSE": "sh", "SZSE": "sz", "BSE": "bj"}
-    result = []
-    for row in rows:
-        prefix = prefixes.get(str(row["exchange"]).upper())
-        ticker = str(row["ticker"] or "")
-        if prefix and re.fullmatch(r"[0-9]{6}", ticker):
-            result.append(
-                {
-                    "security_id": str(row["security_id"]),
-                    "symbol": prefix + ticker,
-                    "ticker": ticker,
-                    "exchange": str(row["exchange"]),
-                    "name": str(row["name"]),
-                    "asset_type": str(row["asset_type"]),
-                }
-            )
-    return result
-
-
 def _direction_from_change(change_amt: Any) -> Optional[int]:
     if change_amt is None:
         return None
@@ -2242,28 +2212,6 @@ def store_market_prices(prices: List[Dict[str, Any]]) -> None:
                     ),
                 )
             conn.commit()
-
-
-def get_market_price_by_date(symbol: str, trade_date: str) -> Optional[Dict[str, Any]]:
-    """Compatibility lookup for collectors that still use ``market_prices``."""
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM market_prices WHERE symbol = ? AND trade_date = ? "
-                "ORDER BY ts DESC LIMIT 1",
-                (symbol, trade_date),
-            ).fetchone()
-            return dict(row) if row else None
-
-
-def get_latest_market_price(symbol: str) -> Optional[Dict[str, Any]]:
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM market_prices WHERE symbol = ? ORDER BY ts DESC LIMIT 1",
-                (symbol,),
-            ).fetchone()
-            return dict(row) if row else None
 
 
 def _init_request_logs(cursor) -> None:
@@ -2693,123 +2641,6 @@ def aggregation_threshold_for_feed(cfg: Optional[Dict], feed_url: str = "") -> f
     return get_feed_thresholds(cfg, feed_url)["aggregation"]
 
 
-# ===== 模块级函数（替代静态方法类）=====
-
-
-def get_cached_entry(link: str) -> Optional[Tuple]:
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT title, raw_title, score, tag, logic, created_at, summary, "
-                "strategy_version, score_path, score_confidence, direction, "
-                f"event_id, event_version, {EXPLANATION_COLUMNS} "
-                "FROM news_cache WHERE link = ?", (link,)
-            ).fetchone()
-            return tuple(row) if row else None
-
-
-def get_cached_entry_meta(link: str) -> Dict[str, Any]:
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT score_path, prompt_key, model_name, latency_ms, error_type, "
-                "source_tier, strategy_version, score_confidence, direction, "
-                f"event_id, event_version, {EXPLANATION_COLUMNS} "
-                "FROM news_cache WHERE link = ?",
-                (link,),
-            ).fetchone()
-            return dict(row) if row else {}
-
-
-def get_latest_signal_score(link: str, strategy_version: str) -> Optional[Tuple[float, str]]:
-    """Read the frozen score and path for one link and exact strategy."""
-    normalized = str(link or "").strip()
-    strategy = str(strategy_version or "").strip()
-    if not normalized or not strategy:
-        return None
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT score, score_path FROM backtest_signals "
-                "WHERE link = ? AND strategy_version = ? "
-                "ORDER BY available_at DESC, id DESC LIMIT 1",
-                (normalized, strategy),
-            ).fetchone()
-    return (row[0], normalize_score_path(row[1])) if row is not None else None
-
-
-def get_latest_signal_score_path(link: str, strategy_version: str = "") -> str:
-    verdict = get_latest_signal_score(link, strategy_version)
-    return verdict[1] if verdict else ""
-
-
-def get_event_identity_for_link(link: str) -> Dict[str, Any]:
-    """Return the canonical persisted event identity for one cached article."""
-    normalized = str(link or "").strip()
-    if not normalized:
-        return {}
-    with db_lock:
-        with get_connection() as conn:
-            try:
-                row = conn.execute(
-                    "SELECT event_id FROM news_cache WHERE link = ?", (normalized,)
-                ).fetchone()
-                if row is None or not str(row[0] or "").strip():
-                    row = conn.execute(
-                        "SELECT event_id FROM backtest_signals WHERE link = ? "
-                        "AND COALESCE(event_id, '') <> '' "
-                        "ORDER BY available_at DESC, id DESC LIMIT 1",
-                        (normalized,),
-                    ).fetchone()
-                if row is None or not str(row[0] or "").strip():
-                    return {}
-                root = canonical_event_id(conn, str(row[0]))
-                event = conn.execute(
-                    "SELECT event_id, version, event_type, direction, priority, "
-                    "occurred_at, merge_state FROM events WHERE event_id = ?",
-                    (root,),
-                ).fetchone()
-            except (sqlite3.OperationalError, KeyError, EventCoreConflictError):
-                return {}
-            return dict(event) if event else {}
-
-
-def get_canonical_event(event_id: str) -> Dict[str, Any]:
-    """Read one canonical event without inventing or mutating an identity."""
-    value = str(event_id or "").strip()
-    if not value:
-        return {}
-    with db_lock:
-        with get_connection() as conn:
-            try:
-                root = canonical_event_id(conn, value)
-                row = conn.execute(
-                    "SELECT * FROM events WHERE event_id = ?", (root,)
-                ).fetchone()
-            except (sqlite3.OperationalError, KeyError, EventCoreConflictError):
-                return {}
-            return dict(row) if row else {}
-
-
-def get_cached_entries_by_links(links: List[str]) -> Dict[str, Tuple]:
-    """批量读取缓存行，供 process_feed 减少每条目的 SQLite 往返。"""
-    if not links:
-        return {}
-    uniq: List[str] = list(dict.fromkeys(links))
-    if len(uniq) > 300:
-        uniq = uniq[:300]
-    with db_lock:
-        with get_connection() as conn:
-            ph = ",".join("?" * len(uniq))
-            rows = conn.execute(
-                f"SELECT link, title, raw_title, score, tag, logic, created_at, summary, "
-                f"strategy_version, score_path, score_confidence, direction, "
-                f"event_id, event_version, {EXPLANATION_COLUMNS} "
-                f"FROM news_cache WHERE link IN ({ph})",
-                uniq,
-            ).fetchall()
-            return {str(r[0]): tuple(r[1:]) for r in rows}
-
 
 def _upsert_article_source(
     conn: sqlite3.Connection,
@@ -2889,22 +2720,6 @@ def record_article_sources(
                     recorded += 1
             _commit_dashboard_inputs(conn, changed=bool(recorded) and dashboard_changed)
     return recorded
-
-
-def get_article_sources(link: str) -> List[Dict[str, Any]]:
-    """Return every known source for a link without changing legacy rows."""
-    normalized_link = str(link or "").strip()
-    if not normalized_link:
-        return []
-    with db_lock:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT feed_url, first_seen_at, last_seen_at "
-                "FROM article_sources WHERE link = ? "
-                "ORDER BY first_seen_at ASC, feed_url ASC",
-                (normalized_link,),
-            ).fetchall()
-            return [dict(row) for row in rows]
 
 
 def _backtest_signal_key(
@@ -3191,47 +3006,6 @@ def _direct_equity_mentions(
         if len(matches) >= max(1, min(20, int(limit))):
             break
     return matches
-
-
-def get_direct_equity_mentions_batch(
-    raw_titles: list[str], *, limit: int = 5,
-) -> list[dict[str, Any]]:
-    """Read one master snapshot for final publisher titles, without writes.
-
-    Results stay bound to their exact input title and preserve input order.
-    An unavailable master is not an empty successful match. This card-only
-    API does not expose event-mapping confidence or investment relevance.
-    """
-    from db.title_mentions import mention_result, resolve_title_mentions
-
-    titles = [title if isinstance(title, str) else "" for title in raw_titles]
-    if not any(title.strip() for title in titles):
-        return [mention_result(title, "unavailable", "missing_title") for title in titles]
-    try:
-        with get_read_only_connection() as conn:
-            index = _equity_mention_index(conn)
-        return [resolve_title_mentions(title, index, limit=limit) for title in titles]
-    except (sqlite3.Error, OSError, RuntimeError):
-        logger.warning("Title mentions unavailable: security master could not be read")
-        return [
-            mention_result(
-                title, "unavailable", "master_unavailable" if title.strip() else "missing_title",
-            )
-            for title in titles
-        ]
-
-
-def get_similarity_identity_rows() -> list[tuple] | None:
-    """One read-only master snapshot; no display/mapping decisions or writes."""
-    try:
-        with get_read_only_connection() as conn:
-            return [tuple(row) for row in conn.execute(
-                "SELECT security_id, name, ticker, exchange, aliases FROM securities "
-                "WHERE is_active = 1 AND lower(asset_type) = 'equity'"
-            )]
-    except (sqlite3.Error, OSError, RuntimeError):
-        logger.warning("Similarity identity unavailable; candidates will be rescored")
-        return None
 
 
 def _candidate_security_row(
@@ -4610,377 +4384,6 @@ def store_backtest_signal(signal: Dict[str, Any]) -> bool:
             return inserted
 
 
-def _strategy_scope_clause(
-    strategy_version: Optional[str],
-    strategy_contract: Optional[str],
-) -> tuple[str, List[Any]]:
-    """Exact identity by default; an explicit contract bucket for posteriors."""
-    if strategy_contract is not None:
-        bucket = scoring_contract_bucket(strategy_contract)
-        if bucket:
-            return (
-                "(strategy_version = ? OR strategy_version LIKE ?)",
-                [bucket, f"{bucket}:%"],
-            )
-        return "strategy_version = ?", [""]
-    if strategy_version is not None:
-        return "strategy_version = ?", [str(strategy_version)]
-    return "", []
-
-
-def get_backtest_signals(
-    *,
-    cutoff: int,
-    strategy_version: Optional[str] = None,
-    strategy_contract: Optional[str] = None,
-    mapping_version: Optional[str] = None,
-    min_score: Optional[float] = None,
-    selected_only: bool = True,
-    include_similarity: bool = False,
-) -> List[Dict[str, Any]]:
-    """Return the final immutable revision without applying current feed policy."""
-    where = ["available_at >= ?"]
-    params: List[Any] = [int(cutoff)]
-    strategy_clause, strategy_params = _strategy_scope_clause(
-        strategy_version, strategy_contract
-    )
-    if strategy_clause:
-        where.append(strategy_clause)
-        params.extend(strategy_params)
-    if mapping_version is not None:
-        where.append("mapping_version = ?")
-        params.append(str(mapping_version))
-    with db_lock:
-        with get_connection() as conn:
-            try:
-                rows = conn.execute(
-                    "SELECT * FROM backtest_signals WHERE "
-                    + " AND ".join(where)
-                    + " ORDER BY available_at ASC, id ASC",
-                    tuple(params),
-                ).fetchall()
-                rows = _canonicalize_backtest_rows(conn, rows)
-            except sqlite3.OperationalError as exc:
-                if "no such table" in str(exc).lower():
-                    return []
-                raise
-    # Multiple immutable rows can describe one signal as post-score production
-    # stages (currently Radar) revise it.  Resolve the latest effective revision
-    # before applying selection; filtering first could incorrectly resurrect an
-    # older selected revision after a later policy decision.
-    latest: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for raw_row in rows:
-        row = dict(raw_row)
-        latest[(str(row.get("link") or ""), str(row.get("strategy_version") or ""))] = row
-    effective = list(latest.values())
-    if not include_similarity:
-        # Independence is revision state.  A later Radar decision may mark a
-        # previously independent base row as a non-canonical cluster member, so
-        # filtering before resolving the latest revision would resurrect it.
-        effective = [row for row in effective if not bool(row.get("is_similarity_copy"))]
-    if min_score is not None:
-        threshold = float(min_score)
-        effective = [row for row in effective if float(row.get("score") or 0) >= threshold]
-    elif selected_only:
-        # The selection bit and threshold were captured when the final revision
-        # became available; never reinterpret it using today's feed policy.
-        effective = [row for row in effective if bool(row.get("selected"))]
-    return sorted(
-        effective,
-        key=lambda row: (int(row.get("available_at") or 0), int(row.get("id") or 0)),
-    )
-
-
-def _canonicalize_backtest_rows(
-    conn: sqlite3.Connection,
-    rows: List[Any],
-) -> List[Dict[str, Any]]:
-    """Resolve stored event UUIDs through audited merges for consumers.
-
-    The immutable ledger keeps the point-in-time source UUID.  Read models use
-    the current canonical root so Briefing/Radar/backtest cannot each invent a
-    separate post-merge cluster.  The original UUID remains available as
-    ``recorded_event_id`` in the returned in-memory row.
-    """
-    canonical_cache: Dict[str, Tuple[str, int]] = {}
-    resolved: List[Dict[str, Any]] = []
-    for raw in rows:
-        row = dict(raw)
-        stored = str(row.get("event_id") or "").strip()
-        if not stored:
-            resolved.append(row)
-            continue
-        if stored not in canonical_cache:
-            root = canonical_event_id(conn, stored)
-            version_row = conn.execute(
-                "SELECT version FROM events WHERE event_id = ?", (root,)
-            ).fetchone()
-            if version_row is None:
-                raise RuntimeError("backtest signal references a missing canonical event")
-            canonical_cache[stored] = (root, int(version_row[0]))
-        root, version = canonical_cache[stored]
-        row["recorded_event_id"] = stored
-        row["recorded_event_version"] = int(row.get("event_version") or 0)
-        row["event_id"] = root
-        row["event_version"] = version
-        row["independence_key"] = root
-        resolved.append(row)
-    return resolved
-
-
-def get_backtest_signal_stats(
-    strategy_version: Optional[str] = None,
-    mapping_version: Optional[str] = None,
-    strategy_contract: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Return independently scored ledger coverage and collection start.
-
-    Similarity copies are retained for auditability but are not new model
-    observations, so neither the history switch nor the displayed scored-sample
-    count may treat them as independent signals.
-    """
-    clauses: List[str] = []
-    params_list: List[Any] = []
-    strategy_clause, strategy_params = _strategy_scope_clause(
-        strategy_version, strategy_contract
-    )
-    if strategy_clause:
-        clauses.append(strategy_clause)
-        params_list.extend(strategy_params)
-    if mapping_version is not None:
-        clauses.append("mapping_version = ?")
-        params_list.append(str(mapping_version))
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    params = tuple(params_list)
-    with db_lock:
-        with get_connection() as conn:
-            try:
-                rows = conn.execute(
-                    "SELECT link, strategy_version, available_at, id, "
-                    "is_similarity_copy, score_path FROM backtest_signals" + where
-                    + " ORDER BY available_at ASC, id ASC",
-                    params,
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                if "no such table" in str(exc).lower():
-                    rows = []
-                else:
-                    raise
-            try:
-                started_row = conn.execute(
-                    "SELECT v FROM app_meta WHERE k = 'backtest_signals_started_at'"
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if "no such table" in str(exc).lower():
-                    started_row = None
-                else:
-                    raise
-    substantive_rows = [
-        dict(raw_row)
-        for raw_row in rows
-        if (
-            normalize_score_path(raw_row["score_path"])
-            in RECOGNIZED_SCORE_PATHS
-            and normalize_score_path(raw_row["score_path"])
-            not in NON_SUBSTANTIVE_SCORE_PATHS
-        )
-    ]
-    latest: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for raw_row in rows:
-        signal_row = dict(raw_row)
-        latest[(str(signal_row.get("link") or ""), str(signal_row.get("strategy_version") or ""))] = signal_row
-    independent = [
-        signal_row
-        for signal_row in latest.values()
-        if (
-            not bool(signal_row.get("is_similarity_copy"))
-            and normalize_score_path(signal_row.get("score_path"))
-            in RECOGNIZED_SCORE_PATHS
-            and normalize_score_path(signal_row.get("score_path"))
-            not in NON_SUBSTANTIVE_SCORE_PATHS
-        )
-    ]
-    return {
-        "count": len(independent),
-        "revision_count": len(substantive_rows),
-        "first_available_at": min(
-            (int(signal_row.get("available_at") or 0) for signal_row in independent),
-            default=0,
-        ),
-        "last_available_at": max(
-            (int(signal_row.get("available_at") or 0) for signal_row in independent),
-            default=0,
-        ),
-        "collection_started_at": int(started_row[0] or 0) if started_row else 0,
-    }
-
-
-def get_backtest_base_scores(
-    links: List[str],
-    strategy_version: str,
-) -> Dict[str, float]:
-    """Return frozen pre-revision scores for Radar without per-link queries."""
-    unique_links = [str(item).strip() for item in dict.fromkeys(links) if str(item).strip()]
-    if not unique_links:
-        return {}
-    # Stay below SQLite's common 999-variable limit.  Refresh already caps feed
-    # output, but chunking keeps this helper safe for future callers.
-    result: Dict[str, float] = {}
-    with db_lock:
-        with get_connection() as conn:
-            for offset in range(0, len(unique_links), 800):
-                chunk = unique_links[offset:offset + 800]
-                placeholders = ",".join("?" for _ in chunk)
-                try:
-                    rows = conn.execute(
-                        "SELECT link, score FROM backtest_signals "
-                        "WHERE strategy_version = ? AND revision_key = 'base' "
-                        "AND is_similarity_copy = 0 AND link IN (" + placeholders + ")",
-                        (str(strategy_version), *chunk),
-                    ).fetchall()
-                except sqlite3.OperationalError as exc:
-                    if "no such table" in str(exc).lower():
-                        return {}
-                    raise
-                for row in rows:
-                    result[str(row["link"])] = float(row["score"])
-    return result
-
-
-def get_backtest_signal_states(
-    links: List[str],
-    strategy_version: str,
-) -> Dict[str, Dict[str, Dict[str, Any]]]:
-    """Return frozen base and latest revisions for each requested link."""
-    unique_links = [str(item).strip() for item in dict.fromkeys(links) if str(item).strip()]
-    if not unique_links:
-        return {}
-    result: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    with db_lock:
-        with get_connection() as conn:
-            for offset in range(0, len(unique_links), 800):
-                chunk = unique_links[offset:offset + 800]
-                placeholders = ",".join("?" for _ in chunk)
-                try:
-                    rows = conn.execute(
-                        "SELECT * FROM backtest_signals "
-                        "WHERE strategy_version = ? AND link IN (" + placeholders + ") "
-                        "ORDER BY available_at ASC, id ASC",
-                        (str(strategy_version), *chunk),
-                    ).fetchall()
-                    rows = _canonicalize_backtest_rows(conn, rows)
-                except sqlite3.OperationalError as exc:
-                    if "no such table" in str(exc).lower():
-                        return {}
-                    raise
-                for raw_row in rows:
-                    row = dict(raw_row)
-                    link = str(row.get("link") or "")
-                    state = result.setdefault(link, {})
-                    if str(row.get("revision_key") or "base") == "base" and "base" not in state:
-                        state["base"] = row
-                    state["latest"] = row
-    return result
-
-
-def get_backtest_cluster_signal_states(
-    independence_keys: List[str],
-    strategy_version: str,
-) -> Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]:
-    """Return effective member states for durable Radar cluster identities.
-
-    Current refresh entries are not the complete cluster population: an older
-    canonical may already have fallen out of every source feed while a retained
-    copy is still present.  Resolve every link that has used one of the requested
-    identities, then keep only links whose *latest* revision still belongs to
-    that identity.
-    """
-    keys = [str(item).strip() for item in dict.fromkeys(independence_keys) if str(item).strip()]
-    if not keys:
-        return {}
-    states_by_link: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    with db_lock:
-        with get_connection() as conn:
-            expanded_keys: List[str] = []
-            for key in keys:
-                try:
-                    expanded_keys.extend(canonical_event_group(conn, key))
-                except (KeyError, EventCoreConflictError, ValueError):
-                    # A broken persisted reference is not a title-clustering
-                    # fallback.  Leave it absent so Radar fails closed.
-                    continue
-            expanded_keys = list(dict.fromkeys(expanded_keys))
-            for offset in range(0, len(expanded_keys), 700):
-                chunk = expanded_keys[offset:offset + 700]
-                placeholders = ",".join("?" for _ in chunk)
-                try:
-                    rows = conn.execute(
-                        "SELECT * FROM backtest_signals "
-                        "WHERE strategy_version = ? AND link IN ("
-                        "SELECT DISTINCT link FROM backtest_signals "
-                        "WHERE strategy_version = ? AND independence_key IN ("
-                        + placeholders
-                        + ")) ORDER BY available_at ASC, id ASC",
-                        (str(strategy_version), str(strategy_version), *chunk),
-                    ).fetchall()
-                    rows = _canonicalize_backtest_rows(conn, rows)
-                except sqlite3.OperationalError as exc:
-                    if "no such table" in str(exc).lower():
-                        return {}
-                    raise
-                for raw_row in rows:
-                    row = dict(raw_row)
-                    link = str(row.get("link") or "")
-                    state = states_by_link.setdefault(link, {})
-                    if str(row.get("revision_key") or "base") == "base" and "base" not in state:
-                        state["base"] = row
-                    state["latest"] = row
-
-    requested = set(keys)
-    result: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
-    for link, state in states_by_link.items():
-        latest = state.get("latest") or {}
-        identity = str(latest.get("independence_key") or "")
-        if identity in requested:
-            result.setdefault(identity, {})[link] = state
-    return result
-
-
-def update_cached_entry_score_state(
-    link: str,
-    *,
-    title: str,
-    score: float,
-    score_path: str,
-    direction: str,
-    score_confidence: float,
-    backtest_signal: Dict[str, Any],
-) -> bool:
-    """Atomically update Radar-visible cache state and its immutable ledger row.
-
-    The narrow UPDATE deliberately preserves the frozen base tag, logic, model
-    metadata, publication timestamp and summary.  Radar changes only the score
-    state; overwriting those fields would make a later no-bonus rollback
-    impossible and could silently remap the historical asset proxy.
-    """
-    return bool(
-        update_cached_entry_score_states(
-            [
-                {
-                    "link": link,
-                    "title": title,
-                    "score": score,
-                    "score_path": score_path,
-                    "direction": direction,
-                    "score_confidence": score_confidence,
-                    "backtest_signal": backtest_signal,
-                    "update_cache": True,
-                }
-            ]
-        )
-    )
-
-
 def update_cached_entry_score_states(updates: List[Dict[str, Any]]) -> int:
     """Atomically persist every cache/ledger state transition in one group.
 
@@ -5588,124 +4991,6 @@ def update_cached_entry_origins(
             return updated
 
 
-def get_recent_entries(
-    hours: Optional[int] = None,
-    cfg: Optional[Dict] = None,
-    feed_url: Optional[str] = None,
-) -> List[Tuple]:
-    """Return similarity candidates from the exact effective score contract."""
-    hours = hours or (cfg["similarity_window_hours"] if cfg else 72)
-    cutoff = int(time.time()) - hours * 3600
-    candidate_paths = tuple(sorted(
-        RECOGNIZED_SCORE_PATHS - NON_EXPORTABLE_SCORE_PATHS
-    ))
-    candidate_placeholders = ",".join("?" for _ in candidate_paths)
-    candidate_clause = (
-        " AND LOWER(TRIM(COALESCE(score_path, ''))) IN "
-        f"({candidate_placeholders})"
-    )
-    with db_lock:
-        with get_connection() as conn:
-            params: List[Any] = [cutoff]
-            strategy_clause = _exact_strategy_where_clause(cfg, params)
-            if feed_url:
-                feed_urls = equivalent_feed_urls(cfg, feed_url)
-                placeholders = ",".join("?" for _ in feed_urls)
-                rows = conn.execute(
-                    "SELECT link, title, raw_title, score, tag, logic, direction "
-                    f"FROM news_cache WHERE created_at > ? AND "
-                    f"(feed_url IN ({placeholders}) OR EXISTS ("
-                    "SELECT 1 FROM article_sources AS source_sighting "
-                    "WHERE source_sighting.link = news_cache.link "
-                    f"AND source_sighting.feed_url IN ({placeholders})))"
-                    f"{candidate_clause}"
-                    f"{strategy_clause} ORDER BY created_at DESC LIMIT 200",
-                    (
-                        cutoff,
-                        *feed_urls,
-                        *feed_urls,
-                        *candidate_paths,
-                        *params[1:],
-                    )
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT link, title, raw_title, score, tag, logic, direction "
-                    "FROM news_cache WHERE created_at > ?"
-                    f"{candidate_clause}"
-                    f"{strategy_clause} ORDER BY created_at DESC LIMIT 200",
-                    (cutoff, *candidate_paths, *params[1:]),
-                ).fetchall()
-            return [
-                tuple(r)
-                for r in rows
-                if not is_fixed_safe_neutral_fields(*tuple(r)[3:7])
-            ]
-
-
-def get_entries_for_cached_rss(
-    cfg: dict,
-    hours: int = 24,
-    limit: int = 20,
-    feed_url: Optional[str] = None,
-    min_score: Optional[float] = None,
-    theme_terms: Optional[Tuple[str, ...]] = None,
-    include_event_identity: bool = False,
-) -> List[Tuple]:
-    """重建 cached_feed：统一查询层高分视图。"""
-    from services.intelligence_query import query_feed_tuples
-
-    return query_feed_tuples(
-        cfg,
-        feed_url=feed_url,
-        hours=hours,
-        limit=limit,
-        preview=False,
-        order="recent",
-        min_score=min_score,
-        theme_terms=theme_terms,
-        include_event_identity=include_event_identity,
-    )
-
-
-def get_recent_entries_for_feed_preview(
-    cfg: dict,
-    hours: int = 24 * 7,
-    limit: int = 5,
-    feed_url: Optional[str] = None,
-    order_by: str = "score",
-) -> List[Tuple]:
-    """单源可读性兜底：统一查询层观察流视图。"""
-    if not feed_url:
-        return []
-    from services.intelligence_query import query_feed_tuples
-
-    order = "recent" if order_by == "recent" else "score"
-    return query_feed_tuples(cfg, feed_url=feed_url, hours=hours, limit=limit, preview=True, order=order)
-
-
-def get_high_score_articles_with_summary(
-    min_score: Optional[float] = None, limit: int = 20, hours: int = 48, cfg: Optional[Dict] = None,
-    feed_url: Optional[str] = None,
-) -> List[Tuple]:
-    from services.intelligence_query import query_summary_tuples
-
-    return query_summary_tuples(
-        cfg or {}, min_score=min_score, limit=limit, hours=hours, feed_url=feed_url
-    )
-
-
-def get_stats() -> Optional[Tuple]:
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT total_requests, api_calls_made, cache_hits, similarity_hits, "
-                "blacklist_hits, fast_pass_hits, filtered_count, passed_count, updated_at "
-                "FROM api_stats WHERE id = 1"
-            ).fetchone()
-            return tuple(row) if row else None
-
-
 def update_stats(delta: Dict[str, int]) -> None:
     if not delta:
         return
@@ -5743,16 +5028,6 @@ def record_score(score: float) -> None:
                 (today,)
             )
             conn.commit()
-
-
-def get_score_distribution(days: int = 7) -> List[Tuple]:
-    with db_lock:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT date, s10, s9, s8, s7, s6, s5, s4, s3, s2, s1, s0 "
-                "FROM score_distribution ORDER BY date DESC LIMIT ?", (days,)
-            ).fetchall()
-            return [tuple(r) for r in rows]
 
 
 def update_feed_health(
@@ -5797,25 +5072,6 @@ def update_feed_health(
                  initial_empty_checks, checked_at if successful_nonempty else 0)
             )
             conn.commit()
-
-
-def get_feed_health() -> List[Tuple]:
-    with db_lock:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT url, name, last_check, response_time_ms, success, fail, "
-                "articles_total, articles_passed, avg_score, last_error, "
-                "consecutive_empty_checks, last_nonempty_at "
-                "FROM feed_health ORDER BY last_check DESC"
-            ).fetchall()
-            return [tuple(r) for r in rows]
-
-
-def get_app_meta(key: str) -> Optional[str]:
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute("SELECT v FROM app_meta WHERE k = ?", (key,)).fetchone()
-            return row[0] if row else None
 
 
 def set_app_meta(key: str, value: str) -> None:
@@ -5870,14 +5126,6 @@ def get_rss_round(cache_key: str) -> Optional[Tuple[str, float, str]]:
             (key,),
         ).fetchone()
     return tuple(row) if row else None
-
-
-def get_last_full_refresh_ts() -> int:
-    v = get_app_meta("last_full_refresh")
-    try:
-        return int(v) if v else 0
-    except (TypeError, ValueError):
-        return 0
 
 
 def set_last_full_refresh_ts(ts: int) -> None:
@@ -6180,277 +5428,6 @@ def log_llm_call(
             raise
 
 
-def get_score_fallback_stats(hours: int = 24) -> Dict[str, Any]:
-    """Return fallback health, fixed neutral and insufficient-input counts.
-
-    ``eligible`` and ``fallback_ratio`` deliberately retain their established
-    definition: direct model scores plus ``fallback_local`` only. The fixed
-    neutral denominator adds fixed-neutral outcomes. The insufficient-input
-    share uses all three categories plus insufficient-input outcomes. Cache
-    reuse, similarity, local rejects and other paths remain excluded.
-    """
-    bounded_hours = max(1, min(168, int(hours or 24)))
-    cutoff = int(time.time()) - bounded_hours * 3600
-    insufficient_paths = tuple(INSUFFICIENT_INPUT_SCORE_PATHS.values())
-    safe_neutral_paths = tuple(sorted(NON_SUBSTANTIVE_SCORE_PATHS.difference(insufficient_paths)))
-    safe_neutral_placeholders = ",".join("?" for _ in safe_neutral_paths)
-    insufficient_placeholders = ",".join("?" for _ in insufficient_paths)
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT "
-                "COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(score_path, ''))) "
-                "= 'fallback_local' THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(score_path, ''))) "
-                "IN ('llm', 'stage2') THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(score_path, ''))) "
-                f"IN ({safe_neutral_placeholders}) THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(score_path, ''))) "
-                f"IN ({insufficient_placeholders}) THEN 1 ELSE 0 END), 0) "
-                "FROM news_cache WHERE created_at >= ?",
-                (*safe_neutral_paths, *insufficient_paths, cutoff),
-            ).fetchone()
-    fallback = int(row[0] or 0) if row else 0
-    model_scored = int(row[1] or 0) if row else 0
-    safe_neutral = int(row[2] or 0) if row else 0
-    insufficient_input = int(row[3] or 0) if row else 0
-    eligible = fallback + model_scored
-    safe_neutral_denominator = eligible + safe_neutral
-    observed = safe_neutral_denominator + insufficient_input
-    return {
-        "window_hours": bounded_hours,
-        "fallback_local": fallback,
-        "model_scored": model_scored,
-        "eligible": eligible,
-        "fallback_ratio": fallback / eligible if eligible else 0.0,
-        "safe_neutral": safe_neutral,
-        "safe_neutral_denominator": safe_neutral_denominator,
-        "safe_neutral_ratio": (
-            safe_neutral / safe_neutral_denominator
-            if safe_neutral_denominator
-            else 0.0
-        ),
-        "insufficient_input": insufficient_input,
-        "insufficient_input_ratio": insufficient_input / observed if observed else None,
-    }
-
-
-def get_llm_cost_stats(
-    hours: int = 24, cfg: Optional[Dict] = None, *, all_strategies: bool = False,
-) -> Dict[str, Any]:
-    """Recorded application usage in a fixed rolling window, not provider billing."""
-    window_end = int(time.time())
-    budget_status = llm_budget_status(cfg)
-    cutoff = window_end - hours * 3600
-    with db_lock:
-        with get_connection() as conn:
-            params: List[Any] = [cutoff, window_end]
-            strategy_clause = "" if all_strategies else _strategy_where_clause(cfg, params)
-            summary = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(estimated_cost), 0), "
-                "COALESCE(AVG(latency_ms), 0), COALESCE(SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(CASE WHEN COALESCE(usage_status, 'legacy') "
-                "NOT IN ('complete', 'partial') THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(CASE WHEN usage_status='partial' THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(CASE WHEN success=0 AND COALESCE(usage_status, 'legacy') "
-                "!='complete' THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0) "
-                "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause,
-                tuple(params),
-            ).fetchone()
-            by_model = conn.execute(
-                "SELECT COALESCE(NULLIF(model_name, ''), backend_name) AS model, COUNT(*), "
-                "COALESCE(SUM(total_tokens), 0), COALESCE(SUM(estimated_cost), 0) "
-                "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause +
-                " GROUP BY model ORDER BY COUNT(*) DESC LIMIT 10",
-                tuple(params),
-            ).fetchall()
-            by_purpose = conn.execute(
-                "SELECT COALESCE(NULLIF(purpose, ''), 'unknown'), COUNT(*), "
-                "COALESCE(SUM(total_tokens), 0), COALESCE(SUM(estimated_cost), 0) "
-                "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause +
-                " GROUP BY purpose ORDER BY COUNT(*) DESC LIMIT 10",
-                tuple(params),
-            ).fetchall()
-    return {
-        "calls": summary[0] if summary else 0,
-        "total_tokens": int(summary[1] or 0) if summary else 0,
-        "estimated_cost": round(float(summary[2] or 0.0), 6) if summary else 0.0,
-        "avg_latency_ms": round(float(summary[3] or 0.0), 1) if summary else 0.0,
-        "failures": int(summary[4] or 0) if summary else 0,
-        "unknown_usage_calls": int(summary[5] or 0) if summary else 0,
-        "partial_usage_calls": int(summary[6] or 0) if summary else 0,
-        "failed_unknown_usage_calls": int(summary[7] or 0) if summary else 0,
-        "prompt_tokens": int(summary[8] or 0) if summary else 0,
-        "completion_tokens": int(summary[9] or 0) if summary else 0,
-        "window_hours": hours,
-        "window_start_utc": utc_naive_fromtimestamp(cutoff).isoformat() + "Z",
-        "window_end_utc": utc_naive_fromtimestamp(window_end).isoformat() + "Z",
-        "all_strategies": all_strategies,
-        "budget_enforced": budget_status == "enabled",
-        "budget_status": budget_status,
-        "by_model": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_model],
-        "by_purpose": [(r[0], r[1], int(r[2] or 0), round(float(r[3] or 0.0), 6)) for r in by_purpose],
-    }
-
-
-def get_quality_metrics(hours: int = 24, cfg: Optional[Dict] = None) -> Dict[str, Any]:
-    if cfg is None:
-        try:
-            from core.config import config
-            cfg = config.cfg
-        except Exception:
-            cfg = {}
-    cutoff = int(time.time()) - hours * 3600
-    with db_lock:
-        with get_connection() as conn:
-            path_rows = conn.execute(
-                "SELECT COALESCE(NULLIF(score_path, ''), 'unknown') AS path, COUNT(*) "
-                "FROM news_cache WHERE created_at > ? GROUP BY path ORDER BY COUNT(*) DESC",
-                (cutoff,),
-            ).fetchall()
-            tag_source_rows = conn.execute(
-                "SELECT COALESCE(NULLIF(tag, ''), '未分类') AS tag, score, "
-                "feed_url, score_path "
-                "FROM news_cache WHERE created_at > ?",
-                (cutoff,),
-            ).fetchall()
-            err_rows = conn.execute(
-                "SELECT COALESCE(NULLIF(error_type, ''), 'none') AS err, COUNT(*) "
-                "FROM news_cache WHERE created_at > ? GROUP BY err ORDER BY COUNT(*) DESC",
-                (cutoff,),
-            ).fetchall()
-            latency = conn.execute(
-                "SELECT AVG(latency_ms), MAX(latency_ms) FROM news_cache "
-                "WHERE created_at > ? AND latency_ms > 0",
-                (cutoff,),
-            ).fetchone()
-            feedback_rows = conn.execute(
-                "SELECT label, COUNT(*) FROM article_feedback "
-                "WHERE created_at > ? GROUP BY label",
-                (cutoff,),
-            ).fetchall()
-            precision_rows = conn.execute(
-                "SELECT s.score, s.label FROM feedback_example_snapshots s "
-                "WHERE s.feedback_created_at > ? AND s.feedback_id = ("
-                "SELECT latest.id FROM article_feedback latest "
-                "WHERE latest.link = s.link "
-                "ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)",
-                (cutoff,),
-            ).fetchall()
-    tag_stats: Dict[str, List[float]] = {}
-    for row in tag_source_rows:
-        score = row[1]
-        if (
-            score is None
-            or normalize_score_path(row[3]) not in FORMAL_SIGNAL_SCORE_PATHS
-        ):
-            continue
-        if float(score) >= get_feed_thresholds(cfg, row[2] or "")["aggregation"]:
-            tag_stats.setdefault(row[0], []).append(float(score))
-    tag_rows = sorted(
-        ((tag, len(scores), sum(scores) / len(scores)) for tag, scores in tag_stats.items()),
-        key=lambda item: item[1],
-        reverse=True,
-    )[:12]
-
-    precision = {}
-    for threshold in (7, 8, 9):
-        rows = [r for r in precision_rows if (r[0] or 0) >= threshold]
-        good = sum(1 for r in rows if r[1] == "good")
-        precision[f"precision_at_{threshold}"] = round(good / len(rows) * 100, 1) if rows else None
-        precision[f"precision_n_at_{threshold}"] = len(rows)
-        precision[f"precision_good_at_{threshold}"] = good
-    return {
-        "score_paths": [(r[0], r[1]) for r in path_rows],
-        "top_tags": [(r[0], r[1], round(r[2] or 0, 2)) for r in tag_rows],
-        "errors": [(r[0], r[1]) for r in err_rows],
-        "avg_latency_ms": round((latency[0] or 0), 1) if latency else 0,
-        "max_latency_ms": latency[1] or 0 if latency else 0,
-        "feedback": [(r[0], r[1]) for r in feedback_rows],
-        **precision,
-    }
-
-
-def get_feedback_examples(label: Optional[str] = None, limit: int = 8, cfg: Optional[Dict] = None) -> List[Tuple]:
-    with db_lock:
-        with get_connection() as conn:
-            params: List[Any] = []
-            label_clause = ""
-            if label:
-                label_clause = " AND f.label = ?"
-                params.append(label)
-            rows = conn.execute(
-                "SELECT f.label, f.target_score, f.note, n.raw_title, n.score, n.tag, n.logic, n.summary "
-                "FROM article_feedback f LEFT JOIN news_cache n ON n.link = f.link "
-                "WHERE n.raw_title IS NOT NULL" + label_clause +
-                " ORDER BY f.created_at DESC LIMIT ?",
-                tuple(params + [limit]),
-            ).fetchall()
-            return [tuple(r) for r in rows]
-
-
-def get_feedback_contract_samples(
-    label: str,
-    limit: int = 8,
-    cfg: Optional[Dict] = None,
-) -> List[Dict[str, Any]]:
-    """Return deterministic, identity-bearing rows used in a scoring prompt."""
-    bounded_limit = max(0, min(50, int(limit or 0)))
-    if bounded_limit == 0:
-        return []
-    with db_lock:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT feedback_id, link, label, target_score, note, "
-                "feedback_created_at, raw_title, score, tag, logic, "
-                "source_strategy_version, captured_at, snapshot_origin "
-                "FROM feedback_example_snapshots s WHERE label = ? "
-                "AND s.feedback_id = (SELECT latest.id FROM article_feedback latest "
-                "WHERE latest.link = s.link "
-                "ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1) "
-                "ORDER BY feedback_created_at DESC, feedback_id DESC LIMIT ?",
-                (str(label or ""), bounded_limit),
-            ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def get_feedback_contract_profile(
-    positive_limit: int,
-    negative_limit: int,
-    cfg: Optional[Dict] = None,
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Read both feedback buckets from one SQLite snapshot."""
-    limits = {
-        "positive": max(0, min(50, int(positive_limit or 0))),
-        "negative": max(0, min(50, int(negative_limit or 0))),
-    }
-    query = (
-        "SELECT feedback_id, link, label, target_score, note, "
-        "feedback_created_at, raw_title, score, tag, logic, "
-        "source_strategy_version, captured_at, snapshot_origin "
-        "FROM feedback_example_snapshots s WHERE label = ? "
-        "AND s.feedback_id = (SELECT latest.id FROM article_feedback latest "
-        "WHERE latest.link = s.link "
-        "ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1) "
-        "ORDER BY feedback_created_at DESC, feedback_id DESC LIMIT ?"
-    )
-    result: Dict[str, List[Dict[str, Any]]] = {
-        "positive": [],
-        "negative": [],
-    }
-    with db_lock:
-        with get_read_only_connection() as conn:
-            conn.execute("BEGIN")
-            for bucket, label in (("positive", "good"), ("negative", "bad")):
-                if limits[bucket] <= 0:
-                    continue
-                rows = conn.execute(query, (label, limits[bucket])).fetchall()
-                result[bucket] = [dict(row) for row in rows]
-            conn.rollback()
-    return result
-
-
 def register_scoring_contract_snapshot(contract: Dict[str, Any]) -> None:
     """Validate and idempotently register one immutable scoring contract."""
     strategy_version = str(contract.get("strategy_version") or "").strip()
@@ -6557,36 +5534,6 @@ def register_scoring_contract_snapshot(contract: Dict[str, Any]) -> None:
             conn.commit()
 
 
-def get_scoring_contract_snapshot(strategy_version: str) -> Optional[Dict[str, Any]]:
-    with db_lock:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM scoring_contract_snapshots WHERE strategy_version = ?",
-                (str(strategy_version or ""),),
-            ).fetchone()
-    if row is None:
-        return None
-    result = dict(row)
-    result["feedback_sample_ids"] = json.loads(
-        result.pop("feedback_sample_ids_json")
-    )
-    result["feedback_snapshot"] = json.loads(
-        result.pop("feedback_snapshot_json")
-    )
-    result["feedback_profile_payload"] = json.loads(
-        result.pop("feedback_profile_json")
-    )
-    return result
-
-
-def get_positive_feedback_articles(limit: int = 5, cfg: Optional[Dict] = None) -> List[Tuple]:
-    return get_feedback_examples("good", limit=limit, cfg=cfg)
-
-
-def get_negative_feedback_articles(limit: int = 5, cfg: Optional[Dict] = None) -> List[Tuple]:
-    return get_feedback_examples("bad", limit=limit, cfg=cfg)
-
-
 def add_article_feedback(link: str, label: str, target_score: Optional[float] = None, note: str = "") -> None:
     created_at = int(time.time())
     with db_lock:
@@ -6611,178 +5558,6 @@ def add_article_feedback(link: str, label: str, target_score: Optional[float] = 
                 ),
             )
             conn.commit()
-
-
-def upsert_event_cluster(event: Dict[str, Any], articles: List[Dict[str, Any]], cfg: Optional[Dict] = None) -> None:
-    """Deprecated compatibility hook; never create a headline-derived event.
-
-    Radar now writes pairwise ``event_similarities`` directly.  Keeping this
-    method as a validating no-op prevents an older caller from silently
-    resurrecting ``event_cache`` as a second identity authority.
-    """
-    candidate = str(event.get("event_id") or "").strip()
-    if not candidate:
-        logger.warning("[EventCore] ignored legacy cluster without persisted UUID")
-        return
-    with db_lock:
-        with get_connection() as conn:
-            try:
-                canonical_event_id(conn, candidate)
-            except (KeyError, ValueError, EventCoreConflictError):
-                logger.warning("[EventCore] ignored non-canonical legacy cluster id")
-                return
-
-
-def get_events(
-    cfg: Optional[Dict] = None,
-    hours: int = 24,
-    limit: int = 20,
-    min_score: Optional[float] = None,
-    direction: Optional[str] = None,
-) -> List[Tuple]:
-    try:
-        bounded_hours = max(1, min(168, int(hours)))
-    except (TypeError, ValueError):
-        bounded_hours = 24
-    try:
-        bounded_limit = max(1, min(50, int(limit)))
-    except (TypeError, ValueError):
-        bounded_limit = 20
-    bounded_min_score: Optional[float] = None
-    if min_score is not None:
-        bounded_min_score = float(min_score)
-        if (
-            not math.isfinite(bounded_min_score)
-            or not 0 <= bounded_min_score <= 10
-        ):
-            raise ValueError("min_score must be a finite number in 0..10")
-    direction_aliases = {
-        "看多": ("看多", "多", "bullish", "📈"),
-        "看空": ("看空", "空", "bearish", "📉"),
-        "中性": ("中性", "neutral", "⚖️", "⚡"),
-    }
-    normalized_direction = str(direction or "").strip()
-    if normalized_direction and normalized_direction not in direction_aliases:
-        raise ValueError("direction must be 看多, 看空, or 中性")
-    cutoff = int(time.time()) - bounded_hours * 3600
-    with db_lock:
-        with get_connection() as conn:
-            news_cache_columns = {
-                str(row[1])
-                for row in conn.execute("PRAGMA table_info(news_cache)").fetchall()
-            }
-            public_evidence_clause = ""
-            public_evidence_params: List[Any] = []
-            if "score_path" in news_cache_columns:
-                public_paths = tuple(sorted(PUBLIC_SCORE_PATHS))
-                public_placeholders = ",".join("?" for _ in public_paths)
-                public_evidence_clause = (
-                    " WHERE NOT EXISTS ("
-                    "SELECT 1 FROM news_cache AS cached_source "
-                    "WHERE cached_source.link = evidence.source_uri "
-                    "AND LOWER(TRIM(COALESCE(cached_source.score_path, ''))) "
-                    f"NOT IN ({public_placeholders}))"
-                )
-                public_evidence_params.extend(public_paths)
-            params: List[Any] = [cutoff]
-            event_filter_clause = ""
-            if bounded_min_score is not None:
-                event_filter_clause += " AND priority >= ?"
-                params.append(bounded_min_score)
-            if normalized_direction:
-                aliases = direction_aliases[normalized_direction]
-                placeholders = ",".join("?" for _ in aliases)
-                event_filter_clause += (
-                    f" AND LOWER(TRIM(direction)) IN ({placeholders})"
-                )
-                params.extend(alias.lower() for alias in aliases)
-            strategy_clause = _strategy_where_clause(cfg, params)
-            # Keep the public feed to one bounded result query.  The recursive
-            # group retains evidence from audited merge descendants, while the
-            # window and aggregate replace per-event evidence materialization.
-            rows = conn.execute(
-                "WITH RECURSIVE selected_events AS ("
-                "  SELECT event_id, title, priority, event_type, direction, first_seen_at, last_seen_at "
-                "  FROM events WHERE merge_state = 'active' AND last_seen_at > ?" +
-                event_filter_clause +
-                strategy_clause +
-                "  ORDER BY priority DESC, last_seen_at DESC, event_id ASC LIMIT ?"
-                "), event_group(root_event_id, member_event_id) AS ("
-                "  SELECT event_id, event_id FROM selected_events "
-                "  UNION "
-                "  SELECT event_group.root_event_id, child.event_id FROM events AS child "
-                "  JOIN event_group ON child.merged_into = event_group.member_event_id"
-                "), ranked_evidence AS ("
-                "  SELECT event_group.root_event_id, evidence.source_uri, "
-                "         evidence.source_name, evidence.excerpt, evidence.snapshot_text, "
-                "         ROW_NUMBER() OVER ("
-                "           PARTITION BY event_group.root_event_id "
-                "           ORDER BY evidence.reliability DESC, evidence.observed_at ASC, "
-                "                    evidence.evidence_id ASC"
-                "         ) AS evidence_rank "
-                # Drive evidence lookups from the bounded event page. SQLite
-                # otherwise may scan all evidence before applying this join.
-                "  FROM event_group CROSS JOIN event_evidence AS evidence "
-                "    ON evidence.event_id = event_group.member_event_id" +
-                public_evidence_clause +
-                "), canonical_evidence AS ("
-                "  SELECT root_event_id, source_uri, "
-                "         CASE WHEN excerpt <> '' THEN excerpt ELSE snapshot_text END AS summary "
-                "  FROM ranked_evidence WHERE evidence_rank = 1"
-                "), source_counts AS ("
-                "  SELECT root_event_id, COUNT(DISTINCT CASE "
-                "           WHEN source_name <> '' THEN NULLIF(TRIM(source_name), '') "
-                "           ELSE NULLIF(TRIM(source_uri), '') END) AS source_count "
-                "  FROM ranked_evidence GROUP BY root_event_id"
-                ") "
-                "SELECT selected.event_id, selected.title, "
-                "       COALESCE(canonical.source_uri, ''), "
-                "       SUBSTR(COALESCE(canonical.summary, ''), 1, 8000), "
-                "       selected.priority, selected.event_type, "
-                "       COALESCE(source_counts.source_count, 0), "
-                "       selected.first_seen_at, selected.last_seen_at, selected.direction "
-                "FROM selected_events AS selected "
-                "JOIN canonical_evidence AS canonical "
-                "  ON canonical.root_event_id = selected.event_id "
-                "JOIN source_counts ON source_counts.root_event_id = selected.event_id "
-                "ORDER BY selected.priority DESC, selected.last_seen_at DESC, "
-                "         selected.event_id ASC",
-                tuple(params + [bounded_limit, *public_evidence_params]),
-            ).fetchall()
-            return [
-                (
-                    str(row[0]),
-                    str(row[1]),
-                    str(row[2] or ""),
-                    str(row[3] or ""),
-                    float(row[4] or 0.0),
-                    str(row[5] or ""),
-                    int(row[6] or 0),
-                    int(row[7] or 0),
-                    int(row[8] or 0),
-                    str(row[9] or "中性"),
-                )
-                for row in rows
-            ]
-
-
-def get_event_articles(event_id: str) -> List[Tuple]:
-    with db_lock:
-        with get_connection() as conn:
-            try:
-                group = canonical_event_group(conn, event_id)
-            except (KeyError, ValueError, EventCoreConflictError):
-                return []
-            placeholders = ",".join("?" for _ in group)
-            rows = conn.execute(
-                "SELECT ev.source_uri, ev.source_name, ev.claim_text, e.priority, "
-                "COALESCE(ev.announcement_at, ev.observed_at) "
-                "FROM event_evidence AS ev JOIN events AS e ON e.event_id = ev.event_id "
-                "WHERE ev.event_id IN (" + placeholders + ") "
-                "ORDER BY e.priority DESC, ev.observed_at DESC",
-                group,
-            ).fetchall()
-            return [tuple(r) for r in rows]
 
 
 class DB:
@@ -6813,7 +5588,6 @@ class DB:
     get_backtest_base_scores = staticmethod(get_backtest_base_scores)
     get_backtest_signal_states = staticmethod(get_backtest_signal_states)
     get_backtest_cluster_signal_states = staticmethod(get_backtest_cluster_signal_states)
-    update_cached_entry_score_state = staticmethod(update_cached_entry_score_state)
     update_cached_entry_score_states = staticmethod(update_cached_entry_score_states)
     update_cached_entry_origin = staticmethod(update_cached_entry_origin)
     update_cached_entry_origins = staticmethod(update_cached_entry_origins)
@@ -6844,14 +5618,9 @@ class DB:
     get_score_fallback_stats = staticmethod(get_score_fallback_stats)
     get_llm_cost_stats = staticmethod(get_llm_cost_stats)
     get_quality_metrics = staticmethod(get_quality_metrics)
-    get_feedback_examples = staticmethod(get_feedback_examples)
-    get_feedback_contract_samples = staticmethod(get_feedback_contract_samples)
     get_feedback_contract_profile = staticmethod(get_feedback_contract_profile)
     register_scoring_contract_snapshot = staticmethod(register_scoring_contract_snapshot)
     get_scoring_contract_snapshot = staticmethod(get_scoring_contract_snapshot)
-    get_positive_feedback_articles = staticmethod(get_positive_feedback_articles)
-    get_negative_feedback_articles = staticmethod(get_negative_feedback_articles)
     add_article_feedback = staticmethod(add_article_feedback)
-    upsert_event_cluster = staticmethod(upsert_event_cluster)
     get_events = staticmethod(get_events)
     get_event_articles = staticmethod(get_event_articles)

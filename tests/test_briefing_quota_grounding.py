@@ -331,7 +331,7 @@ def test_event_grounding_reads_source_headline_not_ai_summary(monkeypatch):
 
     import db.database as database
 
-    monkeypatch.setattr(database, "get_connection", fake_connection)
+    monkeypatch.setattr(database, "get_read_only_connection", fake_connection)
     evidence = _event_evidence_by_id([{"event_id": "event-1"}])
 
     assert evidence == {"event-1": ["来源原标题包含100亿元逆回购"]}

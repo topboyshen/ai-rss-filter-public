@@ -26,20 +26,30 @@ from core.digest_engine import dedupe_articles
 from core.config import load_config
 from core.user_feedback import resolve_scoring_contract
 from scoring_provenance import scoring_contract_bucket
+from db.backtest_queries import get_backtest_article_rows, get_signal_cohort_rows
 from db.database import (
-    db_lock, get_connection, get_feed_thresholds,
+    get_feed_thresholds,
     get_future_price,
     _get_future_price_at_offset, _trading_day_after, _is_trading_day_local,
     get_backtest_signals, get_backtest_signal_stats,
 )
-from utils.helpers import escape_html
-from services.mapping_validation import (
-    render_mapping_validation_compact_html,
-    render_mapping_validation_html,
+from services.backtest_html import (
+    _render_audited_compatibility_html as _render_audited_compatibility_html,
+    _render_score_sample_explanation_html as _render_score_sample_explanation_html,
+    render_backtest_compact_html as render_backtest_compact_html,
+    render_backtest_html as render_backtest_html,
+)
+from services.backtest_policy import (
+    _MIN_INDEPENDENT_RESULT_DAYS,
+    _MIN_STATISTICAL_SAMPLES,
+    _OPTIMIZATION_MIN_INDEPENDENT_EVENTS,
+    _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS,
+    _OPTIMIZATION_MIN_PROXY_COVERAGE,
+    _score_optimization_state,
+    wilson_interval,
 )
 from services.quality_bridge_preview import load_bridge_preview
 from services.event_outcomes import is_completed_close_price
-from services.model_quality_overview import render_quality_overview
 from scoring_explanation import EXPLANATION_FIELDS
 from scoring_provenance import (
     NON_SUBSTANTIVE_SCORE_PATHS,
@@ -55,11 +65,6 @@ _BENCHMARK_SYMBOL = "sh000001"
 _SUPPORTED_BACKTEST_SYMBOLS = {"sh000001", "sz399001", "sz399006"}
 _MARKET_TZ = ZoneInfo("Asia/Shanghai")
 _MARKET_CLOSE = datetime_time(15, 0)
-_MIN_STATISTICAL_SAMPLES = 30
-_MIN_INDEPENDENT_RESULT_DAYS = 30
-_OPTIMIZATION_MIN_INDEPENDENT_EVENTS = 100
-_OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS = 60
-_OPTIMIZATION_MIN_PROXY_COVERAGE = 80.0
 _WIRE_DUPLICATE_WINDOW_SECONDS = 6 * 3600
 _CLOCK_SKEW_SECONDS = 5
 _THEME_OBSERVATION_SECONDS = 72 * 3600
@@ -73,25 +78,6 @@ def _stable_event_id(value: Any) -> str:
         return str(uuid.UUID(str(value).strip()))
     except (AttributeError, TypeError, ValueError):
         return ""
-
-
-def _wilson_interval(hits: int, total: int, z: float = 1.96) -> dict[str, float] | None:
-    """Return a 95% Wilson score interval in percentage points."""
-    if total <= 0:
-        return None
-    p = hits / total
-    z2 = z * z
-    denominator = 1.0 + z2 / total
-    center = (p + z2 / (2.0 * total)) / denominator
-    margin = (
-        z
-        * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
-        / denominator
-    )
-    return {
-        "lower": round(max(0.0, center - margin) * 100.0, 1),
-        "upper": round(min(1.0, center + margin) * 100.0, 1),
-    }
 
 
 def _mapping_for_article(article: dict[str, Any]) -> dict[str, Any]:
@@ -171,105 +157,6 @@ def _signal_cluster_identity(article: dict[str, Any]) -> str:
     # the same text.  A stable link is the narrowest defensible fallback.
     link = str(article.get("link") or "").strip()
     return f"legacy-link:{link}" if link else ""
-
-
-def _score_optimization_state(
-    *,
-    independent_events: int,
-    independent_result_days: int,
-    proxy_coverage: float,
-    control_cohort_available: bool = False,
-    control_cohort_recorded: bool = False,
-    control_cohort_unselected_signals: int = 0,
-    control_query_mode: str = "production_selected",
-) -> dict[str, Any]:
-    """Describe tuning admission without changing any production parameter."""
-    posterior_ready = (
-        independent_events >= _OPTIMIZATION_MIN_INDEPENDENT_EVENTS
-        and independent_result_days >= _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS
-        and proxy_coverage >= _OPTIMIZATION_MIN_PROXY_COVERAGE
-    )
-    control_cohort_ready = bool(control_cohort_available)
-    recorded_unselected = max(0, int(control_cohort_unselected_signals))
-    control_cohort_recorded = bool(control_cohort_recorded or recorded_unselected > 0)
-    can_tune_thresholds = posterior_ready and control_cohort_ready
-    stage = (
-        "candidate"
-        if can_tune_thresholds
-        else "posterior_ready"
-        if posterior_ready
-        else "insufficient"
-    )
-    query_mode = str(control_query_mode or "production_selected")
-    exploratory_query = query_mode.startswith("exploratory_")
-    return {
-        "stage": stage,
-        "stage_label": {
-            "candidate": "调参研究样本条件满足",
-            "posterior_ready": "入选样本达标，对照待补齐",
-            "insufficient": "调参样本待积累",
-        }[stage],
-        "recommendation": (
-            "仅具备研究候选参数的样本条件，不代表模型质量合格；仍须留出验证。"
-            if can_tune_thresholds
-            else "入选研究样本已达标；全分数对照尚未独立结算，保持现行评分阈值。"
-            if posterior_ready and control_cohort_recorded
-            else "入选研究样本已达标；缺少全分数未入选对照，保持现行评分阈值。"
-            if posterior_ready
-            else (
-                f"全分数对照已记录，未入选{recorded_unselected}条；"
-                "调参样本仍在积累；各指标是否可展示另行判断。"
-            )
-            if control_cohort_recorded
-            else "保持现行评分、来源门槛与筛选标准。"
-        ),
-        "auto_apply": False,
-        "posterior_ready": posterior_ready,
-        "can_tune_thresholds": can_tune_thresholds,
-        # Compatibility: ``available`` means an independently settled control
-        # result is ready for tuning, not merely that rejected scores exist.
-        "control_cohort_available": control_cohort_ready,
-        "control_cohort_ready": control_cohort_ready,
-        "control_cohort_recorded": control_cohort_recorded,
-        "control_cohort_unselected_signals": recorded_unselected,
-        "control_query_mode": str(control_query_mode or "production_selected"),
-        "cohort_label": (
-            "全分数入选/未入选对照"
-            if control_cohort_ready
-            else "全分数对照已记录，待独立结算"
-            if control_cohort_recorded
-            else "仅生产入选信号"
-        ),
-        "independent_events": int(independent_events),
-        "independent_result_days": int(independent_result_days),
-        "proxy_coverage": round(float(proxy_coverage), 2),
-        "scope": (
-            query_mode
-            if exploratory_query
-            else "current_query_window"
-        ),
-        "scope_label": (
-            "探索性全分数视图（不用于调参门控）"
-            if query_mode == "exploratory_full_score"
-            else "探索性分数阈值视图（不用于调参门控）"
-            if exploratory_query
-            else "当前统计窗口"
-        ),
-        "metric_basis": "mapped_asset_t1_event_result_day",
-        "requirements": {
-            "independent_events": _OPTIMIZATION_MIN_INDEPENDENT_EVENTS,
-            "independent_result_days": _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS,
-            "proxy_coverage": _OPTIMIZATION_MIN_PROXY_COVERAGE,
-            "full_score_control_cohort": True,
-        },
-        "roadmap": [
-            {"stage": "insufficient", "label": "调参样本待积累"},
-            {"stage": "posterior_ready", "label": "入选样本达标，对照待补齐"},
-            {"stage": "candidate", "label": "调参研究样本条件满足"},
-            {"stage": "shadow", "label": "影子验证"},
-            {"stage": "releasable", "label": "可发布"},
-        ],
-    }
 
 
 @lru_cache(maxsize=8192)
@@ -382,7 +269,17 @@ def _verified_future_pair(
     return asset, benchmark
 
 
-# ── 新增：主题级后验胜率（把 AI 前置预测主题与真实后验价格关联）────────────────
+def _signed_returns(
+    signal_dir: int, asset_row: dict | None, benchmark_row: dict | None,
+) -> tuple[float | None, float | None]:
+    """An asset return does not require the benchmark. An excess return requires both."""
+    asset = _snapshot_return_pct(asset_row)
+    benchmark = _snapshot_return_pct(benchmark_row)
+    if asset is None:
+        return None, None
+    return signal_dir * asset, signal_dir * (asset - benchmark) if benchmark is not None else None
+
+
 def _theme_future_win_rate(
     articles: list[dict], *, evaluation_at: int,
 ) -> dict[str, dict]:
@@ -424,24 +321,17 @@ def _theme_future_win_rate(
             )
             result_date = _snapshot_trade_date(asset_row)
             market_dir = _snapshot_direction(asset_row)
-            direction_hit = None
             if market_dir is not None:
                 b[f"t{horizon}_total"] += 1
                 if result_date:
                     b[f"t{horizon}_unique_days"].add(result_date)
-                direction_hit = signal_dir == market_dir
-                if direction_hit:
+                if signal_dir == market_dir:
                     b[f"t{horizon}_hits"] += 1
-            asset_return = _snapshot_return_pct(asset_row)
-            signed_return = None
-            if asset_return is not None:
-                signed_return = signal_dir * asset_return
+            signed_return, signed_excess = _signed_returns(signal_dir, asset_row, benchmark_row)
+            if signed_return is not None:
                 b[f"t{horizon}_return_sum"] += signed_return
                 b[f"t{horizon}_return_total"] += 1
-            benchmark_return = _snapshot_return_pct(benchmark_row)
-            signed_excess = None
-            if asset_return is not None and benchmark_return is not None:
-                signed_excess = signal_dir * (asset_return - benchmark_return)
+            if signed_excess is not None:
                 b[f"t{horizon}_excess_sum"] += signed_excess
                 b[f"t{horizon}_excess_total"] += 1
     representatives = _event_result_representatives(articles, (1, 2))
@@ -464,12 +354,7 @@ def _theme_future_win_rate(
                 market_dir = _snapshot_direction(asset_row)
                 if market_dir is not None:
                     direction_hit = signal_dir == market_dir
-                asset_return = _snapshot_return_pct(asset_row)
-                benchmark_return = _snapshot_return_pct(benchmark_row)
-                if asset_return is not None:
-                    signed_return = signal_dir * asset_return
-                if asset_return is not None and benchmark_return is not None:
-                    signed_excess = signal_dir * (asset_return - benchmark_return)
+                signed_return, signed_excess = _signed_returns(signal_dir, asset_row, benchmark_row)
             clustered[horizon][key] = (
                 rank,
                 theme,
@@ -478,28 +363,21 @@ def _theme_future_win_rate(
                 signed_return,
                 signed_excess,
             )
+    return _theme_outcome_rows(by_theme, clustered)
+
+
+def _theme_outcome_rows(by_theme: dict[str, dict], clustered: dict[int, dict]) -> dict[str, dict]:
+    """Combine per-article outcomes and independent event-day outcomes by theme."""
     result = {}
     for theme, b in by_theme.items():
-        if b["count"] == 0:
-            continue
         row = {
             "count": b["count"],
             "avg_score": round(b["avg_score"] / b["count"], 2),
             "avg_confidence": round(b["avg_confidence"] / b["count"], 3),
-            "t1_win_rate": round(b["t1_hits"] / b["t1_total"] * 100, 1) if b["t1_total"] else None,
-            "t2_win_rate": round(b["t2_hits"] / b["t2_total"] * 100, 1) if b["t2_total"] else None,
-            "t1_samples": b["t1_total"],
-            "t2_samples": b["t2_total"],
-            "t1_unique_days": len(b["t1_unique_days"]),
-            "t2_unique_days": len(b["t2_unique_days"]),
-            "t1_win_rate_ci95": _wilson_interval(b["t1_hits"], b["t1_total"]),
-            "t2_win_rate_ci95": _wilson_interval(b["t2_hits"], b["t2_total"]),
-            "t1_sample_sufficient": _sample_sufficient(
-                b["t1_total"], len(b["t1_unique_days"])
-            ),
-            "t2_sample_sufficient": _sample_sufficient(
-                b["t2_total"], len(b["t2_unique_days"])
-            ),
+            **_direction_fields({
+                period: (b[f"{period}_hits"], b[f"{period}_total"], len(b[f"{period}_unique_days"]))
+                for period in ("t1", "t2")
+            }),
             "asset_symbols": sorted(b["asset_symbols"]),
             "benchmark_symbol": _BENCHMARK_SYMBOL,
             "t1_avg_signal_return_pct": round(b["t1_return_sum"] / b["t1_return_total"], 3) if b["t1_return_total"] else None,
@@ -518,9 +396,6 @@ def _theme_future_win_rate(
                 for key, stored in entries
                 if stored[3] is not None
             ]
-            hits = sum(hit for _key, hit in direction_entries)
-            samples = len(direction_entries)
-            unique_days = len({key[1] for key, _hit in direction_entries})
             returns = [
                 float(stored[4]) for _key, stored in entries if stored[4] is not None
             ]
@@ -529,18 +404,7 @@ def _theme_future_win_rate(
             ]
             row.update(
                 {
-                    f"clustered_t{horizon}_samples": samples,
-                    f"clustered_t{horizon}_hits": hits,
-                    f"clustered_t{horizon}_unique_days": unique_days,
-                    f"clustered_t{horizon}_win_rate": (
-                        round(hits / samples * 100.0, 1) if samples else None
-                    ),
-                    f"clustered_t{horizon}_win_rate_ci95": _wilson_interval(
-                        hits, samples
-                    ),
-                    f"clustered_t{horizon}_sample_sufficient": _sample_sufficient(
-                        samples, unique_days
-                    ),
+                    **_clustered_direction_fields(f"clustered_t{horizon}", direction_entries),
                     f"clustered_t{horizon}_avg_signal_return_pct": (
                         round(sum(returns) / len(returns), 3) if returns else None
                     ),
@@ -622,16 +486,7 @@ def _bucket_for(score: float) -> ScoreBucket | None:
 def _load_articles(days: int, min_score: float | None, cfg: dict | None = None) -> list[dict[str, Any]]:
     cfg = cfg or load_config()
     cutoff = int(time.time()) - max(1, days) * 86400
-    with db_lock:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT link, title, raw_title, score, tag, logic, summary, created_at, "
-                "score_confidence, feed_url, direction, score_path, strategy_version, "
-                "event_id, event_version, " + ", ".join(EXPLANATION_FIELDS)
-                + " FROM news_cache WHERE created_at >= ? "
-                "ORDER BY created_at DESC, score DESC",
-                (cutoff,),
-            ).fetchall()
+    rows = get_backtest_article_rows(cutoff)
     articles = []
     for row in rows:
         article = dict(row)
@@ -693,37 +548,10 @@ def _signal_cohort_history(
         return empty
 
     upper_bound = int(time.time() if evaluation_at is None else evaluation_at)
-    if ":" in exact_version:
-        clause = (
-            "(strategy_version IN (?, ?) OR (instr(strategy_version, ':') > 0 "
-            "AND substr(strategy_version, 1, instr(strategy_version, ':') - 1) = ?))"
-        )
-        params: tuple[Any, ...] = (
-            exact_version,
-            family,
-            family,
-            int(cutoff),
-            upper_bound + _CLOCK_SKEW_SECONDS,
-        )
-    else:
-        clause = "substr(strategy_version, 1, 14) = ?"  # Match 2026-05-19-v2 family
-        params = (
-            exact_version,
-            int(cutoff),
-            upper_bound + _CLOCK_SKEW_SECONDS,
-        )
     try:
-        with db_lock:
-            with get_connection() as conn:
-                rows = conn.execute(
-                    "SELECT id, link, strategy_version, available_at, selected, "
-                    "is_similarity_copy, score_path FROM backtest_signals WHERE "
-                    + clause
-                    + " AND mapping_version = ? "
-                    + "AND available_at >= ? AND available_at <= ? "
-                    "ORDER BY available_at, id",
-                    (*params[:-2], str(mapping_version), *params[-2:]),
-                ).fetchall()
+        rows = get_signal_cohort_rows(
+            exact_version, family, mapping_version, int(cutoff), upper_bound + _CLOCK_SKEW_SECONDS,
+        )
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
             return empty
@@ -1100,7 +928,7 @@ def _settle_score_control_cohort(
         if arm["descriptive_ready"] and samples:
             hits = int(arm["direction_hits"])
             arm["direction_hit_rate"] = round(hits / samples * 100.0, 1)
-            arm["direction_hit_rate_ci95"] = _wilson_interval(hits, samples)
+            arm["direction_hit_rate_ci95"] = wilson_interval(hits, samples)
             arm["avg_signed_return_pct"] = round(
                 sum(signed_returns[name]) / len(signed_returns[name]), 3
             )
@@ -1238,22 +1066,14 @@ def _partition_valid_invalid_articles(
     Returns:
         (valid_articles, invalid_articles, deduped_all) tuple.
     """
-    if data_source == "signal_snapshots":
-        deduped = _dedupe_snapshot_signals(raw_articles)
-        invalid = [article for article in deduped if _is_invalid_score(article)]
-        valid = [article for article in deduped if not _is_invalid_score(article)]
-    else:
-        deduped = dedupe_articles(raw_articles)
-        invalid = [
-            article
-            for article in deduped
-            if _is_invalid_score(article) or _is_invalid_sample(article)
-        ]
-        valid = [
-            article
-            for article in deduped
-            if not _is_invalid_score(article) and not _is_invalid_sample(article)
-        ]
+    frozen = data_source == "signal_snapshots"
+    deduped = _dedupe_snapshot_signals(raw_articles) if frozen else dedupe_articles(raw_articles)
+    valid, invalid = [], []
+    for article in deduped:
+        if _is_invalid_score(article) or (not frozen and _is_invalid_sample(article)):
+            invalid.append(article)
+        else:
+            valid.append(article)
     return valid, invalid, deduped
 
 
@@ -1429,6 +1249,21 @@ def _accumulate_backtest_articles(
         )
 
 
+def _raw_result_pair(
+    asset_symbol: str | None, article_date: str, horizon: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Read the benchmark first and reuse it when it is also the mapped asset."""
+    def snapshot(symbol: str) -> dict[str, Any] | None:
+        if horizon == 0:
+            return _same_day_snapshot(symbol, article_date)
+        return _future_snapshot(symbol, article_date, horizon)
+
+    benchmark = snapshot(_BENCHMARK_SYMBOL)
+    if asset_symbol == _BENCHMARK_SYMBOL:
+        return benchmark, benchmark
+    return benchmark, snapshot(asset_symbol) if asset_symbol else None
+
+
 def _accumulate_backtest_article_outcomes(
     article: dict[str, Any], mapping: dict[str, Any],
     bucket_label: str, accum: dict[str, Any], *, evaluation_at: int,
@@ -1439,74 +1274,41 @@ def _accumulate_backtest_article_outcomes(
     # benchmark is tracked separately, so theme mapping changes the asset
     # result without losing the old market-comparison semantics.
     signal_dir = _article_signal_direction(article)
-    if signal_dir != 0:
-        article_date = _trade_date(ts)
-        asset_symbol = _mapped_backtest_symbol(mapping)
-        for horizon in (0, 1, 2):
-            # A close published before the signal is known must never be a
-            # T0 outcome.  Future horizons remain available.
-            if horizon == 0 and not _is_t0_evaluable(ts):
+    if signal_dir == 0:
+        return
+    article_date = _trade_date(ts)
+    asset_symbol = _mapped_backtest_symbol(mapping)
+    for horizon in (0, 1, 2):
+        # A close published before the signal is known must never be a
+        # T0 outcome.  Future horizons remain available.
+        if horizon == 0 and not _is_t0_evaluable(ts):
+            continue
+        benchmark_row, asset_row = _raw_result_pair(asset_symbol, article_date, horizon)
+        expected_date = _expected_result_trade_date(article, horizon)
+        benchmark_row = _exact_result_snapshot(
+            benchmark_row, expected_date, evaluation_at=evaluation_at,
+        )
+        asset_row = _exact_result_snapshot(
+            asset_row, expected_date, evaluation_at=evaluation_at,
+        )
+        for source, row in (("benchmark", benchmark_row), ("direction", asset_row)):
+            direction = _snapshot_direction(row)
+            if direction is None:
                 continue
-            if horizon == 0:
-                benchmark_row = _same_day_snapshot(_BENCHMARK_SYMBOL, article_date)
-                asset_row = (
-                    benchmark_row
-                    if asset_symbol == _BENCHMARK_SYMBOL
-                    else _same_day_snapshot(asset_symbol, article_date)
-                    if asset_symbol
-                    else None
-                )
-            else:
-                benchmark_row = _future_snapshot(_BENCHMARK_SYMBOL, article_date, horizon)
-                asset_row = (
-                    benchmark_row
-                    if asset_symbol == _BENCHMARK_SYMBOL
-                    else _future_snapshot(asset_symbol, article_date, horizon)
-                    if asset_symbol
-                    else None
-                )
+            accum[f"{source}_total"][horizon][bucket_label] += 1
+            result_date = _snapshot_trade_date(row)
+            if result_date:
+                accum[f"{source}_unique_days"][horizon][bucket_label].add(result_date)
+            if signal_dir == direction:
+                accum[f"{source}_hits"][horizon][bucket_label] += 1
 
-            expected_date = _expected_result_trade_date(article, horizon)
-            benchmark_row = _exact_result_snapshot(
-                benchmark_row, expected_date, evaluation_at=evaluation_at,
-            )
-            asset_row = _exact_result_snapshot(
-                asset_row, expected_date, evaluation_at=evaluation_at,
-            )
-            benchmark_result_date = _snapshot_trade_date(benchmark_row)
-            asset_result_date = _snapshot_trade_date(asset_row)
-            benchmark_dir = _snapshot_direction(benchmark_row)
-            if benchmark_dir is not None:
-                accum["benchmark_total"][horizon][bucket_label] += 1
-                if benchmark_result_date:
-                    accum["benchmark_unique_days"][horizon][bucket_label].add(
-                        benchmark_result_date
-                    )
-                if signal_dir == benchmark_dir:
-                    accum["benchmark_hits"][horizon][bucket_label] += 1
-
-            asset_dir = _snapshot_direction(asset_row)
-            if asset_dir is not None:
-                accum["direction_total"][horizon][bucket_label] += 1
-                if asset_result_date:
-                    accum["direction_unique_days"][horizon][bucket_label].add(
-                        asset_result_date
-                    )
-                if signal_dir == asset_dir:
-                    accum["direction_hits"][horizon][bucket_label] += 1
-
-            asset_return = _snapshot_return_pct(asset_row)
-            benchmark_return = _snapshot_return_pct(benchmark_row)
-            if asset_return is not None:
-                signed_return = signal_dir * asset_return
-                accum["signal_return_sum"][horizon][bucket_label] += signed_return
-                accum["signal_return_total"][horizon][bucket_label] += 1
-            if asset_return is not None and benchmark_return is not None:
-                signed_excess = signal_dir * (
-                    asset_return - benchmark_return
-                )
-                accum["excess_return_sum"][horizon][bucket_label] += signed_excess
-                accum["excess_return_total"][horizon][bucket_label] += 1
+        signed_return, signed_excess = _signed_returns(signal_dir, asset_row, benchmark_row)
+        if signed_return is not None:
+            accum["signal_return_sum"][horizon][bucket_label] += signed_return
+            accum["signal_return_total"][horizon][bucket_label] += 1
+        if signed_excess is not None:
+            accum["excess_return_sum"][horizon][bucket_label] += signed_excess
+            accum["excess_return_total"][horizon][bucket_label] += 1
 
 
 def _accumulate_backtest_clusters(
@@ -1535,50 +1337,19 @@ def _accumulate_backtest_clusters(
             asset_symbol = _mapped_backtest_symbol(mapping)
             signal_dir = _article_signal_direction(article)
             article_date = _trade_date(int(article.get("created_at") or 0))
-            if horizon == 0:
-                raw_benchmark_row = _same_day_snapshot(
-                    _BENCHMARK_SYMBOL, article_date
-                )
-                raw_asset_row = (
-                    raw_benchmark_row
-                    if asset_symbol == _BENCHMARK_SYMBOL
-                    else _same_day_snapshot(asset_symbol, article_date)
-                    if asset_symbol
-                    else None
-                )
-            else:
-                raw_benchmark_row = _future_snapshot(
-                    _BENCHMARK_SYMBOL, article_date, horizon
-                )
-                raw_asset_row = (
-                    raw_benchmark_row
-                    if asset_symbol == _BENCHMARK_SYMBOL
-                    else _future_snapshot(asset_symbol, article_date, horizon)
-                    if asset_symbol
-                    else None
-                )
+            raw_benchmark_row, raw_asset_row = _raw_result_pair(asset_symbol, article_date, horizon)
             benchmark_row = _exact_result_snapshot(
                 raw_benchmark_row, expected_date, evaluation_at=evaluation_at,
             )
             asset_row = _exact_result_snapshot(
                 raw_asset_row, expected_date, evaluation_at=evaluation_at,
             )
-            if raw_benchmark_row and benchmark_row is None:
-                unclusterable_metric_observations += sum(
-                    value is not None
-                    for value in (
-                        _snapshot_direction(raw_benchmark_row),
-                        _snapshot_return_pct(raw_benchmark_row),
+            for raw, admitted in ((raw_benchmark_row, benchmark_row), (raw_asset_row, asset_row)):
+                if raw and admitted is None:
+                    unclusterable_metric_observations += sum(
+                        value is not None
+                        for value in (_snapshot_direction(raw), _snapshot_return_pct(raw))
                     )
-                )
-            if raw_asset_row and asset_row is None:
-                unclusterable_metric_observations += sum(
-                    value is not None
-                    for value in (
-                        _snapshot_direction(raw_asset_row),
-                        _snapshot_return_pct(raw_asset_row),
-                    )
-                )
 
             benchmark_hit = None
             asset_hit = None
@@ -1591,36 +1362,35 @@ def _accumulate_backtest_clusters(
                     benchmark_hit = signal_dir == benchmark_dir
                 if asset_dir is not None:
                     asset_hit = signal_dir == asset_dir
-                asset_return = _snapshot_return_pct(asset_row)
-                benchmark_return = _snapshot_return_pct(benchmark_row)
-                if asset_return is not None:
-                    signed_return = signal_dir * asset_return
-                if asset_return is not None and benchmark_return is not None:
-                    signed_excess = signal_dir * (
-                        asset_return - benchmark_return
-                    )
-            stored_prefix = (rank, bucket_label)
-            accum["clustered_benchmark_direction"][horizon][key] = (
-                *stored_prefix,
-                benchmark_hit,
-            )
-            accum["clustered_asset_direction"][horizon][key] = (
-                *stored_prefix,
-                asset_hit,
-            )
-            accum["clustered_signal_return"][horizon][key] = (
-                *stored_prefix,
-                signed_return,
-            )
-            accum["clustered_excess_return"][horizon][key] = (
-                *stored_prefix,
-                signed_excess,
-            )
+                signed_return, signed_excess = _signed_returns(signal_dir, asset_row, benchmark_row)
+            for metric, value in (
+                ("clustered_benchmark_direction", benchmark_hit),
+                ("clustered_asset_direction", asset_hit),
+                ("clustered_signal_return", signed_return),
+                ("clustered_excess_return", signed_excess),
+            ):
+                accum[metric][horizon][key] = (rank, bucket_label, value)
 
     return (
         unclusterable_metric_observations,
         cluster_result_date_unavailable_observations,
     )
+
+
+def _clustered_direction_fields(
+    prefix: str, entries: list[tuple[tuple[str, str], bool]],
+) -> dict[str, Any]:
+    samples = len(entries)
+    hits = sum(hit for _key, hit in entries)
+    unique_days = len({key[1] for key, _hit in entries})
+    return {
+        f"{prefix}_samples": samples,
+        f"{prefix}_hits": hits,
+        f"{prefix}_unique_days": unique_days,
+        f"{prefix}_win_rate": round(hits / samples * 100.0, 1) if samples else None,
+        f"{prefix}_win_rate_ci95": wilson_interval(hits, samples),
+        f"{prefix}_sample_sufficient": _sample_sufficient(samples, unique_days),
+    }
 
 
 def _clustered_bucket_metrics(bucket_label: str, accum: dict[str, Any]) -> dict[str, Any]:
@@ -1639,23 +1409,7 @@ def _clustered_bucket_metrics(bucket_label: str, accum: dict[str, Any]) -> dict[
                 for key, stored in store[horizon].items()
                 if stored[1] == bucket_label and stored[2] is not None
             ]
-            samples = len(entries)
-            hits = sum(hit for _key, hit in entries)
-            unique_days = len({key[1] for key, _hit in entries})
-            metrics.update(
-                {
-                    f"{prefix}_samples": samples,
-                    f"{prefix}_hits": hits,
-                    f"{prefix}_unique_days": unique_days,
-                    f"{prefix}_win_rate": (
-                        round(hits / samples * 100.0, 1) if samples else None
-                    ),
-                    f"{prefix}_win_rate_ci95": _wilson_interval(hits, samples),
-                    f"{prefix}_sample_sufficient": _sample_sufficient(
-                        samples, unique_days
-                    ),
-                }
-            )
+            metrics.update(_clustered_direction_fields(prefix, entries))
     for metric_name, store in (
         ("signal_return", accum["clustered_signal_return"]),
         ("excess_return", accum["clustered_excess_return"]),
@@ -1681,86 +1435,44 @@ def _clustered_bucket_metrics(bucket_label: str, accum: dict[str, Any]) -> dict[
     return metrics
 
 
-def _empty_backtest_bucket(bucket_label: str, accum: dict[str, Any]) -> dict[str, Any]:
-    """Preserve the complete zero-sample JSON shape, including null metrics."""
-    empty_row = {
-        "bucket": bucket_label,
-        "samples": 0,
-        "avg_score": 0,
-        "theme_mapping_coverage": 0,
-        "mapping_coverage": 0,
-        "proxy_coverage": 0,
-        "theme_follow_rate": None,
-        "theme_follow_samples": 0,
-        "theme_follow_pending_samples": 0,
-        "theme_follow_unique_days": 0,
-        "theme_follow_sample_sufficient": False,
-        "avg_confidence": 0,
-        "unique_signal_days": 0,
-        "direction_win_rate": None,
-        "t1_direction_win_rate": None,
-        "t2_direction_win_rate": None,
-        "direction_samples": 0,
-        "t1_direction_samples": 0,
-        "t2_direction_samples": 0,
-        "direction_unique_days": 0,
-        "t1_direction_unique_days": 0,
-        "t2_direction_unique_days": 0,
-        "direction_win_rate_ci95": None,
-        "t1_direction_win_rate_ci95": None,
-        "t2_direction_win_rate_ci95": None,
-        "direction_sample_sufficient": False,
-        "t1_direction_sample_sufficient": False,
-        "t2_direction_sample_sufficient": False,
-        "asset_direction_win_rate": None,
-        "asset_t1_direction_win_rate": None,
-        "asset_t2_direction_win_rate": None,
-        "asset_direction_samples": 0,
-        "asset_t1_direction_samples": 0,
-        "asset_t2_direction_samples": 0,
-        "asset_direction_unique_days": 0,
-        "asset_t1_direction_unique_days": 0,
-        "asset_t2_direction_unique_days": 0,
-        "asset_direction_win_rate_ci95": None,
-        "asset_t1_direction_win_rate_ci95": None,
-        "asset_t2_direction_win_rate_ci95": None,
-        "asset_direction_sample_sufficient": False,
-        "asset_t1_direction_sample_sufficient": False,
-        "asset_t2_direction_sample_sufficient": False,
-        "benchmark_direction_win_rate": None,
-        "benchmark_t1_direction_win_rate": None,
-        "benchmark_t2_direction_win_rate": None,
-        "benchmark_direction_samples": 0,
-        "benchmark_t1_direction_samples": 0,
-        "benchmark_t2_direction_samples": 0,
-        "benchmark_direction_unique_days": 0,
-        "benchmark_t1_direction_unique_days": 0,
-        "benchmark_t2_direction_unique_days": 0,
-        "benchmark_direction_win_rate_ci95": None,
-        "benchmark_t1_direction_win_rate_ci95": None,
-        "benchmark_t2_direction_win_rate_ci95": None,
-        "benchmark_direction_sample_sufficient": False,
-        "benchmark_t1_direction_sample_sufficient": False,
-        "benchmark_t2_direction_sample_sufficient": False,
-        "avg_signal_return_pct": None,
-        "t1_avg_signal_return_pct": None,
-        "t2_avg_signal_return_pct": None,
-        "avg_excess_return_pct": None,
-        "t1_avg_excess_return_pct": None,
-        "t2_avg_excess_return_pct": None,
-        "signal_return_samples": 0,
-        "t1_signal_return_samples": 0,
-        "t2_signal_return_samples": 0,
-        "excess_return_samples": 0,
-        "t1_excess_return_samples": 0,
-        "t2_excess_return_samples": 0,
-        "top_themes": [],
-    }
-    empty_row.update(_clustered_bucket_metrics(bucket_label, accum))
-    return empty_row
+_HORIZON_PREFIXES = ("", "t1_", "t2_")
 
 
-def _populated_backtest_bucket(
+def _direction_fields(observations: dict[str, tuple[int, int, int]]) -> dict[str, Any]:
+    """Publish each metric across all periods in the original JSON field order."""
+    rates, totals, days, intervals, sufficient = {}, {}, {}, {}, {}
+    for prefix, (hits, samples, unique_days) in observations.items():
+        rates[f"{prefix}_win_rate"] = round(hits / samples * 100, 1) if samples else None
+        totals[f"{prefix}_samples"] = samples
+        days[f"{prefix}_unique_days"] = unique_days
+        intervals[f"{prefix}_win_rate_ci95"] = wilson_interval(hits, samples)
+        sufficient[f"{prefix}_sample_sufficient"] = _sample_sufficient(samples, unique_days)
+    return {**rates, **totals, **days, **intervals, **sufficient}
+
+
+def _bucket_direction_fields(bucket: str, accum: dict[str, Any], source: str) -> dict[str, Any]:
+    return _direction_fields({
+        f"{period}direction": (
+            accum[f"{source}_hits"][horizon].get(bucket, 0),
+            accum[f"{source}_total"][horizon].get(bucket, 0),
+            len(accum[f"{source}_unique_days"][horizon].get(bucket, ())),
+        )
+        for horizon, period in enumerate(_HORIZON_PREFIXES)
+    })
+
+
+def _bucket_return_fields(bucket: str, accum: dict[str, Any]) -> dict[str, Any]:
+    averages, counts = {}, {}
+    for metric in ("signal_return", "excess_return"):
+        for horizon, period in enumerate(_HORIZON_PREFIXES):
+            samples = accum[f"{metric}_total"][horizon].get(bucket, 0)
+            total = accum[f"{metric}_sum"][horizon].get(bucket, 0.0)
+            averages[f"{period}avg_{metric}_pct"] = round(total / samples, 3) if samples else None
+            counts[f"{period}{metric}_samples"] = samples
+    return {**averages, **counts}
+
+
+def _backtest_bucket(
     bucket_label: str, items: list[dict[str, Any]],
     theme_mature_cutoff: int, accum: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1787,14 +1499,20 @@ def _populated_backtest_bucket(
     for item in items:
         theme_counts[str(item.get("mapped_theme") or "未分类")] += 1
     top_themes = sorted(theme_counts.items(), key=lambda kv: kv[1], reverse=True)[:4]
+    benchmark = _bucket_direction_fields(bucket_label, accum, "benchmark")
+    asset = _bucket_direction_fields(bucket_label, accum, "direction")
+    proxy_coverage = round(proxy_mapped_count / sample_count * 100, 1) if sample_count else 0
     bucket_row = {
         "bucket": bucket_label,
         "samples": sample_count,
-        "avg_score": round(sum(float(x.get("score") or 0) for x in items) / sample_count, 2),
-        "theme_mapping_coverage": round(theme_mapped_count / sample_count * 100, 1),
+        "avg_score": (
+            round(sum(float(x.get("score") or 0) for x in items) / sample_count, 2)
+            if sample_count else 0
+        ),
+        "theme_mapping_coverage": round(theme_mapped_count / sample_count * 100, 1) if sample_count else 0,
         # Compatibility field now has the honest, outcome-capable meaning.
-        "mapping_coverage": round(proxy_mapped_count / sample_count * 100, 1),
-        "proxy_coverage": round(proxy_mapped_count / sample_count * 100, 1),
+        "mapping_coverage": proxy_coverage,
+        "proxy_coverage": proxy_coverage,
         "theme_follow_rate": (
             round(accum["future_theme_hits"][bucket_label] / mature_theme_count * 100, 1)
             if mature_theme_count else None
@@ -1805,68 +1523,16 @@ def _populated_backtest_bucket(
         "theme_follow_sample_sufficient": _sample_sufficient(
             mature_theme_count, len(mature_theme_days)
         ),
-        "avg_confidence": round(sum(confidence_values) / sample_count, 3),
+        "avg_confidence": round(sum(confidence_values) / sample_count, 3) if sample_count else 0,
         "unique_signal_days": len(unique_signal_days),
-        # Compatibility: the original generic direction fields remain the
-        # broad-market benchmark.  Explicit asset_* fields carry the fixed
-        # mapped-theme result.
-        "direction_win_rate": round(accum["benchmark_hits"][0][bucket_label] / accum["benchmark_total"][0][bucket_label] * 100, 1) if accum["benchmark_total"][0][bucket_label] else None,
-        "t1_direction_win_rate": round(accum["benchmark_hits"][1][bucket_label] / accum["benchmark_total"][1][bucket_label] * 100, 1) if accum["benchmark_total"][1][bucket_label] else None,
-        "t2_direction_win_rate": round(accum["benchmark_hits"][2][bucket_label] / accum["benchmark_total"][2][bucket_label] * 100, 1) if accum["benchmark_total"][2][bucket_label] else None,
-        "direction_samples": accum["benchmark_total"][0][bucket_label],
-        "t1_direction_samples": accum["benchmark_total"][1][bucket_label],
-        "t2_direction_samples": accum["benchmark_total"][2][bucket_label],
-        "direction_unique_days": len(accum["benchmark_unique_days"][0][bucket_label]),
-        "t1_direction_unique_days": len(accum["benchmark_unique_days"][1][bucket_label]),
-        "t2_direction_unique_days": len(accum["benchmark_unique_days"][2][bucket_label]),
-        "direction_win_rate_ci95": _wilson_interval(accum["benchmark_hits"][0][bucket_label], accum["benchmark_total"][0][bucket_label]),
-        "t1_direction_win_rate_ci95": _wilson_interval(accum["benchmark_hits"][1][bucket_label], accum["benchmark_total"][1][bucket_label]),
-        "t2_direction_win_rate_ci95": _wilson_interval(accum["benchmark_hits"][2][bucket_label], accum["benchmark_total"][2][bucket_label]),
-        "direction_sample_sufficient": _sample_sufficient(accum["benchmark_total"][0][bucket_label], len(accum["benchmark_unique_days"][0][bucket_label])),
-        "t1_direction_sample_sufficient": _sample_sufficient(accum["benchmark_total"][1][bucket_label], len(accum["benchmark_unique_days"][1][bucket_label])),
-        "t2_direction_sample_sufficient": _sample_sufficient(accum["benchmark_total"][2][bucket_label], len(accum["benchmark_unique_days"][2][bucket_label])),
-        "asset_direction_win_rate": round(accum["direction_hits"][0][bucket_label] / accum["direction_total"][0][bucket_label] * 100, 1) if accum["direction_total"][0][bucket_label] else None,
-        "asset_t1_direction_win_rate": round(accum["direction_hits"][1][bucket_label] / accum["direction_total"][1][bucket_label] * 100, 1) if accum["direction_total"][1][bucket_label] else None,
-        "asset_t2_direction_win_rate": round(accum["direction_hits"][2][bucket_label] / accum["direction_total"][2][bucket_label] * 100, 1) if accum["direction_total"][2][bucket_label] else None,
-        "asset_direction_samples": accum["direction_total"][0][bucket_label],
-        "asset_t1_direction_samples": accum["direction_total"][1][bucket_label],
-        "asset_t2_direction_samples": accum["direction_total"][2][bucket_label],
-        "asset_direction_unique_days": len(accum["direction_unique_days"][0][bucket_label]),
-        "asset_t1_direction_unique_days": len(accum["direction_unique_days"][1][bucket_label]),
-        "asset_t2_direction_unique_days": len(accum["direction_unique_days"][2][bucket_label]),
-        "asset_direction_win_rate_ci95": _wilson_interval(accum["direction_hits"][0][bucket_label], accum["direction_total"][0][bucket_label]),
-        "asset_t1_direction_win_rate_ci95": _wilson_interval(accum["direction_hits"][1][bucket_label], accum["direction_total"][1][bucket_label]),
-        "asset_t2_direction_win_rate_ci95": _wilson_interval(accum["direction_hits"][2][bucket_label], accum["direction_total"][2][bucket_label]),
-        "asset_direction_sample_sufficient": _sample_sufficient(accum["direction_total"][0][bucket_label], len(accum["direction_unique_days"][0][bucket_label])),
-        "asset_t1_direction_sample_sufficient": _sample_sufficient(accum["direction_total"][1][bucket_label], len(accum["direction_unique_days"][1][bucket_label])),
-        "asset_t2_direction_sample_sufficient": _sample_sufficient(accum["direction_total"][2][bucket_label], len(accum["direction_unique_days"][2][bucket_label])),
-        "benchmark_direction_win_rate": round(accum["benchmark_hits"][0][bucket_label] / accum["benchmark_total"][0][bucket_label] * 100, 1) if accum["benchmark_total"][0][bucket_label] else None,
-        "benchmark_t1_direction_win_rate": round(accum["benchmark_hits"][1][bucket_label] / accum["benchmark_total"][1][bucket_label] * 100, 1) if accum["benchmark_total"][1][bucket_label] else None,
-        "benchmark_t2_direction_win_rate": round(accum["benchmark_hits"][2][bucket_label] / accum["benchmark_total"][2][bucket_label] * 100, 1) if accum["benchmark_total"][2][bucket_label] else None,
-        "benchmark_direction_samples": accum["benchmark_total"][0][bucket_label],
-        "benchmark_t1_direction_samples": accum["benchmark_total"][1][bucket_label],
-        "benchmark_t2_direction_samples": accum["benchmark_total"][2][bucket_label],
-        "benchmark_direction_unique_days": len(accum["benchmark_unique_days"][0][bucket_label]),
-        "benchmark_t1_direction_unique_days": len(accum["benchmark_unique_days"][1][bucket_label]),
-        "benchmark_t2_direction_unique_days": len(accum["benchmark_unique_days"][2][bucket_label]),
-        "benchmark_direction_win_rate_ci95": _wilson_interval(accum["benchmark_hits"][0][bucket_label], accum["benchmark_total"][0][bucket_label]),
-        "benchmark_t1_direction_win_rate_ci95": _wilson_interval(accum["benchmark_hits"][1][bucket_label], accum["benchmark_total"][1][bucket_label]),
-        "benchmark_t2_direction_win_rate_ci95": _wilson_interval(accum["benchmark_hits"][2][bucket_label], accum["benchmark_total"][2][bucket_label]),
-        "benchmark_direction_sample_sufficient": _sample_sufficient(accum["benchmark_total"][0][bucket_label], len(accum["benchmark_unique_days"][0][bucket_label])),
-        "benchmark_t1_direction_sample_sufficient": _sample_sufficient(accum["benchmark_total"][1][bucket_label], len(accum["benchmark_unique_days"][1][bucket_label])),
-        "benchmark_t2_direction_sample_sufficient": _sample_sufficient(accum["benchmark_total"][2][bucket_label], len(accum["benchmark_unique_days"][2][bucket_label])),
-        "avg_signal_return_pct": round(accum["signal_return_sum"][0][bucket_label] / accum["signal_return_total"][0][bucket_label], 3) if accum["signal_return_total"][0][bucket_label] else None,
-        "t1_avg_signal_return_pct": round(accum["signal_return_sum"][1][bucket_label] / accum["signal_return_total"][1][bucket_label], 3) if accum["signal_return_total"][1][bucket_label] else None,
-        "t2_avg_signal_return_pct": round(accum["signal_return_sum"][2][bucket_label] / accum["signal_return_total"][2][bucket_label], 3) if accum["signal_return_total"][2][bucket_label] else None,
-        "avg_excess_return_pct": round(accum["excess_return_sum"][0][bucket_label] / accum["excess_return_total"][0][bucket_label], 3) if accum["excess_return_total"][0][bucket_label] else None,
-        "t1_avg_excess_return_pct": round(accum["excess_return_sum"][1][bucket_label] / accum["excess_return_total"][1][bucket_label], 3) if accum["excess_return_total"][1][bucket_label] else None,
-        "t2_avg_excess_return_pct": round(accum["excess_return_sum"][2][bucket_label] / accum["excess_return_total"][2][bucket_label], 3) if accum["excess_return_total"][2][bucket_label] else None,
-        "signal_return_samples": accum["signal_return_total"][0][bucket_label],
-        "t1_signal_return_samples": accum["signal_return_total"][1][bucket_label],
-        "t2_signal_return_samples": accum["signal_return_total"][2][bucket_label],
-        "excess_return_samples": accum["excess_return_total"][0][bucket_label],
-        "t1_excess_return_samples": accum["excess_return_total"][1][bucket_label],
-        "t2_excess_return_samples": accum["excess_return_total"][2][bucket_label],
+        # Generic direction fields have always described the broad-market benchmark.
+        **benchmark,
+        **{f"asset_{key}": value for key, value in asset.items()},
+        **{
+            f"benchmark_{key}": value.copy() if isinstance(value, dict) else value
+            for key, value in benchmark.items()
+        },
+        **_bucket_return_fields(bucket_label, accum),
         "top_themes": [{"theme": theme, "count": count} for theme, count in top_themes],
     }
     bucket_row.update(_clustered_bucket_metrics(bucket_label, accum))
@@ -1876,17 +1542,11 @@ def _populated_backtest_bucket(
 def _build_backtest_bucket_rows(
     evaluation_at: int, accum: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    rows = []
     theme_mature_cutoff = evaluation_at - _THEME_OBSERVATION_SECONDS
-    for bucket in BUCKETS:
-        items = accum["by_bucket"].get(bucket.label, [])
-        if items:
-            rows.append(_populated_backtest_bucket(
-                bucket.label, items, theme_mature_cutoff, accum
-            ))
-        else:
-            rows.append(_empty_backtest_bucket(bucket.label, accum))
-    return rows
+    return [
+        _backtest_bucket(bucket.label, accum["by_bucket"].get(bucket.label, []), theme_mature_cutoff, accum)
+        for bucket in BUCKETS
+    ]
 
 
 def _backtest_sample_counts(inputs: _ScoreBacktestRun) -> dict[str, Any]:
@@ -1895,14 +1555,11 @@ def _backtest_sample_counts(inputs: _ScoreBacktestRun) -> dict[str, Any]:
     invalid_count = len(inputs.invalid_articles)
     invalid_score_count = sum(1 for article in inputs.invalid_articles if _is_invalid_score(article))
     deduped_total = len(inputs.deduped_all)
-    theme_mapped_total = sum(
-        1 for article in inputs.articles if _mapping_for_article(article).get("mapped_theme")
-    )
-    proxy_mapped_total = sum(
-        1
-        for article in inputs.articles
-        if _mapped_backtest_symbol(_mapping_for_article(article)) is not None
-    )
+    theme_mapped_total = proxy_mapped_total = 0
+    for article in inputs.articles:
+        mapping = _mapping_for_article(article)
+        theme_mapped_total += bool(mapping.get("mapped_theme"))
+        proxy_mapped_total += _mapped_backtest_symbol(mapping) is not None
     proxy_coverage_raw = proxy_mapped_total / total * 100.0 if total else 0.0
     proxy_coverage = round(proxy_coverage_raw, 1)
     noise_rate = round(invalid_count / deduped_total * 100, 1) if deduped_total else 0
@@ -2278,761 +1935,3 @@ def run_score_backtest(days: int = 90, min_score: float | None = None) -> dict[s
         inputs, accum, counts, presentation, cohort_history, optimization, control,
         audited_compatibility, bucket_rows, theme_win_rates,
     )
-
-
-_BACKTEST_DIRECTION_PREFIXES = (
-    "asset_direction",
-    "asset_t1_direction",
-    "asset_t2_direction",
-    "benchmark_direction",
-    "benchmark_t1_direction",
-    "benchmark_t2_direction",
-)
-
-
-def _effective_metric_prefix(row: dict[str, Any], prefix: str) -> str:
-    clustered = f"clustered_{prefix}"
-    return clustered if f"{clustered}_samples" in row else prefix
-
-
-def _active_backtest_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
-    active_rows = []
-    for row in result.get("buckets") or []:
-        if not isinstance(row, dict):
-            continue
-        try:
-            sample_count = int(row.get("samples") or 0)
-        except (TypeError, ValueError):
-            sample_count = 0
-        if sample_count > 0:
-            active_rows.append(row)
-    return active_rows
-
-
-def _backtest_has_publishable_metric(active_rows: list[dict[str, Any]]) -> bool:
-    return any(row.get("theme_follow_sample_sufficient") for row in active_rows) or any(
-        bool(row.get(f"{_effective_metric_prefix(row, prefix)}_sample_sufficient"))
-        for row in active_rows
-        for prefix in _BACKTEST_DIRECTION_PREFIXES
-    )
-
-
-def _render_score_optimization_html(result: dict[str, Any], *, compact: bool) -> str:
-    state = result.get("optimization") or _score_optimization_state(
-        independent_events=0,
-        independent_result_days=0,
-        proxy_coverage=float(result.get("proxy_coverage") or 0),
-    )
-    requirements = state.get("requirements") or {}
-    stage = str(state.get("stage") or "insufficient")
-    color = "#60a5fa" if stage in {"candidate", "posterior_ready"} else "#fbbf24"
-    progress = (
-        f"{str(state.get('scope_label') or '当前统计窗口')} · 有效事件 {int(state.get('independent_events') or 0)}/"
-        f"{int(requirements.get('independent_events') or _OPTIMIZATION_MIN_INDEPENDENT_EVENTS)} · "
-        f"结果日 {int(state.get('independent_result_days') or 0)}/"
-        f"{int(requirements.get('independent_result_days') or _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS)} · "
-        f"代理覆盖 {float(state.get('proxy_coverage') or 0):.2f}%/"
-        f"{float(requirements.get('proxy_coverage') or _OPTIMIZATION_MIN_PROXY_COVERAGE):.2f}% · "
-        f"样本组 {str(state.get('cohort_label') or '仅生产入选信号')}"
-    )
-    roadmap = " → ".join(
-        str(item.get("label") or "") for item in state.get("roadmap") or []
-    )
-    spacing = "margin:8px 0 0;" if compact else "margin:0 0 10px;"
-    return (
-        f'<div class="score-optimization-state" style="{spacing}padding:8px 10px;border-radius:10px;'
-        f'background:{color}12;border:1px solid {color}2e;font-size:11px;line-height:1.55;">'
-        f'<div><b style="color:{color};margin-right:6px;">调参研究资格：{escape_html(state.get("stage_label") or "调参样本待积累")}</b>'
-        f'{escape_html(state.get("recommendation") or "保持现行策略。")} '
-        '<span style="color:var(--color-text-subdue,inherit);">不自动应用</span></div>'
-        f'<div style="color:var(--color-text-subdue,inherit);">{escape_html(progress)}'
-        + '</div><div>指标展示与调参资格分开判断；样本达标不代表模型质量合格。</div>'
-        + (f'<details><summary>后续研究流程</summary>{escape_html(roadmap)}</details>' if roadmap and not compact else "")
-        + '</div>'
-    )
-
-
-def _render_score_cohort_history_html(
-    result: dict[str, Any], *, compact: bool
-) -> str:
-    history = result.get("cohort_history")
-    if not isinstance(history, dict):
-        return ""
-    current_scored = int(history.get("current_scored_signals") or 0)
-    family_scored = int(history.get("family_scored_signals") or 0)
-    if current_scored <= 0 and family_scored <= 0:
-        return ""
-    current_selected = int(history.get("current_selected_signals") or 0)
-    current_days = int(history.get("current_selected_signal_days") or 0)
-    family_selected = int(history.get("family_selected_signals") or 0)
-    family_days = int(history.get("family_selected_signal_days") or 0)
-    versions = int(history.get("version_count") or 0)
-    archived_selected = int(history.get("archived_selected_signals") or 0)
-    family = str(history.get("family") or "当前模型家族")
-    current_version = str(history.get("current_version") or "")
-    fingerprint = current_version.split(":", 1)[-1] if current_version else "—"
-
-    if compact:
-        archived = (
-            f"；旧指纹入选 {archived_selected} 条仅作版本参考"
-            if archived_selected > 0 else ""
-        )
-        text = (
-            f"账本分层：当前指纹 {fingerprint}，全分数 {current_scored} / 入选 {current_selected} / {current_days}日；"
-            f"{family} 家族全分数 {family_scored} / 入选 {family_selected} / {family_days}日"
-            f"（{versions}个指纹）{archived}。"
-        )
-        return (
-            '<div class="score-cohort-compact" style="margin:0 0 8px;padding:7px 9px;border-radius:9px;'
-            'background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 3%),.22);'
-            'font-size:10px;line-height:1.5;color:var(--color-text-subdue,inherit);">'
-            f'{escape_html(text)}</div>'
-        )
-
-    archived_note = (
-        f"旧指纹仍保留 {archived_selected} 条入选信号，供版本对比和漂移检查；"
-        "它们不会被混入当前策略胜率。"
-        if archived_selected > 0
-        else "当前尚无需要隔离的旧指纹入选信号。"
-    )
-    contract_note = (
-        "每次评分契约变更都会建立新的正式队列；新规则应先走影子验证，避免频繁重置当前队列。"
-        if versions > 1
-        else ""
-    )
-    return (
-        '<section class="score-cohort-history">'
-        '<div class="score-cohort-title">样本账本分层</div>'
-        '<div class="score-cohort-grid">'
-        '<div class="score-cohort-card"><span>当前策略正式队列</span>'
-        f'<b>全分数 {escape_html(current_scored)} · 入选 {escape_html(current_selected)}</b>'
-        f'<small>指纹 {escape_html(fingerprint)} · 入选信号日 {escape_html(current_days)}</small></div>'
-        '<div class="score-cohort-card"><span>同模型家族历史参考</span>'
-        f'<b>全分数 {escape_html(family_scored)} · 入选 {escape_html(family_selected)}</b>'
-        f'<small>{escape_html(family)} · {escape_html(versions)}个指纹 · 入选信号日 {escape_html(family_days)}</small></div>'
-        '</div>'
-        f'<div class="score-cohort-note">{escape_html(archived_note)} '
-        f'{escape_html(contract_note)} '
-        '未入选评分同样保留在全分数账本中；需按全分数对照口径独立结算后，才可用于阈值候选。</div>'
-        '</section>'
-    )
-
-
-def _render_audited_compatibility_html(
-    result: dict[str, Any], *, compact: bool
-) -> str:
-    comparison = result.get("audited_compatibility")
-    if not isinstance(comparison, dict):
-        return ""
-    exact = comparison.get("exact_current")
-    bridge = comparison.get("bridge_preview")
-    if not isinstance(exact, dict) or not isinstance(bridge, dict):
-        return ""
-    # Fail closed if a caller constructs a bridge payload that could be
-    # mistaken for formal evidence.  The renderer never promotes such a row.
-    if (
-        comparison.get("formal_gate_effect") is not False
-        or comparison.get("auto_apply") is not False
-        or bridge.get("formal_eligible") is not False
-        or bridge.get("included_in_current_gate") is not False
-        or bridge.get("formal_gate_effect") is not False
-        or bridge.get("auto_apply") is not False
-    ):
-        return ""
-
-    def count(source: dict[str, Any], key: str) -> int:
-        try:
-            return max(0, int(source.get(key) or 0))
-        except (TypeError, ValueError):
-            return 0
-
-    exact_scored = count(exact, "scored")
-    exact_selected = count(exact, "selected")
-    exact_unselected = count(exact, "unselected")
-    exact_days = count(exact, "selected_signal_days")
-    source_total = count(bridge, "source_total")
-    candidate = count(bridge, "candidate")
-    explicit_gpt = count(bridge, "explicit_gpt")
-    unknown = count(bridge, "unknown")
-    selected_candidate = count(bridge, "selected_candidate")
-    candidate_days = count(bridge, "candidate_signal_days")
-    manifest_count = count(bridge, "manifest_count")
-    approval_required = bridge.get("approval_required") is True
-
-    if compact:
-        text = (
-            f"契约分列：Exact current 全分数 {exact_scored} / 入选 {exact_selected}；"
-            f"Bridge preview 源总数 {source_total} → 候选 {candidate}"
-            f"（其中入选 {selected_candidate}），明确 GPT 参与 {explicit_gpt}，未知 {unknown}。"
-            "Bridge 仅作旁路预览，正式门槛贡献为 0。"
-        )
-        return (
-            '<div class="score-bridge-compact" style="margin:0 0 8px;padding:7px 9px;'
-            'border-radius:9px;border:1px solid rgba(96,165,250,.22);'
-            'background:rgba(96,165,250,.07);font-size:10px;line-height:1.5;'
-            'color:var(--color-text-subdue,inherit);">'
-            f'{escape_html(text)}</div>'
-        )
-
-    exact_strategy = str(exact.get("strategy_version") or "")
-    bridge_sources = bridge.get("source_contracts")
-    source_labels = []
-    if isinstance(bridge_sources, list):
-        for source in bridge_sources:
-            if not isinstance(source, dict):
-                continue
-            value = str(source.get("strategy_version") or "")
-            if value:
-                source_labels.append(value.split(":", 1)[-1])
-    source_label = "、".join(source_labels) or "固定历史契约"
-    exact_label = exact_strategy.split(":", 1)[-1] if exact_strategy else "—"
-    note = str(bridge.get("note") or "")
-    return (
-        '<section class="score-bridge-preview">'
-        '<div class="score-bridge-title"><b>经审计兼容历史子集</b>'
-        '<span>Exact current 与 Bridge preview 分列；统计人口绝不合并。</span></div>'
-        '<div class="score-bridge-grid">'
-        '<div class="score-bridge-card"><span>Exact current · 正式队列</span>'
-        f'<b>全分数 {escape_html(exact_scored)} · 入选 {escape_html(exact_selected)}</b>'
-        f'<small>未入选 {escape_html(exact_unselected)} · 入选信号日 {escape_html(exact_days)} · '
-        f'指纹 {escape_html(exact_label)}</small></div>'
-        '<div class="score-bridge-card is-preview"><span>Bridge preview · 旁路预览</span>'
-        f'<b>源总数 {escape_html(source_total)} → 候选 {escape_html(candidate)}</b>'
-        f'<small>候选中入选 {escape_html(selected_candidate)} · 明确 GPT 参与 {escape_html(explicit_gpt)} · '
-        f'未知 {escape_html(unknown)} · 候选信号日 {escape_html(candidate_days)}</small></div>'
-        '</div>'
-        '<div class="score-bridge-note">'
-        f'来源 {escape_html(source_label)} · 审计清单 {escape_html(manifest_count)} 个'
-        f'{"（待审批）" if approval_required else "（已审批）"}。'
-        '<b>formal_gate_effect=false · included_in_current_gate=false · auto_apply=false。</b> '
-        f'{escape_html(note)}</div></section>'
-    )
-
-
-def _render_score_sample_explanation_html(result: dict[str, Any]) -> str:
-    """Explain existing cohorts and maturity without changing their eligibility."""
-    history = result.get("cohort_history")
-    funnel = result.get("eligibility_funnel")
-    if not isinstance(history, dict) or not isinstance(funnel, dict):
-        return ""
-    ledger = funnel.get("ledger") or {}
-    state = result.get("optimization") or {}
-    requirements = state.get("requirements") or {}
-    scored = int(ledger.get("current_contract_scored", history.get("current_scored_signals")) or 0)
-    selected = int(ledger.get("current_contract_selected", history.get("current_selected_signals")) or 0)
-    revisions = int(ledger.get("all_contract_revisions") or 0)
-    events = int(state.get("independent_events") or 0)
-    days = int(state.get("independent_result_days") or 0)
-    need_events = int(requirements.get("independent_events") or _OPTIMIZATION_MIN_INDEPENDENT_EVENTS)
-    need_days = int(requirements.get("independent_result_days") or _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS)
-    missing = []
-    if events < need_events:
-        missing.append(f"已结算独立事件 {events}/{need_events}")
-    if days < need_days:
-        missing.append(f"结果交易日 {days}/{need_days}")
-    coverage = float(state.get("proxy_coverage") or 0)
-    need_coverage = float(requirements.get("proxy_coverage") or _OPTIMIZATION_MIN_PROXY_COVERAGE)
-    if coverage < need_coverage:
-        missing.append(f"行情代理覆盖 {coverage:.2f}%/{need_coverage:.2f}%")
-    if not state.get("control_cohort_ready"):
-        missing.append("入选与未入选对照尚未独立结算充分")
-    if missing:
-        progress = "；".join(missing)
-    elif state.get("can_tune_thresholds") is True and funnel.get("formal_eligible") is True:
-        progress = "调参研究样本条件已满足；不代表模型质量合格，仍不自动调整策略"
-    else:
-        progress = "展示计数已达标，但实际优化资格尚未就绪；展示值有四舍五入，以原有优化状态为准"
-    current = f"当前契约全分数 {scored} 条，其中入选 {selected} 条。"
-    retained = (
-        f"全库历史修订 {revisions} 条仅表示保留规模，含同一信号的修订，不等同独立样本。"
-        if "all_contract_revisions" in ledger else "历史保留规模未提供。"
-    )
-    scope = (
-        "当前为探索或旧缓存视图，不推进正式优化条件。"
-        if funnel.get("formal_eligible") is not True else ""
-    )
-    return (
-        '<details class="score-sample-explanation" style="margin:0 0 8px;font-size:11px;line-height:1.6;">'
-        '<summary>样本口径与积累进度</summary>'
-        '<div>“调参样本待积累”不等于所有指标不可看，也不等于历史记录丢失。</div>'
-        f'<div>{escape_html(current)}{escape_html(retained)}</div>'
-        '<div>历史样本按评分与映射契约分开保留，不自动计入当前队列；'
-        '同模型家族也不等于同一契约，可复用范围需单独确认。</div>'
-        f'<div>调参研究尚缺或当前状态：{escape_html(progress)}。{escape_html(scope)}</div>'
-        '<div>指标展示门槛与策略优化条件不同，以各指标标注为准。'
-        '信号自然日不等于结果交易日；反复刷新不会让 T+1/T+2 提前结算。'
-        '镜像版本本身不决定策略指纹，评分源码、配置或反馈样本变化才可能改变契约。'
-        '不通过降低门槛或混入旧样本消除提示。</div></details>'
-    )
-
-
-def _render_score_eligibility_funnel_html(
-    result: dict[str, Any], *, compact: bool
-) -> str:
-    funnel = result.get("eligibility_funnel")
-    if not isinstance(funnel, dict):
-        return ""
-    ledger = funnel.get("ledger") if isinstance(funnel.get("ledger"), dict) else {}
-    selected = (
-        funnel.get("selected_analysis")
-        if isinstance(funnel.get("selected_analysis"), dict)
-        else {}
-    )
-    control = (
-        funnel.get("control_analysis")
-        if isinstance(funnel.get("control_analysis"), dict)
-        else {}
-    )
-    control_state = result.get("control_cohort")
-    if not isinstance(control_state, dict):
-        control_state = {}
-    if compact:
-        text = (
-            f"资格漏斗：全库修订 {int(ledger.get('all_contract_revisions') or 0)} → "
-            f"当前契约全分数 {int(ledger.get('current_contract_scored') or 0)}；"
-            f"入选 {int(ledger.get('current_contract_selected') or 0)} / "
-            f"未入选 {int(ledger.get('current_contract_unselected') or 0)}；"
-            f"对照 T+1 已结算事件 {int(control.get('t1_settled_event_results') or 0)}。"
-        )
-        return (
-            '<div class="score-funnel-compact" style="margin:0 0 8px;padding:7px 9px;border-radius:9px;'
-            'border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 18%),.12);'
-            'font-size:10px;line-height:1.5;color:var(--color-text-subdue,inherit);">'
-            f'{escape_html(text)}</div>'
-        )
-
-    def card(label: str, value: object, note: str) -> str:
-        return (
-            '<div class="score-funnel-card">'
-            f'<span>{escape_html(label)}</span><b>{escape_html(int(value or 0))}</b>'
-            f'<small>{escape_html(note)}</small></div>'
-        )
-
-    return (
-        '<section class="score-funnel">'
-        '<div class="score-funnel-title"><b>样本资格漏斗</b>'
-        '<span>先看同一精确契约的人口，再分别查看入选与未入选的后验结算。</span></div>'
-        '<div class="score-funnel-label">账本人口（信号单位）</div>'
-        '<div class="score-funnel-grid">'
-        + card("全库历史修订", ledger.get("all_contract_revisions"), "仅作历史规模参考")
-        + card("当前契约全分数", ledger.get("current_contract_scored"), "禁止并入旧契约")
-        + card("冻结入选", ledger.get("current_contract_selected"), "生产入选口径")
-        + card("冻结未入选", ledger.get("current_contract_unselected"), "独立对照总体")
-        + '</div><div class="score-funnel-label">入选分析（信号 → 事件结果）</div>'
-        '<div class="score-funnel-grid">'
-        + card("查询入选", selected.get("query_rows"), "当前窗口最终修订")
-        + card("有效分数", selected.get("valid_score"), "去重并排除无效分数")
-        + card("代理可用", selected.get("proxy_mapped"), "冻结行情代理")
-        + card(
-            "T+1独立事件",
-            selected.get("t1_independent_events"),
-            f"{int(selected.get('t1_independent_result_days') or 0)}个结果日",
-        )
-        + '</div><div class="score-funnel-label">未入选独立对照（信号 → 严格T+1结果）</div>'
-        '<div class="score-funnel-grid">'
-        + card("对照记录", control.get("recorded"), "冻结 selected=false")
-        + card("有效分数", control.get("valid_score"), "全局去重后分组")
-        + card("代理可用", control.get("proxy_mapped"), "不使用今日映射回填")
-        + card(
-            "T+1已结算事件",
-            control.get("t1_settled_event_results"),
-            f"{int(control.get('t1_independent_result_days') or 0)}个结果日",
-        )
-        + '</div><div class="score-funnel-note">'
-        f'{escape_html(funnel.get("note") or "")} '
-        f'当前对照状态：{escape_html(control_state.get("status_label") or "待积累")}；'
-        '未成熟时不展示组间胜率差，也不生成阈值候选。</div></section>'
-    )
-
-
-def _score_sample_label(result: dict[str, Any]) -> str:
-    if str(result.get("selection_policy") or "") != "explicit_min_score":
-        return "入选去重信号"
-    try:
-        min_score = float(result.get("min_score"))
-    except (TypeError, ValueError):
-        min_score = math.nan
-    return "全分数去重信号" if min_score == 0.0 else "查询去重信号"
-
-
-def render_backtest_compact_html(
-    result: dict[str, Any], mapping_validation: dict[str, Any] | None = None
-) -> str:
-    """Render the homepage status strip for production-selection history.
-
-    Full bucket, horizon and confidence-interval details belong on the model
-    quality page.  This view answers only whether the evidence is mature and
-    how much retained production-selected history currently exists.
-    """
-    try:
-        active_rows = _active_backtest_rows(result)
-    except (TypeError, ValueError):
-        active_rows = []
-    has_publishable_metric = _backtest_has_publishable_metric(active_rows)
-    history_status = str(result.get("history_status") or "")
-    if has_publishable_metric:
-        badge = "已达统计门槛"
-        badge_color = "#34d399"
-    elif history_status == "legacy":
-        badge = "短期缓存"
-        badge_color = "#a1a1aa"
-    else:
-        badge = "当前策略样本积累中"
-        badge_color = "#fbbf24"
-
-    selection_policy = str(result.get("selection_policy") or "")
-    if selection_policy == "stored_aggregation_threshold":
-        policy_label = "生产入选口径"
-    elif selection_policy == "explicit_min_score":
-        policy_label = "自定义分数口径"
-    else:
-        policy_label = "当前可用口径"
-
-    start_date = result.get("actual_start_date") or "尚无快照"
-    end_date = result.get("actual_end_date") or "—"
-    sample_count = result.get("deduped_samples", 0)
-    has_samples = bool(sample_count) if isinstance(sample_count, (int, float)) else False
-    proxy_coverage = (
-        result.get("proxy_coverage", result.get("mapping_coverage", 0))
-        if has_samples else "—"
-    )
-    proxy_display = f"{proxy_coverage}%" if has_samples else "—"
-    if has_publishable_metric:
-        maturity = "已有指标达到展示门槛；不代表调参研究样本条件满足。"
-    elif history_status == "legacy":
-        maturity = "当前仅有短期缓存，不代表请求的完整历史窗口。"
-    elif not has_samples:
-        maturity = "尚无有效信号快照；胜率与收益结论暂不展示。"
-    else:
-        maturity = "样本仍在积累，暂不据此展示胜率或收益结论。"
-    min_samples = result.get("min_statistical_samples", _MIN_STATISTICAL_SAMPLES)
-    min_days = result.get("min_independent_result_days", _MIN_INDEPENDENT_RESULT_DAYS)
-    score_html = (
-        '<div class="score-validity-compact" style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;padding:2px;">'
-        '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:9px;">'
-        '<div><div style="font-size:13px;font-weight:850;color:var(--color-text-base,inherit);">AI评分有效性</div>'
-        f'<div style="font-size:11px;color:var(--color-text-subdue,inherit);margin-top:2px;">{escape_html(policy_label)} · '
-        f'请求{escape_html(result.get("requested_days", result.get("days", 0)))}天，实际覆盖{escape_html(result.get("actual_window_days", 0))}天 · '
-        f'{escape_html(start_date)} 至 {escape_html(end_date)}</div></div>'
-        f'<div style="font-size:10px;font-weight:750;white-space:nowrap;color:{badge_color};border:1px solid {badge_color};'
-        f'border-radius:999px;padding:3px 7px;opacity:.9;">{escape_html(badge)}</div></div>'
-        f'{_render_score_optimization_html(result, compact=True)}'
-        f'{_render_score_cohort_history_html(result, compact=True)}'
-        f'{_render_audited_compatibility_html(result, compact=True)}'
-        f'{_render_score_eligibility_funnel_html(result, compact=True)}'
-        f'{_render_score_sample_explanation_html(result)}'
-        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-bottom:8px;">'
-        '<div style="padding:7px 8px;border-radius:9px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 3%),.3);">'
-        f'<span style="display:block;font-size:10px;color:var(--color-text-subdue,inherit);">{escape_html(_score_sample_label(result))}</span><b>{escape_html(result.get("deduped_samples", 0))}</b></div>'
-        '<div style="padding:7px 8px;border-radius:9px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 3%),.3);">'
-        f'<span style="display:block;font-size:10px;color:var(--color-text-subdue,inherit);">信号自然日</span><b>{escape_html(result.get("unique_signal_days", 0))}</b></div>'
-        '<div style="padding:7px 8px;border-radius:9px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 3%),.3);">'
-        f'<span style="display:block;font-size:10px;color:var(--color-text-subdue,inherit);">行情代理覆盖</span><b>{escape_html(proxy_display)}</b></div>'
-        '</div>'
-        '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:10px;line-height:1.45;">'
-        f'<span style="color:var(--color-text-subdue,inherit);">{escape_html(maturity)} 价格指标需 n≥{escape_html(min_samples)} 且独立结果交易日≥{escape_html(min_days)}；主题复现需观察满72小时的样本≥{escape_html(min_samples)}、信号自然日≥{escape_html(min_days)}。历史关联，非交易回测。</span>'
-        '<span class="quality-card-entry"><a href="/quality" style="color:var(--color-primary,inherit);text-decoration:none;white-space:nowrap;">完整统计 →</a></span>'
-        '</div></div>'
-    )
-    if mapping_validation is not None:
-        score_html += render_mapping_validation_compact_html(mapping_validation)
-    # Only the complete worker snapshot opts into full details. Other compact
-    # callers retain their lightweight input contract (including sparse buckets).
-    if result.get("_include_full_research") is True:
-        score_html += (
-            '<details class="quality-full-statistics"><summary>完整市场指标</summary>'
-            + render_backtest_html(result, mapping_validation, include_overview=False)
-            + '</details>'
-        )
-    return _quality_page(result, score_html)
-
-
-def _quality_page(result: dict[str, Any], research_html: str) -> str:
-    return (
-        render_quality_overview(result)
-        + '<details class="quality-market-research" style="margin:16px 0;line-height:1.7;">'
-        '<summary style="cursor:pointer;font-weight:650;">市场研究与历史统计（仅事后参考）</summary>'
-        '<p>以下门槛只用于市场统计与调参研究，不代表解释质量；'
-        '无需等到这些门槛满足，就可以核对具体新闻。历史契约保留但不混算。</p>'
-        + research_html + '</details>'
-    )
-
-
-def _backtest_percentage(value: Any, digits: int = 1) -> str:
-    return f"{float(value):.{digits}f}%" if isinstance(value, (int, float)) else "—"
-
-
-def render_backtest_html(
-    result: dict[str, Any], mapping_validation: dict[str, Any] | None = None,
-    *, include_overview: bool = True,
-) -> str:
-    min_samples = int(result.get("min_statistical_samples") or _MIN_STATISTICAL_SAMPLES)
-    min_result_days = int(
-        result.get("min_independent_result_days") or _MIN_INDEPENDENT_RESULT_DAYS
-    )
-    active_rows = _active_backtest_rows(result)
-    has_publishable_metric = _backtest_has_publishable_metric(active_rows)
-    if has_publishable_metric:
-        badge = "已达统计门槛"
-    elif result.get("history_status") == "legacy":
-        badge = "短期缓存"
-    else:
-        badge = "当前策略样本积累中"
-
-    def metric_detail(row: dict[str, Any], prefix: str) -> str:
-        samples = int(row.get(f"{prefix}_samples") or 0)
-        unique_days = int(row.get(f"{prefix}_unique_days") or 0)
-        ci = row.get(f"{prefix}_win_rate_ci95") or {}
-        parts = [f"n={samples}", f"{unique_days}个独立交易日"]
-        if bool(row.get(f"{prefix}_sample_sufficient")) and (
-            isinstance(ci, dict) and isinstance(ci.get("lower"), (int, float))
-        ):
-            parts.append(f"95%CI {ci['lower']:.1f}–{ci['upper']:.1f}%")
-        return " · ".join(parts)
-
-    def rate_metric(row: dict[str, Any], label: str, prefix: str) -> str:
-        effective_prefix = _effective_metric_prefix(row, prefix)
-        sufficient = bool(row.get(f"{effective_prefix}_sample_sufficient"))
-        display_value = (
-            _backtest_percentage(row.get(f"{effective_prefix}_win_rate")) if sufficient else "待积累"
-        )
-        return (
-            f'<div class="score-validity-metric{"" if sufficient else " is-pending"}">'
-            f'<span>{escape_html(label)}</span>'
-            f'<b>{escape_html(display_value)}</b>'
-            f'<small>{escape_html(metric_detail(row, effective_prefix))}</small>'
-            '</div>'
-        )
-
-    def return_metric(
-        row: dict[str, Any],
-        label: str,
-        value_key: str,
-        samples_key: str,
-        result_days_key: str,
-    ) -> str:
-        clustered_value_key = f"clustered_{value_key}"
-        clustered_samples_key = f"clustered_{samples_key}"
-        clustered_days_key = (
-            f"clustered_{samples_key.removesuffix('_samples')}_unique_days"
-        )
-        if clustered_samples_key in row:
-            value_key = clustered_value_key
-            samples_key = clustered_samples_key
-            result_days_key = clustered_days_key
-        samples = int(row.get(samples_key) or 0)
-        result_days = int(row.get(result_days_key) or 0)
-        sufficient = samples >= min_samples and result_days >= min_result_days
-        display_value = _backtest_percentage(row.get(value_key), 3) if sufficient else "待积累"
-        return (
-            f'<div class="score-validity-metric{"" if sufficient else " is-pending"}">'
-            f'<span>{escape_html(label)}</span><b>{escape_html(display_value)}</b>'
-            f'<small>n={escape_html(samples)} · {escape_html(result_days)}个独立交易日</small>'
-            '</div>'
-        )
-
-    rows = []
-    for row in active_rows:
-        themes = "、".join(f"{x['theme']}({x['count']})" for x in row.get("top_themes", [])[:3]) or "-"
-        # Old cached results without a maturity denominator cannot publish a
-        # recurrence rate under the corrected observation contract.
-        sample_count = int(row.get("theme_follow_samples") or 0)
-        signal_days = int(row.get("theme_follow_unique_days") or 0)
-        pending_count = row.get("theme_follow_pending_samples")
-        pending_label = "未知" if pending_count is None else str(int(pending_count))
-        recurrence_sufficient = (
-            sample_count >= min_samples and signal_days >= min_result_days
-        )
-        recurrence_value = (
-            _backtest_percentage(row.get("theme_follow_rate")) if recurrence_sufficient else "待积累"
-        )
-        direction_specs = (
-            ("映射资产 T0方向", "asset_direction"),
-            ("映射资产 T+1方向", "asset_t1_direction"),
-            ("映射资产 T+2方向", "asset_t2_direction"),
-            ("上证基准 T0方向", "benchmark_direction"),
-            ("上证基准 T+1方向", "benchmark_t1_direction"),
-            ("上证基准 T+2方向", "benchmark_t2_direction"),
-        )
-        direction_cards = "".join(
-            rate_metric(row, label, prefix)
-            for label, prefix in direction_specs
-            if int(
-                row.get(f"{_effective_metric_prefix(row, prefix)}_samples") or 0
-            ) > 0
-        )
-        direction_html = (
-            '<div class="score-validity-group-title">方向关联</div>'
-            '<div class="score-validity-metrics">'
-            f'{direction_cards}</div>'
-            if direction_cards
-            else '<div class="score-validity-wait">行情结果尚未形成；收盘数据到齐后展示 T0/T+1/T+2 方向关联。</div>'
-        )
-        return_specs = (
-            ("T+1目标日单日毛收益", "t1_avg_signal_return_pct", "t1_signal_return_samples", "asset_t1_direction_unique_days"),
-            ("T+1目标日单日毛超额", "t1_avg_excess_return_pct", "t1_excess_return_samples", "asset_t1_direction_unique_days"),
-            ("T+2目标日单日毛超额", "t2_avg_excess_return_pct", "t2_excess_return_samples", "asset_t2_direction_unique_days"),
-        )
-        return_cards = "".join(
-            return_metric(row, label, value_key, samples_key, days_key)
-            for label, value_key, samples_key, days_key in return_specs
-            if int(
-                row.get(f"clustered_{samples_key}")
-                if f"clustered_{samples_key}" in row
-                else row.get(samples_key) or 0
-            ) > 0
-        )
-        return_html = (
-            '<div class="score-validity-group-title">目标日收益关联</div>'
-            f'<div class="score-validity-metrics">{return_cards}</div>'
-            if return_cards else ""
-        )
-        rows.append(
-            '<div class="score-validity-row" style="padding:10px 11px;margin-bottom:8px;border-radius:13px;'
-            'background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 5%),0.34);'
-            'border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 18%),0.12);font-size:12px;">'
-            '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">'
-            f'<div style="font-weight:850;color:var(--color-text-base,inherit);font-size:13px;">{escape_html(row["bucket"])}</div>'
-            f'<div style="font-size:11px;color:var(--color-text-subdue,inherit);">样本 {escape_html(row["samples"])} · 信号自然日 {escape_html(row.get("unique_signal_days", 0))}</div>'
-            '</div>'
-            '<div class="score-validity-metrics">'
-            f'<div class="score-validity-metric"><span>均分</span><b>{escape_html(row["avg_score"])}</b></div>'
-            f'<div class="score-validity-metric"><span>行情代理覆盖</span><b>{escape_html(row["mapping_coverage"])}%</b></div>'
-            f'<div class="score-validity-metric{"" if recurrence_sufficient else " is-pending"}"><span>72小时主题复现</span><b>{escape_html(recurrence_value)}</b><small>已观察满72小时 n={escape_html(sample_count)} · {escape_html(signal_days)}个成熟信号自然日 · 待观察 {escape_html(pending_label)}条（不计成功或失败）</small></div>'
-            '</div>'
-            f'{direction_html}{return_html}'
-            '<div class="score-validity-themes">'
-            '<span style="display:block;margin-bottom:3px;color:var(--color-text-subdue,inherit);font-size:11px;font-weight:650;">高频主题</span>'
-            f'<div style="color:var(--color-text-base,inherit);font-size:12px;line-height:1.45;white-space:normal;overflow-wrap:anywhere;word-break:break-word;">{escape_html(themes)}</div>'
-            '</div>'
-            '</div>'
-        )
-    rows_html = "".join(rows) if rows else '<div style="color:var(--color-text-subdue,inherit);padding:18px;text-align:center;">暂无足够样本</div>'
-    theme_rows = []
-    def clustered_theme_sample_count(theme_row: dict[str, Any]) -> int:
-        if "clustered_t1_samples" in theme_row:
-            return max(
-                int(theme_row.get("clustered_t1_samples") or 0),
-                int(theme_row.get("clustered_t2_samples") or 0),
-            )
-        return max(
-            int(theme_row.get("t1_samples") or 0),
-            int(theme_row.get("t2_samples") or 0),
-        )
-
-    ranked_themes = sorted(
-        result.get("theme_win_rates", {}).items(),
-        key=lambda item: (
-            clustered_theme_sample_count(item[1]),
-            int(item[1].get("count") or 0),
-        ),
-        reverse=True,
-    )[:6]
-    for theme, t in ranked_themes:
-        posterior_samples = clustered_theme_sample_count(t)
-        if posterior_samples <= 0:
-            continue
-        t1_prefix = "clustered_t1" if "clustered_t1_samples" in t else "t1"
-        t2_prefix = "clustered_t2" if "clustered_t2_samples" in t else "t2"
-        t1_sufficient = bool(t.get(f"{t1_prefix}_sample_sufficient"))
-        t2_sufficient = bool(t.get(f"{t2_prefix}_sample_sufficient"))
-        t1 = _backtest_percentage(t.get(f"{t1_prefix}_win_rate")) if t1_sufficient else "待积累"
-        t2 = _backtest_percentage(t.get(f"{t2_prefix}_win_rate")) if t2_sufficient else "待积累"
-        t1_ci = t.get(f"{t1_prefix}_win_rate_ci95") or {}
-        t2_ci = t.get(f"{t2_prefix}_win_rate_ci95") or {}
-        t1_detail = f"n={int(t.get(f'{t1_prefix}_samples') or 0)}/{int(t.get(f'{t1_prefix}_unique_days') or 0)}日"
-        t2_detail = f"n={int(t.get(f'{t2_prefix}_samples') or 0)}/{int(t.get(f'{t2_prefix}_unique_days') or 0)}日"
-        if t1_sufficient and isinstance(t1_ci, dict) and isinstance(t1_ci.get("lower"), (int, float)):
-            t1_detail += f" CI {t1_ci['lower']:.1f}–{t1_ci['upper']:.1f}%"
-        if t2_sufficient and isinstance(t2_ci, dict) and isinstance(t2_ci.get("lower"), (int, float)):
-            t2_detail += f" CI {t2_ci['lower']:.1f}–{t2_ci['upper']:.1f}%"
-        symbols = "/".join(str(item) for item in t.get("asset_symbols", [])) or "无行情代理"
-        theme_rows.append(
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 8px;'
-            'border-radius:8px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl)+4%),0.26);margin-bottom:5px;'
-            'font-size:12px;">'
-            f'<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'
-            f'<span style="font-weight:700;color:var(--color-text-base,inherit);">{escape_html(theme)}</span>'
-            f'<span style="color:var(--color-text-subdue,inherit);font-size:11px;margin-left:5px;">信号n={escape_html(t.get("count"))} · 后验n={escape_html(posterior_samples)} · {escape_html(symbols)} · 均分{escape_html(t.get("avg_score"))}</span></div>'
-            f'<div style="flex-shrink:0;color:var(--color-text-subdue,inherit);font-size:11px;text-align:right;line-height:1.45;">'
-            f'<div>T+1 {escape_html(t1)} · {escape_html(t1_detail)}</div>'
-            f'<div>T+2 {escape_html(t2)} · {escape_html(t2_detail)}</div></div></div>'
-        )
-    theme_html = (
-        '<div style="margin-top:12px;">'
-        '<div style="font-size:12px;color:var(--color-text-subdue,inherit);margin-bottom:6px;font-weight:650;">'
-        'AI 主题 → 历史后验方向关联</div>'
-        + "".join(theme_rows)
-        + '</div>'
-    ) if theme_rows else ""
-    maturity_message = (
-        "已有指标达到展示门槛；不代表调参研究样本条件满足。"
-        if has_publishable_metric
-        else f"价格指标需 n≥{min_samples} 且独立结果交易日≥{min_result_days}；主题复现需观察满72小时的样本≥{min_samples}、信号自然日≥{min_result_days}。未满观察期不算失败。"
-    )
-    score_html = (
-        '<div class="score-validity" style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;padding:2px 2px 8px;max-width:100%;overflow:hidden;">'
-        '<style>'
-        '.score-validity *{box-sizing:border-box;}'
-        '.score-validity-summary{font-size:12px;color:var(--color-text-subdue,inherit);line-height:1.45;min-width:0;}'
-        '.score-validity-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:10px;min-width:0;}'
-        '.score-validity-badge{font-size:11px;color:#fbbf24;background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.22);padding:4px 8px;border-radius:999px;white-space:nowrap;flex-shrink:0;}'
-        '.score-validity-maturity{margin-bottom:10px;padding:8px 10px;border-radius:10px;background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.16);font-size:11px;line-height:1.5;color:var(--color-text-subdue,inherit);}'
-        '.score-validity-maturity b{color:#fbbf24;margin-right:5px;}'
-        '.score-validity-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-bottom:8px;}'
-        '.score-validity-metric{min-width:0;border-radius:9px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 2%),0.28);padding:6px 7px;}'
-        '.score-validity-metric.is-pending b{color:var(--color-text-subdue,inherit);font-weight:650;}'
-        '.score-validity-metric span{display:block;color:var(--color-text-subdue,inherit);font-size:11px;margin-bottom:2px;}'
-        '.score-validity-metric b{display:block;color:var(--color-text-base,inherit);font-size:13px;line-height:1.2;overflow-wrap:anywhere;}'
-        '.score-validity-metric small{display:block;color:var(--color-text-subdue,inherit);font-size:10px;line-height:1.4;margin-top:3px;overflow-wrap:anywhere;}'
-        '.score-validity-group-title{font-size:11px;color:var(--color-text-subdue,inherit);font-weight:650;margin:9px 0 5px;}'
-        '.score-validity-wait{font-size:11px;color:var(--color-text-subdue,inherit);padding:7px 8px;margin-bottom:8px;border-radius:8px;border:1px dashed hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 18%),0.18);}'
-        '.score-validity-note{font-size:11px;color:var(--color-text-subdue,inherit);line-height:1.55;margin-top:8px;overflow-wrap:anywhere;}'
-        '.score-validity-note summary{cursor:pointer;font-weight:650;}'
-        '.score-validity-note div{margin-top:6px;}'
-        '.score-cohort-history{margin:0 0 10px;padding:9px 10px;border-radius:11px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 3%),.2);border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 18%),.12);}'
-        '.score-cohort-title{font-size:11px;color:var(--color-text-subdue,inherit);font-weight:700;margin-bottom:6px;}'
-        '.score-cohort-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;}'
-        '.score-cohort-card{min-width:0;padding:7px 8px;border-radius:9px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 5%),.28);}'
-        '.score-cohort-card span,.score-cohort-card small{display:block;color:var(--color-text-subdue,inherit);font-size:10px;line-height:1.45;overflow-wrap:anywhere;}'
-        '.score-cohort-card b{display:block;color:var(--color-text-base,inherit);font-size:13px;margin:2px 0;overflow-wrap:anywhere;}'
-        '.score-cohort-note{font-size:10px;color:var(--color-text-subdue,inherit);line-height:1.55;margin-top:6px;}'
-        '.score-bridge-preview{margin:0 0 10px;padding:9px 10px;border-radius:11px;background:rgba(96,165,250,.06);border:1px solid rgba(96,165,250,.2)}'
-        '.score-bridge-title{display:flex;justify-content:space-between;gap:8px;font-size:11px;line-height:1.45}.score-bridge-title span,.score-bridge-note{color:var(--color-text-subdue,inherit)}'
-        '.score-bridge-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin-top:7px}.score-bridge-card{min-width:0;padding:7px 8px;border-radius:9px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 5%),.28)}.score-bridge-card.is-preview{border:1px dashed rgba(96,165,250,.3)}'
-        '.score-bridge-card span,.score-bridge-card small{display:block;color:var(--color-text-subdue,inherit);font-size:10px;line-height:1.45;overflow-wrap:anywhere}.score-bridge-card b{display:block;color:var(--color-text-base,inherit);font-size:13px;margin:2px 0;overflow-wrap:anywhere}.score-bridge-note{font-size:10px;line-height:1.55;margin-top:7px}.score-bridge-note b{color:#60a5fa}'
-        '.score-funnel{margin:0 0 10px;padding:9px 10px;border-radius:11px;border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 18%),.12);}'
-        '.score-funnel-title{display:flex;justify-content:space-between;gap:8px;font-size:11px;line-height:1.45}.score-funnel-title span,.score-funnel-label,.score-funnel-note{color:var(--color-text-subdue,inherit)}'
-        '.score-funnel-label{font-size:10px;font-weight:650;margin:8px 0 4px}.score-funnel-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}'
-        '.score-funnel-card{min-width:0;padding:6px 7px;border-radius:8px;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 3%),.24)}.score-funnel-card span,.score-funnel-card small{display:block;font-size:10px;line-height:1.4;color:var(--color-text-subdue,inherit);overflow-wrap:anywhere}.score-funnel-card b{display:block;font-size:13px;color:var(--color-text-base,inherit);margin:2px 0}.score-funnel-note{font-size:10px;line-height:1.5;margin-top:7px}'
-        '@media (max-width:520px){.score-funnel-title,.score-bridge-title{display:block}.score-funnel-title span,.score-bridge-title span{display:block;margin-top:2px}.score-funnel-grid,.score-bridge-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}'
-        '@media (max-width:380px){.score-validity-top{flex-direction:column;}.score-validity-badge{align-self:flex-start;}.score-validity-metrics{grid-template-columns:repeat(2,minmax(0,1fr))!important;}}'
-        '</style>'
-        '<div class="score-validity-top">'
-        f'<div class="score-validity-summary">请求窗口 {escape_html(result.get("requested_days", result.get("days")))}天 · '
-        f'实际 {escape_html(result.get("actual_start_date") or "尚无快照")} 至 {escape_html(result.get("actual_end_date") or "—")} '
-        f'({escape_html(result.get("actual_window_days", 0))}天) · {escape_html(_score_sample_label(result))} {escape_html(result.get("deduped_samples"))} · '
-        f'信号自然日 {escape_html(result.get("unique_signal_days", 0))}</div>'
-        f'<div class="score-validity-badge">{escape_html(badge)}</div>'
-        '</div>'
-        f'{_render_score_optimization_html(result, compact=False)}'
-        f'{_render_score_cohort_history_html(result, compact=False)}'
-        f'{_render_audited_compatibility_html(result, compact=False)}'
-        f'{_render_score_eligibility_funnel_html(result, compact=False)}'
-        f'{_render_score_sample_explanation_html(result)}'
-        f'<div class="score-validity-maturity"><b>{escape_html(badge)}</b>{escape_html(maturity_message)}</div>'
-        f'{rows_html}'
-        f'{theme_html}'
-        '<details class="score-validity-note"><summary>口径与限制</summary><div>'
-        f'{escape_html(result.get("note"))} '
-        f'数据源：{escape_html(result.get("data_source", "legacy_news_cache"))}；原始{escape_html(result.get("raw_samples"))}条，'
-        f'原子事件去重{escape_html(result.get("dedupe_removed"))}条，事后剔除{escape_html(result.get("invalid_samples"))}条。'
-        f'行情代理覆盖率 {escape_html(result.get("proxy_coverage", result.get("mapping_coverage", 0)))}%；'
-        f'聚类身份回退 {escape_html(result.get("cluster_identity_fallback_samples", 0))} 条，'
-        f'不可聚类指标观察 {escape_html(result.get("unclusterable_metric_observations", 0))} 条，'
-        f'结果日无法确定 {escape_html(result.get("cluster_result_date_unavailable_observations", 0))} 条。</div></details>'
-        '</div>'
-    )
-    if mapping_validation is not None:
-        score_html += render_mapping_validation_html(mapping_validation)
-    return _quality_page(result, score_html) if include_overview else score_html

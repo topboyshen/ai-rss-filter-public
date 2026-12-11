@@ -28,8 +28,9 @@ SOURCE_FILES = ("services/receiver_drain_transfer.py", "services/receiver_drain_
                 "services/receiver_drain_control.py",
                 "services/sender_drain_contract.py", "services/admission_fence.py",
                 "services/admission_http.py", "services/webhook_receipts.py", "routes/webhook_routes.py",
-                "services/webhook_queue.py", "services/webhook_tasks.py",
-                "routes/security.py", "utils/helpers.py", "core/user_feedback.py", "db/database.py", "app.py")
+                "services/webhook_queue.py", "services/webhook_tasks.py", "utils/environment.py",
+                "routes/security.py", "utils/helpers.py", "core/user_feedback.py", "db/database.py",
+                "db/quality_queries.py", "db/query_support.py", "app.py")
 REQUEST_KEYS = {"schema", "operation_id", "stop_operation_id", "generation", "receiver_binding",
                 "receiver_manifest_sha256", "source_sha256", "spool", "spool_identity",
                 "sender_bundle", "sender_manifest_sha256", "sender_binding", "postgres_identity",

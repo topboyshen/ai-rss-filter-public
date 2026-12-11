@@ -13,6 +13,13 @@ from services.briefing_reading import render_briefing_reading_html
 from services.quant_market_context import attach_quant_market_context
 from core.digest_engine import (
     aggregate_themes,
+    briefing_market_impact,
+    briefing_overall_assessment,
+    briefing_risk_alert,
+    briefing_signal_count,
+    briefing_theme_insight,
+    infer_theme_direction,
+    local_briefing_grounding,
     briefing_evidence_fingerprint,
     briefing_representative_articles,
     briefing_source_confirmation,
@@ -313,14 +320,6 @@ def _is_briefing_noise(article, cfg=None):
     return any(pattern in text for pattern in noise_patterns) and not any(pattern in text for pattern in protect_patterns)
 
 
-def _briefing_theme_insight(group, max_score):
-    event_count = len(group)
-    update_count = sum(max(1, int(article.get("duplicate_count") or 1)) for article in group)
-    if event_count == 1:
-        return f"单条 {max_score:.1f} 分信号，处于观察窗口"
-    return f"{event_count} 个去重事件、{update_count} 条更新，最高 {max_score:.1f} 分"
-
-
 def _briefing_why_now(group, hours):
     """Build a source-title-anchored reason without another model call."""
     top = group[0]
@@ -332,28 +331,6 @@ def _briefing_why_now(group, hours):
         title = title[:53].rstrip() + "…"
     title = title or "该高分事件"
     return f"近{hours}小时出现“{title}”，已进入主题观察窗口"
-
-
-def _briefing_overall_assessment(themes, hours):
-    if not themes:
-        return "暂无有效高分情报"
-    summary = "；".join(
-        f"{theme_display_name(theme.get('theme', '高分情报'))}"
-        f"（{theme.get('direction', '中性')}）"
-        for theme in themes[:3]
-    )
-    return f"近{hours}小时主线：{summary}"
-
-
-def _briefing_market_impact(themes):
-    directions = {theme.get("direction") for theme in themes}
-    if "看多" in directions and "看空" in directions:
-        return "政策利好与市场风险信号并存，优先观察指数修复、成交额和市场广度"
-    if "看空" in directions:
-        return "风险信号占优，优先观察市场广度、成交额和政策对冲是否改善"
-    if "看多" in directions:
-        return "利好信号占优，仍需用成交放大和价格趋势验证持续性"
-    return "方向尚未形成共识，等待更多事件与资产价格反馈"
 
 
 def _prepare_briefing_candidates(articles_info, *, limit, cfg=None):
@@ -452,13 +429,14 @@ def local_briefing_from_articles(articles_info, hours=24, limit=None, cfg=None):
             impact_parts.append(f"影响资产：{analysis['assets']}")
         if analysis.get("sectors"):
             impact_parts.append(f"关注板块：{analysis['sectors']}")
-        from core.digest_engine import infer_theme_direction
+        signal_count = briefing_signal_count(group)
+        direction = infer_theme_direction(group)
         theme_result = {
             "theme": tag,
             "theme_display_name": theme_display_name(tag),
-            "direction": infer_theme_direction(group),
+            "direction": direction,
             "importance": round(max_score * 0.7 + avg_score * 0.3, 1),
-            "insight": _briefing_theme_insight(group, max_score),
+            "insight": briefing_theme_insight(len(group), signal_count, max_score),
             "source_confirmation": briefing_source_confirmation(group),
             "action": analysis.get("watch", "关注后续验证"),
             # The score rationale belongs to the scoring card.  Repeating it
@@ -468,46 +446,30 @@ def local_briefing_from_articles(articles_info, hours=24, limit=None, cfg=None):
             "market_impact": "；".join(impact_parts) or "等待资产价格确认",
             "articles": briefing_representative_articles(group, limit=3),
             "evidence_fingerprint": briefing_evidence_fingerprint(group),
-            "signal_count": sum(max(1, int(a.get("duplicate_count") or 1)) for a in group),
+            "signal_count": signal_count,
             "source_count": source_count,
             "top_event_source_count": top_event_source_count,
             "latest_at": max(int(a.get("created_at") or 0) for a in group),
         }
         if assembly_enabled:
-            theme_result["grounding"] = {
-                "status": "local_derived",
-                "fields": {
-                    field: {"status": "local_derived", "reason": "deterministic_rule"}
-                    for field in ("insight", "why_it_matters", "market_impact", "action")
-                },
-            }
+            theme_result["grounding"] = local_briefing_grounding()
             theme_result["direction_validation"] = {
                 "status": "local_consensus",
-                "evidence_direction": infer_theme_direction(group),
+                "evidence_direction": direction,
             }
         themes.append(theme_result)
     themes.sort(key=briefing_theme_sort_key, reverse=True)
     theme_limit = normalize_briefing_policy(cfg)["max_themes"] if assembly_enabled else 4
     themes = themes[:theme_limit]
-    bearish = next(
-        (
-            theme for theme in themes
-            if theme.get("direction") == "看空" and float(theme.get("importance") or 0) >= 8.0
-        ),
-        None,
-    )
     result = {
         "themes": themes,
-        "overall_assessment": _briefing_overall_assessment(themes, hours),
-        "market_impact": _briefing_market_impact(themes) if filtered_articles else "",
+        "overall_assessment": briefing_overall_assessment(themes, hours),
+        "market_impact": briefing_market_impact(themes) if filtered_articles else "",
         "background": "",
         "why_it_matters": (
             "仅汇总入选主题及其来源支持情况" if assembly_enabled else ""
         ),
-        "risk_alert": (
-            f"{bearish.get('theme')}出现高分看空信号，注意下跌扩散与流动性压力"
-            if bearish else ""
-        ),
+        "risk_alert": briefing_risk_alert(themes),
         "action_hint": "优先查看近期高分主题及其价格反馈",
         "confidence": min(0.86, 0.5 + 0.03 * len(filtered_articles)) if filtered_articles else 0.0,
         "article_count": len(filtered_articles),

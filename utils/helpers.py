@@ -75,10 +75,6 @@ SCORE_RE = re.compile(r'\u2b50(\d+(?:\.\d+)?)')
 # 用顺序控制优先级：先匹配 🌊，失败则匹配其他情绪图标
 TAG_RE_WAVE = re.compile(r'\U0001f30a\s*([^\]|]+)')
 TAG_RE_EMOJI = re.compile(r'(?:\U0001f4c8|\U0001f4c9|\u2696\ufe0f)\s*([^\]|]+)')
-DISPLAY_HIGHLIGHT_TAG_RE = re.compile(
-    r'</?(?:em|strong|b|i|mark)\b[^>]*>',
-    re.IGNORECASE,
-)
 _EMBEDDED_CODE_BLOCK_RE = re.compile(
     r'<\s*(script|style)\b[^>]{0,2048}>.*?<\s*/\s*\1\s*>',
     re.IGNORECASE | re.DOTALL,
@@ -569,18 +565,6 @@ def escape_cdata(value: Any) -> str:
     """Split the forbidden ``]]>`` terminator across adjacent CDATA blocks."""
     text = "" if value is None else str(value)
     return text.replace("]]>", "]]]]><![CDATA[>")
-
-
-def highlight_title(title: str, keywords: list) -> str:
-    """Highlight keywords safely; escape the title before injecting markup."""
-    if not keywords:
-        return escape_html(title)
-    result = escape_html(title)
-    for kw in keywords:
-        safe_kw = escape_html(kw)
-        if safe_kw and safe_kw in result and f"<b>{safe_kw}</b>" not in result:
-            result = result.replace(safe_kw, f"<b>{safe_kw}</b>")
-    return result
 
 
 def extract_score_from_title(title: str) -> float:

@@ -22,6 +22,7 @@ from services.integration_signals import (
     MAX_RESPONSE_BYTES,
     read_signal_revision_page,
 )
+from utils.environment import bounded_env_int
 
 
 logger = logging.getLogger(__name__)
@@ -76,19 +77,11 @@ def _json_response(
     return response
 
 
-def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
 def _rate_limit_allowed() -> tuple[bool, int]:
     global _RATE_WINDOW_STARTED, _RATE_WINDOW_COUNT
     now = time.monotonic()
     window_seconds = 60
-    maximum = _bounded_env_int(
+    maximum = bounded_env_int(
         "AI_FILTER_INTEGRATION_RATE_LIMIT_PER_MINUTE", 120, 10, 600
     )
     with _RATE_LOCK:

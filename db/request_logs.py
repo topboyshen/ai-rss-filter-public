@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import List, Optional, Tuple
 
+from db.query_support import locked_read_connection
+
 
 def log_request(
     timestamp: int,
@@ -44,14 +46,11 @@ def log_request(
 
 
 def get_request_logs(limit: int = 50) -> List[Tuple]:
-    from db.database import db_lock, get_connection
-
-    with db_lock:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT timestamp, url, articles_total, articles_passed, cache_hits, "
-                "similarity_hits, blacklist_hits, fast_pass_hits, api_calls, duration_ms, error "
-                "FROM request_logs ORDER BY timestamp DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return [tuple(r) for r in rows]
+    with locked_read_connection() as conn:
+        rows = conn.execute(
+            "SELECT timestamp, url, articles_total, articles_passed, cache_hits, "
+            "similarity_hits, blacklist_hits, fast_pass_hits, api_calls, duration_ms, error "
+            "FROM request_logs ORDER BY timestamp DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [tuple(r) for r in rows]

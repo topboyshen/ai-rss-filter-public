@@ -153,7 +153,7 @@ def test_get_events_batches_evidence_and_preserves_merged_group_contract(
         )
 
     statements = []
-    original_get_connection = database.get_connection
+    original_get_connection = database.get_read_only_connection
 
     @contextmanager
     def traced_connection():
@@ -164,10 +164,9 @@ def test_get_events_batches_evidence_and_preserves_merged_group_contract(
             finally:
                 conn.set_trace_callback(None)
 
-    monkeypatch.setattr(database, "get_connection", traced_connection)
+    monkeypatch.setattr(database, "get_read_only_connection", traced_connection)
     monkeypatch.setattr(
-        database,
-        "canonical_event_group",
+        "db.event_queries.canonical_event_group",
         lambda *_args, **_kwargs: pytest.fail("get_events regressed to per-event lookup"),
     )
 
@@ -349,7 +348,7 @@ def test_get_events_supports_legacy_news_cache_without_score_path(monkeypatch):
             ),
         )
         conn.commit()
-        monkeypatch.setattr(database_module, "get_connection", lambda: conn)
+        monkeypatch.setattr(database_module, "get_read_only_connection", lambda: conn)
 
         events = database_module.get_events(cfg={}, hours=24, limit=10)
     finally:

@@ -213,7 +213,6 @@ def configure_refresh(monkeypatch, rows):
     monkeypatch.setattr(processor, "bump_stat", lambda *args, **kwargs: None)
     monkeypatch.setattr(refresh, "_cfg", lambda: config)
     monkeypatch.setattr(refresh, "resolve_scoring_contract", lambda cfg, **kwargs: cfg)
-    monkeypatch.setattr(refresh, "get_metrics", lambda: None)
     monkeypatch.setattr(refresh, "flush_stats", lambda *args: None)
     monkeypatch.setattr(refresh, "cleanup_old_entries", lambda *args: None)
     monkeypatch.setattr(refresh, "set_cached", lambda *args: cached.append(args))

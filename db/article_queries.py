@@ -1,0 +1,231 @@
+"""Article cache, source sightings, similarity inputs and feed reads."""
+
+import logging
+import sqlite3
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from db.feed_config import _exact_strategy_where_clause, equivalent_feed_urls
+from db.query_support import article_source_clause, locked_read_connection
+from db.score_explanation import EXPLANATION_COLUMNS
+from scoring_provenance import (
+    NON_EXPORTABLE_SCORE_PATHS,
+    RECOGNIZED_SCORE_PATHS,
+    is_fixed_safe_neutral_fields,
+    normalize_score_path,
+)
+
+logger = logging.getLogger(__name__)
+
+# Single-link and batch callers unpack the same positional cache tuple.
+_CACHE_COLUMNS = (
+    "title, raw_title, score, tag, logic, created_at, summary, "
+    "strategy_version, score_path, score_confidence, direction, "
+    f"event_id, event_version, {EXPLANATION_COLUMNS}"
+)
+
+
+def get_cached_entry(link: str) -> Optional[Tuple]:
+    with locked_read_connection() as conn:
+        row = conn.execute(
+            f"SELECT {_CACHE_COLUMNS} "
+            "FROM news_cache WHERE link = ?", (link,)
+        ).fetchone()
+        return tuple(row) if row else None
+
+
+def get_cached_entry_meta(link: str) -> Dict[str, Any]:
+    with locked_read_connection() as conn:
+        row = conn.execute(
+            "SELECT score_path, prompt_key, model_name, latency_ms, error_type, "
+            "source_tier, strategy_version, score_confidence, direction, "
+            f"event_id, event_version, {EXPLANATION_COLUMNS} "
+            "FROM news_cache WHERE link = ?",
+            (link,),
+        ).fetchone()
+        return dict(row) if row else {}
+
+
+def get_cached_entries_by_links(links: List[str]) -> Dict[str, Tuple]:
+    """批量读取缓存行，供 process_feed 减少每条目的 SQLite 往返。"""
+    if not links:
+        return {}
+    uniq: List[str] = list(dict.fromkeys(links))
+    if len(uniq) > 300:
+        uniq = uniq[:300]
+    with locked_read_connection() as conn:
+        ph = ",".join("?" * len(uniq))
+        rows = conn.execute(
+            f"SELECT link, {_CACHE_COLUMNS} "
+            f"FROM news_cache WHERE link IN ({ph})",
+            uniq,
+        ).fetchall()
+        return {str(r[0]): tuple(r[1:]) for r in rows}
+
+
+def get_article_sources(link: str) -> List[Dict[str, Any]]:
+    """Return every known source for a link without changing legacy rows."""
+    normalized_link = str(link or "").strip()
+    if not normalized_link:
+        return []
+    with locked_read_connection() as conn:
+        rows = conn.execute(
+            "SELECT feed_url, first_seen_at, last_seen_at "
+            "FROM article_sources WHERE link = ? "
+            "ORDER BY first_seen_at ASC, feed_url ASC",
+            (normalized_link,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def get_latest_signal_score(link: str, strategy_version: str) -> Optional[Tuple[float, str]]:
+    """Read the frozen score and path for one link and exact strategy."""
+    normalized = str(link or "").strip()
+    strategy = str(strategy_version or "").strip()
+    if not normalized or not strategy:
+        return None
+    with locked_read_connection() as conn:
+        row = conn.execute(
+            "SELECT score, score_path FROM backtest_signals "
+            "WHERE link = ? AND strategy_version = ? "
+            "ORDER BY available_at DESC, id DESC LIMIT 1",
+            (normalized, strategy),
+        ).fetchone()
+    return (row[0], normalize_score_path(row[1])) if row is not None else None
+
+
+def get_latest_signal_score_path(link: str, strategy_version: str = "") -> str:
+    verdict = get_latest_signal_score(link, strategy_version)
+    return verdict[1] if verdict else ""
+
+
+def get_direct_equity_mentions_batch(
+    raw_titles: list[str], *, limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Read one master snapshot for final publisher titles, without writes.
+
+    Results stay bound to their exact input title and preserve input order.
+    An unavailable master is not an empty successful match. This card-only
+    API does not expose event-mapping confidence or investment relevance.
+    """
+    from db.database import _equity_mention_index, get_read_only_connection
+    from db.title_mentions import mention_result, resolve_title_mentions
+
+    titles = [title if isinstance(title, str) else "" for title in raw_titles]
+    if not any(title.strip() for title in titles):
+        return [mention_result(title, "unavailable", "missing_title") for title in titles]
+    try:
+        with get_read_only_connection() as conn:
+            index = _equity_mention_index(conn)
+        return [resolve_title_mentions(title, index, limit=limit) for title in titles]
+    except (sqlite3.Error, OSError, RuntimeError):
+        logger.warning("Title mentions unavailable: security master could not be read")
+        return [
+            mention_result(
+                title, "unavailable", "master_unavailable" if title.strip() else "missing_title",
+            )
+            for title in titles
+        ]
+
+
+def get_similarity_identity_rows() -> list[tuple] | None:
+    """One read-only master snapshot; no display/mapping decisions or writes."""
+    from db.database import get_read_only_connection
+
+    try:
+        with get_read_only_connection() as conn:
+            return [tuple(row) for row in conn.execute(
+                "SELECT security_id, name, ticker, exchange, aliases FROM securities "
+                "WHERE is_active = 1 AND lower(asset_type) = 'equity'"
+            )]
+    except (sqlite3.Error, OSError, RuntimeError):
+        logger.warning("Similarity identity unavailable; candidates will be rescored")
+        return None
+
+
+def get_recent_entries(
+    hours: Optional[int] = None,
+    cfg: Optional[Dict] = None,
+    feed_url: Optional[str] = None,
+) -> List[Tuple]:
+    """Return similarity candidates from the exact effective score contract."""
+    hours = hours or (cfg["similarity_window_hours"] if cfg else 72)
+    cutoff = int(time.time()) - hours * 3600
+    candidate_paths = tuple(sorted(
+        RECOGNIZED_SCORE_PATHS - NON_EXPORTABLE_SCORE_PATHS
+    ))
+    candidate_placeholders = ",".join("?" for _ in candidate_paths)
+    candidate_clause = (
+        " AND LOWER(TRIM(COALESCE(score_path, ''))) IN "
+        f"({candidate_placeholders})"
+    )
+    params: List[Any] = [cutoff]
+    source_clause = ""
+    if feed_url:
+        source_clause = " AND " + article_source_clause(equivalent_feed_urls(cfg, feed_url), params)
+    params.extend(candidate_paths)
+    strategy_clause = _exact_strategy_where_clause(cfg, params)
+    with locked_read_connection() as conn:
+        rows = conn.execute(
+            "SELECT link, title, raw_title, score, tag, logic, direction "
+            "FROM news_cache WHERE created_at > ?"
+            f"{source_clause}{candidate_clause}{strategy_clause} ORDER BY created_at DESC LIMIT 200",
+            tuple(params),
+        ).fetchall()
+        return [
+            tuple(r)
+            for r in rows
+            if not is_fixed_safe_neutral_fields(*tuple(r)[3:7])
+        ]
+
+
+def get_entries_for_cached_rss(
+    cfg: dict,
+    hours: int = 24,
+    limit: int = 20,
+    feed_url: Optional[str] = None,
+    min_score: Optional[float] = None,
+    theme_terms: Optional[Tuple[str, ...]] = None,
+    include_event_identity: bool = False,
+) -> List[Tuple]:
+    """重建 cached_feed：统一查询层高分视图。"""
+    from services.intelligence_query import query_feed_tuples
+
+    return query_feed_tuples(
+        cfg,
+        feed_url=feed_url,
+        hours=hours,
+        limit=limit,
+        preview=False,
+        order="recent",
+        min_score=min_score,
+        theme_terms=theme_terms,
+        include_event_identity=include_event_identity,
+    )
+
+
+def get_recent_entries_for_feed_preview(
+    cfg: dict,
+    hours: int = 24 * 7,
+    limit: int = 5,
+    feed_url: Optional[str] = None,
+    order_by: str = "score",
+) -> List[Tuple]:
+    """单源可读性兜底：统一查询层观察流视图。"""
+    if not feed_url:
+        return []
+    from services.intelligence_query import query_feed_tuples
+
+    order = "recent" if order_by == "recent" else "score"
+    return query_feed_tuples(cfg, feed_url=feed_url, hours=hours, limit=limit, preview=True, order=order)
+
+
+def get_high_score_articles_with_summary(
+    min_score: Optional[float] = None, limit: int = 20, hours: int = 48, cfg: Optional[Dict] = None,
+    feed_url: Optional[str] = None,
+) -> List[Tuple]:
+    from services.intelligence_query import query_summary_tuples
+
+    return query_summary_tuples(
+        cfg or {}, min_score=min_score, limit=limit, hours=hours, feed_url=feed_url
+    )

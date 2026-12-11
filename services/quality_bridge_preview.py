@@ -15,10 +15,10 @@ import hashlib
 import logging
 from collections import defaultdict
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
-from db import database as DB
+from db.query_support import locked_read_connection
 
 
 logger = logging.getLogger(__name__)
@@ -150,21 +150,8 @@ def bridge_preview_data_version(
     if not strategy or not mapping:
         return "none"
     try:
-        with DB.db_lock:
-            with DB.get_connection(configure_storage=False) as connection:
-                if not _schema_available(connection):
-                    return "none"
-                runs = _preview_runs(
-                    connection,
-                    target_strategy_version=strategy,
-                    target_mapping_version=mapping,
-                )
-                valid_runs = [
-                    run
-                    for run in runs
-                    if _validated_run_members(connection, run) is not None
-                ]
-                return _runs_data_version(valid_runs)
+        valid_runs = [run for run, _members in _valid_previews(strategy, mapping)]
+        return _runs_data_version(valid_runs)
     except Exception:
         # This discriminator is an optional read boundary.  A database/schema
         # failure must bypass the preview, not take down the quality endpoint.
@@ -238,6 +225,23 @@ def _validated_run_members(
     return members
 
 
+def _valid_previews(
+    strategy: str, mapping: str, *, warn_invalid: bool = False,
+) -> Iterator[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """Validate the same runs for both consumers without retaining members for the cache key."""
+    with locked_read_connection() as connection:
+        if not _schema_available(connection):
+            return
+        for run in _preview_runs(
+            connection, target_strategy_version=strategy, target_mapping_version=mapping,
+        ):
+            members = _validated_run_members(connection, run)
+            if members is not None:
+                yield run, members
+            elif warn_invalid:
+                logger.warning("Ignoring malformed score bridge preview run_id=%s", run.get("run_id"))
+
+
 def load_bridge_preview(
     target_strategy_version: str,
     target_mapping_version: str,
@@ -254,28 +258,7 @@ def load_bridge_preview(
     if not strategy or not mapping:
         return None
     try:
-        with DB.db_lock:
-            with DB.get_connection(configure_storage=False) as connection:
-                if not _schema_available(connection):
-                    return None
-                runs = _preview_runs(
-                    connection,
-                    target_strategy_version=strategy,
-                    target_mapping_version=mapping,
-                )
-                if not runs:
-                    return None
-
-                valid: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
-                for run in runs:
-                    members = _validated_run_members(connection, run)
-                    if members is None:
-                        logger.warning(
-                            "Ignoring malformed score bridge preview run_id=%s",
-                            run.get("run_id"),
-                        )
-                        continue
-                    valid.append((run, members))
+        valid = list(_valid_previews(strategy, mapping, warn_invalid=True))
     except Exception:
         logger.warning("Score bridge preview unavailable", exc_info=True)
         return None
@@ -298,24 +281,16 @@ def load_bridge_preview(
         run_candidate = int(run.get("eligible_count") or 0)
         run_ineligible = int(run.get("ineligible_count") or 0)
         run_unknown = int(run.get("unknown_count") or 0)
-        run_selected_candidate = sum(
-            1
-            for member in members
-            if member.get("eligibility") == "eligible"
-            and int(member.get("bridge_selected") or 0) == 1
-        )
-        run_explicit_gpt = sum(
-            1
-            for member in members
-            if member.get("eligibility") == "ineligible"
-            and str(member.get("reason_code") or "") == _EXPLICIT_GPT_REASON
-        )
+        run_selected_candidate = run_explicit_gpt = 0
         for member in members:
-            if member.get("eligibility") != "eligible":
-                continue
-            day = _signal_day(int(member.get("source_available_at") or 0))
-            if day:
-                signal_days.add(day)
+            if member.get("eligibility") == "eligible":
+                run_selected_candidate += int(member.get("bridge_selected") or 0) == 1
+                day = _signal_day(int(member.get("source_available_at") or 0))
+                if day:
+                    signal_days.add(day)
+            elif (member.get("eligibility") == "ineligible"
+                  and str(member.get("reason_code") or "") == _EXPLICIT_GPT_REASON):
+                run_explicit_gpt += 1
         source_total += int(run.get("source_row_count") or 0)
         candidate += run_candidate
         ineligible += run_ineligible
