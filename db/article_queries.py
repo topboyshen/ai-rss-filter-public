@@ -5,6 +5,8 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.source_contract import ARTICLE_CLAIM_PREFIX
+from db.event_core import normalize_evidence_text, snapshot_digest
 from db.feed_config import _exact_strategy_where_clause, equivalent_feed_urls
 from db.query_support import article_source_clause, locked_read_connection
 from db.score_explanation import EXPLANATION_COLUMNS
@@ -78,20 +80,68 @@ def get_article_sources(link: str) -> List[Dict[str, Any]]:
         return [dict(row) for row in rows]
 
 
-def get_latest_signal_score(link: str, strategy_version: str) -> Optional[Tuple[float, str]]:
-    """Read the frozen score and path for one link and exact strategy."""
+def _frozen_signal_title(conn, link: str, strategy: str, event_id: str) -> str:
+    """Require one publisher title already frozen when the base score was available."""
+    rows = conn.execute(
+        "SELECT e.claim_key, e.claim_text, e.snapshot_text, e.snapshot_hash "
+        "FROM backtest_signals AS base JOIN event_evidence AS e "
+        "ON e.event_id = base.event_id AND e.source_uri = base.link "
+        "WHERE base.link = ? AND base.strategy_version = ? AND base.event_id = ? "
+        "AND base.revision_key = 'base' AND e.observed_at <= base.available_at "
+        "AND e.created_at <= base.available_at AND e.source_type = 'article' "
+        "AND e.mapping_id IS NULL AND e.claim_key GLOB ? LIMIT 2",
+        (link, strategy, event_id, ARTICLE_CLAIM_PREFIX + "*"),
+    ).fetchall()
+    # Identical articles may share a URL across strategies. Neither the latest
+    # headline nor the text in a new delivery disambiguates earlier snapshots.
+    if len(rows) != 1:
+        return ""
+    key, claim, title, digest = rows[0]
+    if not title or title != claim or title != normalize_evidence_text(title):
+        return ""
+    if digest != snapshot_digest(title) or key != ARTICLE_CLAIM_PREFIX + digest:
+        return ""
+    return title
+
+
+def get_latest_signal_verdict(
+    link: str, strategy_version: str,
+) -> Optional[Dict[str, Any]]:
+    """Read the newest frozen verdict for one link and exact strategy.
+
+    The ledger is the long-lived record; ``news_cache`` is a bounded read
+    model.  Callers that reuse a decision after cache retention must classify
+    it from this row instead of assuming cache absence means no verdict.
+    """
     normalized = str(link or "").strip()
     strategy = str(strategy_version or "").strip()
     if not normalized or not strategy:
         return None
     with locked_read_connection() as conn:
         row = conn.execute(
-            "SELECT score, score_path FROM backtest_signals "
+            "SELECT score, score_path, score_confidence, direction, "
+            "event_id, event_version, selected, is_similarity_copy, "
+            "available_at FROM backtest_signals "
             "WHERE link = ? AND strategy_version = ? "
             "ORDER BY available_at DESC, id DESC LIMIT 1",
             (normalized, strategy),
         ).fetchone()
-    return (row[0], normalize_score_path(row[1])) if row is not None else None
+        if row is None:
+            return None
+        verdict = dict(row)
+        verdict["raw_title"] = _frozen_signal_title(
+            conn, normalized, strategy, row["event_id"],
+        )
+    verdict["score_path"] = normalize_score_path(verdict.get("score_path"))
+    return verdict
+
+
+def get_latest_signal_score(link: str, strategy_version: str) -> Optional[Tuple[float, str]]:
+    """Read the frozen score and path for one link and exact strategy."""
+    verdict = get_latest_signal_verdict(link, strategy_version)
+    if verdict is None:
+        return None
+    return (verdict["score"], verdict["score_path"])
 
 
 def get_latest_signal_score_path(link: str, strategy_version: str = "") -> str:

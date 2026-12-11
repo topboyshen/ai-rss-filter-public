@@ -306,3 +306,28 @@ def test_missing_sidecar_refuses_before_sqlite_can_create_it(started, monkeypatc
         assert not sidecar.exists()
     finally:
         retained.rename(sidecar)
+
+
+def test_closed_worker_health_requires_fresh_bound_pid1_receipt_and_held_lock(started, monkeypatch):
+    from services import worker_health as health
+
+    p = started
+    p["process"]["pid"] = 1
+    monkeypatch.setenv("AI_FILTER_ROLE", "worker")
+    monkeypatch.setattr(health, "HEALTH_PATH", p["directory"] / "worker-health.json")
+    monkeypatch.setattr(health, "_dependency_status", lambda **_: pytest.fail("closed worker probed dependencies"))
+    monkeypatch.setattr(health, "collect_spool_metrics", lambda **_: pytest.fail("closed worker scanned spool"))
+    receipt = runtime.claim("worker")
+    payload = health.write_closed_worker_health(receipt)
+    payload["pid"] = 1  # unit fixture models the container's PID namespace
+    health._publish_health(payload)
+    assert health.check_worker_health() == (True, {"state": "closed_initialized", "business_open": False})
+    assert health.check_worker_health(now=payload["updated_at"] + health.MAX_AGE_SECONDS + 1)[0] is False
+    with monkeypatch.context() as m:
+        m.setattr(runtime, "_container_hostname", lambda: "b" * 12)
+        assert health.check_worker_health()[0] is False
+    health._publish_health({**payload, "receipt_sha256": "0" * 64})
+    assert health.check_worker_health()[0] is False
+    health._publish_health(payload)
+    runtime._after_fork()
+    assert health.check_worker_health()[0] is False

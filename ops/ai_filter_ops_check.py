@@ -14,6 +14,7 @@ import dataclasses
 import fcntl
 import hashlib
 import hmac
+import importlib.util
 import ipaddress
 import json
 import math
@@ -1745,6 +1746,183 @@ def check_release_and_containers(settings: Settings, _now: int) -> CheckResult:
         return CheckResult("release_containers", False, type(exc).__name__)
 
 
+
+def _load_session_secret(settings: Settings) -> str:
+    """Return the dashboard session secret or empty; never log the value."""
+    direct = (os.environ.get("AI_FILTER_SESSION_SECRET") or "").strip()
+    configured = (os.environ.get("AI_FILTER_SESSION_SECRET_FILE") or "").strip()
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(Path(configured))
+    candidates.append(settings.root / "secrets" / "dashboard_session_secret")
+    from_file = ""
+    for candidate in candidates:
+        if not _is_private_file(candidate):
+            continue
+        try:
+            raw = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if len(raw.encode("utf-8")) > 4096:
+            continue
+        value = raw.strip()
+        if value:
+            from_file = value
+            break
+    if direct and from_file and not hmac.compare_digest(direct, from_file):
+        return ""
+    return from_file or direct
+
+
+def _ingress_policy():
+    """Resolve the installed helper independently of the cron working directory."""
+    script = Path(__file__).resolve()
+    if script.name != "ai-filter-ops-check":
+        from services import web_ingress_policy
+        return web_ingress_policy
+    path = script.parents[1] / "libexec" / "ai-filter" / "web_ingress_policy.py"
+    if (path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1
+            or not _is_private_file(path.parent) or not _is_private_file(path)):
+        raise ValueError("unsafe installed ingress policy")
+    spec = importlib.util.spec_from_file_location("web_ingress_policy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _merged_allow_public_web_ingress(settings: Settings, policy) -> bool:
+    """Inspect the final merged config (env overrides YAML), not the file alone."""
+    key = "AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS"
+    env_file = settings.root / ".env"
+    if key not in os.environ and not env_file.is_symlink() and _is_private_file(env_file):
+        value = _parse_env_file(env_file).get(key, "")
+        if value:
+            return policy.public_web_ingress_allowed({"security": {"allow_public_web_ingress": value}})
+    env_path = (os.environ.get("AI_FILTER_CONFIG_PATH") or "").strip()
+    candidates = []
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.append(settings.root / "config.yaml")
+    cfg = None
+    if Path(__file__).name != "ai-filter-ops-check":
+        try:
+            from core.config import load_config
+            cfg = load_config()
+        except (ImportError, OSError, ValueError, RuntimeError):
+            pass
+    if cfg is None:
+        # Fall back to a shallow YAML read when full load_config cannot run
+        # (missing includes in a stripped ops-only tree). Env still wins.
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                import yaml
+
+                loaded = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
+            except Exception:
+                continue
+            if isinstance(loaded, dict):
+                cfg = loaded
+                break
+    return policy.public_web_ingress_allowed(cfg)
+
+
+def _live_web_publish_hosts(settings: Settings) -> list[str] | None:
+    container_id = _service_container_id(settings, "ai-filter-web")
+    if not container_id:
+        return None
+    inspected = _run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            "{{json .HostConfig.PortBindings}}",
+            container_id,
+        ],
+        _remaining_timeout(settings),
+    )
+    if inspected.returncode != 0:
+        return None
+    try:
+        bindings = json.loads(inspected.stdout)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(bindings, dict):
+        return None
+    hosts: list[str] = []
+    for key, rows in bindings.items():
+        if not str(key).startswith("5000/"):
+            continue
+        if not rows:
+            # Present but null/empty means all-interfaces publish in some engines.
+            hosts.append("")
+            continue
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            host = row.get("HostIp")
+            hosts.append("" if host is None else str(host))
+    return hosts
+
+
+def _compose_file_web_publish_hosts(settings: Settings, policy) -> list[str] | None:
+    configured = (os.environ.get("OPS_COMPOSE_FILE") or "").strip()
+    path = Path(configured) if configured else settings.root / "docker-compose.yml"
+    if not path.is_file():
+        return None
+    try:
+        import yaml
+
+        compose = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(compose, dict):
+        return None
+    services = compose.get("services")
+    if not isinstance(services, dict):
+        return None
+    web = services.get("ai-filter-web")
+    if not isinstance(web, dict):
+        return None
+    return policy.published_hosts_from_compose_ports(web.get("ports"))
+
+
+def check_web_ingress(settings: Settings, _now: int) -> CheckResult:
+    """Host doctor: non-loopback dashboard publish needs opt-in + auth."""
+    try:
+        policy = _ingress_policy()
+        hosts = _live_web_publish_hosts(settings)
+        source = "live"
+        if hosts is None:
+            hosts = _compose_file_web_publish_hosts(settings, policy)
+            source = "compose"
+        if hosts is None:
+            return CheckResult(
+                "web_ingress", False, "web publish bindings unavailable"
+            )
+        allow_public = _merged_allow_public_web_ingress(settings, policy)
+        auth_ready = policy.dashboard_auth_configured(
+            api_key=_load_api_key(settings),
+            session_secret=_load_session_secret(settings),
+        )
+        ok, detail = policy.evaluate_host_publish_policy(
+            published_hosts=hosts,
+            allow_public=allow_public,
+            auth_ready=auth_ready,
+        )
+        return CheckResult(
+            "web_ingress",
+            ok,
+            f"{detail}; source={source}; allow_public={int(allow_public)}; "
+            f"auth_ready={int(auth_ready)}",
+        )
+    except (OSError, ValueError, TypeError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        return CheckResult("web_ingress", False, type(exc).__name__)
+
+
 CHECKS: tuple[Callable[[Settings, int], CheckResult], ...] = (
     check_metrics,
     check_notification_transport,
@@ -1758,6 +1936,7 @@ CHECKS: tuple[Callable[[Settings, int], CheckResult], ...] = (
     check_market_history,
     check_root_disk,
     check_release_and_containers,
+    check_web_ingress,
 )
 
 
@@ -2020,6 +2199,7 @@ _DASHBOARD_CHECK_NAMES = frozenset({
     "metrics", "notification_transport", "backup", "restore_drill",
     "offsite_upload", "event_enrichment", "db_maintenance", "market_timer",
     "market_history", "trading_calendar", "root_disk", "release_containers",
+    "web_ingress",
 })
 _DASHBOARD_CHECK_ALIASES = {
     "check_offsite": "offsite_upload",

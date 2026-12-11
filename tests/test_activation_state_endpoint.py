@@ -41,7 +41,10 @@ def _body(response):
 
 def _arm(tmp_path):
     (tmp_path / "activation.arm.json").write_text("{}", encoding="utf-8")
-    return tmp_path, {"state_path": str(tmp_path)}
+    (tmp_path / "state.json").write_text(json.dumps({"phase": "open", "generation": 1,
+                                                   "pending_operation": ""}), encoding="utf-8")
+    (tmp_path / "state.json").chmod(0o600)
+    return tmp_path, {"state_path": str(tmp_path), "freeze": {"root": str(tmp_path), "generation": 0}}
 
 
 @pytest.fixture
@@ -72,10 +75,33 @@ def test_confirmed_readiness_reports_open(client, enabled, monkeypatch, tmp_path
     monkeypatch.setattr(startup, "load", lambda **_kwargs: (root, descriptor))
     monkeypatch.setattr(activation, "readiness", lambda *_args, **_kwargs: {})
 
+    monkeypatch.setattr(activation, "resume_phase", lambda *_args: "open")
     response = client.get("/activation/state", headers=_headers())
 
     assert response.status_code == 200
     assert _body(response) == {"state": "open", "phase": "open"}
+
+
+def test_prepared_owners_with_unresumed_fence_report_closed(client, enabled, monkeypatch, tmp_path):
+    root, descriptor = _arm(tmp_path)
+    (root / "state.json").write_text(json.dumps({"phase": "frozen", "generation": 0,
+                                                "pending_operation": ""}), encoding="utf-8")
+    monkeypatch.setattr(startup, "load", lambda **_kwargs: (root, descriptor))
+    monkeypatch.setattr(startup, "_frozen", lambda d: None)
+    monkeypatch.setattr(activation, "readiness", lambda *_args: {})
+    response = client.get("/activation/state", headers=_headers())
+    assert response.status_code == 200
+    assert _body(response) == {"state": "closed-by-intent", "phase": "pre-resume"}
+
+
+def test_closed_again_while_reading_pulses_never_reports_open(client, enabled, monkeypatch, tmp_path):
+    root, descriptor = _arm(tmp_path)
+    monkeypatch.setattr(startup, "load", lambda **_kwargs: (root, descriptor))
+    phases = iter(("open", "draining"))
+    monkeypatch.setattr(activation, "resume_phase", lambda *_args: next(phases))
+    monkeypatch.setattr(activation, "readiness", lambda *_args: {})
+    response = client.get("/activation/state", headers=_headers())
+    assert _body(response) == {"state": "closing", "phase": "draining"}
 
 
 @pytest.mark.parametrize(

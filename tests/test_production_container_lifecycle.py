@@ -218,3 +218,54 @@ def test_created_rename_sync_failure_requires_start_directory_barrier(
         lifecycle.start(p["session"], *p["dirs"], operation_id="9" * 64)
     assert created_path.read_bytes() == created_bytes and created_path.stat().st_ino == created_inode
     assert events.count("docker_start") == int(recover_before_first_start)
+
+
+@pytest.mark.parametrize("role", ["web", "worker"])
+def test_existing_internal_host_alias_never_grants_a_new_port_or_alias(role):
+    service = {"environment": {"AI_FILTER_ROLE": role}, "restart": "no",
+               "extra_hosts": ["host.docker.internal:host-gateway"]}
+    if role == "web":
+        service["expose"] = ["5000"]
+    manifest = {"services": {"candidate": service}}
+    contract = {"review": {"service_mapping": {"candidate": ["old"]}}}
+    lifecycle._create_scope(manifest)
+    for previous in (True, False):
+        row = container("a"*64, "old" if previous else "candidate", role, "sha256:"+"b"*64)
+        row["HostConfig"].update(ExtraHosts=service["extra_hosts"], PublishAllPorts=False,
+                                 RestartPolicy={"Name": "no", "MaximumRetryCount": 0})
+        if role == "web":
+            row["Config"]["ExposedPorts"] = {"5000/tcp": {}}
+        def check():
+            lifecycle._check_host_aliases(contract, manifest, {role: "candidate"}, [row], previous=previous)
+        check()
+        row["HostConfig"]["PublishAllPorts"] = True
+        with pytest.raises(gate.AdmissionError):
+            check()
+        row["HostConfig"].update(PublishAllPorts=False, ExtraHosts=["localhost:host-gateway"])
+        with pytest.raises(gate.AdmissionError):
+            check()
+    for change in ({"expose": ["5001"]}, {"ports": [5000]}, {"extra_hosts": ["unreviewed:host-gateway"]},
+                   {"restart": "always"}):
+        with pytest.raises(gate.AdmissionError):
+            lifecycle._create_scope({"services": {"candidate": {**service, **change}}})
+
+
+@pytest.mark.parametrize("omitted", ["worker", "web"])
+def test_controlled_host_alias_requires_both_roles(omitted):
+    services = {role: {"environment": {"AI_FILTER_ROLE": role}, "restart": "no",
+                       "extra_hosts": ["host.docker.internal:host-gateway"]} for role in ("web", "worker")}
+    services["web"]["expose"] = ["5000"]
+    lifecycle._create_scope({"services": services})
+    services[omitted] = {"environment": {"AI_FILTER_ROLE": omitted}, "restart": "always"}
+    with pytest.raises(gate.AdmissionError, match="host alias"):
+        lifecycle._create_scope({"services": services})
+
+
+@pytest.mark.parametrize("previous", [True, False])
+@pytest.mark.parametrize("change", [{"ExtraHosts": ["host.docker.internal:host-gateway"]}, {"PublishAllPorts": True}])
+def test_undeclared_runtime_alias_or_port_fails_closed(previous, change):
+    row = container("a"*64, "old" if previous else "new", "worker", "sha256:"+"b"*64)
+    row["HostConfig"].update(change)
+    with pytest.raises(gate.AdmissionError, match="undeclared"):
+        lifecycle._check_host_aliases({"review": {"service_mapping": {"new": ["old"]}}},
+                                      {"services": {"new": {}}}, {"worker": "new"}, [row], previous=previous)

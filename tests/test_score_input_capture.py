@@ -199,9 +199,13 @@ def test_real_processor_binds_actual_source_not_cache_summary(
         row = conn.execute(
             "SELECT summary, score_path FROM news_cache WHERE link = ?", (entry.link,)
         ).fetchone()
-        assert row is not None and row["summary"] == (
-            "评分后生成摘要" if substantive else ""
-        )
+        assert row is not None
+        if substantive:
+            assert row["summary"] == "评分后生成摘要"
+        else:
+            # Non-substantive rows now persist the shared fidelity note so RSS /
+            # Glance / body readers stay aligned (evidence-fidelity candidate).
+            assert str(row["summary"] or "").startswith("保守处理说明")
         assert row["score_path"] == record["final_decision"]["score_path"]
         if not substantive:
             assert (

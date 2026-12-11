@@ -1,6 +1,7 @@
 import hashlib
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -63,6 +64,41 @@ def _fake_crontab_env(tmp_path: Path, script: str) -> tuple[dict[str, str], Path
     fake_crontab.write_text(script, encoding="utf-8")
     fake_crontab.chmod(0o755)
     return env, fake_crontab
+
+
+def test_installed_ingress_check_runs_outside_checkout(tmp_path):
+    env, _ = _install_env(tmp_path)
+    installed = _run(INSTALL, "--apply", env=env)
+    assert installed.returncode == 0, installed.stderr
+    policy = tmp_path / "libexec" / "ai-filter" / "web_ingress_policy.py"
+    assert policy.stat().st_mode & 0o777 == 0o600
+    probe = """
+import os, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+check = runpy.run_path("sbin/ai-filter-ops-check", run_name="isolated")["check_web_ingress"]
+settings = SimpleNamespace(root=Path.cwd(), api_key_file=None)
+hosts = ["127.0.0.1"]
+check.__globals__["_live_web_publish_hosts"] = lambda _: hosts
+assert check(settings, 0).ok
+hosts.append("172.17.0.1")
+assert not check(settings, 0).ok
+Path("secrets").mkdir()
+Path("secrets/dashboard_session_secret").write_text("s" * 40)
+Path("secrets/dashboard_session_secret").chmod(0o600)
+Path(".env").write_text("AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS=1\\nAI_FILTER_API_KEY=test-key\\n")
+Path(".env").chmod(0o600)
+assert check(settings, 0).ok
+os.environ["AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS"] = "0"
+assert not check(settings, 0).ok
+assert "core.config" not in sys.modules and "services" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-IB", "-c", probe], check=True, cwd=tmp_path,
+                   env={"PATH": "/usr/bin:/bin"})
+    policy.unlink()
+    assert _run(VERIFY, env=env).returncode != 0
+    policy.symlink_to(PROJECT_ROOT / "services" / "web_ingress_policy.py")
+    assert _run(INSTALL, "--apply", env=env).returncode != 0
 
 
 def test_host_asset_install_is_idempotent_and_preserves_unrelated_cron(tmp_path):

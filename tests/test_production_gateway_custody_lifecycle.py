@@ -120,3 +120,40 @@ def test_active_verify_rejects_receipt_dict_and_same_shape_session(custody_case,
     with pytest.raises(gate.AdmissionError, match="switch capability"):
         lifecycle.verify_active(session, evidence, operation_id="f" * 64, legacy=legacy_capability(f), gateway=adapter)
     assert events == [] and not (evidence / "active-verified.json").exists()
+
+
+def test_bound_gateway_and_running_dependencies_rechecked_around_create(custody_case, monkeypatch):  # noqa: F811
+    from test_retained_gateway_configuration import bound_mime_case
+    from test_retained_gateway_custody import with_dependencies
+    from test_private_release_contract import save, reseal_inputs
+
+    f = with_dependencies(custody_case)
+    review, manifest, rows = f["review_data"], f["manifest_data"], f["rows"]
+    proof, old, _ = bound_mime_case(f["config"].parent, rows[-1])
+    f["proof"] = proof
+    f["plan"].update(old_config=proof, old_gateway_identity=gateway.gateway_identity(old))
+    save(f["proof_path"], proof)
+    save(f["plan_path"], f["plan"])
+    review["existing_topology"] = lifecycle.private.runtime_topology(rows)
+    review[custody.KEY].update(old_gateway_identity=gateway.gateway_identity(old),
+        old_topology_sha256=custody.digest(review["existing_topology"]["previous-gateway"][0]),
+        old_configuration_proof_sha256=lifecycle.private.sha(f["proof_path"].read_bytes()),
+        gateway_plan_sha256=lifecycle.private.sha(f["plan_path"].read_bytes()))
+    reseal_inputs(f)
+    c, cap, held = contract(f), legacy_capability(f), load(f)
+    assert held["configuration"]["bind_source"] == proof["bind_source"]["path"]
+    monkeypatch.setattr(lifecycle.private, "inspect_project", lambda _c: deepcopy(rows))
+    monkeypatch.setattr(lifecycle.private, "run", lambda _: b'[{"Name":"retained-net","Id":"' + b'b'*64 + b'"}]')
+    roles = {"web": "candidate-api", "worker": "candidate-worker"}
+    before = lifecycle._before_create(c, manifest, roles, legacy=cap, private_digest="e"*64)
+    assert len(before) == 5
+    intent = {"previous_containers": lifecycle._old_binding(before), "roles": roles,
+              "retained_gateway_custody": held["sha256"]}
+    rows = rows + [record(str(n) * 64, name, review["project"], review["project_directory"])
+                   for n, name in enumerate(roles.values(), 4)]
+    def observe():
+        return lifecycle._project(c, intent, manifest=manifest, legacy=cap, private_digest="e"*64)
+    assert set(observe()) == set(roles)
+    rows[1]["State"]["Health"]["Status"] = "unhealthy"
+    with pytest.raises(gate.AdmissionError, match="live custody"):
+        observe()

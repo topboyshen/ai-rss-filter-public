@@ -20,15 +20,24 @@ CREATE_SERVICE_FIELDS = frozenset({
     "cap_add", "cap_drop", "security_opt", "mem_limit", "memswap_limit", "pids_limit", "cpus",
     "volumes", "ports", "networks", "network_mode", "secrets", "configs", "healthcheck",
     "labels", "logging", "restart", "read_only", "tmpfs", "stop_signal", "stop_grace_period",
-    "platform", "deploy", "scale", "profiles",
+    "platform", "deploy", "scale", "profiles", "extra_hosts", "expose",
 })
 
 
 def _create_scope(manifest):
     """Reject service expansion; existing private validation still runs first."""
-    for service in manifest["services"].values():
+    services = manifest["services"].values()
+    host_alias = any(isinstance(s, dict) and ("extra_hosts" in s or "expose" in s) for s in services)
+    for service in services:
         gate._require(isinstance(service, dict) and set(service) <= CREATE_SERVICE_FIELDS,
                       "unsupported controlled create service field")
+        if host_alias:
+            role = service.get("environment", {}).get("AI_FILTER_ROLE")
+            gate._require(role in {"web", "worker"} and not service.get("ports")
+                          and service.get("restart") == "no"
+                          and service.get("extra_hosts") == ["host.docker.internal:host-gateway"]
+                          and service.get("expose", []) == (["5000"] if role == "web" else []),
+                          "unsupported controlled host alias or exposure")
         deployment = service.get("deploy", {})
         gate._require(isinstance(deployment, dict) and set(deployment) <= {"replicas"},
                       "controlled create deployment indirection forbidden")
@@ -79,6 +88,26 @@ def _service(record):
     return record["Config"]["Labels"].get("com.docker.compose.service")
 
 
+def _check_host_aliases(contract, manifest, roles, records, *, previous):
+    """The candidate may retain only the existing per-role Docker host alias."""
+    for role, name in roles.items():
+        service = manifest["services"][name]
+        mapped = contract["review"]["service_mapping"][name] if previous else [name]
+        rows = [row for row in records if _service(row) in mapped]
+        if "extra_hosts" not in service:
+            gate._require(all(not row["HostConfig"].get("ExtraHosts")
+                              and not row["HostConfig"].get("PublishAllPorts") for row in rows),
+                          "undeclared host alias or automatic port publication")
+            continue
+        gate._require(len(mapped) == len(rows) == 1, "host alias requires an exact role mapping")
+        host = rows[0]["HostConfig"]
+        gate._require(host.get("ExtraHosts") == service["extra_hosts"]
+                      and host.get("PublishAllPorts") is False and host.get("PortBindings") == {}
+                      and (previous or host.get("RestartPolicy") == {"Name": "no", "MaximumRetryCount": 0})
+                      and (rows[0]["Config"].get("ExposedPorts") or {}) == ({"5000/tcp": {}} if role == "web" else {}),
+                      "host alias or internal port differs from reviewed role")
+
+
 def _old_binding(records):
     return {row["Id"]: {"image": row["Image"], "service": _service(row),
             "started_at": row["State"]["StartedAt"], "finished_at": row["State"].get("FinishedAt"),
@@ -105,6 +134,7 @@ def _before_create(contract, manifest, roles, *, legacy=None, private_digest=Non
     gate._require(private.runtime_topology(records) == contract["review"]["existing_topology"],
                   "previous project changed before create")
     _custody(contract, manifest, records, legacy=legacy, private_digest=private_digest)
+    _check_host_aliases(contract, manifest, roles, records, previous=True)
     names = set(roles.values())
     gate._require(not names.intersection(_service(row) for row in records),
                   "candidate service names must not replace retained previous containers")
@@ -131,12 +161,14 @@ def _project(contract, intent, *, legacy=None, private_digest=None, manifest=Non
                   or (custody is not None and intent.get("retained_gateway_custody") == custody[1]["sha256"]),
                   "original retained gateway declaration changed")
     new = [row for row in records if row["Id"] not in old_ids]
+    _check_host_aliases(contract, manifest, intent["roles"], old, previous=True)
     names = set(intent["roles"].values())
     gate._require(len(new) == 2 and {_service(row) for row in new} == names,
                   "unexpected, missing or duplicate candidate container")
     by_role = {role: next(row for row in new if _service(row) == name)
                for role, name in intent["roles"].items()}
     gate._require(len({row["Id"] for row in by_role.values()}) == 2, "candidate role identity aliases")
+    _check_host_aliases(contract, manifest, intent["roles"], new, previous=False)
     return by_role
 
 
@@ -347,6 +379,9 @@ def _verify_active(session, evidence, *, operation_id, legacy=None, gateway_rece
         helper, held = custody
         gate._require(gateway_receipt is not None, "retained gateway verification lock required")
         ignored_ids.add(held["declaration"]["old_container_id"])
+        # Already verified by _custody and checked again by _project below.
+        # Redis and RSSHub keep running, outside the two new application roles.
+        ignored_ids.update(held["dependencies"].values())
         custody_result = {"old_gateway_id": held["declaration"]["old_container_id"],
             "declaration_sha256": held["sha256"], "configuration_proof_sha256": held["declaration"]["old_configuration_proof_sha256"],
             "gateway_receipt_sha256": helper.verify_receipt(held, gateway_receipt)}

@@ -222,7 +222,18 @@ AI ↔ Quant 的双向边界、游标和恢复语义见 [Quant 集成契约](doc
 - [`.env.example`](.env.example)：环境变量参考；生产 Compose 只投影所需凭据，行为参数见 `config.yaml` 与 `docker-compose.yml`。不要提交真实 `.env`。
 - [`config.yaml`](config.yaml)：运行参数与模型路由；通过 `include` 合并 [`config/rules/`](config/rules/) 下的信息源、快筛、本地规则、主题与提示词表。包含路径必须是配置目录内的相对路径，主文件覆盖被包含文件。
 - `secrets/`：Dashboard Session、AI → Quant、Quant → AI 三个独立服务凭据；不要复用。
-- [`docker-compose.yml`](docker-compose.yml)：生产服务拓扑、健康检查和资源边界。
+- [`docker-compose.yml`](docker-compose.yml)：生产服务拓扑、健康检查和资源边界。默认只把 Dashboard/API 网关发布在 `127.0.0.1:5000`。
+
+### Web 入口和登录
+
+默认只在宿主机开放 `127.0.0.1:5000`。宿主机上的反向代理可直接使用该地址。容器内 Gunicorn 的监听地址不决定宿主机的端口范围。
+
+需要从 Docker 网桥访问时，叠加 [网桥配置](docker-compose.host-gateway.yml)。它额外开放 `172.17.0.1:5000`，并要求 API 启动时核对以下两项。
+
+1. 显式设置 `security.allow_public_web_ingress: true` 或 `AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS=1`。环境变量优先。若通过项目的 `.env` 传入，请仅允许运行巡检的账户读写该文件。
+2. 为 Dashboard 设置 API Key 和独立的 `secrets/dashboard_session_secret`。更换任一凭据后，旧会话立即失效。
+
+缺少任一条件时，网桥模式下的 API 启动和宿主机的 `web_ingress` 巡检都会失败。用 `ops/install.sh` 更新巡检时会一并安装入口检查模块，可用 `ops/verify.sh` 核对文件和权限。
 
 ## 仓库结构
 

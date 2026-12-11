@@ -137,24 +137,26 @@ def test_deferral_without_journal_capacity_blocks_collection_clock(monkeypatch, 
     assert "尚未确认入队 1 条" in describe_refresh_coverage(result)[1]
 
 
-@pytest.mark.parametrize("change,queued,previously_completed", [
-    ("UPDATE news_cache SET score_path='quality_quarantine', score=0 WHERE link=?", False, False),
-    ("DELETE FROM news_cache WHERE link=?", True, False),
-    ("UPDATE news_cache SET strategy_version='different' WHERE link=?", True, False),
-    ("DELETE FROM news_cache WHERE link=?", False, True),
+@pytest.mark.parametrize("changes,queued,previously_completed,scored,expected_passed", [
+    (("UPDATE news_cache SET score_path='quality_quarantine', score=0 WHERE link=?",), False, False, True, 0),
+    (("DELETE FROM news_cache WHERE link=?",), False, False, True, 1),
+    (("UPDATE news_cache SET strategy_version='different' WHERE link=?",), False, False, True, 1),
+    (("DELETE FROM news_cache WHERE link=?",), False, True, True, 1),
+    (("DELETE FROM news_cache WHERE link=?",), True, False, False, 0),
 ])
 def test_refresh_rechecks_committed_overflow_after_the_scoring_batch(
-    monkeypatch, pipeline, change, queued, previously_completed,  # noqa: F811
+    monkeypatch, pipeline, changes, queued, previously_completed, scored, expected_passed,  # noqa: F811
 ):
     p = pipeline
     if previously_completed:
         assert p.run()[1] == processor.SCORE_DEFERRED_REASON
         _make_due(p.cfg, LINK)
-    p.control["mode"] = "recovered"
-    if previously_completed:
+        p.control["mode"] = "recovered"
         assert p.resume()["completed"] == 1
     else:
-        assert p.run()[0] is not None
+        p.control["mode"] = "recovered"
+        if scored:
+            assert p.run()[0] is not None
     paid = len(p.calls)
     stats, _recorded, _counts, items, cached = _real_refresh(monkeypatch, p)
     p.cfg["feeds"][0]["max_entries"] = 1
@@ -163,27 +165,30 @@ def test_refresh_rechecks_committed_overflow_after_the_scoring_batch(
     process_head = processor.process_entry
     def change_tail_while_processing_head(*args, **kwargs):
         with get_connection() as conn:
-            conn.execute(change, (LINK,))
+            for change in changes:
+                conn.execute(change, (LINK,))
             conn.commit()
         return process_head(*args, **kwargs)
     monkeypatch.setattr(processor, "process_entry", change_tail_while_processing_head)
 
     result = refresh._execute_feed_refresh()
-    assert stats[-1]["passed"] == 0 and len(p.calls) == paid
+    assert stats[-1]["passed"] == expected_passed
+    assert len(p.calls) == paid
     assert result["rss_overflow_pending"] == int(queued)
     if queued:
         assert result["status"] == "partial" and not cached
         assert _record(p.cfg, LINK)["attempts"] == 0
         _make_due(p.cfg, LINK)
         assert p.resume()["completed"] == 1
-        assert len(p.calls) == paid and len(_rows(LINK)[1]) == 1
-    elif previously_completed:
-        assert result["status"] == "partial" and result["entry_errors"] == 1 and not cached
-        assert not result["collection_complete"] and _record(p.cfg, LINK)["state"] == "completed"
+        assert len(p.calls) == paid + 1 and len(_rows(LINK)[1]) == 1
     else:
         assert result["status"] == "success"
-        assert ET.fromstring(cached[-1][1]).findall("channel/item") == []
-        assert _record(p.cfg, LINK) is None
+        assert result["entry_errors"] == 0 and result["collection_complete"] is True
+        assert cached and len(_rows(LINK)[1]) == 1
+        if previously_completed:
+            assert _record(p.cfg, LINK)["state"] == "completed"
+        else:
+            assert _record(p.cfg, LINK) is None
 
 
 @pytest.mark.parametrize("outcome", ["selected", "selected_after_read", "ledger_only", "blacklist", "missing_verdict"])
@@ -290,6 +295,32 @@ def test_initial_ledger_only_filter_never_enters_overflow_queue(monkeypatch, pip
     assert result["status"] == "success" and result["rss_overflow_pending"] == 0
     assert stats[-1]["passed"] == 0 and not ET.fromstring(cached[-1][1]).findall("channel/item")
     assert len(p.calls) == paid and _record(p.cfg, LINK) is None
+
+
+def test_unscored_overflow_preserves_original_input_in_journal(pipeline):  # noqa: F811
+    p = pipeline
+    item = _entry(title="<b>Demand</b> &amp;amp;lt;5%", summary="<p>Original excerpt</p>")
+    original = item.copy()
+
+    assert processor._feed_overflow_outcome(item, PROMPT, p.cfg, FEED, capture=True) == (None, "pending")
+
+    record = _record(p.cfg, LINK)
+    assert record["attempts"] == 0
+    assert record["payload"]["title"] == original["title"]
+    assert record["payload"]["summary"] == original["summary"]
+    assert item == original and not p.calls
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_unscored_overflow_keeps_terminal_state_despite_rejected_arrival(pipeline, capture):  # noqa: F811
+    p = pipeline
+    p.cfg["_blacklist_re"] = re.compile("blacklisted")
+    assert store.record_exhaustion(p.cfg["scoring_strategy_version"], LINK) == "stored"
+    original = _record(p.cfg, LINK)
+    item = _entry(title="<b>blacklisted arrival</b>")
+
+    assert processor._feed_overflow_outcome(item, PROMPT, p.cfg, FEED, capture=capture) == (None, "exhausted")
+    assert _record(p.cfg, LINK) == original and not p.calls
 
 
 @pytest.mark.parametrize("has_verdict", [True, False])

@@ -377,6 +377,17 @@ def prove_closed(p, api):
             f"p=Path('/proc/{worker['owner']['pid']}/task')\n"
             "assert len(list(p.iterdir()))==1\n")
     private.run(["docker", "exec", worker["container_id"], "python", "-I", "-c", code])
+    # Run the production worker probe normally inside its real PID namespace.
+    # A startup receipt can precede the first health heartbeat by one second.
+    code = ("import sys,time;sys.path.insert(0,'/app')\n"
+            "from services.worker_health import check_worker_health\n"
+            "end=time.monotonic()+12\n"
+            "while time.monotonic()<end:\n"
+            " ok,p=check_worker_health()\n"
+            " if ok and p=={'state':'closed_initialized','business_open':False}: break\n"
+            " time.sleep(0.2)\n"
+            "else: raise SystemExit(25)\n")
+    private.run(["docker", "exec", worker["container_id"], "python", "-I", "-c", code])
 
 
 def replace_worker(session, p, contract, sealed, digest, old):

@@ -19,6 +19,7 @@ FILES = {"custody-gateway-plan.json": ("gateway_plan_path", "gateway_plan_sha256
 FIELDS = {"schema", "kind", "project", "service", "old_container_id", "old_gateway_identity",
           "old_topology_sha256", "gateway_plan_path", "gateway_plan_sha256",
           "old_configuration_proof_path", "old_configuration_proof_sha256", "ports"}
+DEPENDENCIES = {"redis", "rsshub"}
 
 
 def require(value):
@@ -71,12 +72,68 @@ def port_bindings(ports):
     return sorted(result, key=lambda item: (item["HostIp"], item["HostPort"]))
 
 
+def dependency_fingerprint(row):
+    """Pin the unchanged process and all Docker execution inputs without retaining secrets."""
+    from scripts.production_gateway_switch import gateway_identity
+    return digest([gateway_identity(row), row["NetworkSettings"]["Networks"], row["NetworkSettings"]["Ports"]])
+
+
+def _dependencies(value, topology, mapped, apps):
+    if "retained_dependencies" not in value:
+        return {}
+    pins = value["retained_dependencies"]
+    require(isinstance(pins, dict) and set(pins) == DEPENDENCIES
+            and not DEPENDENCIES.intersection([*mapped, *apps, value["service"]]))
+    ids = {}
+    for name, pin in pins.items():
+        require(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin)
+                and len(topology[name]) == 1)
+        item = topology[name][0]
+        require(re.fullmatch(r"[0-9a-f]{64}", item["id"])
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", item["image"])
+                and item["networks"] == value["old_gateway_identity"]["networks"])
+        if name == "redis":
+            require(item["ports"] == [] and item["mounts"] == [
+                {"type": "volume", "source": value["project"] + "_redis-data",
+                 "target": "/data", "read_only": False}])
+        else:
+            ports = [dict(port, target="1200/tcp", published="1200") for port in value["ports"]]
+            require(item["mounts"] == [] and item["ports"] == ports)
+        ids[name] = item["id"]
+    require(len(topology) == len({item["id"] for group in topology.values() for item in group}) == 5)
+    return ids
+
+
+def _verify_dependencies(info, review, records):
+    from scripts.private_release_contract import runtime_topology
+    for name, identifier in info["dependencies"].items():
+        rows = [r for r in records if r["Id"] == identifier
+                or r["Config"]["Labels"].get("com.docker.compose.service") == name]
+        require(len(rows) == 1)
+        row = rows[0]
+        labels, state, host = row["Config"]["Labels"], row["State"], row["HostConfig"]
+        published = {target: sorted(items, key=canonical) for target, items in row["NetworkSettings"]["Ports"].items() if items}
+        require(row["Id"] == identifier and labels["com.docker.compose.service"] == name
+                and runtime_topology(rows) == {name: review["existing_topology"][name]}
+                and published == {k: sorted(v, key=canonical) for k, v in host["PortBindings"].items()}
+                and labels["com.docker.compose.project"] == review["project"]
+                and labels["com.docker.compose.project.working_dir"] == review["project_directory"]
+                and state["Running"] is True and state["Status"] == "running"
+                and not any(state.get(flag) for flag in ("Paused", "Restarting", "Dead", "OOMKilled"))
+                and state["Health"]["Status"] == "healthy" and host["Privileged"] is False
+                and not any(host.get(k) for k in ("CapAdd", "Devices", "PidMode", "VolumesFrom", "AutoRemove"))
+                and host["IpcMode"] == "private"
+                and [net["NetworkID"] for net in row["NetworkSettings"]["Networks"].values()]
+                == [info["configuration"]["network_id"]]
+                and dependency_fingerprint(row) == info["declaration"]["retained_dependencies"][name])
+
+
 def load(review, manifest, apps, *, read_private):
     """Validate exact declaration and real private original bytes, or no variant."""
     if KEY not in review:
         return None
     value = review[KEY]
-    require(isinstance(value, dict) and set(value) == FIELDS and type(value["schema"]) is int
+    require(isinstance(value, dict) and set(value) in (FIELDS, FIELDS | {"retained_dependencies"}) and type(value["schema"]) is int
             and value["schema"] == 1 and value["kind"] == KIND
             and value["project"] == review["project"]
             and isinstance(value["service"], str)
@@ -92,12 +149,13 @@ def load(review, manifest, apps, *, read_private):
     roles = [manifest["services"][name].get("environment", {}).get("AI_FILTER_ROLE") for name in apps]
     require(sorted(roles) == ["web", "worker"])
     topology = review["existing_topology"]
-    require(set(topology) == set(mapped) | {value["service"]}
+    dependencies = _dependencies(value, topology, mapped, apps)
+    require(set(topology) == set(mapped) | {value["service"]} | set(dependencies)
             and all(len(topology[name]) == 1 for name in mapped))
     original = topology.get(value["service"])
     require(isinstance(original, list) and len(original) == 1 and original[0]["id"] == value["old_container_id"]
             and digest(original[0]) == value["old_topology_sha256"]
-            and original[0]["mounts"] == [] and original[0]["ports"] == value["ports"])
+            and original[0]["ports"] == value["ports"])
     require(sum(item["id"] == value["old_container_id"] for records in topology.values() for item in records) == 1)
     bindings = port_bindings(value["ports"])
     require(all(not service.get("ports") for service in manifest["services"].values()))
@@ -128,6 +186,9 @@ def load(review, manifest, apps, *, read_private):
         plan["operation_id"], plan["api_alias"], worker_policy=worker_policy))
     helper = configuration_helper()
     configuration = helper.validate(proof)
+    source = configuration.get("bind_source")
+    mounts = [{"type": "bind", "source": source, "target": "/etc/nginx/nginx.conf", "read_only": True}] if source else []
+    require(original[0]["mounts"] == mounts)
     require(proof["kind"] == helper.KIND and configuration["container_identity"] == value["old_gateway_identity"]
             and configuration["container_identity"]["id"] == value["old_container_id"]
             and plan["old_gateway_id"] == value["old_container_id"]
@@ -137,7 +198,7 @@ def load(review, manifest, apps, *, read_private):
             and configuration["container_identity"]["networks"] == original[0]["networks"])
     require(original[0]["image"] == configuration["container_identity"]["image_id"])
     require(set(original[0]["networks"]) <= {item["name"] for item in manifest.get("networks", {}).values()})
-    return {"declaration": value, "plan": plan, "proof": proof, "configuration": configuration,
+    return {"declaration": value, "plan": plan, "proof": proof, "configuration": configuration, "dependencies": dependencies,
             "files": files, "inputs": inputs, "bindings": bindings, "sha256": digest(value)}
 
 
@@ -147,6 +208,7 @@ def verify_records(info, review, records):
     value = info["declaration"]
     require(all(row["Config"]["Labels"].get("com.docker.compose.oneoff", "False").lower() != "true"
                 for row in records))
+    _verify_dependencies(info, review, records)
     rows = [row for row in records if row["Id"] == value["old_container_id"]]
     require(len(rows) == 1)
     row = rows[0]
@@ -155,10 +217,11 @@ def verify_records(info, review, records):
             and labels.get("com.docker.compose.service") == value["service"]
             and labels.get("com.docker.compose.project.working_dir") == review["project_directory"]
             and labels.get("com.docker.compose.oneoff", "False").lower() != "true"
-            and row["Mounts"] == [] and gateway_identity(row) == value["old_gateway_identity"])
+            and gateway_identity(row) == value["old_gateway_identity"])
     networks = row["NetworkSettings"]["Networks"]
     require(len(networks) == 1
             and next(iter(networks.values()))["NetworkID"] == info["configuration"]["network_id"])
+    configuration_helper()._row(info["proof"], row)
     validate_worker_policy(info["plan"], old=row)
     return row
 

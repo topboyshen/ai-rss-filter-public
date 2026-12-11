@@ -315,6 +315,36 @@ def test_deferred_only_partial_advances_the_full_refresh_clock(monkeypatch):
     assert recorded == [(result, result["finished_at"])]
 
 
+def test_bounded_rss_overflow_advances_clock_when_configured(monkeypatch):
+    stats = {
+        "total": 2, "passed": 1, "api_calls": 0,
+        "rss_overflow_pending": 5, "rss_overflow_unadmitted": 5,
+    }
+    refresh, recorded = _configure_refresh(monkeypatch, [([], stats, None, "source")])
+    refresh._cfg()["readiness"] = {"accept_rss_overflow": True}
+
+    result = refresh._execute_feed_refresh()
+
+    assert result["status"] == "partial"
+    assert result["rss_overflow_unadmitted"] == 5
+    assert result["collection_complete"] is True
+    assert recorded == [(result, result["finished_at"])]
+
+
+def test_bounded_rss_overflow_default_does_not_advance_clock(monkeypatch):
+    stats = {
+        "total": 2, "passed": 1, "api_calls": 0,
+        "rss_overflow_pending": 5, "rss_overflow_unadmitted": 5,
+    }
+    refresh, recorded = _configure_refresh(monkeypatch, [([], stats, None, "source")])
+
+    result = refresh._execute_feed_refresh()
+
+    assert result["status"] == "partial"
+    assert result["collection_complete"] is False
+    assert recorded == [(result, None)]
+
+
 def test_record_refresh_attempt_requires_collection_complete(isolate_ai_filter_db):
     from db import database
 

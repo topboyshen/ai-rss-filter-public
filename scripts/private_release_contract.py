@@ -843,17 +843,19 @@ def preflight(contract, manifest):
     require(runtime_topology(containers) == contract["review"].get("existing_topology"),
             "reviewed existing service identity or topology drift")
     custody = retained_custody(contract, manifest)
-    gateway_id = None
+    # The old gateway and any explicitly pinned, still-running dependencies
+    # keep their own ports and volumes. Neither grants resources to the app.
+    retained = set()
     if custody is not None:
         helper, held = custody
         try:
             helper.verify_records(held, contract["review"], containers)
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ContractError("retained gateway runtime identity differs") from None
-        gateway_id = held["declaration"]["old_container_id"]
+        retained = {held["declaration"]["old_container_id"], *held["dependencies"].values()}
     writable, networks, ports = set(), set(), set()
     for container in containers:
-        if container["Id"] == gateway_id:
+        if container["Id"] in retained:
             continue
         if container["Config"]["Labels"].get("com.docker.compose.oneoff", "False").lower() == "true":
             require(not container["State"]["Running"], "existing one-off producer is running")

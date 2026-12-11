@@ -156,9 +156,14 @@ services:
     mem_limit: 128m
     logging: *log-rotation
     pids_limit: 64
+    # Default host publish is loopback only. Non-loopback (docker-bridge
+    # 172.17.0.1, 0.0.0.0, or bare 5000:5000) is public web ingress: enable
+    # docker-compose.host-gateway.yml (or an equivalent overlay), set
+    # security.allow_public_web_ingress / AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS,
+    # and provision dashboard_session_secret + api_key. NPM/TLS terminating on
+    # the host should still proxy to 127.0.0.1:5000; that edge is not this bind.
     ports:
       - "127.0.0.1:5000:5000"
-      - "172.17.0.1:5000:5000"
     configs:
       - source: ai-filter-gateway-nginx
         target: /etc/nginx/nginx.conf

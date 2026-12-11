@@ -23,12 +23,12 @@ MIME = b"types { text/plain txt; }\n"
 DEFAULT = b"server { listen 5000; location / { proxy_pass http://ai-filter-api:5000; } }\n"
 
 
-def tar(entries, *, format=tarfile.USTAR_FORMAT):
+def tar(entries, *, format=tarfile.USTAR_FORMAT, file_mode=0o644):
     target = io.BytesIO()
     with tarfile.open(fileobj=target, mode="w", format=format) as archive:
         for name, raw, kind in entries:
             info = tarfile.TarInfo(name)
-            info.type, info.mode = kind, 0o755 if kind == tarfile.DIRTYPE else 0o644
+            info.type, info.mode = kind, 0o755 if kind == tarfile.DIRTYPE else file_mode
             info.uid = info.gid = 0
             info.mtime = 123
             info.size = len(raw) if kind == tarfile.REGTYPE else 0
@@ -676,6 +676,85 @@ def mime_archive_map(main=MIME_MAIN, mime=MIME):
     """The reviewed second complete closure, never a generic archive subset."""
     return {subject.FILE_PATHS[0]: tar([("nginx.conf", main, tarfile.REGTYPE)]),
             subject.FILE_PATHS[1]: tar([("mime.types", mime, tarfile.REGTYPE)])}
+
+
+def bound_mime_case(directory, actual, network_id="b" * 64):
+    main = directory / "sealed-main.conf"
+    main.write_bytes(MIME_MAIN)
+    main.chmod(0o400)
+    os.utime(main, (123, 123))
+    actual["Mounts"] = [{"Type": "bind", "Source": str(main), "Destination": "/etc/nginx/nginx.conf",
+                         "Mode": "", "RW": False, "Propagation": "rprivate"}]
+    actual["HostConfig"]["Mounts"] = [{"Type": "bind", "Source": str(main),
+                                      "Target": "/etc/nginx/nginx.conf", "ReadOnly": True}]
+    data, files = mime_archive_map(), {}
+    data[subject.FILE_PATHS[0]] = tar([("nginx.conf", MIME_MAIN, tarfile.REGTYPE)], file_mode=0o400)
+    for i, (target, raw) in enumerate(data.items()):
+        path = directory / f"bound-{i}.tar"
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        files[target] = path
+    proof = subject.describe(actual, network_id, files, profile=subject.MIME_ONLY_PROFILE, bind_source=main)
+    return proof, actual, data
+
+
+def test_bound_mime_running_and_stopped_use_same_sealed_original(tmp_path):
+    proof, actual, data = bound_mime_case(tmp_path, row())
+    source = proof["bind_source"]["path"]
+    assert subject.legacy_config_target(proof) == "/etc/nginx/nginx.conf"
+    for running in (True, False):
+        actual["State"].update(Running=running, Status="running" if running else "exited")
+        result = subject.verify(proof, actual, inspect=lambda _: deepcopy(actual),
+                                archive=lambda _id, path, consume: consume(io.BytesIO(data[path]).read))
+        assert result["bind_source"] == source
+        assert result["files"][subject.FILE_PATHS[0]] == Path(source).read_bytes() == MIME_MAIN
+
+
+@pytest.mark.parametrize("fault", ["writable", "shadow", "target", "host_rw", "host_source", "host_binds",
+                                    "mode", "same_bytes_new_inode", "wrong_bytes", "metadata", "strip_bind"])
+def test_bound_mime_refuses_rebound_or_downgraded_proof(tmp_path, fault):
+    proof, actual, data = bound_mime_case(tmp_path, row())
+    source = Path(proof["bind_source"]["path"])
+    if fault == "writable":
+        actual["Mounts"][0]["RW"] = True
+    elif fault == "shadow":
+        actual["Mounts"].append(deepcopy(actual["Mounts"][0]))
+    elif fault == "target":
+        actual["Mounts"][0]["Destination"] = subject.FILE_PATHS[2]
+    elif fault == "host_rw":
+        actual["HostConfig"]["Mounts"][0]["ReadOnly"] = False
+    elif fault == "host_source":
+        actual["HostConfig"]["Mounts"][0]["Source"] += ".different"
+    elif fault == "host_binds":
+        actual["HostConfig"]["Binds"] = ["/unreviewed"]
+    elif fault == "mode":
+        source.chmod(0o600)
+    elif fault in {"same_bytes_new_inode", "wrong_bytes"}:
+        other = tmp_path / "substitute"
+        other.write_bytes(MIME_MAIN if fault == "same_bytes_new_inode" else MIME_MAIN.replace(b"5000", b"5001"))
+        other.chmod(0o400)
+        os.utime(other, (123, 123))
+        other.replace(source)
+        if fault == "wrong_bytes":
+            proof["bind_source"] = private.private_file(source, sealed=True)[1]
+    elif fault == "metadata":
+        proof["bind_source"]["uid"] = False
+    else:
+        proof.pop("bind_source")
+    proof["container_identity"] = subject.identity(actual)
+    with pytest.raises(gate.AdmissionError):
+        subject.verify(proof, actual, inspect=lambda _: pytest.fail("no live read before binding is verified"),
+                       archive=lambda *_: pytest.fail("unexpected archive access"))
+
+
+def test_bind_file_rechecked_after_live_archive_access(tmp_path):
+    proof, actual, data = bound_mime_case(tmp_path, row())
+    def archive(_id, path, consume):
+        if path == subject.FILE_PATHS[1]:
+            Path(proof["bind_source"]["path"]).chmod(0o600)
+        return consume(io.BytesIO(data[path]).read)
+    with pytest.raises(gate.AdmissionError, match="bind metadata"):
+        subject.verify(proof, actual, inspect=lambda _: deepcopy(actual), archive=archive)
 
 
 @pytest.fixture

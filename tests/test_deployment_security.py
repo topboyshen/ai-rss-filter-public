@@ -38,6 +38,31 @@ def test_compose_bounds_memory_and_processes_for_every_service():
         assert service.get("pids_limit") == pids, service_name
 
 
+
+def test_compose_default_web_publish_is_loopback_only():
+    """Default fresh Compose must not expose the dashboard beyond loopback."""
+    web = _compose_services()["ai-filter-web"]
+    ports = web.get("ports") or []
+    assert ports == ["127.0.0.1:5000:5000"], ports
+    # Fail-open short forms must stay absent from the packaged default.
+    assert "5000:5000" not in ports
+    assert "0.0.0.0:5000:5000" not in ports
+    assert not any(str(item).startswith("172.17.") for item in ports)
+
+
+def test_host_gateway_overlay_is_explicit_opt_in_only():
+    import yaml
+
+    overlay = yaml.safe_load(
+        (PROJECT_ROOT / "docker-compose.host-gateway.yml").read_text(encoding="utf-8")
+    )
+    ports = overlay["services"]["ai-filter-web"]["ports"]
+    assert ports == ["172.17.0.1:5000:5000"]
+    # Overlay must not redefine the loopback publish or widen to 0.0.0.0.
+    assert "0.0.0.0:5000:5000" not in ports
+    assert "5000:5000" not in ports
+
+
 def test_api_healthcheck_is_lightweight_and_stop_window_covers_gunicorn_grace():
     api = _compose_services()["ai-filter-api"]
     health_command = " ".join(api["healthcheck"]["test"])

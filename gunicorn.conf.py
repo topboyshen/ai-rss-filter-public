@@ -31,6 +31,14 @@ def post_worker_init(worker):
             "Effective security.api_key is required before worker threads start"
         )
 
+    # Validate the *merged* runtime (YAML + env + secret files), not the public
+    # default file alone. Public web ingress opt-in fails closed without
+    # dashboard authentication.
+    from core.config import load_config
+    from services.web_ingress_policy import enforce_merged_public_web_ingress
+
+    enforce_merged_public_web_ingress(load_config())
+
     # app:app remains the deployment entry point, but importing it must be
     # side-effect free so test collection and tooling cannot mutate SQLite.
     # Gunicorn invokes this hook after the worker has loaded the application

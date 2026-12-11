@@ -201,12 +201,12 @@
         </div>
         <div class="card">
             <div class="card-label">滚动近24小时 LLM 估算费用</div>
-            <div class="card-value">{{ '%.4f'|format(llm_cost_stats.estimated_cost) }}</div>
+            <div class="card-value">{% if llm_cost_stats.cost_status|default('') == 'unknown' or llm_cost_stats.estimated_cost is none %}未测量{% else %}{{ '%.4f'|format(llm_cost_stats.estimated_cost) }}{% if llm_cost_stats.cost_status|default('') == 'partial' %}+{% endif %}{% endif %}</div>
             <div class="card-sub">{{ llm_cost_stats.calls }} 次 / 已记录 {{ llm_cost_stats.total_tokens }} tokens（跨评分契约）</div>
             <div class="card-sub">已记录用量，估算非账单{% if llm_cost_stats.unknown_usage_calls|default(0) or llm_cost_stats.partial_usage_calls|default(0) %}；用量未知/未标记 {{ llm_cost_stats.unknown_usage_calls|default(0) }} 次，部分用量 {{ llm_cost_stats.partial_usage_calls|default(0) }} 次{% endif %}</div>
             {% if llm_cost_stats.window_start_utc|default('') %}<div class="card-sub">统计窗口（UTC）：{{ llm_cost_stats.window_start_utc }} — {{ llm_cost_stats.window_end_utc }}</div>{% endif %}
             <div class="card-sub">失败 {{ llm_cost_stats.failures|default(0) }} 次{% if llm_cost_stats.failed_unknown_usage_calls|default(0) %}，其中 {{ llm_cost_stats.failed_unknown_usage_calls }} 次用量不完整或未知{% endif %}；未知用量不按零消耗认定。</div>
-            <div class="card-sub">按配置单价估算；未配置或为0时显示0，不代表免费。UTC 日调用限额{% if llm_cost_stats.budget_status == "invalid" %}配置无效，已暂停派发{% elif llm_cost_stats.budget_enforced %}已启用{% else %}未启用{% endif %}。</div>
+            <div class="card-sub">按已测量的配置单价估算；单价未配置或为0视为未测量，不按0计，也不代表免费{% if llm_cost_stats.unpriced_calls|default(0) %}；{{ llm_cost_stats.unpriced_calls }} 次调用单价未测量，未计入{% endif %}。UTC 日调用限额{% if llm_cost_stats.budget_status == "invalid" %}配置无效，已暂停派发{% elif llm_cost_stats.budget_enforced %}已启用{% else %}未启用{% endif %}。</div>
         </div>
         <div class="card">
             <div class="card-label">静默模式</div>
@@ -281,11 +281,11 @@
         <div class="secondary-grid">
             <div>
                 <h3 style="color:#888;font-size:13px;">按模型</h3>
-                {% for model, count, tokens, cost in llm_cost_stats.by_model %}<div class="config-row"><span class="config-label">{{ model }}</span><span class="config-value">{{ count }} 次 / {{ tokens }} tokens / {{ '%.4f'|format(cost) }}</span></div>{% endfor %}
+                {% for model, count, tokens, cost in llm_cost_stats.by_model %}<div class="config-row"><span class="config-label">{{ model }}</span><span class="config-value">{{ count }} 次 / {{ tokens }} tokens / {% if cost is none %}未测量{% else %}{{ '%.4f'|format(cost) }}{% endif %}</span></div>{% endfor %}
             </div>
             <div>
                 <h3 style="color:#888;font-size:13px;">按用途</h3>
-                {% for purpose, count, tokens, cost in llm_cost_stats.by_purpose %}<div class="config-row"><span class="config-label">{{ purpose }}</span><span class="config-value">{{ count }} 次 / {{ tokens }} tokens / {{ '%.4f'|format(cost) }}</span></div>{% endfor %}
+                {% for purpose, count, tokens, cost in llm_cost_stats.by_purpose %}<div class="config-row"><span class="config-label">{{ purpose }}</span><span class="config-value">{{ count }} 次 / {{ tokens }} tokens / {% if cost is none %}未测量{% else %}{{ '%.4f'|format(cost) }}{% endif %}</span></div>{% endfor %}
             </div>
         </div>
     </details>

@@ -280,6 +280,17 @@ def write_worker_health(
         "dependency_checked_monotonic": dependencies["checked_at"],
         "queue": queue,
     }
+    return _publish_health(payload)
+
+
+def write_closed_worker_health(receipt):
+    """Publish the liveness of the original closed owner without touching the business spool or Redis."""
+    from services import admission_fence as gate
+    return _publish_health({"state": "closed_initialized", "pid": os.getpid(), "updated_at": time.time(),
+                            "attempt": receipt["attempt"], "receipt_sha256": gate._hash(receipt)})
+
+
+def _publish_health(payload):
     HEALTH_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".worker-health-", dir=str(HEALTH_PATH.parent))
     try:
@@ -310,6 +321,21 @@ def check_worker_health(now: float | None = None) -> tuple[bool, dict[str, Any]]
         age = now - float(payload.get("updated_at") or 0.0)
     except (TypeError, ValueError):
         age = MAX_AGE_SECONDS + 1.0
+    from services import production_startup
+    if payload.get("state") == "closed_initialized":
+        try:
+            if not production_startup.enabled() or not -5.0 <= age <= MAX_AGE_SECONDS:
+                return False, {"state": "closed_initialized", "error": "unconfirmed heartbeat"}
+            production_startup.verify_worker_heartbeat(payload)
+        except Exception as error:
+            return False, {"state": "closed_initialized", "error": type(error).__name__}
+        return True, {"state": "closed_initialized", "business_open": False}
+    if production_startup.enabled():
+        try:
+            from services.production_activation import require_business_ready
+            require_business_ready()
+        except Exception as error:
+            return False, {"error": type(error).__name__}
     queue = payload.get("queue")
     subsystems = payload.get("subsystems", {})
     required = (

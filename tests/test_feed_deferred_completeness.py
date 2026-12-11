@@ -98,9 +98,10 @@ def test_all_pending_cold_multi_is_not_cached_as_successfully_empty(real_cold_fe
     client, state, _cfg = real_cold_feed
     state.pending_links.add("https://news.example/one")
     response = _get(client, (A,))
-    assert response.status_code == 200
-    assert response.headers["X-Filter-Multi-State"] == "partial"
-    assert feedparser.parse(response.data).entries == []
+    # No cache and an unfinished first pass: retryable 503, not an empty 200.
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "30"
+    assert response.headers["Cache-Control"] == "no-store"
     assert state.cache_writes == []
 
 

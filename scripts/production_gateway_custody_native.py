@@ -557,6 +557,7 @@ def scenario(harness, output):
         evidence = p["directory"] / "legacy-stop"
         evidence.mkdir(mode=0o700)
         with legacy.locked_takeover(path, evidence) as capability:
+            bootstrap_native.bind_file_cron_fixture(capability, p["directory"] / "legacy", daemon)
             try:
                 stopped = capability.stop()
             except gate.AdmissionError as error:

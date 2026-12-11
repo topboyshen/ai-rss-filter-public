@@ -241,7 +241,8 @@ def _proof_profile(proof):
     gate._require(isinstance(proof, dict), "exact retained gateway archive proof required")
     if set(proof) == PROOF_FIELDS:
         return DEFAULT_PROFILE
-    gate._require(set(proof) == PROOF_FIELDS | {"profile"} and proof["profile"] == MIME_ONLY_PROFILE,
+    gate._require(set(proof) in (PROOF_FIELDS | {"profile"}, PROOF_FIELDS | {"profile", "bind_source"})
+                  and proof["profile"] == MIME_ONLY_PROFILE,
                   "exact named gateway closure profile required")
     return MIME_ONLY_PROFILE
 
@@ -328,6 +329,37 @@ def _validate_identity(value):
                   "exact retained gateway archive container identity required")
 
 
+def _bind_mounts(source):
+    return [{"Type": "bind", "Source": source, "Destination": FILE_PATHS[0],
+             "Mode": "", "RW": False, "Propagation": "rprivate"}]
+
+
+def _check_bind(row, source):
+    host = row["HostConfig"]
+    mounts = [{"Type": "bind", "Source": source, "Target": FILE_PATHS[0], "ReadOnly": True}]
+    gate._require(gate._hash(row["Mounts"]) == gate._hash(_bind_mounts(source))
+                  and gate._hash(host.get("Mounts")) == gate._hash(mounts)
+                  and not host.get("Binds") and not host.get("VolumesFrom") and not host.get("Tmpfs"),
+                  "exact read-only nginx.conf bind required")
+
+
+def _bind_file(source, archive):
+    """Only the sealed main file, matching both Docker's USTAR member and bytes."""
+    from scripts import private_release_contract as private
+    path = private.safe_path(source)
+    before = path.lstat()
+    member = archive["members"]["nginx.conf"]
+    gate._require(str(path) == source and stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                  and before.st_uid == os.geteuid() and stat.S_IMODE(before.st_mode) == member["mode"] == 0o400
+                  and before.st_size == member["size"] and before.st_mtime_ns // 10**9 == member["mtime"],
+                  "retained gateway bind metadata differs")
+    data, record = private.private_file(path, sealed=True)
+    gate._require(_stat_identity(before) == _stat_identity(private.safe_path(path).lstat())
+                  and _metadata(path, before) == {k: v for k, v in record.items() if k != "sha256"}
+                  and data == archive["contents"]["nginx.conf"], "retained gateway bind original differs")
+    return record
+
+
 def validate(proof):
     """Load only sealed local raw archives; never Docker, sockets or mutation."""
     profile = _proof_profile(proof)
@@ -342,11 +374,22 @@ def validate(proof):
     archives = {path: _local(proof["archives"][path], path)[0] for path in paths}
     files, closure = _closure(archives, profile=profile)
     gate._require(closure == proof["closure_sha256"], "retained gateway include proof changed")
-    return {"files": files, "closure_sha256": closure, "container_identity": proof["container_identity"],
-            "network_id": proof["network_id"], **({"profile": profile} if profile == MIME_ONLY_PROFILE else {})}
+    result = {"files": files, "closure_sha256": closure, "container_identity": proof["container_identity"],
+              "network_id": proof["network_id"], **({"profile": profile} if profile == MIME_ONLY_PROFILE else {})}
+    if "bind_source" in proof:
+        record = proof["bind_source"]
+        gate._require(isinstance(record, dict) and set(record) == RECORD_FIELDS and isinstance(record["path"], str)
+                      and proof["container_identity"]["mounts_sha256"] == gate._hash(_bind_mounts(record["path"]))
+                      and gate._hash(_bind_file(record["path"], archives[FILE_PATHS[0]])) == gate._hash(record),
+                      "retained gateway bind identity changed")
+        result["bind_source"] = record["path"]
+    else:
+        gate._require(proof["container_identity"]["mounts_sha256"] == gate._hash([]),
+                      "unreviewed retained gateway mount")
+    return result
 
 
-def describe(row, network_id, archives, *, profile=DEFAULT_PROFILE):
+def describe(row, network_id, archives, *, profile=DEFAULT_PROFILE, bind_source=None):
     """Construct a static proof from reviewed private original archive files."""
     paths = archive_paths(profile)
     gate._require(isinstance(archives, dict) and set(archives) == set(paths), "fixed gateway archives required")
@@ -357,17 +400,23 @@ def describe(row, network_id, archives, *, profile=DEFAULT_PROFILE):
              "network_id": network_id, "archives": records, "closure_sha256": closure}
     if profile == MIME_ONLY_PROFILE:
         proof["profile"] = profile
+    if bind_source is not None:
+        gate._require(profile == MIME_ONLY_PROFILE, "main file bind requires mime-only closure")
+        _check_bind(row, str(bind_source))
+        proof["bind_source"] = _bind_file(str(bind_source), parsed[FILE_PATHS[0]])
     validate(proof)
     _row(proof, row)
     return proof
 
 
 def _row(proof, row):
-    gate._require(identity(row) == proof["container_identity"] and row["Mounts"] == []
+    gate._require(identity(row) == proof["container_identity"] and (row["Mounts"] == [] or "bind_source" in proof)
                   and row["Image"] in IMAGE_IDS and len(row["NetworkSettings"]["Networks"]) == 1
                   and next(iter(row["NetworkSettings"]["Networks"].values()))["NetworkID"] == proof["network_id"]
                   and not any(row["State"].get(key) for key in ("Paused", "Restarting", "Dead", "OOMKilled")),
                   "actual retained gateway archive identity changed")
+    if "bind_source" in proof:
+        _check_bind(row, proof["bind_source"]["path"])
 
 
 def verify(proof, row, *, inspect, archive):
@@ -384,6 +433,9 @@ def verify(proof, row, *, inspect, archive):
                       "actual retained gateway archive bytes changed")
     files, closure = _closure(actual, profile=profile)
     _row(proof, inspect(identifier))
+    if "bind_source" in proof:
+        gate._require(gate._hash(_bind_file(result["bind_source"], actual[FILE_PATHS[0]]))
+                      == gate._hash(proof["bind_source"]), "retained gateway bind changed during verification")
     gate._require(closure == proof["closure_sha256"] and files == result["files"],
                   "actual retained gateway include closure changed")
     return result

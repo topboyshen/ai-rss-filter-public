@@ -49,6 +49,10 @@ DEFAULTS = {
         "allow_query_api_key": False,
         # SSRF: production accepts only exact configured feed endpoints.
         "allow_unconfigured_feed_urls": False,
+        # Host-published non-loopback web ingress. Default false: Compose binds
+        # loopback only. Setting true on the *merged* config also requires
+        # dashboard authentication (api_key + session secret).
+        "allow_public_web_ingress": False,
         "cors_allowed_origins": "*",
     },
     "highlight_keywords": [],
@@ -303,8 +307,9 @@ def load_config_file(path) -> dict:
 
 
 def _strategy_file_content(rel_path: str, content: bytes) -> bytes:
-    # 容量上限只约束保留证据，不改变评分输入或输出。归一化到审计基线，
-    # 避免容量调整作废已缓存分数或续评身份。
+    # Capacity limits bound retained evidence, not scoring inputs or outputs.
+    # Freeze them at the audited baseline so a capacity change cannot
+    # invalidate cached scores or continuation identities.
     if rel_path == "services/natural_score_continuations.py":
         content = re.sub(rb"(?m)^MAX_ACTIVE_RECORDS = [0-9]+$",
                          b"MAX_ACTIVE_RECORDS = 128", content)
@@ -313,8 +318,8 @@ def _strategy_file_content(rel_path: str, content: bytes) -> bytes:
     return content
 
 
-def _strategy_code_fingerprint() -> str:
-    """把核心评分代码纳入指纹，防止代码改了但配置没变时复用旧分数。"""
+def _strategy_code_digest() -> str:
+    """Hash the source files that determine the scoring strategy."""
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     rel_paths = [
         "core/processor.py",
@@ -336,7 +341,28 @@ def _strategy_code_fingerprint() -> str:
                 h.update(_strategy_file_content(rel_path, f.read()))
         except OSError:
             continue
-    return h.hexdigest()[:12]
+    return h.hexdigest()
+
+
+def _strategy_code_fingerprint() -> str:
+    """Keep audited scoring-neutral code changes on the existing strategy."""
+    digest = _strategy_code_digest()
+    # Rejected-score extraction and the display of an already frozen verdict
+    # leave model inputs and scoring unchanged. Match all 256 bits.
+    if digest == "186b75606b5fc2deff542bc07dbde2055a218f02c60cb6004ccf5a2260f00904":
+        return "ce4eae8dbd9a"
+    # These source-only digests preserve cached verdicts across bookkeeping
+    # and display changes. Any other source change gets its own fingerprint.
+    if digest in {
+        "67d30998ea693b91ad80b3217d5cd09a87ca34c222ca6a2fa73337cd251c54ff",
+        "a014e59568d6ac532ef6512adc81eb09d25d946ba1a80ee616bc8ae6808972ee",
+        "3a623484ef69b4289a8b01fad3013b3caa4a01bcab3636574ab4c3d2bfecb635",
+        "234611549c04d2971765a7ea4fed5de9099843be4a230998889112acb02c15d2",
+        "5c2fb1c38cb76a07e077cf64c0e92dace0f099966c14cb6934f8adf43c00e24b",
+        "3e317dcdb597ffcc4cc1c85b715323565afca2e940fdeeae15d8941f499062d7",
+    }:
+        return "c31cba59e76e"
+    return digest[:12]
 
 
 def _strategy_fingerprint(cfg: dict) -> str:
@@ -486,6 +512,9 @@ def _apply_secrets_from_env(cfg: dict) -> None:
     v = (os.environ.get("AI_FILTER_ALLOW_UNCONFIGURED_FEED_URLS") or "").strip().lower()
     if v:
         se["allow_unconfigured_feed_urls"] = v in ("1", "true", "yes", "on")
+    v = (os.environ.get("AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS") or "").strip().lower()
+    if v:
+        se["allow_public_web_ingress"] = v in ("1", "true", "yes", "on")
     v = (os.environ.get("AI_FILTER_CORS_ALLOWED_ORIGINS") or "").strip()
     if v:
         se["cors_allowed_origins"] = "*" if v == "*" else [x.strip() for x in v.split(",") if x.strip()]

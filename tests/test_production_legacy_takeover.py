@@ -97,6 +97,8 @@ def case(tmp_path, monkeypatch):
     monkeypatch.setattr(legacy.NativeTransport, "host_boot", lambda _self: "synthetic-boot")
     monkeypatch.setattr(legacy.NativeTransport, "cron_read", lambda _self, binary: state.cron)
     monkeypatch.setattr(legacy.NativeTransport, "cron_children", lambda _self, daemon: state.children)
+    monkeypatch.setattr(legacy.NativeTransport, "cron_generation", lambda _self, _after: hashlib.sha256(state.cron).hexdigest())
+    monkeypatch.setattr(legacy.NativeTransport, "cron_reload", lambda *_args: {"source": "synthetic"})
     monkeypatch.setattr(legacy.NativeTransport, "gateway_config", lambda *_args: plan["gateway"]["original"]["sha256"])
     def install(_self, binary, source):
         state.calls.append(("cron_install", binary, str(source)))
@@ -506,3 +508,97 @@ def test_post_rename_sync_failure_retains_unknown_and_never_terms(case, monkeypa
         assert [row[0] for row in case.state.calls] == ["cron_install"]
         assert session.query()["status"] == "legacy_takeover_uncertain"
         assert (case.evidence / "STOP.json").is_file()
+
+
+def test_reload_requires_post_install_daemon_event_and_next_scheduler_sleep(monkeypatch):
+    native = legacy.NativeTransport()
+    daemon, boot = {"pid": 501}, "abc-def"
+    row = {"_PID": "501", "_UID": "0", "_EXE": "/usr/sbin/cron", "_SYSTEMD_UNIT": "cron.service",
+           "_TRANSPORT": "syslog", "MESSAGE": "(root) RELOAD (crontabs/root)", "_BOOT_ID": "abcdef",
+           "_SOURCE_REALTIME_TIMESTAMP": "300", "__MONOTONIC_TIMESTAMP": "200"}
+    def command(argv):
+        assert argv[0] == "/usr/bin/journalctl" and "--boot=0" in argv and "--lines=1" in argv
+        assert "_PID=501" in argv and "MESSAGE=(root) RELOAD (crontabs/root)" in argv
+        return json.dumps(row).encode()
+    monkeypatch.setattr(native, "_run", command)
+    monkeypatch.setattr(legacy, "_process", lambda _pid: daemon)
+    channel = "reading"
+    monkeypatch.setattr(Path, "read_text", lambda path: channel)
+    assert native.cron_reload(daemon, boot, (100, 100)) is None
+    channel = "hrtimer_nanosleep"
+    assert native.cron_reload(daemon, boot, (300, 100)) is None  # queued old syslog
+    assert native.cron_reload(daemon, boot, (100, 200)) is None
+    assert native.cron_reload(daemon, boot, (100, 100))["event_us"] == [300, 200]
+    for key in ("_PID", "_BOOT_ID", "MESSAGE", "_EXE", "_UID", "_SYSTEMD_UNIT", "_TRANSPORT"):
+        with monkeypatch.context() as m:
+            m.setitem(row, key, "other")
+            with pytest.raises(gate.AdmissionError, match="journal identity"):
+                native.cron_reload(daemon, boot, (100, 100))
+    monkeypatch.setattr(legacy, "_process", lambda _pid: {"pid": 123})
+    with pytest.raises(gate.AdmissionError, match="daemon identity"):
+        native.cron_reload(daemon, boot, (100, 100))
+
+
+def test_installed_generation_binds_only_the_exact_debian_root_table(monkeypatch):
+    record = {"mode": 0o600, "inode": 100}
+    raw = b"# generated\n# time\n# version\n# disabled\n"
+    monkeypatch.setattr(legacy, "_record", lambda path: (record, raw))
+    native = legacy.NativeTransport()
+    digest = native.cron_generation(b"# disabled\n")
+    record["inode"] = 101
+    assert native.cron_generation(b"# disabled\n") != digest
+    for raw in (b"* * * * * stale-job\n#\n#\n# disabled\n", b"#\n#\n#\n# changed\n", b"# disabled\n"):
+        with pytest.raises(gate.AdmissionError, match="installed root cron bytes"):
+            native.cron_generation(b"# disabled\n")
+
+
+def test_empty_process_list_cannot_replace_missing_reload(case, monkeypatch):
+    monkeypatch.setattr(legacy.NativeTransport, "cron_reload", lambda *_args: None)
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        with pytest.raises(gate.AdmissionUncertain, match="cron reload"):
+            session.stop()
+        assert not (case.evidence / "cron.confirmed.json").exists()
+        assert not list(case.evidence.glob("*.term.intent.json"))
+        assert [v[0] for v in case.state.calls] == ["cron_install"]
+        assert session.query()["status"] == "legacy_takeover_uncertain"
+
+
+def test_delayed_reload_waits_a_complete_minute_and_then_for_existing_children(case, monkeypatch):
+    case.plan["max_polls"] = 32
+    save(case.path, case.plan)
+    elapsed = [0.0]
+    real = time.monotonic()
+    monkeypatch.setattr(legacy.time, "monotonic", lambda: real + elapsed[0])
+    monkeypatch.setattr(legacy.time, "sleep", lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds))
+    def reload(*_args):
+        assert not any(c[0] == "TERM" for c in case.state.calls)
+        case.state.children = [{"pid": 93}] if elapsed[0] < 66 else []
+        return {"source": "synthetic"} if elapsed[0] > 60 else None
+    monkeypatch.setattr(legacy.NativeTransport, "cron_reload", reload)
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        assert session.stop()["status"] == "registered_legacy_runtime_stopped"
+    assert 66 <= elapsed[0] <= legacy.CRON_RELOAD_SECONDS
+    proof = gate._read(case.evidence / "cron.confirmed.json")
+    assert gate._read(case.evidence / "sender.term.intent.json")["cron_reload_sha256"] == gate._hash(proof)
+
+
+@pytest.mark.parametrize("change", ["generation", "confirmed", "new_child", "table"])
+def test_cron_drift_between_signals_blocks_the_next_term(case, monkeypatch, change):
+    def first(self, binary, identifier):
+        case.term(self, binary, identifier)
+        if change == "generation":
+            monkeypatch.setattr(legacy.NativeTransport, "cron_generation", lambda *_args: "e" * 64)
+        elif change == "confirmed":
+            path = case.evidence / "cron.confirmed.json"
+            gate._write(path, {**gate._read(path), "reload": {"source": "different"}})
+        elif change == "new_child":
+            case.state.children = [{"pid": 99}]
+        else:
+            case.state.cron += b"# unregistered writer\n"
+    monkeypatch.setattr(legacy.NativeTransport, "term", first)
+    with legacy.locked_takeover(case.path, case.evidence) as session:
+        with pytest.raises(gate.AdmissionError, match="cron"):
+            session.stop()
+    assert [c[0] for c in case.state.calls] == ["cron_install", "TERM"]
+    assert not (case.evidence / "gateway.term.intent.json").exists()
+    assert (case.evidence / "STOP.json").is_file()

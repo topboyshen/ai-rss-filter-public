@@ -72,7 +72,7 @@ def test_actual_blacklist_exit_precedes_cache_similarity_model_and_persistence(m
         calls.append("forbidden")
         raise AssertionError("blacklisted title must stop before downstream processing")
 
-    for name in ("get_cached_entry", "get_latest_signal_score_path", "set_cached_entry", "store_backtest_signal"):
+    for name in ("get_cached_entry", "get_latest_signal_verdict", "set_cached_entry", "store_backtest_signal"):
         monkeypatch.setattr(processor.DB, name, forbidden)
     monkeypatch.setattr(processor, "find_similar_article", forbidden)
     monkeypatch.setattr(processor, "_score_stage_with_identity", forbidden)

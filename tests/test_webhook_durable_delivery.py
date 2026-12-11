@@ -208,24 +208,37 @@ def test_worker_requires_all_entries_before_completed_receipt(delivery):
     assert delivery.calls == []
 
 
-@pytest.mark.parametrize("cursor", [False, None, "0", 1])
-def test_empty_webhook_rejects_corrupt_stored_progress(delivery, cursor):
+def test_already_accepted_empty_delivery_drains_and_replay_returns_completed(delivery):
     body = raw_body(entries=[])
-    receipt(signed_post(delivery, body), body)
-    path, task = claim(delivery)
-    path.write_text(json.dumps(dict(task, next_entry_index=cursor)))
-    assert not delivery.webhook._complete_spooled_task(path, task["digest"], task["owner"])
-    assert path.is_file()
-    receipt(signed_post(delivery, body, "/webhook/receipt"), body)
-
-
-@pytest.mark.parametrize("count", [0, 1])
-def test_real_claim_execute_complete_and_duplicate_query_never_rescore(delivery, count):
-    body = raw_body() if count else raw_body(entries=[])
     assert signed_post(delivery, body).status_code == 202
     path, envelope = claim(delivery)
     assert delivery.webhook._execute_claimed_spooled_task(path, envelope) is True
-    assert len(delivery.calls) == count
+    assert delivery.webhook._complete_spooled_task(path, envelope["digest"], envelope["owner"])
+    assert not path.exists()
+    receipt(signed_post(delivery, body, "/webhook/receipt"), body, "completed")
+    receipt(signed_post(delivery, body), body, "completed")
+    assert delivery.webhook._claim_next_spooled_task(now=time.time() + 1000) is None
+    assert delivery.calls == []
+
+
+@pytest.mark.parametrize("bad_cursor", [None, False, "0", 1])
+def test_invalid_empty_delivery_cursor_preserves_claim(delivery, bad_cursor):
+    body = raw_body(entries=[])
+    assert signed_post(delivery, body).status_code == 202
+    path, envelope = claim(delivery)
+    envelope["next_entry_index"] = bad_cursor
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    assert not delivery.webhook._complete_spooled_task(path, envelope["digest"], envelope["owner"])
+    assert path.exists()
+    receipt(signed_post(delivery, body, "/webhook/receipt"), body)
+
+
+def test_real_claim_execute_complete_and_duplicate_query_never_rescore(delivery):
+    body = raw_body()
+    assert signed_post(delivery, body).status_code == 202
+    path, envelope = claim(delivery)
+    assert delivery.webhook._execute_claimed_spooled_task(path, envelope) is True
+    assert len(delivery.calls) == 1
     assert delivery.webhook._complete_spooled_task(path, envelope["digest"], envelope["owner"]) is True
     assert not path.exists()
     receipt(signed_post(delivery, body, "/webhook/receipt"), body, "completed")
@@ -233,7 +246,7 @@ def test_real_claim_execute_complete_and_duplicate_query_never_rescore(delivery,
     assert response.status_code == 202
     receipt(response, body, "completed")
     assert delivery.webhook._claim_next_spooled_task(now=time.time() + 1000) is None
-    assert len(delivery.calls) == count
+    assert len(delivery.calls) == 1
 
 
 def test_stale_worker_cannot_complete_another_owners_delivery(delivery):

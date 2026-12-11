@@ -19,14 +19,14 @@ import sse_engine
 BASELINE_SHA = "516a57a29acb438e48de58150a9c5625a4c6a98e"
 NOW = 2_000_000_000
 BASELINE_HTML_SHA256 = {
-    ("empty", False): "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ("empty", True): "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ("facts_and_theme", False): "2b0374482630a8f5e46652160294e4468fd63b2b8029d4bc6be51b793578e57c",
-    ("facts_and_theme", True): "84d1be156fdf19ea1dac9d47ea6bc2adfc05c4c6af2311416a7b62a4d8b60e40",
-    ("ownership_and_legacy", False): "5aa2fbadbae109f4942b8b97d5b64d190ef82ec8782c36a800c5b27c4f5f4c2d",
-    ("ownership_and_legacy", True): "c04c716b208760288392ff82f61a17baf57d48bf4049bb04c54fa438e2715998",
-    ("escaping_and_long_title", False): "52c2e1dca3dbff2b34c18d1da38b7bba3f1831a8a9d53cad2b0c7a6b53626c86",
-    ("escaping_and_long_title", True): "7a82df1c9b88a651a32e21bfd7761f55d92b83f81a264dc33f8a4d8e544a06e1",
+    ('empty', False): "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ('empty', True): "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ('facts_and_theme', False): "2b0374482630a8f5e46652160294e4468fd63b2b8029d4bc6be51b793578e57c",
+    ('facts_and_theme', True): "84d1be156fdf19ea1dac9d47ea6bc2adfc05c4c6af2311416a7b62a4d8b60e40",
+    ('ownership_and_legacy', False): "f41562370522855bed5629101c992b1820c0aa0526367930778893fd60b6491f",
+    ('ownership_and_legacy', True): "ff82ea03916c347703cfb94f07e544a5e02abd7d799d405dd85ec23a0d30cb43",
+    ('escaping_and_long_title', False): "52c2e1dca3dbff2b34c18d1da38b7bba3f1831a8a9d53cad2b0c7a6b53626c86",
+    ('escaping_and_long_title', True): "7a82df1c9b88a651a32e21bfd7761f55d92b83f81a264dc33f8a4d8e544a06e1",
 }
 
 

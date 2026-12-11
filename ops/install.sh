@@ -339,6 +339,12 @@ install_if_changed \
     "$SOURCE_ROOT/ops/backup/backup_system.sh" \
     "$ROOT_SCRIPT_DIR/backup_system.sh" 0700
 install_restore_drill_bundle
+policy="$LIBEXEC_DIR/web_ingress_policy.py"
+if [[ -L "$policy" || ( -e "$policy" && ! -f "$policy" ) ]]; then
+    printf 'unsafe web ingress policy path\n' >&2
+    exit 78
+fi
+install_if_changed "$SOURCE_ROOT/services/web_ingress_policy.py" "$policy" 0600
 install_if_changed \
     "$SOURCE_ROOT/deploy/health_check.sh" \
     "$ROOT_SCRIPT_DIR/health_check.sh" 0700

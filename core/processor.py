@@ -45,6 +45,11 @@ from services.news_processing_trace import (
     trace_news_processing,
 )
 from scoring_explanation import EXPLANATION_FIELDS, build_score_explanation
+from services.score_fidelity import (
+    fidelity_summary_for_persist,
+    format_score_fidelity_plain,
+    score_fidelity_view,
+)
 from scoring_provenance import (
     ALLOWED_SEMANTIC_RESOLUTIONS,
     MARKET_FLASH_VALUES,
@@ -114,6 +119,7 @@ class _StageOutcome(tuple):
     transport_unverdicted = False
     retryable_no_verdict = False
     budget_retry_at = None
+    original_model_score = None
 _INTERNAL_WEB_HOSTS = {"ai-filter-web", "127.0.0.1", "localhost", "172.17.0.1"}
 
 
@@ -360,6 +366,17 @@ def _score_stage_with_identity(
             getattr(outcome, "retryable_no_verdict", False)
         )
         stage_outcome.budget_retry_at = getattr(outcome, "budget_retry_at", None)
+        original = getattr(outcome, "original_model_score", None)
+        try:
+            stage_outcome.original_model_score = (
+                float(original)
+                if original is not None
+                and not isinstance(original, bool)
+                and 0.0 <= float(original) <= 10.0
+                else None
+            )
+        except (TypeError, ValueError, OverflowError):
+            stage_outcome.original_model_score = None
         return stage_outcome
 
     public_method = getattr(scorer, f"score_{stage}")
@@ -1019,6 +1036,7 @@ class _EntryScore:
     used_local_fast: bool = False
     fast_pass_hint: Optional[dict] = None
     raw_score: float = -1.0
+    original_model_score: Optional[float] = None
     transport_unverdicted: bool = False
     retryable_no_verdict: bool = False
     budget_retry_at: Optional[float] = None
@@ -1163,6 +1181,56 @@ def _ledger_filter_reason(link, strategy, pass_threshold):
         ):
             return "filtered"
     return None
+
+
+def _ledger_verdict_outcome(ctx, verdict):
+    """Classify one frozen ledger verdict; reuse never scores or delivers.
+
+    The cache row is a bounded read model and the ledger is the long-lived
+    decision record.  When retention removes the cache row, a passing verdict
+    must stay a passing reuse instead of becoming ``filtered`` or
+    ``missing_cached_verdict``.
+    """
+    score = verdict.get("score")
+    path = normalize_score_path(verdict.get("score_path"))
+    if path not in RECOGNIZED_SCORE_PATHS:
+        return None, "missing_cached_verdict"
+    if path == "similarity" or bool(verdict.get("is_similarity_copy")):
+        return None, "similarity"
+    if path in NON_SUBSTANTIVE_SCORE_PATHS or path in {
+        "parse_error", "quality_quarantine",
+    }:
+        return None, "filtered"
+    if type(score) not in (int, float) or not 0 <= score <= 10:
+        # Keep an unreadable committed verdict visible in refresh metrics
+        # without buying a second score for the same strategy identity.
+        return None, "missing_cached_verdict"
+    if score < ctx.pass_threshold:
+        return None, "filtered"
+    raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
+    if not raw_title:
+        return None, "missing_cached_verdict"
+    direction = normalize_direction(verdict.get("direction"), text=raw_title)
+    event_id = str(verdict.get("event_id") or "").strip()
+    event_version = int(verdict.get("event_version") or 0)
+    # RSS readers also use publisher summaries and dates. Never carry fields
+    # from a later delivery over to a historical decision.
+    frozen = feedparser.FeedParserDict(
+        link=ctx.entry.link, title=f"[⭐{score} {direction_emoji(direction)}] {raw_title}",
+        ai_summary="", _raw_title=raw_title,
+    )
+    _set_scoring_meta(
+        frozen,
+        score_path=path,
+        score_confidence=float(verdict.get("score_confidence") or 0.0),
+        strategy_version=ctx.strategy_version,
+        direction=direction,
+        event_id=event_id,
+        event_version=event_version,
+    )
+    if event_id:
+        _assign_event_identity(frozen, event_id, event_version)
+    return frozen, "cache"
 
 
 def _reuse_cached_entry(ctx, cached, meta):
@@ -1511,16 +1579,21 @@ def _review_entry_score(
         result.score_path = "fallback_local"
         result.error_type = "llm_backends_exhausted"
         result.neutral_reason = ""
+        result.original_model_score = None
     elif result.stage2_resolution:
         result.score_path = RESOLUTION_SCORE_PATHS[
             result.stage2_resolution
         ]["stage2"]
         result.error_type = ""
         result.neutral_reason = stage2_reason
+        result.original_model_score = getattr(
+            stage2_outcome, "original_model_score", None
+        )
     else:
         result.score_path = "stage2"
         result.error_type = ""
         result.neutral_reason = ""
+        result.original_model_score = None
 
 
 def _annotate_entry_model_score(ctx, result, similar_info):
@@ -1571,10 +1644,14 @@ def _score_entry_with_llm(
         result.score, result.tag, result.logic, result.sentiment = values
         result.stage1_score = result.score
         result.selected_model = result.stage1_model
+        result.original_model_score = getattr(
+            stage1_outcome, "original_model_score", None
+        )
         if result.stage1_model == "fallback_local":
             result.score_path = "fallback_local"
             result.error_type = "llm_backends_exhausted"
             result.neutral_reason = ""
+            result.original_model_score = None
         elif result.stage1_resolution:
             result.score_path = RESOLUTION_SCORE_PATHS[
                 result.stage1_resolution
@@ -1643,6 +1720,14 @@ def _entry_quality_repair_is_usable(ctx, result):
     return True
 
 
+
+def _cache_write_meta(meta: dict) -> dict:
+    """Drop display-only fidelity keys that set_cached_entry does not accept."""
+    payload = dict(meta)
+    payload.pop("score_fidelity", None)
+    return payload
+
+
 def _entry_score_metadata(ctx, result):
     # DB.log_llm_call owns the global attempts counter; non-substantive paths
     # do not enter the substantive score distribution.
@@ -1652,6 +1737,25 @@ def _entry_score_metadata(ctx, result):
         result.sentiment, text=f"{ctx.raw_title} {result.logic}"
     )
     scored_at = int(time.time())
+    explanation = build_score_explanation(
+        raw_score=result.raw_score,
+        score=result.score,
+        score_path=result.score_path,
+        score_threshold=ctx.pass_threshold,
+        stage1_score=result.stage1_score,
+        stage2_score=result.stage2_score,
+        stage1_model=result.stage1_model,
+        stage2_model=result.stage2_model,
+        fast_pass_hint=result.fast_pass_hint,
+    )
+    fidelity_plain = format_score_fidelity_plain(
+        score_fidelity_view(
+            score=result.score,
+            score_path=result.score_path,
+            safe_neutral_reason=result.neutral_reason,
+            raw_score=result.raw_score,
+        )
+    )
     meta = {
         "score_path": result.score_path,
         "prompt_key": ctx.prompt_name,
@@ -1668,17 +1772,8 @@ def _entry_score_metadata(ctx, result):
         "score_confidence": result.score_confidence,
         "review_reason": result.review_reason,
         "direction": direction,
-        "score_explanation": build_score_explanation(
-            raw_score=result.raw_score,
-            score=result.score,
-            score_path=result.score_path,
-            score_threshold=ctx.pass_threshold,
-            stage1_score=result.stage1_score,
-            stage2_score=result.stage2_score,
-            stage1_model=result.stage1_model,
-            stage2_model=result.stage2_model,
-            fast_pass_hint=result.fast_pass_hint,
-        ),
+        "score_explanation": explanation,
+        "score_fidelity": fidelity_plain,
     }
     return meta, scored_at
 
@@ -1741,6 +1836,13 @@ def _persist_filtered_entry(ctx, result, meta, scored_at):
 
 def _commit_filtered_entry(ctx, result, meta, scored_at, snapshot):
     summary = ctx.quality_repair_summary if ctx.quality_repair else ""
+    summary = fidelity_summary_for_persist(
+        score=result.score,
+        score_path=result.score_path,
+        safe_neutral_reason=result.neutral_reason,
+        raw_score=result.raw_score,
+        existing_summary=summary,
+    )
     if ctx.quality_repair or ctx.cfg.get("cache_rejected_entries", True):
         formatted_title = _formatted_entry_score_title(ctx, result, meta)
         write_result = DB.set_cached_entry(
@@ -1755,7 +1857,7 @@ def _commit_filtered_entry(ctx, result, meta, scored_at, snapshot):
             created_at=_entry_timestamp(ctx.entry),
             first_seen_at=getattr(ctx.entry, "received_at", None),
             backtest_signal=snapshot,
-            **meta,
+            **_cache_write_meta(meta),
         )
     else:
         # Rejected-entry caching never controls retention of the long-lived
@@ -1821,7 +1923,7 @@ def _commit_scored_entry(ctx, result, meta, scored_at, snapshot, summary, notify
             ctx.raw_title, ctx.entry.link, result.score, result.tag, result.logic, ctx.cfg, notify_threshold,
         ),
         backtest_signal=snapshot,
-        **meta,
+        **_cache_write_meta(meta),
     )
     _bind_entry_persisted_identity(ctx.entry, write_result, meta, snapshot)
     ctx.entry.title = formatted_title
@@ -2144,16 +2246,9 @@ def _process_entry_phases(
         mark_news_processing_reuse("cache")
         _clear_transport_retry(ctx)
         return cached_result
-    # Cache expiry does not authorize a second score for an already frozen
-    # strategy. Only explicitly authorized quality replay bypasses this exit.
-    if not ctx.quality_repair and ctx.strategy_version:
-        latest_path = normalize_score_path(
-            DB.get_latest_signal_score_path(entry.link, ctx.strategy_version)
-        )
-        if latest_path:
-            mark_news_processing_reuse("ledger")
-            _clear_transport_retry(ctx)
-            return None, "similarity" if latest_path == "similarity" else "filtered"
+    reused = _reuse_committed_verdict(ctx)
+    if reused is not None:
+        return reused
     try:
         natural_scoring.before_uncommitted_work()
     except (natural_scoring.ContinuationDeferred, natural_scoring.ContinuationTerminalUnscored):
@@ -2195,7 +2290,10 @@ def _process_entry_phases(
         )
     _defer_unverdicted_safe_neutral(ctx, result)
     non_substantive = result.score_path in NON_SUBSTANTIVE_SCORE_PATHS
-    result.raw_score = result.score
+    if non_substantive and result.original_model_score is not None:
+        result.raw_score = float(result.original_model_score)
+    else:
+        result.raw_score = result.score
     result.score, result.tag, result.logic, result.content_capped = _apply_score_adjustments(
         result.score,
         result.tag,
@@ -2242,6 +2340,27 @@ def _resume_natural_write(ctx):
             pending["notify_threshold"],
         )
     _clear_transport_retry(ctx)
+    return outcome
+
+
+def _reuse_committed_verdict(ctx):
+    """Reuse an already frozen strategy decision, or return None to continue.
+
+    Cache expiry does not authorize a second score for an already frozen
+    strategy. Only explicitly authorized quality replay bypasses this exit.
+    """
+    if ctx.quality_repair or not ctx.strategy_version:
+        return None
+    verdict = DB.get_latest_signal_verdict(ctx.entry.link, ctx.strategy_version)
+    if verdict is None:
+        return None
+    mark_news_processing_reuse("ledger")
+    _clear_transport_retry(ctx)
+    outcome = _ledger_verdict_outcome(ctx, verdict)
+    if outcome[1] == "missing_cached_verdict":
+        # An error leaves any pending continuation intact, while a normal
+        # result would close it even though its ledger row is unreadable.
+        raise ValueError("committed score lacks a verifiable verdict")
     return outcome
 
 
@@ -2399,8 +2518,20 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
     cached = DB.get_cached_entry(entry["link"])
     strategy = cfg["scoring_strategy_version"]
     if cached is None or len(cached) <= 7 or cached[7] != strategy:
-        reason = _ledger_filter_reason(entry["link"], strategy, _pass_threshold_for_feed(cfg, feed_url))
-        return None, reason or "rss_overflow"
+        verdict = DB.get_latest_signal_verdict(entry["link"], strategy)
+        if verdict is None:
+            return None, "rss_overflow"
+        raw_title, summary, reason = _normalize_entry_source(entry, cfg)
+        if reason:
+            return None, reason
+        ctx = _EntryContext(
+            entry=entry, cfg=cfg,
+            feed_url=DB.canonical_feed_url(cfg, feed_url),
+            raw_title=raw_title, source_summary=summary,
+            pass_threshold=_pass_threshold_for_feed(cfg, feed_url),
+            strategy_version=strategy, prompt_name="",
+        )
+        return _ledger_verdict_outcome(ctx, verdict)
     raw_title, summary, reason = _normalize_entry_source(entry, cfg)
     if reason:
         return None, reason

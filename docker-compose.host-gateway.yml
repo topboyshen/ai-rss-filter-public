@@ -1,0 +1,24 @@
+# Opt-in host-gateway publish for Glance / other docker0 clients.
+#
+# This is public web ingress relative to loopback-only defaults. Using it
+# requires BOTH:
+#   1) security.allow_public_web_ingress: true
+#      (or AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS=1 on the merged runtime), and
+#   2) dashboard authentication ready
+#      (security.api_key + secrets/dashboard_session_secret).
+#
+# NPM / reverse proxies on the host should continue to reach the gateway via
+# 127.0.0.1:5000 from the base compose file. Do not replace that with a bare
+# 0.0.0.0:5000 publish.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.host-gateway.yml up -d
+
+services:
+  ai-filter-api:
+    environment:
+      AI_FILTER_PUBLIC_BIND_REQUIRED: "1"
+      AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS: ${AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS:-}
+  ai-filter-web:
+    ports:
+      - "172.17.0.1:5000:5000"
