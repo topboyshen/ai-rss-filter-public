@@ -12,7 +12,6 @@ import uuid
 from contextlib import contextmanager
 
 from core.prompts import resolve_prompt
-from core.metrics import get_metrics
 from core.scorer import capture_llm_calls
 from core.processor import process_feed, process_entry, build_rss_xml
 from services.natural_scoring import remaining_overview, resume_continuations
@@ -171,7 +170,6 @@ def _execute_feed_refresh():
     全部源采集完成后允许推进采集时间，已持久入队的待评分条目仍记为部分完成。
     存在可用内容时返回 ``partial``，全部拉取/解析失败才返回 ``failed``。
     """
-    get_metrics()
     cfg = resolve_scoring_contract(_cfg(), register_snapshot=True)
     feeds = cfg.get("feeds", [])
     enabled_feeds = [feed for feed in feeds if feed.get("enabled", True)]

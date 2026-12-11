@@ -40,7 +40,7 @@ CASES = ("allocation", "gradient", "bytes", "maxbody", "partial", "restart", "en
          "alias", "alias-restart", "alias-sync", "alias-capacity", "alias-intent", "alias-intent-restart",
          "alias-inventory")
 BASELINE_SOURCE_FILES = ("app.py", "routes/webhook_routes.py", "services/webhook_receipts.py")
-SOURCE_FILES = (*BASELINE_SOURCE_FILES, "services/webhook_queue.py", "services/webhook_tasks.py")
+SOURCE_FILES = (*BASELINE_SOURCE_FILES, "services/webhook_queue.py", "services/webhook_tasks.py", "utils/environment.py")
 
 
 def save(path, value):

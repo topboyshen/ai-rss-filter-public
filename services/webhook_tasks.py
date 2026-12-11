@@ -4,7 +4,6 @@ import hashlib
 import inspect
 import json
 import logging
-import os
 import sqlite3
 import time
 from collections.abc import Callable
@@ -21,6 +20,7 @@ from core.scorer import Scorer
 from core.user_feedback import resolve_scoring_contract
 from db.database import DB
 from services.news_processing_trace import processing_origin
+from utils.environment import bounded_env_int
 from utils.helpers import clean_html, plain_text_from_markup
 
 logger = logging.getLogger(__name__)
@@ -30,16 +30,8 @@ def _cfg():
     return config.cfg
 
 
-def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
-_webhook_max_entries = _bounded_env_int("MAX_ENTRIES_PER_WEBHOOK", 50, 1, 100)
-_webhook_task_deadline_seconds = _bounded_env_int(
+_webhook_max_entries = bounded_env_int("MAX_ENTRIES_PER_WEBHOOK", 50, 1, 100)
+_webhook_task_deadline_seconds = bounded_env_int(
     "WEBHOOK_TASK_DEADLINE_SECONDS", 300, 30, 1800
 )
 

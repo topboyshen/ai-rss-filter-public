@@ -10,6 +10,7 @@ on:
       - 'routes/webhook_routes.py'
       - 'services/webhook*.py'
       - 'core/config.py'
+      - 'utils/environment.py'
       - 'db/**'
       - 'app.py'
       - 'config.yaml'

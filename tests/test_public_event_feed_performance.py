@@ -30,7 +30,7 @@ def event_database(monkeypatch):
     def connection():
         yield conn
 
-    monkeypatch.setattr(database, "get_connection", connection)
+    monkeypatch.setattr(database, "get_read_only_connection", connection)
     try:
         yield conn
     finally:

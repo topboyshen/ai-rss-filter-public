@@ -390,7 +390,6 @@ def test_real_refresh_resumes_article_missing_from_next_feeds_first_five(monkeyp
     monkeypatch.setattr(processor, "resolve_scoring_contract", lambda configuration, **_kw: configuration)
     monkeypatch.setattr(refresh, "resolve_scoring_contract", lambda configuration, **_kw: configuration)
     monkeypatch.setattr(refresh, "_cfg", lambda: cfg)
-    monkeypatch.setattr(refresh, "get_metrics", lambda: None)
     monkeypatch.setattr(refresh, "flush_stats", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "cleanup_old_entries", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "set_cached", lambda *_a, **_kw: None)

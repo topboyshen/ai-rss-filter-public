@@ -8,6 +8,7 @@ on:
     branches: [master, 'codex/**']
     paths:
       - 'services/admission_*.py'
+      - 'utils/environment.py'
       - 'scripts/control_admission_fence.py'
       - 'scripts/verify_admission_fence_native.py'
       - 'scripts/verify_handoff_operations_native.py'
@@ -33,6 +34,7 @@ on:
     branches: [master]
     paths:
       - 'services/admission_*.py'
+      - 'utils/environment.py'
       - 'tests/test_admission_*.py'
       - 'scripts/*admission*.py'
       - '.github/workflows/admission-fence.yml'

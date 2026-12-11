@@ -84,7 +84,6 @@ def _real_refresh(monkeypatch, p):
     monkeypatch.setattr(processor, "bump_stat", lambda _db, **kw: counts.append(kw))
     monkeypatch.setattr(refresh, "resolve_scoring_contract", lambda configuration, **_kw: configuration)
     monkeypatch.setattr(refresh, "_cfg", lambda: cfg)
-    monkeypatch.setattr(refresh, "get_metrics", lambda: None)
     monkeypatch.setattr(refresh, "flush_stats", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "cleanup_old_entries", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "set_cached", lambda *args, **_kw: cached.append(args))

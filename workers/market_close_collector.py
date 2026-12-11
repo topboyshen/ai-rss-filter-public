@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import sqlite3
 import sys
 import time
 from datetime import datetime
@@ -17,6 +18,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from db import database
+from db.query_support import database_file_missing
 from services.admission_fence import guarded
 from modules.verified_close import fetch_sina_close_prices
 from modules.a_stock_data import (
@@ -180,6 +182,23 @@ def _note_result(result: dict[str, Any] | None, **fields: Any) -> None:
         result.update(fields)
 
 
+def _quote_requirements(target_date: str, now: int) -> tuple[list, dict]:
+    from services.event_outcomes import get_pending_quote_requirements
+
+    try:
+        dynamic = database.get_event_quote_universe(since=now - 120 * 86400, limit=500)
+    except sqlite3.OperationalError as exc:
+        # A standalone collector may precede its first stored close. Only the
+        # writer creates the file. Never mask a failed read of an existing DB.
+        if not database_file_missing(exc):
+            raise
+        return [], {"pairs": [], "total": 0, "truncated": False}
+    pending = get_pending_quote_requirements(
+        target_date, start_date=target_date, limit=PENDING_SYMBOL_LIMIT,
+    )
+    return dynamic, pending
+
+
 @guarded("market_close", kind="intake")
 def run(trade_date: str | None = None, *, result: dict[str, Any] | None = None) -> int:
     target_date = _validated_trade_date(trade_date)
@@ -188,16 +207,10 @@ def run(trade_date: str | None = None, *, result: dict[str, Any] | None = None) 
         _note_result(result, status="skipped_nontrading", trade_date=target_date)
         return 0
 
-    from services.event_outcomes import (
-        get_pending_quote_requirements,
-        materialize_event_outcomes,
-    )
+    from services.event_outcomes import materialize_event_outcomes
 
     now = int(time.time())
-    dynamic = database.get_event_quote_universe(since=now - 120 * 86400, limit=500)
-    pending = get_pending_quote_requirements(
-        target_date, start_date=target_date, limit=PENDING_SYMBOL_LIMIT,
-    )
+    dynamic, pending = _quote_requirements(target_date, now)
     pending_symbols = {item["symbol"].casefold() for item in pending["pairs"]}
     symbols = list(dict.fromkeys(
         SYMBOLS + sorted(pending_symbols)

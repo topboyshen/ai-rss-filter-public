@@ -15,7 +15,7 @@ from datetime import datetime
 from utils.beijing_time import BEIJING_TZ, beijing_now, beijing_fromtimestamp
 from html import unescape as html_unescape
 from typing import List, Dict, Any, Optional
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from core.scorer import RateLimitTimeoutException, Scorer, select_llm_backends
 from core.asset_mapping import format_mapping, map_article_to_assets
@@ -27,21 +27,22 @@ from core.briefing_assembly import (
     normalize_briefing_policy,
 )
 from core.briefing_grounding import ground_theme_commentary
+from core.briefing_sources import (
+    _briefing_source_label as _briefing_source_label,
+    article_source_key,
+)
 from core.config import config
 from scoring_explanation import EXPLANATION_FIELDS
 from core.theme_rules import canonical_theme_name, theme_display_name
 from services.navigation_origins import briefing_public_base
-from services.quant_market_context import (
-    quant_market_context_text,
-    render_quant_market_context_html,
-)
+from services.briefing_reading import render_themes_html, theme_anchor
+from services.quant_market_context import quant_market_context_text
 from utils.helpers import (
     escape_cdata,
     escape_html,
     escape_xml,
     normalize_direction,
     rfc822_date,
-    safe_http_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,31 +119,9 @@ def _canonical_event_references(
     if not event_ids:
         return {}
 
-    references: Dict[str, tuple[str, int]] = {}
-    try:
-        from db.database import get_connection
-        from db.event_core import canonical_event_id
+    from db.event_queries import get_event_references
 
-        # Read-only resolution deliberately does not hold the process-wide DB
-        # write lock.  This helper is also used after queries which already
-        # released that non-reentrant lock.
-        with get_connection() as conn:
-            for event_id in event_ids:
-                try:
-                    canonical_id = canonical_event_id(conn, event_id)
-                    row = conn.execute(
-                        "SELECT version FROM events WHERE event_id = ?",
-                        (canonical_id,),
-                    ).fetchone()
-                    if row:
-                        references[event_id] = (canonical_id, max(1, int(row[0])))
-                except (KeyError, TypeError, ValueError):
-                    continue
-    except Exception:
-        # Legacy databases have no event core yet.  Their rows are handled by
-        # the explicitly named title fallback below, never by an invented ID.
-        logger.debug("Event-core dedupe resolution unavailable", exc_info=True)
-    return references
+    return get_event_references(event_ids)
 
 
 def infer_theme_direction(articles: List[Dict[str, Any]]) -> str:
@@ -199,63 +178,6 @@ def normalize_event_identity_key(title: str) -> str:
 def normalize_event_key(title: str) -> str:
     """Return the backward-compatible bounded digest grouping key."""
     return _normalize_event_title(title, strip_bracket_labels=True)[:80]
-
-
-_SOURCE_PROVIDERS = (
-    ("gelonghui", "格隆汇", ("gelonghui.com",), ("/gelonghui/",)),
-    ("wallstreetcn", "华尔街见闻", ("wallstreetcn.com",), ("/wallstreetcn/",)),
-    ("cls", "财联社", ("cls.cn",), ("/cls/",)),
-    ("eastmoney", "东方财富", ("eastmoney.com",), ("/eastmoney/",)),
-    ("10jqka", "同花顺", ("10jqka.com.cn", "10jqka.com"), ("/10jqka/",)),
-    ("jin10", "金十数据", ("jin10.com",), ("/jin10/",)),
-    ("caixin", "财新", ("caixin.com",), ("/caixin/",)),
-)
-_INTERNAL_RSS_HOSTS = {"rsshub", "127.0.0.1", "localhost", "::1"}
-
-
-def article_source_key(article: Dict[str, Any]) -> str:
-    """Return a stable publisher key across RSSHub host aliases."""
-    feed_url = str(article.get("feed_url") or "").strip()
-    link = str(article.get("link") or "").strip()
-    parsed_candidates = []
-    for candidate in (link, feed_url):
-        try:
-            parsed_candidates.append((candidate, urlsplit(candidate)))
-        except (TypeError, ValueError):
-            continue
-    for _candidate, parsed in parsed_candidates:
-        hostname = (parsed.hostname or "").lower().removeprefix("www.")
-        for key, _label, domains, _routes in _SOURCE_PROVIDERS:
-            if any(hostname == domain or hostname.endswith(f".{domain}") for domain in domains):
-                return key
-
-    try:
-        parsed_feed = urlsplit(feed_url)
-        feed_host = (parsed_feed.hostname or "").lower()
-        feed_path = f"/{(parsed_feed.path or '').strip('/').lower()}/"
-        is_rss_aggregator = feed_host in _INTERNAL_RSS_HOSTS or "rsshub" in feed_host
-        if is_rss_aggregator:
-            for key, _label, _domains, routes in _SOURCE_PROVIDERS:
-                if any(route in feed_path for route in routes):
-                    return key
-    except (TypeError, ValueError):
-        pass
-
-    for _candidate, parsed in parsed_candidates:
-        hostname = (parsed.hostname or "").lower().removeprefix("www.")
-        if hostname and hostname not in _INTERNAL_RSS_HOSTS:
-            return hostname
-
-    # The same internal RSS route may be addressed as rsshub:1200 or through
-    # loopback. Normalize by route so those aliases cannot fake source diversity.
-    try:
-        parsed_feed = urlsplit(feed_url)
-        route = re.sub(r"/+", "/", parsed_feed.path or "").rstrip("/").lower()
-        if route:
-            return f"rss-route:{route}"
-    except (TypeError, ValueError):
-        pass
-    return f"{feed_url} {link}".lower().strip()
 
 
 def _article_source_keys(article: Dict[str, Any]) -> set[str]:
@@ -386,17 +308,6 @@ def infer_market_analysis(
     )
 
 
-def _briefing_source_label(article: Dict[str, Any]) -> str:
-    source_key = article_source_key(article)
-    for key, label, _domains, _routes in _SOURCE_PROVIDERS:
-        if source_key == key:
-            return label
-    try:
-        return urlsplit(str(article.get("link") or "")).hostname or ""
-    except (TypeError, ValueError):
-        return ""
-
-
 def enrich_article_analysis(
     article: Dict[str, Any], *, trusted_only: bool = False
 ) -> Dict[str, Any]:
@@ -515,6 +426,10 @@ def briefing_evidence_fingerprint(articles):
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def briefing_signal_count(articles: List[Dict[str, Any]]) -> int:
+    return sum(max(1, int(article.get("duplicate_count") or 1)) for article in articles)
+
+
 def briefing_source_confirmation(articles: List[Dict[str, Any]]) -> str:
     """Describe selected-publisher coverage without claiming independence."""
     group = list(articles or [])
@@ -523,9 +438,7 @@ def briefing_source_confirmation(articles: List[Dict[str, Any]]) -> str:
     metrics = briefing_source_metrics(group)
     source_count = metrics["source_count"]
     top_event_source_count = metrics["top_event_source_count"]
-    update_count = sum(
-        max(1, int(article.get("duplicate_count") or 1)) for article in group
-    )
+    update_count = briefing_signal_count(group)
     if top_event_source_count == 0:
         if source_count:
             return (
@@ -607,6 +520,22 @@ def _display_briefing_article(
     return enrich_article_analysis(clean, trusted_only=True)
 
 
+def briefing_theme_insight(event_count: int, update_count: int, max_score: float) -> str:
+    if event_count == 1:
+        return f"单条 {max_score:.1f} 分信号，处于观察窗口"
+    return f"{event_count} 个去重事件、{update_count} 条更新，最高 {max_score:.1f} 分"
+
+
+def local_briefing_grounding() -> Dict[str, Any]:
+    return {
+        "status": "local_derived",
+        "fields": {
+            field: {"status": "local_derived", "reason": "deterministic_rule"}
+            for field in ("insight", "why_it_matters", "market_impact", "action")
+        },
+    }
+
+
 def _deterministic_theme_commentary(
     articles: List[Dict[str, Any]],
 ) -> Dict[str, str]:
@@ -620,14 +549,7 @@ def _deterministic_theme_commentary(
         }
     max_score = max(_article_score(article) for article in articles)
     event_count = len(articles)
-    update_count = sum(
-        max(1, int(article.get("duplicate_count") or 1)) for article in articles
-    )
-    insight = (
-        f"单条 {max_score:.1f} 分信号，处于观察窗口"
-        if event_count == 1
-        else f"{event_count} 个去重事件、{update_count} 条更新，最高 {max_score:.1f} 分"
-    )
+    insight = briefing_theme_insight(event_count, briefing_signal_count(articles), max_score)
     top_article = max(
         articles,
         key=lambda article: (_article_score(article), _article_timestamp(article)),
@@ -649,7 +571,7 @@ def _deterministic_theme_commentary(
     }
 
 
-def _deterministic_overall_assessment(
+def briefing_overall_assessment(
     themes: List[Dict[str, Any]], period_hours: int
 ) -> str:
     if not themes:
@@ -662,7 +584,7 @@ def _deterministic_overall_assessment(
     return f"近{period_hours}小时主线：{summary}"
 
 
-def _deterministic_market_impact(themes: List[Dict[str, Any]]) -> str:
+def briefing_market_impact(themes: List[Dict[str, Any]]) -> str:
     directions = {theme.get("direction") for theme in themes}
     if "看多" in directions and "看空" in directions:
         return "政策利好与市场风险信号并存，优先观察指数修复、成交额和市场广度"
@@ -673,19 +595,7 @@ def _deterministic_market_impact(themes: List[Dict[str, Any]]) -> str:
     return "方向尚未形成共识，等待更多事件与资产价格反馈"
 
 
-def _apply_deterministic_briefing_summary(
-    result: Dict[str, Any],
-    themes: List[Dict[str, Any]],
-    period_hours: int,
-    article_count: int,
-) -> None:
-    """Make every public top-level narrative local for enhanced Briefings."""
-    result["overall_assessment"] = _deterministic_overall_assessment(
-        themes, period_hours
-    )
-    result["market_impact"] = _deterministic_market_impact(themes)
-    result["background"] = ""
-    result["why_it_matters"] = "仅汇总入选主题及其本地核验指标"
+def briefing_risk_alert(themes: List[Dict[str, Any]]) -> str:
     bearish = next(
         (
             theme for theme in themes
@@ -694,10 +604,26 @@ def _apply_deterministic_briefing_summary(
         ),
         None,
     )
-    result["risk_alert"] = (
+    return (
         f"{bearish.get('theme')}出现高分看空信号，注意下跌扩散与流动性压力"
         if bearish else ""
     )
+
+
+def _apply_deterministic_briefing_summary(
+    result: Dict[str, Any],
+    themes: List[Dict[str, Any]],
+    period_hours: int,
+    article_count: int,
+) -> None:
+    """Make every public top-level narrative local for enhanced Briefings."""
+    result["overall_assessment"] = briefing_overall_assessment(
+        themes, period_hours
+    )
+    result["market_impact"] = briefing_market_impact(themes)
+    result["background"] = ""
+    result["why_it_matters"] = "仅汇总入选主题及其本地核验指标"
+    result["risk_alert"] = briefing_risk_alert(themes)
     result["action_hint"] = "优先查看近期高分主题及其价格反馈"
     result["confidence"] = min(0.86, 0.5 + 0.03 * article_count)
 
@@ -713,25 +639,10 @@ def _event_evidence_by_id(
     })
     if not event_ids:
         return {}
-    placeholders = ",".join("?" for _ in event_ids)
     try:
-        from db.database import get_connection
+        from db.event_queries import get_article_evidence_snapshots
 
-        with get_connection() as conn:
-            table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_evidence'"
-            ).fetchone()
-            if not table:
-                return {}
-            rows = conn.execute(
-                "SELECT event_id, snapshot_text "
-                f"FROM event_evidence WHERE event_id IN ({placeholders}) "
-                "AND mapping_id IS NULL AND source_type = 'article' "
-                "AND claim_key GLOB 'article_snapshot:*' "
-                "AND stance = 'supports' "
-                "ORDER BY reliability DESC, created_at ASC",
-                tuple(event_ids),
-            ).fetchall()
+        rows = get_article_evidence_snapshots(event_ids)
     except Exception:
         logger.debug("Briefing event evidence unavailable", exc_info=True)
         return {}
@@ -837,10 +748,7 @@ def _reconcile_model_themes(
             "evidence_article_ids": requested_ids,
             "evidence_fingerprint": briefing_evidence_fingerprint(group),
             "articles": display_articles,
-            "signal_count": sum(
-                max(1, int(article.get("duplicate_count") or 1))
-                for article in group
-            ),
+            "signal_count": briefing_signal_count(group),
             "source_count": source_count,
             "top_event_source_count": source_metrics["top_event_source_count"],
             "latest_at": max((_article_timestamp(article) for article in group), default=0),
@@ -1058,6 +966,52 @@ def _format_articles_for_legacy_aggregation(
     return "\n".join(lines)
 
 
+def _empty_briefing() -> Dict[str, Any]:
+    return _normalize_briefing({
+        "themes": [],
+        "overall_assessment": "暂无情报",
+        "market_impact": "暂无影响",
+        "risk_alert": "",
+        "confidence": 0.0,
+    }, [])
+
+
+def _request_theme_aggregation(
+    scorer: Optional[Scorer], messages: List[Dict[str, str]]
+) -> Optional[Dict[str, Any]]:
+    scorer = scorer or Scorer()
+    raw_response = ""
+    backends = select_llm_backends(scorer, "digest")
+    if not backends:
+        logger.error("[DigestEngine] No LLM backend available")
+        return None
+
+    for backend in backends:
+        if not backend.is_healthy():
+            continue
+        try:
+            raw_response = scorer._call_llm(
+                backend, messages, max_tokens=900, timeout=backend.timeout, purpose="digest"
+            )
+            logger.info("[DigestEngine] Theme aggregation succeeded on %s", backend.name)
+            break
+        except RateLimitTimeoutException as e:
+            logger.warning("[DigestEngine] %s local rate-limit timeout: %s", backend.name, str(e)[:80])
+            continue
+        except Exception as e:
+            logger.warning("[DigestEngine] %s failed: %s", backend.name, str(e)[:80])
+            backend.record_fail()
+
+    if not raw_response:
+        logger.error("[DigestEngine] All backends failed for theme aggregation")
+        return None
+
+    parsed = _parse_json_response(raw_response)
+    if not parsed:
+        logger.warning("[DigestEngine] JSON parse failed, using fallback")
+    return parsed
+
+
 def aggregate_themes(
     articles: List[Dict[str, Any]],
     scorer: Optional[Scorer] = None,
@@ -1074,13 +1028,7 @@ def aggregate_themes(
     grounding_enabled = assembly_enabled and bool(grounding_policy["enabled"])
     source_articles = list(articles or [])
     if not source_articles:
-        return _normalize_briefing({
-            "themes": [],
-            "overall_assessment": "暂无情报",
-            "market_impact": "暂无影响",
-            "risk_alert": "",
-            "confidence": 0.0,
-        }, source_articles)
+        return _empty_briefing()
 
     if assembly_enabled:
         if assembly_audit is None:
@@ -1104,13 +1052,7 @@ def aggregate_themes(
             for article in source_articles
         ]
     if not prompt_articles:
-        empty = _normalize_briefing({
-            "themes": [],
-            "overall_assessment": "暂无情报",
-            "market_impact": "暂无影响",
-            "risk_alert": "",
-            "confidence": 0.0,
-        }, prompt_articles)
+        empty = _empty_briefing()
         if assembly_enabled:
             empty["briefing_assembly"] = assembly_audit
             empty["briefing_policy_fingerprint"] = briefing_policy_fingerprint(cfg)
@@ -1134,58 +1076,7 @@ def aggregate_themes(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": context},
     ]
-    scorer = scorer or Scorer()
-    raw_response = ""
-    backends = select_llm_backends(scorer, "digest")
-    if not backends:
-        logger.error("[DigestEngine] No LLM backend available")
-        fallback = _fallback_aggregation(
-            prompt_articles,
-            period_hours=period_hours,
-            legacy=not assembly_enabled,
-        )
-        if assembly_enabled:
-            fallback["briefing_assembly"] = assembly_audit
-            fallback["briefing_policy_fingerprint"] = briefing_policy_fingerprint(cfg)
-            fallback["articles"] = [
-                _display_briefing_article(article, include_theme=True)
-                for article in prompt_articles
-            ]
-        return fallback
-
-    for backend in backends:
-        if not backend.is_healthy():
-            continue
-        try:
-            raw_response = scorer._call_llm(
-                backend, messages, max_tokens=900, timeout=backend.timeout, purpose="digest"
-            )
-            logger.info("[DigestEngine] Theme aggregation succeeded on %s", backend.name)
-            break
-        except RateLimitTimeoutException as e:
-            logger.warning("[DigestEngine] %s local rate-limit timeout: %s", backend.name, str(e)[:80])
-            continue
-        except Exception as e:
-            logger.warning("[DigestEngine] %s failed: %s", backend.name, str(e)[:80])
-            backend.record_fail()
-
-    if not raw_response:
-        logger.error("[DigestEngine] All backends failed for theme aggregation")
-        fallback = _fallback_aggregation(
-            prompt_articles,
-            period_hours=period_hours,
-            legacy=not assembly_enabled,
-        )
-        if assembly_enabled:
-            fallback["briefing_assembly"] = assembly_audit
-            fallback["briefing_policy_fingerprint"] = briefing_policy_fingerprint(cfg)
-            fallback["articles"] = [
-                _display_briefing_article(article, include_theme=True)
-                for article in prompt_articles
-            ]
-        return fallback
-
-    parsed = _parse_json_response(raw_response)
+    parsed = _request_theme_aggregation(scorer, messages)
     if parsed:
         # The model may describe themes, but it never owns links or publisher
         # identity. Supporting articles are rebound exclusively to this
@@ -1293,7 +1184,6 @@ def aggregate_themes(
         parsed["source"] = "llm"
         return parsed
 
-    logger.warning("[DigestEngine] JSON parse failed, using fallback")
     fallback = _fallback_aggregation(
         prompt_articles,
         period_hours=period_hours,
@@ -1421,19 +1311,13 @@ def _fallback_aggregation(
             "background": "本地规则降级聚合",
             "articles": clean_articles[:5],
             "evidence_fingerprint": briefing_evidence_fingerprint(group),
-            "grounding": {
-                "status": "local_derived",
-                "fields": {
-                    field: {"status": "local_derived", "reason": "deterministic_rule"}
-                    for field in ("insight", "why_it_matters", "market_impact", "action")
-                },
-            },
+            "grounding": local_briefing_grounding(),
             **briefing_source_metrics(group),
         })
     return _normalize_briefing({
         "themes": themes,
-        "overall_assessment": _deterministic_overall_assessment(themes, period_hours),
-        "market_impact": _deterministic_market_impact(themes),
+        "overall_assessment": briefing_overall_assessment(themes, period_hours),
+        "market_impact": briefing_market_impact(themes),
         "background": "LLM 聚合不可用，按本地主题和评分规则生成简报",
         "risk_alert": "",
         "action_hint": "优先查看多篇高分共振主题",
@@ -1501,15 +1385,10 @@ def render_themes_markdown(result: Dict[str, Any], period_hours: int) -> str:
     return "\n".join(lines)
 
 
-def _theme_anchor(theme):
-    name = canonical_theme_name(theme.get("theme") or theme.get("theme_display_name"))
-    return "theme-" + hashlib.sha256(name.encode()).hexdigest()[:24]
-
-
 def _theme_rss_item(theme, result):
     articles = theme.get("articles") or []
     evidence = theme.get("evidence_fingerprint") or briefing_evidence_fingerprint(articles)
-    anchor = _theme_anchor(theme)
+    anchor = theme_anchor(theme)
     digest = hashlib.sha256(json.dumps([anchor, evidence], ensure_ascii=False).encode()).hexdigest()
     timestamp = max([_article_timestamp({"created_at": theme.get("latest_at")}),
                      *(_article_timestamp(a) for a in articles)])
@@ -1524,195 +1403,6 @@ def _theme_rss_item(theme, result):
     except (ValueError, OverflowError, OSError):
         date = ""
     return anchor, "briefing-" + digest, date
-
-
-def _briefing_selection_status(assembly_audit):
-    candidate_count = int(
-        assembly_audit.get("deduplicated_count")
-        or assembly_audit.get("input_count")
-        or 0
-    )
-    selected_count = int(assembly_audit.get("selected_count") or 0)
-    excluded = (
-        assembly_audit.get("excluded")
-        if isinstance(assembly_audit.get("excluded"), dict)
-        else {}
-    )
-    quota_suppressed = int(
-        assembly_audit.get("quota_suppressed_count")
-        or int(excluded.get("theme_limit") or 0)
-        + int(excluded.get("theme_cap") or 0)
-    )
-    limit_suppressed = int(
-        assembly_audit.get("limit_suppressed_count")
-        or excluded.get("target_limit")
-        or 0
-    )
-    selection_status = f"候选 {candidate_count} · 入选 {selected_count}"
-    if assembly_audit.get("display_copy_count"):
-        selection_status += f" · 同稿折叠 {int(assembly_audit['display_copy_count'])}"
-    if quota_suppressed:
-        selection_status += f" · 配额剔除 {quota_suppressed}"
-    if limit_suppressed:
-        selection_status += f" · 展示上限 {limit_suppressed}"
-    return selection_status
-
-
-def render_themes_html(
-    result: Dict[str, Any],
-    period_hours: int,
-) -> str:
-    direction_colors = {"看多": "#f87171", "看空": "#60a5fa", "中性": "#a1a1aa"}
-    enhanced_briefing = bool(
-        isinstance(result.get("briefing_assembly"), dict)
-        and result["briefing_assembly"].get("enabled")
-    )
-    overall_assessment = str(result.get("overall_assessment") or "").replace("近48小时共 ", "近48小时 · ")
-    html_parts = [
-        '<div style="font-family:system-ui,-apple-system,sans-serif;padding:4px 2px 8px;max-width:960px;margin:0 auto;">',
-        f'<div style="font-size:12px;color:var(--color-text-subdue,inherit);margin:0 2px 12px;line-height:1.55;">{escape_html(overall_assessment)}</div>',
-    ]
-    assembly_audit = result.get("briefing_assembly") or {}
-    if isinstance(assembly_audit, dict) and assembly_audit.get("enabled"):
-        selection_status = _briefing_selection_status(assembly_audit)
-        if result.get("source") == "llm":
-            grounding_policy = assembly_audit.get("grounding_policy") or {}
-            if not grounding_policy.get("enabled"):
-                commentary_status = "事实锚定已关闭"
-            else:
-                field_states = [
-                    field_state
-                    for theme in (result.get("themes") or [])
-                    for field_state in (
-                        ((theme.get("grounding") or {}).get("fields") or {}).values()
-                        if isinstance(theme, dict) else []
-                    )
-                    if isinstance(field_state, dict)
-                ]
-                llm_field_states = [
-                    state for state in field_states
-                    if state.get("reason") != "action_not_llm_owned"
-                ]
-                grounded_count = sum(
-                    state.get("status") == "grounded" for state in llm_field_states
-                )
-                commentary_status = (
-                    f"事实锚定 {grounded_count}/{len(llm_field_states)}"
-                    if llm_field_states else "事实锚定待验证"
-                )
-                if any(
-                    state.get("reason") == "action_not_llm_owned"
-                    and state.get("status") == "local_derived"
-                    for state in field_states
-                ):
-                    commentary_status += " · 操作本地规则"
-        else:
-            commentary_status = "评论由本地规则生成"
-        html_parts.append(
-            '<div style="font-size:11px;color:var(--color-text-subdue,inherit);margin:-6px 2px 10px;line-height:1.5;">'
-            f'{escape_html(selection_status)} · '
-            f'{escape_html(commentary_status)}</div>'
-        )
-    if result.get("market_impact"):
-        html_parts.append(
-            f'<div style="font-size:12px;color:var(--color-text-subdue,inherit);margin-bottom:12px;line-height:1.6;">市场影响：{escape_html(result.get("market_impact", ""))}</div>'
-        )
-    if "quant_context" in result:
-        html_parts.append(
-            render_quant_market_context_html(result.get("quant_context"))
-        )
-    for theme in result.get("themes", []):
-        dir_val = theme.get("direction", "中性")
-        color = direction_colors.get(dir_val, "#757575")
-        display_theme = str(
-            theme.get("theme_display_name")
-            or theme_display_name(theme.get("theme", ""))
-        )
-        full_theme = str(theme.get("theme") or display_theme)
-        html_parts.append(
-            f'<div id="{_theme_anchor(theme)}" style="border-left:3px solid {color};padding:10px 11px 10px 10px;margin-bottom:9px;'
-            f'border-radius:14px;background:linear-gradient(180deg,hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 7%),0.62),hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 2%),0.38));'
-            f'border-top:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.12);'
-            f'border-right:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.10);'
-            f'border-bottom:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.10);'
-            f'box-shadow:0 12px 28px rgba(0,0,0,0.12);">'
-        )
-        html_parts.append(
-            f'<div title="{escape_html(f"完整主题：{full_theme}")}" style="font-size:14px;font-weight:700;color:{color};margin-bottom:4px;">'
-            f'{escape_html(dir_val)} {escape_html(display_theme)} <span style="font-size:12px;color:var(--color-text-subdue,inherit);">重要度 {escape_html(theme.get("importance", 0))}/10</span></div>'
-        )
-        if enhanced_briefing:
-            commentary_added = False
-            if theme.get("insight"):
-                html_parts.append(f'<div style="font-size:12px;color:var(--color-text-base,inherit);line-height:1.5;">洞察：{escape_html(theme.get("insight", ""))}</div>')
-                commentary_added = True
-            if theme.get("source_confirmation"):
-                html_parts.append(f'<div style="font-size:12px;color:var(--color-text-base,inherit);line-height:1.5;margin-top:3px;">入选发布方覆盖：{escape_html(theme.get("source_confirmation", ""))}</div>')
-                commentary_added = True
-            if theme.get("why_it_matters"):
-                html_parts.append(f'<div style="font-size:12px;color:var(--color-text-base,inherit);line-height:1.5;margin-top:3px;">为什么现在重要：{escape_html(theme.get("why_it_matters", ""))}</div>')
-                commentary_added = True
-            if theme.get("market_impact"):
-                html_parts.append(f'<div style="font-size:12px;color:var(--color-text-base,inherit);line-height:1.5;">{escape_html(theme.get("market_impact", ""))}</div>')
-                commentary_added = True
-            if theme.get("background"):
-                html_parts.append(f'<div style="font-size:12px;color:var(--color-text-subdue,inherit);line-height:1.5;margin-top:3px;">评分理由：{escape_html(theme.get("background", ""))}</div>')
-                commentary_added = True
-            if theme.get("action"):
-                html_parts.append(f'<div style="font-size:12px;color:{color};font-weight:600;margin-top:3px;">后续观察：{escape_html(theme.get("action", ""))}</div>')
-                commentary_added = True
-            if not commentary_added:
-                html_parts.append('<div style="font-size:12px;color:var(--color-text-subdue,inherit);line-height:1.5;">评论证据不足，已隐藏</div>')
-        else:
-            html_parts.append(f'<div style="font-size:12px;color:var(--color-text-base,inherit);line-height:1.5;">洞察：{escape_html(theme.get("insight", ""))}</div>')
-            if theme.get("market_impact"):
-                html_parts.append(f'<div style="font-size:12px;color:var(--color-text-base,inherit);line-height:1.5;">{escape_html(theme.get("market_impact", ""))}</div>')
-            if theme.get("background"):
-                html_parts.append(f'<div style="font-size:12px;color:var(--color-text-subdue,inherit);line-height:1.5;margin-top:3px;">评分理由：{escape_html(theme.get("background", ""))}</div>')
-            html_parts.append(f'<div style="font-size:12px;color:{color};font-weight:600;margin-top:3px;">后续观察：{escape_html(theme.get("action", ""))}</div>')
-        articles = theme.get("articles", [])
-        if articles:
-            html_parts.append('<div style="margin-top:7px;">')
-            html_parts.append('<div style="font-size:11px;color:var(--color-text-subdue,inherit);font-weight:700;margin:5px 0 3px;">代表情报</div>')
-            for a in articles[:3]:
-                duplicate_count = int(a.get("duplicate_count") or 1)
-                duplicate_note = f' <span style="color:var(--color-text-subdue,inherit);font-size:11px;">合并{duplicate_count}条</span>' if duplicate_count > 1 else ""
-                article_url = escape_html(safe_http_url(a.get("link")))
-                source_label = _briefing_source_label(a)
-                article_time = str(a.get("time") or "").strip()
-                source_time = " · ".join(value for value in (source_label, article_time) if value)
-                time_note = (
-                    f'<span style="color:var(--color-text-subdue,inherit);font-size:10px;white-space:nowrap;">{escape_html(source_time)}</span>'
-                    if source_time else ""
-                )
-                html_parts.append(
-                    '<div style="display:flex;align-items:flex-start;gap:7px;font-size:12px;color:var(--color-text-base,inherit);margin:4px 0;padding:6px 7px;'
-                    'background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 4%),0.30);'
-                    'border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 18%),0.12);'
-                    'border-radius:9px;line-height:1.4;">'
-                    f'<span style="display:inline-block;color:#f59e0b;background:rgba(245,158,11,0.12);'
-                    f'border:1px solid rgba(245,158,11,0.24);font-weight:750;'
-                    f'padding:1px 6px;border-radius:999px;white-space:nowrap;">{escape_html(a.get("score", 0))}分</span>'
-                    f'<a href="{article_url}" target="_blank" rel="noopener noreferrer" '
-                    f'style="color:inherit;text-decoration:none;flex:1;min-width:0;display:-webkit-box;'
-                    f'-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">{escape_html(a.get("title", ""))}{duplicate_note}</a>'
-                    f'{time_note}</div>'
-                )
-            html_parts.append('</div>')
-        html_parts.append('</div>')
-    if result.get("risk_alert"):
-        html_parts.append(
-            f'<div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.24);border-radius:8px;padding:8px;margin-top:10px;font-size:12px;color:#f59e0b;">风险提示：{escape_html(result["risk_alert"])}</div>'
-        )
-    data_as_of = str(result.get("data_as_of") or "")
-    display_data_time = data_as_of[:16].replace("T", " ") if data_as_of else "暂无数据时间"
-    generated_at = str(result.get("generated_at") or "")
-    display_time = generated_at[:16].replace("T", " ") if generated_at else beijing_now().strftime("%Y-%m-%d %H:%M")
-    html_parts.append(
-        f'<div style="font-size:11px;color:var(--color-text-subdue,inherit);margin-top:12px;text-align:right;">'
-        f'数据截至：{escape_html(display_data_time)} · 生成：{escape_html(display_time)}</div></div>'
-    )
-    return "\n".join(html_parts)
 
 
 def render_themes_rss(result: Dict[str, Any], period_hours: int, *, min_score=None, limit=20) -> str:

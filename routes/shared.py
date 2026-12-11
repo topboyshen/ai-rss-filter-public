@@ -91,10 +91,6 @@ def _allowed_cors_origin():
     return origin if origin in allowed else None
 
 
-def _blacklist_re():
-    return config.blacklist_re
-
-
 # ---------- API Key ----------
 
 def credential_text(value):

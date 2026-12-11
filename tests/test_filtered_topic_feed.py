@@ -404,7 +404,7 @@ def test_public_query_supports_legacy_schema_without_score_path(monkeypatch):
                 "看多",
             ),
         )
-        monkeypatch.setattr(intelligence_query, "get_connection", lambda: conn)
+        monkeypatch.setattr(intelligence_query, "locked_read_connection", lambda: conn)
 
         items = intelligence_query.query_intelligence_items(
             {},

@@ -11,7 +11,6 @@ import logging
 import re
 import sqlite3
 import time
-import unicodedata
 from collections import Counter
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -71,10 +70,7 @@ def parse_report_week(value: object = None, *, now: int) -> date:
 
 
 def report_window(week_start: date, now: int) -> dict[str, Any]:
-    start = int(datetime.combine(week_start, datetime.min.time(), daily.REPORT_TZ).timestamp())
-    end = start + 7 * 86_400
-    cutoff = min(end - 1, int(now))
-    return {"start": start, "end": end, "cutoff": cutoff, "partial": cutoff < end - 1}
+    return daily.report_window(week_start, now, days=7)
 
 
 def _linked_history(
@@ -195,25 +191,12 @@ def _weekly_plain_text(value: object) -> str:
 
 def _history_evidence_dict(row: sqlite3.Row) -> dict[str, Any]:
     """The shared evidence projection, with a pure-text history fast path."""
-    announcement = row["announcement_at"]
-    return {
-        "evidence_id": str(row["evidence_id"]),
-        "event_id": str(row["event_id"]),
-        "source_uri": str(row["source_uri"]),
-        "source_name": str(row["source_name"] or ""),
-        "claim_text": _weekly_plain_text(row["claim_text"])[:1000],
-        "stance": str(row["stance"]),
-        "announcement_at": None if announcement is None else int(announcement),
-        "observed_at": int(row["observed_at"]),
-    }
+    return daily._evidence_dict(row, clean=_weekly_plain_text)
 
 
 def _weekly_headline_key_text(text: object) -> str:
     """Keep full shared normalization, avoiding redundant pure-text parsing."""
-    value = unicodedata.normalize("NFKC", _weekly_plain_text(text or ""))
-    if any(sign in value for sign in daily._SIGN_TRANSLATION_CHARS):
-        value = value.translate(daily._SIGN_TRANSLATION)
-    return value.casefold()
+    return daily._fold_headline(_weekly_plain_text(text or ""))
 
 
 def _history_correction_kind(row: dict[str, Any]) -> str:
@@ -231,13 +214,7 @@ def _classify_week(
     group: dict[str, Any], lookback: dict, *, headline_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """Compute weekly semantics once, retaining every historical evidence row."""
-    if headline_keys is None:
-        headline_keys = daily._matching_headline_keys(group)
-    matched = [row for key in headline_keys if key in lookback for row in lookback[key]]
-    history = sorted(
-        {row["evidence_id"]: row for row in group["prior"] + matched}.values(),
-        key=daily._ingest_order,
-    )
+    history = daily._matching_history(group, lookback, headline_keys)
     today_keys = [(row, daily._semantic_key(row)) for row in group["today"]]
     # Only membership of today's keys is needed. Keep historical corrections
     # and every evidence row, but do not fully tokenize an unrelated long
@@ -279,14 +256,7 @@ def _classify_week(
             daily._PENDING_RE.search(row["claim_text"]) for row, _key in first.values()
         ),
     }
-    if state["corrections"]:
-        state["block"] = "correction"
-    elif not state["fresh"]:
-        state["block"] = "repeat"
-    elif state["pending_language"]:
-        state["block"] = "pending"
-    else:
-        state["block"] = "advanced" if state["history"] else "new"
+    state["block"] = daily._change_block(state)
     return state
 
 
@@ -448,23 +418,12 @@ def _materialize_blocks(
     members: dict[str, set[str]], cutoff: int, deadline: float,
 ) -> None:
     """Load display-only associations and source details for shown cards only."""
-    shown = [item for block in blocks for item in block["entries"]]
-    shown_members = {
-        member for item in shown
-        for root in candidates[item["event_id"]][0]["root_ids"]
-        for member in members[root]
-    }
-    associations = daily._load_associations(conn, shown_members, cutoff)
-    known_names = daily._load_security_names(conn) if associations else frozenset()
+    known_names = daily._attach_visible_associations(conn, blocks, candidates, members, cutoff)
     for block in blocks:
         views = []
         for selected in block["entries"]:
             _check_deadline(deadline)
             group, state = candidates[selected["event_id"]]
-            group["associations"] = [
-                row for root in group["root_ids"] for member in members[root]
-                for row in associations.get(member, [])
-            ]
             group["association_texts"] = [row["claim_text"] for row in group["today"]]
             main_corrections = state["denials"] or state["corrections"]
             primary = main_corrections[-1]["evidence_id"] if main_corrections else ""
@@ -478,22 +437,7 @@ def _materialize_blocks(
 
 
 def _page_blocks(blocks: list[dict[str, Any]], week: str, selected: str | None) -> list[dict[str, Any]]:
-    """Select a bounded reading page before loading associations and sources."""
-    if selected is not None:
-        blocks = [block for block in blocks if block["key"] == selected]
-    for block in blocks:
-        paging = block["pagination"]
-        if paging["page"] > paging["page_count"]:
-            raise EventRadarQueryError("weekly report page no longer exists")
-        for direction, step in (("previous_url", -1), ("next_url", 1)):
-            page = paging["page"] + step
-            paging[direction] = (
-                "/dashboard/events/weekly?" + urlencode({
-                    "week": week, "block": block["key"], "page": page,
-                })
-                if 1 <= page <= paging["page_count"] else ""
-            )
-    return blocks
+    return daily._page_report_blocks(blocks, week, selected, weekly=True)
 
 
 def _build_weekly_report(
@@ -517,37 +461,19 @@ def _build_weekly_report(
         conn, all_members, window["start"],
         lookback_rows=None if lookback_truncated else lookback_rows,
     )
-    groups = daily._build_groups(
-        rows, roots, members, history, daily._load_event_rows(conn, set(roots.values())),
-        {},
-    )
-    groups, folded = daily._merge_duplicate_groups(groups, keep_components=workbench)
-    group_keys = [daily._matching_headline_keys(group) for group in groups]
-    headline_keys = {key for keys in group_keys for key in keys}
-    lookback = daily._lookback_index(lookback_rows, headline_keys=headline_keys)
-    items, repeats, repeated_rows = [], 0, 0
-    candidates = {}
-    for group, keys in zip(groups, group_keys):
+    repeated_rows = 0
+
+    def classify(group, lookback, *, headline_keys):
+        nonlocal repeated_rows
         _check_deadline(deadline)
-        state = _classify_week(group, lookback, headline_keys=keys)
+        state = _classify_week(group, lookback, headline_keys=headline_keys)
         _check_deadline(deadline)
         repeated_rows += len(group["today"]) - len(state["fresh"])
-        if state["block"] == "repeat":
-            repeats += 1
-            continue
-        event_id = group["root_ids"][0]
-        candidates[event_id] = group, state
-        # The same block policy and sorting operate on cheap selection fields.
-        # Full evidence stays attached until the final visible cards are known.
-        items.append({
-            "event_id": event_id,
-            "block": state["block"],
-            "correction_kind": (
-                "denial" if state["denials"] else "request" if state["corrections"] else ""
-            ),
-            "priority": group["priority"],
-            "latest_at": max(row["observed_at"] for row in group["today"]),
-        })
+        return state
+
+    items, candidates, groups, lookback, counts = daily._report_candidates(
+        conn, rows, roots, members, history, lookback_rows, classify=classify, workbench=workbench,
+    )
     days = _day_coverage(conn, window, rows, truncated)
     missing_dates = [day["date"] for day in days if not day["has_evidence"] and not day["partial"]]
     state, label = _data_state(
@@ -599,18 +525,14 @@ def _build_weekly_report(
         "blocks": blocks,
         "highlights": [] if block else _highlights(blocks),
         "highlights_label": "本周关注条目（优先否认/更正，其余按已有评分与入库时间选取）",
-        "evidence_count": len(rows),
-        "event_group_count": len(groups),
-        "duplicate_groups_folded": folded,
+        **counts,
         "possible_same_groups_folded": possible_same_folded,
         **(
             {"event_possible_same_groups_folded": event_possible_same_folded}
             if event_possible_same_folded
             else {}
         ),
-        "repeat_event_count": repeats,
         "repeat_evidence_count": repeated_rows,
-        "display_min_priority": daily.DISPLAY_MIN_PRIORITY,
         "pagination_block": block,
         "overview_url": overview_url,
         "pagination_notice": "每次翻页按当前已有记录重建，排序可能变化；这不是固定快照。",

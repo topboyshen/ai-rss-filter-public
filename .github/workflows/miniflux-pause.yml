@@ -15,6 +15,7 @@ on:
       - 'services/sender_drain_contract.py'
       - 'services/receiver_drain*.py'
       - 'services/admission_http.py'
+      - 'utils/environment.py'
       - 'services/admission_fence.py'
       - 'routes/webhook_routes.py'
       - 'services/webhook_queue.py'

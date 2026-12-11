@@ -1,25 +1,16 @@
 # Gunicorn 配置文件
 # 用法: gunicorn -c gunicorn.conf.py app:app
-import os
-
-
-def _bounded_int(name, default, minimum, maximum):
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
+from utils.environment import bounded_env_int
 
 bind = "0.0.0.0:5000"
 # The API serves only bounded HTTP requests. The Glance widget is a short-lived
 # SQLite-backed response rather than a streaming connection.
-workers = _bounded_int("WEB_CONCURRENCY", 1, 1, 4)
+workers = bounded_env_int("WEB_CONCURRENCY", 1, 1, 4)
 worker_class = "gthread"
 # Rate limits and lightweight caches are process-local, so production keeps a
 # single worker unless an operator explicitly accepts those semantics and
 # raises WEB_CONCURRENCY.
-threads = _bounded_int("GUNICORN_THREADS", 16, 4, 64)
+threads = bounded_env_int("GUNICORN_THREADS", 16, 4, 64)
 timeout = 120
 graceful_timeout = 30
 keepalive = 5

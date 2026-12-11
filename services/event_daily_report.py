@@ -25,13 +25,13 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from heapq import merge
 from itertools import chain
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from core.asset_mapping import is_direct_security_mention
 # Read-only publisher helpers shared with the digest; nothing here writes.
-from core.digest_engine import _SOURCE_PROVIDERS
+from core.briefing_sources import _SOURCE_PROVIDERS
 from db.database import get_read_only_connection
 from services import display_title_fold
 from services.event_possible_same_display import fold_event_possible_same_entries
@@ -208,7 +208,11 @@ def _normalize_headline(text: object) -> str:
 
 def _headline_key_text(text: object) -> str:
     """The exact common input to full and membership-only tokenization."""
-    value = unicodedata.normalize("NFKC", plain_text_from_markup(text or ""))
+    return _fold_headline(plain_text_from_markup(text or ""))
+
+
+def _fold_headline(text: str) -> str:
+    value = unicodedata.normalize("NFKC", text)
     # Sparse Unicode translation otherwise performs a Python table lookup for
     # every character, even when a long headline contains no mapped signs.
     if any(sign in value for sign in _SIGN_TRANSLATION_CHARS):
@@ -233,10 +237,10 @@ def parse_report_date(value: object, *, now: int) -> date:
     return parsed
 
 
-def report_window(day: date, now: int) -> dict[str, Any]:
-    """Return the half-open Beijing day and its inclusive read cutoff."""
+def report_window(day: date, now: int, *, days: int = 1) -> dict[str, Any]:
+    """Return a half-open Beijing reporting period and its inclusive read cutoff."""
     start = int(datetime(day.year, day.month, day.day, tzinfo=REPORT_TZ).timestamp())
-    end = start + 86_400
+    end = start + days * 86_400
     cutoff = min(end - 1, int(now))
     return {"start": start, "end": end, "cutoff": cutoff, "partial": cutoff < end - 1}
 
@@ -247,14 +251,14 @@ def _chunks(values: Iterable[str]) -> Iterable[list[str]]:
         yield items[index:index + _CHUNK]
 
 
-def _evidence_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _evidence_dict(row: sqlite3.Row, *, clean=plain_text_from_markup) -> dict[str, Any]:
     announcement = row["announcement_at"]
     return {
         "evidence_id": str(row["evidence_id"]),
         "event_id": str(row["event_id"]),
         "source_uri": str(row["source_uri"]),
         "source_name": str(row["source_name"] or ""),
-        "claim_text": plain_text_from_markup(row["claim_text"])[:1000],
+        "claim_text": clean(row["claim_text"])[:1000],
         "stance": str(row["stance"]),
         "announcement_at": None if announcement is None else int(announcement),
         "observed_at": int(row["observed_at"]),
@@ -815,24 +819,33 @@ def _matching_headline_keys(group: dict[str, Any]) -> set[str]:
     }
 
 
+def _matching_history(group: dict, lookback: dict, headline_keys: set[str] | None) -> list[dict]:
+    """Merge linked history and matching headlines, counting each evidence ID once."""
+    if headline_keys is None:
+        headline_keys = _matching_headline_keys(group)
+    matched = (row for key in headline_keys for row in lookback.get(key, ()))
+    rows = {row["evidence_id"]: row for row in chain(group["prior"], matched)}
+    return sorted(rows.values(), key=_ingest_order)
+
+
+def _change_block(state: dict[str, Any]) -> str:
+    if state["corrections"]:
+        return "correction"
+    if not state["fresh"]:
+        return "repeat"
+    if state["pending_language"]:
+        return "pending"
+    return "advanced" if state["history"] else "new"
+
+
 def _classify(
     group: dict[str, Any],
     lookback: dict[str, tuple[dict[str, Any], ...]],
     *, headline_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """Assign exactly one block from content that first appeared today."""
-    today, prior = group["today"], group["prior"]
-    if headline_keys is None:
-        headline_keys = _matching_headline_keys(group)
-    matched = [
-        row for key in headline_keys
-        if key in lookback for row in lookback[key]
-    ]
-    # An endpoint may already be present in this root's history. Do not count
-    # it twice, but retain later observations of the same title in other roots.
-    history = sorted(
-        {item["evidence_id"]: item for item in prior + matched}.values(), key=_ingest_order
-    )
+    today = group["today"]
+    history = _matching_history(group, lookback, headline_keys)
     known = {_semantic_key(item) for item in history}
     fresh = [item for item in today if _semantic_key(item) not in known]
     fresh_ids = {item["evidence_id"] for item in fresh}
@@ -864,14 +877,7 @@ def _classify(
         "prior_support": sorted(prior_support, key=_ingest_order),
         "pending_language": any(_PENDING_RE.search(item["claim_text"]) for item in fresh),
     }
-    if corrections:
-        state["block"] = "correction"
-    elif not fresh:
-        state["block"] = "repeat"
-    elif state["pending_language"]:
-        state["block"] = "pending"
-    else:
-        state["block"] = "advanced" if history else "new"
+    state["block"] = _change_block(state)
     return state
 
 
@@ -1515,21 +1521,22 @@ def _assemble_blocks(
     return blocks
 
 
-def _page_daily_blocks(
-    blocks: list[dict[str, Any]], day: str, selected: str | None,
+def _page_report_blocks(
+    blocks: list[dict[str, Any]], period: str, selected: str | None, *, weekly: bool = False,
 ) -> list[dict[str, Any]]:
-    """Attach date-preserving page links; keep overview vs single-block views."""
+    """Select the requested block before resolving its sources and companies."""
+    report, parameter = ("weekly", "week") if weekly else ("daily", "date")
     if selected is not None:
         blocks = [block for block in blocks if block["key"] == selected]
     for block in blocks:
         paging = block["pagination"]
         if paging["page"] > paging["page_count"]:
-            raise EventRadarQueryError("daily report page no longer exists")
+            raise EventRadarQueryError(f"{report} report page no longer exists")
         for name, step in (("previous_url", -1), ("next_url", 1)):
             page = paging["page"] + step
             paging[name] = (
-                "/dashboard/events/daily?"
-                + urlencode({"date": day, "block": block["key"], "page": page})
+                f"/dashboard/events/{report}?"
+                + urlencode({parameter: period, "block": block["key"], "page": page})
                 if 1 <= page <= paging["page_count"] else ""
             )
     return blocks
@@ -1537,14 +1544,15 @@ def _page_daily_blocks(
 
 def _cheap_daily_items(
     groups: list[dict[str, Any]], lookback: dict[str, tuple[dict[str, Any], ...]],
-    *, group_keys: list[set[str]] | None = None,
+    *, group_keys: list[set[str]] | None = None, classify: Callable | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, tuple[dict[str, Any], dict[str, Any]]], int]:
     """Classify every group, but defer source and association rendering."""
     items: list[dict[str, Any]] = []
     candidates: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     repeats = 0
+    classify = classify or _classify
     for position, group in enumerate(groups):
-        state = _classify(
+        state = classify(
             group, lookback,
             headline_keys=None if group_keys is None else group_keys[position],
         )
@@ -1566,15 +1574,30 @@ def _cheap_daily_items(
     return items, candidates, repeats
 
 
-def _materialize_daily_blocks(
-    conn: sqlite3.Connection,
-    blocks: list[dict[str, Any]],
-    candidates: dict[str, tuple[dict[str, Any], dict[str, Any]]],
-    members: dict[str, set[str]],
-    cutoff: int,
-    *, primary_source_ids: dict[str, str] | None = None,
-) -> None:
-    """Load sources and associations only for cards on the selected page."""
+def _report_candidates(conn, rows, roots, members, history, lookback_rows, *, classify, workbench, group_key=None):
+    """Group all rows before the display gate, including low-score and repeated events."""
+    groups = _build_groups(
+        rows, roots, members, history, _load_event_rows(conn, set(roots.values())), {},
+    )
+    groups, folded = _merge_duplicate_groups(groups, group_key, keep_components=workbench)
+    # Share normalized keys between the bounded lookback and classification.
+    group_keys = [_matching_headline_keys(group) for group in groups]
+    headline_keys = {key for keys in group_keys for key in keys}
+    lookback = _lookback_index(lookback_rows, headline_keys=headline_keys)
+    items, candidates, repeats = _cheap_daily_items(
+        groups, lookback, group_keys=group_keys, classify=classify,
+    )
+    return items, candidates, groups, lookback, {
+        "evidence_count": len(rows),
+        "event_group_count": len(groups),
+        "duplicate_groups_folded": folded,
+        "repeat_event_count": repeats,
+        "display_min_priority": DISPLAY_MIN_PRIORITY,
+    }
+
+
+def _attach_visible_associations(conn, blocks, candidates, members, cutoff) -> frozenset[str]:
+    """Resolve associations once and only for entries on the selected page."""
     shown = [item for block in blocks for item in block["entries"]]
     shown_members = {
         member
@@ -1584,15 +1607,30 @@ def _materialize_daily_blocks(
     }
     associations = _load_associations(conn, shown_members, cutoff) if shown_members else {}
     known_names = _load_security_names(conn) if associations else frozenset()
+    for item in shown:
+        group, _ = candidates[item["event_id"]]
+        group["associations"] = [
+            row for root in group["root_ids"]
+            for member in members.get(root, {root})
+            for row in associations.get(member, [])
+        ]
+    return known_names
+
+
+def _materialize_daily_blocks(
+    conn: sqlite3.Connection,
+    blocks: list[dict[str, Any]],
+    candidates: dict[str, tuple[dict[str, Any], dict[str, Any]]],
+    members: dict[str, set[str]],
+    cutoff: int,
+    *, primary_source_ids: dict[str, str] | None = None,
+) -> None:
+    """Load sources and associations only for cards on the selected page."""
+    known_names = _attach_visible_associations(conn, blocks, candidates, members, cutoff)
     for block in blocks:
-        views: list[dict[str, Any]] = []
+        views = []
         for item in block["entries"]:
             group, state = candidates[item["event_id"]]
-            group["associations"] = [
-                row for root in group["root_ids"]
-                for member in members.get(root, {root})
-                for row in associations.get(member, [])
-            ]
             views.append(_item_view(
                 group, state, known_names,
                 primary_source_id=(primary_source_ids or {}).get(item["event_id"], ""),
@@ -1673,22 +1711,11 @@ def prepare_daily_report(
     roots = _resolve_roots(conn, {item["event_id"] for item in today}, window["cutoff"])
     members = _load_members(conn, set(roots.values()), window["cutoff"])
     all_members = {member for group in members.values() for member in group}
-    groups = _build_groups(
-        today, roots, members,
-        _load_prior_evidence(conn, all_members, window["start"]),
-        _load_event_rows(conn, set(roots.values())),
-        {},
+    history = _load_prior_evidence(conn, all_members, window["start"])
+    items, candidates, groups, lookback, counts = _report_candidates(
+        conn, today, roots, members, history, lookback_rows,
+        classify=_classify, workbench=workbench, group_key=group_key,
     )
-    groups, folded = _merge_duplicate_groups(groups, group_key, keep_components=workbench)
-    # Include every classified group, including low-score/repeated groups and
-    # historical identities. Event IDs or only the five visible home cards
-    # would miss cross-root reposts and change correction/background semantics.
-    # Reuse the per-group keys in classification too: do not normalize today's
-    # titles twice when most historical headlines are relevant (or caches churn).
-    group_keys = [_matching_headline_keys(group) for group in groups]
-    headline_keys = {key for keys in group_keys for key in keys}
-    lookback = _lookback_index(lookback_rows, headline_keys=headline_keys)
-    items, candidates, repeats = _cheap_daily_items(groups, lookback, group_keys=group_keys)
     data_state, state_label = _data_state(
         coverage, window, len(today), truncated, lookback_truncated
     )
@@ -1697,11 +1724,7 @@ def prepare_daily_report(
         "data_state": data_state,
         "data_state_label": state_label,
         "freshness": _freshness(coverage, window),
-        "evidence_count": len(today),
-        "event_group_count": len(groups),
-        "duplicate_groups_folded": folded,
-        "repeat_event_count": repeats,
-        "display_min_priority": DISPLAY_MIN_PRIORITY,
+        **counts,
         "overview_url": f"/dashboard/events/daily?date={day.isoformat()}",
     }
     if workbench:
@@ -1725,7 +1748,7 @@ def build_daily_report(
         items, metadata["data_state"], metadata["data_state_label"],
         block_pages={block: page} if block else {},
     )
-    blocks = _page_daily_blocks(blocks, day.isoformat(), block)
+    blocks = _page_report_blocks(blocks, day.isoformat(), block)
     _materialize_daily_blocks(conn, blocks, candidates, members, metadata["cutoff"])
     possible_same_folded = 0
     try:

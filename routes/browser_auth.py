@@ -28,6 +28,7 @@ from routes.shared import (
     constant_time_text_equal,
     credential_text,
 )
+from utils.environment import bounded_env_int
 from utils.report_paging import parse_report_paging, parse_weekly_paging
 
 
@@ -73,16 +74,8 @@ class DashboardAuth:
     session_id: str = ""
 
 
-def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
-    try:
-        value = int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
 def dashboard_session_ttl_seconds() -> int:
-    return _bounded_int(
+    return bounded_env_int(
         "AI_FILTER_DASHBOARD_SESSION_TTL_SECONDS", 8 * 3600, 300, 12 * 3600
     )
 

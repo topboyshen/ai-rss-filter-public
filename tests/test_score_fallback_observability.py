@@ -195,3 +195,19 @@ def test_unauthenticated_process_local_metrics_route_is_removed(monkeypatch):
 
     assert removed.status_code == 404
     assert protected.status_code == 401
+
+
+def test_process_counters_distinguish_calls_from_successful_usage():
+    from core.metrics import MetricsCollector
+
+    metrics = MetricsCollector()
+    metrics.record_llm_call("primary", True, 25.5, 70, 12)
+    metrics.record_llm_call("primary", False, 30.0, 10, 4)
+    metrics.record_fast_pass("high")
+    assert metrics.llm_calls_total["primary"] == 2
+    assert metrics.llm_calls_success["primary"] == metrics.llm_calls_failed["primary"] == 1
+    assert metrics.llm_latency_count["primary"] == 1
+    assert metrics.llm_latency_sum["primary"] == 25.5
+    assert metrics.llm_tokens_input["primary"] == 70
+    assert metrics.llm_tokens_output["primary"] == 12
+    assert metrics.fast_pass_hits == {"high": 1}
