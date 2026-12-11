@@ -13,14 +13,6 @@ def _ts(value: str) -> int:
 
 
 @pytest.fixture
-def database():
-    import db.database as database_module
-
-    database_module.init_db()
-    return database_module
-
-
-@pytest.fixture
 def history_client(database, monkeypatch):
     import app as app_module
     import routes.security as security

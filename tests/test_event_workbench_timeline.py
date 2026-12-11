@@ -7,7 +7,6 @@ import test_event_daily_report as daily_fixtures
 from test_event_possible_same_display import TITLE_A, TITLE_B, _seed_pair
 
 
-database = daily_fixtures.database
 client = daily_fixtures.client
 
 

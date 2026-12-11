@@ -11,7 +11,6 @@ import pytest
 
 from services import webhook_receipts as receipts
 from tests import test_webhook_durable_delivery as delivery_helpers
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 from tests.test_webhook_durable_delivery import pending, raw_body, signed_post
 
 delivery = delivery_helpers.delivery

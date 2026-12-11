@@ -15,7 +15,6 @@ import pytest
 
 import core.config as config_module
 import routes.shared as shared
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 
 API_KEY = "reload-scope-test-key"
 FEED = "https://example.invalid/reload-scope-feed"
@@ -46,7 +45,7 @@ def _write_config(path, *, threshold_pass=7, cache_ttl=600):
 
 
 @pytest.fixture
-def reload_scope(tmp_path, monkeypatch, isolated_spool):  # noqa: F811
+def reload_scope(tmp_path, monkeypatch, isolated_spool):
     webhook = isolated_spool
     config_path = tmp_path / "config.yaml"
     _write_config(config_path)

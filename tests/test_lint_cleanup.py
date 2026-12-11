@@ -164,3 +164,23 @@ def test_bounded_env_int(monkeypatch, raw, expected):
     else:
         monkeypatch.setenv(key, raw)
     assert bounded_env_int(key, 5, 2, 9) == expected
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_dependency_check_reports_current_application_packages(monkeypatch, tmp_path, capsys, cycle):
+    import scripts.check_circular_imports as checker
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("modules", "workers", "core"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "workers" / "job.py").write_text("from modules import reader\nimport core.cache\n")
+    (tmp_path / "modules" / "reader.py").write_text("import core.cache\n")
+    (tmp_path / "core" / "_private.py").write_text("import workers\n")
+    if cycle:
+        (tmp_path / "core" / "cache.py").write_text("import workers.job\n")
+    graph = checker.build_dependency_graph()
+    assert graph["workers"] == {"modules", "core"}
+    assert graph["modules"] == {"core"}
+    assert bool(checker.find_cycles(graph)) is cycle
+    assert checker.main() == 0
+    assert ("架构层面的循环依赖" if cycle else "未发现循环依赖") in capsys.readouterr().out

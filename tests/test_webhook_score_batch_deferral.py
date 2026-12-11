@@ -1,42 +1,16 @@
 """Score retries belong to the current durable batch cursor, not older entries."""
 from collections import Counter
-from concurrent.futures import Future
 from types import SimpleNamespace
 import sqlite3
-import time
 
 import pytest
 
 from services import webhook_tasks
-from tests.test_webhook_durable_spool import _pending_files, _task, isolated_spool  # noqa: F401
-
-
-def _finish(webhook, path, envelope, outcome):
-    future = Future()
-    if isinstance(outcome, BaseException):
-        future.set_exception(outcome)
-    else:
-        future.set_result(outcome)
-    assert webhook._webhook_slots.acquire(blocking=False)
-    webhook._finish_spooled_task(future, path, envelope["digest"], envelope["owner"])
-
-
-def _claim(webhook):
-    claimed = webhook._claim_next_spooled_task(now=time.time() + 100_000)
-    assert claimed is not None
-    return claimed
-
-
-def _clear_owner_memory(webhook):
-    """Spool files survive a worker restart while process-local ownership does not."""
-    with webhook._webhook_inflight_lock:
-        webhook._webhook_inflight.clear()
-        webhook._webhook_claims.clear()
-        webhook._webhook_retry_state.clear()
+from webhook_spool_support import _claim, _clear_owner_memory, _finish, _pending_files, _task
 
 
 @pytest.fixture
-def batch_env(isolated_spool, monkeypatch):  # noqa: F811
+def batch_env(isolated_spool, monkeypatch):
     webhook = isolated_spool
     monkeypatch.setattr(webhook_tasks, "Scorer", lambda: object())
     monkeypatch.setattr(webhook_tasks, "_cfg", lambda: {})
@@ -98,7 +72,7 @@ def test_six_entries_each_defer_twice_then_all_finish_through_durable_spool(
     assert list((webhook._ensure_spool_dir() / "dead-letter").glob("*.json")) == []
 
 
-def test_no_progress_keeps_retry_cap_across_owner_memory_loss(isolated_spool, monkeypatch):  # noqa: F811
+def test_no_progress_keeps_retry_cap_across_owner_memory_loss(isolated_spool, monkeypatch):
     webhook = isolated_spool
     monkeypatch.setattr(webhook, "_webhook_max_attempts", 5)
     assert webhook._persist_webhook_task(_task(71)) == "stored"
@@ -122,7 +96,7 @@ def test_no_progress_keeps_retry_cap_across_owner_memory_loss(isolated_spool, mo
     assert envelope["last_error"] == "score_transport_retry_defer_failed"
 
 
-def test_progress_and_current_entry_retry_budget_survive_restart(isolated_spool):  # noqa: F811
+def test_progress_and_current_entry_retry_budget_survive_restart(isolated_spool):
     webhook = isolated_spool
     task = _task(72)
     task["entries"].append(_task(73)["entries"][0])
@@ -146,7 +120,7 @@ def test_progress_and_current_entry_retry_budget_survive_restart(isolated_spool)
     assert persisted["attempts"] == 0
 
 
-def test_stale_progress_does_not_renew_score_or_lock_budget(isolated_spool):  # noqa: F811
+def test_stale_progress_does_not_renew_score_or_lock_budget(isolated_spool):
     webhook = isolated_spool
     assert webhook._persist_webhook_task(_task(74)) == "stored"
     for outcome in (webhook._SCORE_TRANSPORT_RETRY, sqlite3.OperationalError("database is locked")):
@@ -160,7 +134,7 @@ def test_stale_progress_does_not_renew_score_or_lock_budget(isolated_spool):  # 
     assert persisted["lock_deferrals"] == 1
 
 
-def test_new_entry_renews_only_score_budget_not_lock_or_failure_count(isolated_spool):  # noqa: F811
+def test_new_entry_renews_only_score_budget_not_lock_or_failure_count(isolated_spool):
     webhook = isolated_spool
     task = _task(75)
     task["entries"].append(_task(76)["entries"][0])
@@ -179,7 +153,7 @@ def test_new_entry_renews_only_score_budget_not_lock_or_failure_count(isolated_s
     assert persisted["attempts"] == 1
 
 
-def test_stale_cursor_counter_cannot_spend_the_current_entry_budget(isolated_spool):  # noqa: F811
+def test_stale_cursor_counter_cannot_spend_the_current_entry_budget(isolated_spool):
     webhook = isolated_spool
     assert webhook._persist_webhook_task(_task(77)) == "stored"
     path, envelope = _claim(webhook)

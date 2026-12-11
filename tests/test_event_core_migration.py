@@ -81,10 +81,7 @@ def _insert_valid_news_event(conn, link: str = "https://example.com/current") ->
     return event_id
 
 
-def test_fresh_empty_database_records_positive_backfill_marker_and_verifies_read_only():
-    import db.database as database
-
-    database.init_db()
+def test_fresh_empty_database_records_positive_backfill_marker_and_verifies_read_only(database):
     with database.get_connection() as conn:
         markers = dict(
             conn.execute(
@@ -130,10 +127,7 @@ def test_startup_rejects_unmarked_nonempty_database_before_schema_changes(table)
     assert Path(database.DB_PATH).read_bytes() == original_bytes
 
 
-def test_startup_rejects_missing_marker_on_otherwise_valid_nonempty_database():
-    import db.database as database
-
-    database.init_db()
+def test_startup_rejects_missing_marker_on_otherwise_valid_nonempty_database(database):
     with database.get_connection() as conn:
         _insert_valid_news_event(conn)
         conn.execute("DELETE FROM app_meta WHERE k = ?", (BACKFILL_META_KEY,))
@@ -293,10 +287,7 @@ def test_markerless_empty_weak_outbox_fails_before_storage_changes():
     assert Path(database.DB_PATH).read_bytes() == original_bytes
 
 
-def test_completed_marker_with_empty_weak_outbox_fails_before_storage_changes():
-    import db.database as database
-
-    database.init_db()
+def test_completed_marker_with_empty_weak_outbox_fails_before_storage_changes(database):
     with sqlite3.connect(database.DB_PATH) as conn:
         conn.execute("DROP TABLE integration_signal_outbox")
         conn.execute(
@@ -347,10 +338,7 @@ def test_sqlite_internal_tables_do_not_disqualify_an_otherwise_pristine_database
         verify_event_core_backfill_state(conn)
 
 
-def test_marker_present_weakened_schema_fails_before_storage_changes():
-    import db.database as database
-
-    database.init_db()
+def test_marker_present_weakened_schema_fails_before_storage_changes(database):
     conn = sqlite3.connect(database.DB_PATH)
     try:
         conn.execute("DROP TABLE event_mapping_replay_ledger")
@@ -381,10 +369,7 @@ def test_marker_present_weakened_schema_fails_before_storage_changes():
     assert Path(database.DB_PATH).read_bytes() == original_bytes
 
 
-def test_startup_and_verifier_reject_orphaned_event_reference():
-    import db.database as database
-
-    database.init_db()
+def test_startup_and_verifier_reject_orphaned_event_reference(database):
     with database.get_connection() as conn:
         conn.execute("DROP TRIGGER trg_news_cache_event_insert")
         conn.execute("DROP TRIGGER trg_news_cache_event_version_insert")
@@ -402,10 +387,7 @@ def test_startup_and_verifier_reject_orphaned_event_reference():
 
 
 @pytest.mark.parametrize("bad_version", [0, 2, 1.5])
-def test_verifier_rejects_invalid_event_version(bad_version):
-    import db.database as database
-
-    database.init_db()
+def test_verifier_rejects_invalid_event_version(database, bad_version):
     with database.get_connection() as conn:
         event_id = _insert_valid_news_event(conn)
         conn.execute("DROP TRIGGER trg_news_cache_event_version_update")
@@ -418,10 +400,7 @@ def test_verifier_rejects_invalid_event_version(bad_version):
             verify_event_core_backfill_state(conn)
 
 
-def test_valid_existing_database_passes_startup_without_rotating_marker():
-    import db.database as database
-
-    database.init_db()
+def test_valid_existing_database_passes_startup_without_rotating_marker(database):
     with database.get_connection() as conn:
         _insert_valid_news_event(conn)
         marker = conn.execute(
@@ -453,10 +432,7 @@ def _legacy_outbox_row(conn, ledger_signal_id: int) -> None:
     )
 
 
-def test_verifier_and_startup_reject_unresolved_retained_outbox_reference():
-    import db.database as database
-
-    database.init_db()
+def test_verifier_and_startup_reject_unresolved_retained_outbox_reference(database):
     with database.get_connection() as conn:
         _legacy_outbox_row(conn, 999)
         conn.commit()
@@ -468,10 +444,7 @@ def test_verifier_and_startup_reject_unresolved_retained_outbox_reference():
         database.init_db()
 
 
-def test_valid_production_outbox_state_passes_startup_and_verification():
-    import db.database as database
-
-    database.init_db()
+def test_valid_production_outbox_state_passes_startup_and_verification(database):
     now = int(time.time())
     assert database.store_backtest_signal(
         {
@@ -507,10 +480,7 @@ def test_valid_production_outbox_state_passes_startup_and_verification():
         verify_event_core_backfill_state(conn)
 
 
-def test_explicit_backfill_assigns_one_uuid_to_news_ledger_and_legacy_audit_map():
-    import db.database as database
-
-    database.init_db()
+def test_explicit_backfill_assigns_one_uuid_to_news_ledger_and_legacy_audit_map(database):
     link = "https://example.com/policy?a=1#fragment"
     with database.get_connection() as conn:
         # Model a database created by the retired Radar event-cache release.
@@ -555,10 +525,7 @@ def test_explicit_backfill_assigns_one_uuid_to_news_ledger_and_legacy_audit_map(
     assert repeated["already_complete"] is True
 
 
-def test_empty_legacy_radar_membership_table_allows_migration():
-    import db.database as database
-
-    database.init_db()
+def test_empty_legacy_radar_membership_table_allows_migration(database):
     link = "https://example.com/empty-legacy-radar-membership"
     with database.get_connection() as conn:
         database._init_event_tables(conn.cursor())
@@ -581,12 +548,11 @@ def test_empty_legacy_radar_membership_table_allows_migration():
 
 @pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
 def test_cli_rejects_nonempty_legacy_radar_membership_without_partial_write(
+    database,
     apply, tmp_path
 ):
-    import db.database as database
     from scripts import migrate_event_core as migration_cli
 
-    database.init_db()
     link = "https://example.com/nonempty-legacy-radar-membership"
     with database.get_connection() as conn:
         database._init_event_tables(conn.cursor())
@@ -775,13 +741,12 @@ def test_true_legacy_price_and_outbox_schema_is_upgraded_inside_migration():
 
 @pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
 def test_cli_rolls_back_when_outbox_initializer_would_normalize_cursor_metadata(
+    database,
     apply, tmp_path
 ):
     """A damaged retained cursor must never be silently rewritten by migration."""
-    import db.database as database
     from scripts import migrate_event_core as migration_cli
 
-    database.init_db()
     link = "https://example.com/outbox-metadata-drift"
     with database.get_connection() as conn:
         _legacy_news(conn, link)
@@ -849,11 +814,9 @@ def test_cli_rolls_back_when_outbox_initializer_would_normalize_cursor_metadata(
             backup.close()
 
 
-def test_equal_count_legacy_business_rewrite_fails_and_rolls_back(monkeypatch):
-    import db.database as database
+def test_equal_count_legacy_business_rewrite_fails_and_rolls_back(database, monkeypatch):
     import db.event_migration as event_migration
 
-    database.init_db()
     link = "https://example.com/equal-count-rewrite"
     with database.get_connection() as conn:
         _legacy_news(conn, link, title="不可改写的原标题")
@@ -886,10 +849,7 @@ def test_equal_count_legacy_business_rewrite_fails_and_rolls_back(monkeypatch):
         ).fetchone() is None
 
 
-def test_backfill_failure_rolls_back_rows_and_completion_marker():
-    import db.database as database
-
-    database.init_db()
+def test_backfill_failure_rolls_back_rows_and_completion_marker(database):
     with database.get_connection() as conn:
         _legacy_news(conn, "")
         conn.commit()
@@ -919,10 +879,7 @@ def test_migration_rejects_caller_owned_transaction():
     conn.close()
 
 
-def test_application_connections_enforce_event_references():
-    import db.database as database
-
-    database.init_db()
+def test_application_connections_enforce_event_references(database):
     with database.get_connection() as conn:
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         with pytest.raises(
@@ -937,10 +894,7 @@ def test_application_connections_enforce_event_references():
         conn.rollback()
 
 
-def test_completed_force_is_read_only_and_preserves_frozen_mapping_revisions():
-    import db.database as database
-
-    database.init_db()
+def test_completed_force_is_read_only_and_preserves_frozen_mapping_revisions(database):
     link = "https://example.com/mapped-policy"
     with database.get_connection() as conn:
         _legacy_news(conn, link)
@@ -980,10 +934,7 @@ def test_completed_force_is_read_only_and_preserves_frozen_mapping_revisions():
         assert not [sql for sql in traced if sql.lstrip().upper().startswith(mutating)]
 
 
-def test_completed_migration_guards_versions_and_mapping_references():
-    import db.database as database
-
-    database.init_db()
+def test_completed_migration_guards_versions_and_mapping_references(database):
     link = "https://example.com/reference-guards"
     with database.get_connection() as conn:
         _legacy_news(conn, link)
@@ -1012,10 +963,7 @@ def test_completed_migration_guards_versions_and_mapping_references():
         conn.rollback()
 
 
-def test_validation_rejects_outbox_sequence_metadata_gap():
-    import db.database as database
-
-    database.init_db()
+def test_validation_rejects_outbox_sequence_metadata_gap(database):
     with database.get_connection() as conn:
         validate_stable_event_core(conn)
         conn.execute(
@@ -1029,10 +977,7 @@ def test_validation_rejects_outbox_sequence_metadata_gap():
             validate_stable_event_core(conn)
 
 
-def test_validation_rejects_mismatched_current_future_price_revision():
-    import db.database as database
-
-    database.init_db()
+def test_validation_rejects_mismatched_current_future_price_revision(database):
     database.store_future_prices(
         [
             {
@@ -1074,10 +1019,7 @@ def test_validation_rejects_mismatched_current_future_price_revision():
             validate_stable_event_core(conn)
 
 
-def test_future_price_revision_v2_includes_normalized_source_timestamp():
-    import db.database as database
-
-    database.init_db()
+def test_future_price_revision_v2_includes_normalized_source_timestamp(database):
     price = {
         "symbol": "sz399006",
         "trade_date": "2026-07-20",
@@ -1108,12 +1050,7 @@ def test_future_price_revision_v2_includes_normalized_source_timestamp():
     assert [row[1] for row in revisions] == [100, 101]
 
 
-def test_future_price_current_pointer_is_monotonic_and_same_second_deterministic(
-    monkeypatch,
-):
-    import db.database as database
-
-    database.init_db()
+def test_future_price_current_pointer_is_monotonic_and_same_second_deterministic(database, monkeypatch):
     monkeypatch.setattr(database.time, "time", lambda: 1_000)
 
     def price(trade_date, close, source_ts):
@@ -1170,10 +1107,7 @@ def test_future_price_current_pointer_is_monotonic_and_same_second_deterministic
         assert current_revision == max(revision_ids)
 
 
-def test_future_price_pointer_update_requires_the_global_best_revision(monkeypatch):
-    import db.database as database
-
-    database.init_db()
+def test_future_price_pointer_update_requires_the_global_best_revision(database, monkeypatch):
     monkeypatch.setattr(database.time, "time", lambda: 1_000)
 
     def price(close, source_ts):
@@ -1248,12 +1182,7 @@ def test_future_price_pointer_update_requires_the_global_best_revision(monkeypat
         conn.commit()
 
 
-def test_future_price_store_recovers_invalid_pointers_only_with_global_best(
-    monkeypatch,
-):
-    import db.database as database
-
-    database.init_db()
+def test_future_price_store_recovers_invalid_pointers_only_with_global_best(database, monkeypatch):
     monkeypatch.setattr(database.time, "time", lambda: 1_000)
 
     def price(symbol, trade_date, close, source_ts):
@@ -1456,10 +1385,7 @@ def test_future_price_store_recovers_invalid_pointers_only_with_global_best(
     assert recreated["close_price"] == 200
 
 
-def test_future_price_v1_revision_is_reused_after_identity_upgrade():
-    import db.database as database
-
-    database.init_db()
+def test_future_price_v1_revision_is_reused_after_identity_upgrade(database):
     price = {
         "symbol": "sz399006",
         "trade_date": "2026-07-20",
@@ -1499,10 +1425,7 @@ def test_future_price_v1_revision_is_reused_after_identity_upgrade():
         ).fetchone()[0] == 1
 
 
-def test_validation_rejects_current_future_price_source_timestamp_drift():
-    import db.database as database
-
-    database.init_db()
+def test_validation_rejects_current_future_price_source_timestamp_drift(database):
     database.store_future_prices([{
         "symbol": "sz399006", "trade_date": "2026-07-20", "name": "创业板指",
         "close_price": 100, "change_amt": 1, "change_pct": 1, "ts": 100,
@@ -1515,10 +1438,7 @@ def test_validation_rejects_current_future_price_source_timestamp_drift():
             validate_stable_event_core(conn)
 
 
-def test_signal_mapping_snapshot_rejects_and_validates_cross_event_binding():
-    import db.database as database
-
-    database.init_db()
+def test_signal_mapping_snapshot_rejects_and_validates_cross_event_binding(database):
     with database.get_connection() as conn:
         signal_event = resolve_or_create_event(
             conn, {"test": "signal-event"}, title="信号事件", now=100
@@ -1575,11 +1495,9 @@ def test_signal_mapping_snapshot_rejects_and_validates_cross_event_binding():
     ],
 )
 def test_validation_rejects_invalid_or_missing_outcome_price_revisions(
+    database,
     data_version, message
 ):
-    import db.database as database
-
-    database.init_db()
     with database.get_connection() as conn:
         event_id = resolve_or_create_event(
             conn,
@@ -1630,11 +1548,9 @@ def test_validation_rejects_invalid_or_missing_outcome_price_revisions(
             validate_stable_event_core(conn)
 
 
-def test_script_main_without_apply_uses_only_in_memory_copy(capsys):
-    import db.database as database
+def test_script_main_without_apply_uses_only_in_memory_copy(database, capsys):
     from scripts import migrate_event_core as migration_cli
 
-    database.init_db()
     link = "https://example.com/dry-run"
     with database.get_connection() as conn:
         _legacy_news(conn, link)
@@ -1649,11 +1565,9 @@ def test_script_main_without_apply_uses_only_in_memory_copy(capsys):
         ).fetchone() is None
 
 
-def test_apply_holds_write_lock_across_backup_and_migration(monkeypatch, tmp_path):
-    import db.database as database
+def test_apply_holds_write_lock_across_backup_and_migration(database, monkeypatch, tmp_path):
     from scripts import migrate_event_core as migration_cli
 
-    database.init_db()
     link = "https://example.com/locked-backup"
     with database.get_connection() as conn:
         _legacy_news(conn, link)

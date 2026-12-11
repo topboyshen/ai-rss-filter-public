@@ -130,7 +130,9 @@ def test_market_close_runner_is_packaged_and_executable():
     source = runner.read_text(encoding="utf-8")
     assert "current.state" in source
     assert "market-close.lock" in source
-    assert "sha256sum" in source
+    assert 'source "$ROOT/scripts/collector_release.sh"' in source
+    assert "verify_collector_image" in source
+    assert "sha256sum" in (runner.parent / "collector_release.sh").read_text(encoding="utf-8")
     assert "--profile cron run --pull never --rm --no-deps" in source
 
 

@@ -77,10 +77,7 @@ def _assert_index_contract(conn):
     assert sql.split(" WHERE ", 1)[1] == "mapping_id IS NULL"
 
 
-def test_fresh_database_startup_installs_optional_index():
-    import db.database as database
-
-    database.init_db()
+def test_fresh_database_startup_installs_optional_index(database):
     with database.get_connection() as conn:
         _assert_index_contract(conn)
         verify_event_core_schema(conn)
@@ -102,10 +99,7 @@ def test_existing_core_upgrades_by_one_index_without_modifying_rows_or_constrain
     verify_event_core_schema(conn)
 
 
-def test_full_existing_database_startup_upgrades_missing_index_idempotently():
-    import db.database as database
-
-    database.init_db()
+def test_full_existing_database_startup_upgrades_missing_index_idempotently(database):
     with database.get_connection() as conn:
         _seed(conn)
         conn.execute(f"DROP INDEX {HISTORY_INDEX_NAME}")
@@ -204,10 +198,7 @@ def test_same_named_trigger_cannot_hide_beside_a_matching_index(event_conn):
     assert _schema(event_conn) == before
 
 
-def test_startup_rejects_wrong_optional_index_without_rewriting_existing_database():
-    import db.database as database
-
-    database.init_db()
+def test_startup_rejects_wrong_optional_index_without_rewriting_existing_database(database):
     with database.get_connection() as conn:
         _seed(conn)
         conn.execute(f"DROP INDEX {HISTORY_INDEX_NAME}")
@@ -252,10 +243,7 @@ def test_caller_transaction_can_roll_back_index_install(event_conn):
     verify_event_core_schema(event_conn)
 
 
-def test_missing_required_schema_object_still_fails_before_optional_installer(monkeypatch):
-    import db.database as database
-
-    database.init_db()
+def test_missing_required_schema_object_still_fails_before_optional_installer(database, monkeypatch):
     with database.get_connection() as conn:
         conn.execute("DROP TRIGGER event_core_events_version_monotonic")
         conn.commit()

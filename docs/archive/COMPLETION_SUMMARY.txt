@@ -14,7 +14,7 @@ ai-rss-filter 改进任务 100% 完成
   ✅ 完整代码插桩
 
 ✅ 中期改进 (3/3 - 100%)
-  ✅ PostgreSQL 迁移脚本和配置
+  旧 PostgreSQL 迁移脚本已移除
   ✅ Grafana 监控仪表板
   ✅ 告警规则配置
 
@@ -37,8 +37,7 @@ Git 提交: 6 个功能提交
 部署命令（历史，均不适用于默认部署）:
 1. ~~docker-compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d~~
    （栈可启动，但 Prometheus 无抓取任务、Grafana 无数据）
-2. ~~docker exec ai-rss-filter-ai-filter-worker-1 python3 /app/scripts/migrate_to_postgres.py~~
-   （镜像不含该脚本，编排也没有 postgres 服务）
+2. 旧 PostgreSQL 迁移脚本已移除，默认部署使用 SQLite。
 3. ~~cd ml && python3 train_classifier.py~~
    （占位脚本，只打印一行信息）
 

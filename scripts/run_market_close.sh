@@ -12,7 +12,6 @@ REGISTRY_DIR="${RELEASE_REGISTRY_DIR:-${ROOT}/data/releases}"
 STATE_FILE="${REGISTRY_DIR}/current.state"
 MANIFEST_DIR="${REGISTRY_DIR}/manifests"
 MARKET_LOCK_FILE="${MARKET_CLOSE_LOCK_FILE:-${REGISTRY_DIR}/market-close.lock}"
-RELEASE_LOCK_FILE="${REGISTRY_DIR}/release.lock"
 LOCK_TIMEOUT="${MARKET_CLOSE_RELEASE_LOCK_TIMEOUT_SECONDS-300}"
 RUN_TIMEOUT="${MARKET_CLOSE_RUN_TIMEOUT_SECONDS-900}"
 MAINTENANCE_FILE="${AI_FILTER_MAINTENANCE_FILE:-${HEALTH_MAINTENANCE_FILE:-/var/lib/ai-filter-health/maintenance}}"
@@ -74,30 +73,9 @@ if [[ ! "$RUN_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   echo "MARKET_CLOSE_RUN_TIMEOUT_SECONDS must be a positive integer" >&2
   exit 2
 fi
-if [[ ! -d "$REGISTRY_DIR" ]]; then
-  echo "Release registry is missing: $REGISTRY_DIR" >&2
-  exit 3
-fi
 
-validate_lock_path() {
-  python3 "$ROOT/scripts/validate_lock_path.py" "$1" "${2:-}"
-}
-
-# Reject a duplicate immediately, even if the first invocation is waiting for
-# a deployment to release its lock.
-if ! validate_lock_path "$MARKET_LOCK_FILE"; then
-  echo "Unsafe market-close lock path: $MARKET_LOCK_FILE" >&2
-  exit 78
-fi
-exec 8>>"$MARKET_LOCK_FILE"
-if ! validate_lock_path "$MARKET_LOCK_FILE" 8; then
-  echo "Market-close lock changed while opening: $MARKET_LOCK_FILE" >&2
-  exit 78
-fi
-if ! flock -n 8; then
-  echo "The market-close collector is already running" >&2
-  exit 7
-fi
+source "$ROOT/scripts/collector_release.sh" || exit 78
+lock_collector "$MARKET_LOCK_FILE" market-close collector
 
 # Own this attempt before any release preflight; an interrupted run must not
 # leave the previous successful receipt looking like this invocation's result.
@@ -125,87 +103,19 @@ PY
 # Keep current.state and its archived manifest stable until the one-shot
 # container exits.  A normal release can legitimately hold this lock for its
 # full health-check window, hence the five-minute default wait.
-if ! validate_lock_path "$RELEASE_LOCK_FILE"; then
-  echo "Unsafe release lock path: $RELEASE_LOCK_FILE" >&2
-  exit 78
-fi
-exec 9>>"$RELEASE_LOCK_FILE"
-if ! validate_lock_path "$RELEASE_LOCK_FILE" 9; then
-  echo "Release lock changed while opening: $RELEASE_LOCK_FILE" >&2
-  exit 78
-fi
-if ! flock -s -w "$LOCK_TIMEOUT" 9; then
-  echo "Timed out waiting for the release lock" >&2
-  exit 6
-fi
+lock_collector_release
 
 if [[ ! -s "$STATE_FILE" ]]; then
   echo "Current release state is missing: $STATE_FILE" >&2
   exit 3
 fi
 
-declare -a state=()
-while IFS= read -r value; do
-  state[${#state[@]}]="$value"
-done < "$STATE_FILE"
-if [[ "${#state[@]}" -ne 4 ]]; then
-  echo "Invalid current release state: expected exactly four lines" >&2
-  exit 3
-fi
-for value in "${state[@]}"; do
-  if [[ -z "$value" || "$value" == *$'\r'* ]]; then
-    echo "Invalid current release state: empty or malformed field" >&2
-    exit 3
-  fi
-done
-
-IMAGE_REF="${state[0]}"
-RECORDED_DIGEST="${state[1]}"
-MANIFEST_HASH="${state[2]}"
-HEALTH_SERVICES="${state[3]}"
-
-if [[ -z "$IMAGE_REF" || "$IMAGE_REF" == *$'\n'* || "$IMAGE_REF" == *$'\r'* ]]; then
-  echo "Invalid image ref in current release state" >&2
-  exit 3
-fi
-if [[ "$IMAGE_REF" == "latest" || "$IMAGE_REF" == *":latest" ]]; then
-  echo "Refusing floating latest image: $IMAGE_REF" >&2
-  exit 3
-fi
-if [[ ! "$IMAGE_REF" =~ ^sha256:[0-9a-f]{64}$ ]] && \
-   [[ ! "$IMAGE_REF" =~ ^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]] && \
-   [[ ! "$IMAGE_REF" =~ ^[A-Za-z0-9._:/-]+:v?[0-9][A-Za-z0-9._-]*$ ]]; then
-  echo "Invalid immutable image ref in current release state: $IMAGE_REF" >&2
-  exit 3
-fi
-if [[ ! "$RECORDED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-  echo "Invalid image digest in current release state" >&2
-  exit 3
-fi
-if [[ ! "$MANIFEST_HASH" =~ ^[0-9a-f]{64}$ ]]; then
-  echo "Invalid manifest hash in current release state" >&2
-  exit 3
-fi
-MANIFEST_FILE="${MANIFEST_DIR}/${MANIFEST_HASH}.compose.yml"
+read_collector_release
 if [[ ! -f "$MANIFEST_FILE" || ! -r "$MANIFEST_FILE" ]]; then
   echo "Archived Compose manifest is missing: $MANIFEST_FILE" >&2
   exit 3
 fi
-ACTUAL_MANIFEST_HASH="$(sha256sum -- "$MANIFEST_FILE" | awk '{print $1}')"
-if [[ "$ACTUAL_MANIFEST_HASH" != "$MANIFEST_HASH" ]]; then
-  echo "Archived Compose manifest hash mismatch: $MANIFEST_FILE" >&2
-  exit 3
-fi
-
-if ! docker image inspect "$IMAGE_REF" >/dev/null 2>&1; then
-  echo "Recorded production image is not available locally: $IMAGE_REF" >&2
-  exit 3
-fi
-ACTUAL_DIGEST="$(docker image inspect "$IMAGE_REF" --format '{{.Id}}')"
-if [[ "$ACTUAL_DIGEST" != "$RECORDED_DIGEST" ]]; then
-  echo "Recorded production image digest mismatch for $IMAGE_REF" >&2
-  exit 3
-fi
+verify_collector_image
 
 CONFIGURED_SERVICES="$(
   IMAGE_REF="$RECORDED_DIGEST" docker compose --project-directory "$ROOT" \

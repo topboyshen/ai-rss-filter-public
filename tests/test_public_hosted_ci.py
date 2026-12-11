@@ -281,6 +281,13 @@ def test_private_release_workflow_covers_its_tests_without_unrelated_paths(event
 
 
 @pytest.mark.parametrize("workflow,changed_path,expected", [
+    ("cutover-completion.yml", "tests/conftest.py", True),
+    ("cutover-completion.yml", "tests/webhook_spool_support.py", True),
+    ("webhook-capacity.yml", "tests/conftest.py", True),
+    ("webhook-capacity.yml", "tests/webhook_spool_support.py", True),
+    ("handoff-operations.yml", "scripts/cron_refresh.sh", True),
+    ("handoff-operations.yml", "scripts/cron_event_enrichment.sh", True),
+    ("handoff-operations.yml", "scripts/validate_lock_path.py", True),
     ("cutover-completion.yml", "services/production_startup.py", True),
     ("cutover-completion.yml", "db/startup_migration_steps.py", True),
     ("cutover-completion.yml", "db/database.py", True),

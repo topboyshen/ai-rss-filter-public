@@ -1,14 +1,11 @@
 """Mechanism wording keeps the same evidence semantics on three real read paths."""
 
 import pytest
-import test_event_daily_report as daily_helpers
 
 from services import event_daily_report as daily
 from services import event_home_digest as home
 from services import event_weekly_report as weekly
 from test_event_daily_report import _evidence, _report_event, _ts
-
-database = daily_helpers.database
 
 
 def _views(event_id, *, now):

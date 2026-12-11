@@ -10,7 +10,6 @@ from tests.test_webhook_durable_delivery import (
     receipt,
     signed_post,
 )
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 
 
 def restore_old_claim(directory):

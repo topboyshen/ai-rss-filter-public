@@ -147,15 +147,16 @@ def test_invalid_opened_descriptor_is_rejected(tmp_path, raw_fd):
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "message"),
+    ("field", "value", "owner_only", "message"),
     [
-        ("st_mode", 0o040700, "opened lock is not a regular file"),
-        ("st_uid", -1, "opened lock is not owned"),
-        ("st_mode", 0o100622, "opened lock is group/world-writable"),
+        ("st_mode", 0o040700, False, "opened lock is not a regular file"),
+        ("st_uid", -1, False, "opened lock is not owned"),
+        ("st_mode", 0o100622, False, "opened lock is group/world-writable"),
+        ("st_mode", 0o100640, True, "opened lock must be owner-only"),
     ],
 )
 def test_opened_descriptor_owns_its_safety_checks(
-    tmp_path, monkeypatch, field, value, message
+    tmp_path, monkeypatch, field, value, owner_only, message
 ):
     lock = tmp_path / "task.lock"
     lock.write_text("")
@@ -177,7 +178,23 @@ def test_opened_descriptor_owns_its_safety_checks(
 
     monkeypatch.setattr(VALIDATOR, "os", Proxy())
     with pytest.raises(SystemExit, match=message):
-        VALIDATOR.validate_lock_path(str(lock), "8")
+        VALIDATOR.validate_lock_path(str(lock), "8", owner_only=owner_only)
+
+
+@pytest.mark.parametrize("owner_only", [False, True])
+def test_trigger_and_worker_lock_modes_before_and_after_open(tmp_path, owner_only):
+    lock = tmp_path / "task.lock"
+    VALIDATOR.validate_lock_path(str(lock), owner_only=owner_only)
+    with lock.open("w") as stream:
+        fd = str(stream.fileno())
+        lock.chmod(0o600)
+        VALIDATOR.validate_lock_path(str(lock), fd, owner_only=owner_only)
+        lock.chmod(0o644)
+        if owner_only:
+            with pytest.raises(SystemExit, match="owner-only"):
+                VALIDATOR.validate_lock_path(str(lock), fd, owner_only=True)
+        else:
+            VALIDATOR.validate_lock_path(str(lock), fd)
 
 
 def test_repeated_validation_preserves_path_descriptor_and_contents(tmp_path):

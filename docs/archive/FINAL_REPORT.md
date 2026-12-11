@@ -25,9 +25,7 @@
 
 ### 中期改进（3/3）✅
 1. **PostgreSQL 迁移** - 未进入默认部署（更正）
-   - 迁移脚本：scripts/migrate_to_postgres.py，仅作历史参考保留
-   - 镜像不 COPY 该脚本，docker-compose.yml 也没有 postgres 服务
-   - 脚本依赖未声明的 psycopg2（v2），与 requirements-ops.txt 的 psycopg 3.x 不兼容
+   - 应用默认使用 SQLite。历史 PostgreSQL 迁移脚本已移除。
 
 2. **Grafana 监控仪表板** - 配置存在但不会生效（更正）
    - docker-compose.monitoring.yml 已创建（历史可选栈）
@@ -69,7 +67,6 @@
 
 ### 基础设施
 - docker-compose.monitoring.yml (59 行) - 监控栈
-- scripts/migrate_to_postgres.py (88 行) - 数据库迁移（历史参考；不进镜像，依赖 psycopg2 未声明）
 - monitoring/prometheus.yml (12 行) - Prometheus 配置
 - monitoring/grafana/datasources/prometheus.yml (8 行)
 - monitoring/grafana/dashboards/ai-rss-filter.json (24 行)
@@ -120,7 +117,7 @@ a514813 feat: add Prometheus metrics endpoint
 
 ### 未部署（更正）
 ⏳ Grafana 监控栈：compose 可启动，但 Prometheus 无抓取任务、仪表板不加载，看不到数据
-⏳ PostgreSQL 迁移：镜像与编排都不提供 PostgreSQL，脚本仅作历史参考
+⏳ PostgreSQL 迁移：镜像与编排都不提供 PostgreSQL，历史脚本已移除
 ⏳ ML 模型训练：`ml/train_classifier.py` 是打印占位符，没有可训练/可部署的模型
 
 ---
@@ -189,7 +186,7 @@ Web (nginx) → API (Flask) → Worker (Python)
    curl -H "X-API-Key: $AI_FILTER_API_KEY" http://127.0.0.1:5000/metrics
    ```
 
-2. ~~执行 PostgreSQL 迁移~~（更正：默认部署使用 SQLite，镜像和编排都不提供 PostgreSQL；确需迁移须自备实例、安装 psycopg2 并单独拷入脚本）
+2. ~~执行 PostgreSQL 迁移~~（更正：默认部署使用 SQLite，镜像和编排都不提供 PostgreSQL，历史脚本已移除）
 
 3. 训练 ML 模型
    ```bash

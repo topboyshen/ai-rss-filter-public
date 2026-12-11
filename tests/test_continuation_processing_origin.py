@@ -26,7 +26,6 @@ from tests.test_news_processing_trace import (
     FEED, LINK, TITLE, _response, _table, pipeline,  # noqa: F401
 )
 from tests.test_scorer import POLLUTED_TECH_EXAMPLE
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 
 FIRST_ROUND = "1" * 32
 SECOND_ROUND = "2" * 32

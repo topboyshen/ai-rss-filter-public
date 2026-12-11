@@ -1,6 +1,7 @@
 """Every adapter change selects the real capped native suite; no broad exemption."""
 import ast
 from copy import deepcopy
+from functools import cache
 from pathlib import Path
 import re
 import shlex
@@ -11,6 +12,22 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ".github/workflows/cutover-completion.yml"
+
+
+@pytest.fixture
+def workflow_name():
+    return Path(PATH).name
+
+
+@cache
+def _workflow_template(name):
+    return yaml.load((ROOT / ".github/workflows" / name).read_text(), Loader=yaml.BaseLoader)
+
+
+@pytest.fixture
+def workflow(workflow_name):
+    # Mutation cases must never change the input for a later test.
+    return deepcopy(_workflow_template(workflow_name))
 
 
 def selected(path, patterns):
@@ -60,6 +77,7 @@ def selected(path, patterns):
     "tests/test_production_receiver_bootstrap_native.py",
     "scripts/production_sender_native_bridge.py", "tests/test_sender_external_postgres_identity.py",
     "tests/production_admission_environment_support.py",
+    "tests/production_readiness_support.py",
     "scripts/verify_production_activation_native.py", "scripts/production_activation_fixture.py",
     "scripts/verify_miniflux_pause_native.py", "tests/test_outer_build_diagnostics.py",
     "tests/test_production_activation_command_evidence.py", "tests/test_production_host_ingress_diagnostics.py",
@@ -69,8 +87,7 @@ def selected(path, patterns):
     "tests/test_controlled_release_finalize.py", "tests/test_controlled_finalize_cli.py", "tests/test_controlled_release_shell.py",
     "tests/test_production_release_adapter_workflow_paths.py", PATH,
 ])
-def test_each_real_adapter_path_triggers_native(event, path):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_each_real_adapter_path_triggers_native(workflow, event, path):
     assert selected(path, workflow["on"][event]["paths"])
 
 
@@ -121,8 +138,7 @@ def test_each_real_adapter_path_triggers_native(event, path):
     "tests/test_outer_build_diagnostics.py.bak", "tests/nested/test_outer_build_diagnostics.py",
     "tests/nested/test_controlled_release_finalize.py", "tests/test_unrelated.py",
 ])
-def test_unrelated_and_lookalike_paths_do_not_trigger(event, path):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_unrelated_and_lookalike_paths_do_not_trigger(workflow, event, path):
     assert not selected(path, workflow["on"][event]["paths"])
 
 
@@ -134,8 +150,7 @@ def test_unrelated_and_lookalike_paths_do_not_trigger(event, path):
     "tests/test_retained_gateway_configuration.py", "tests/test_retained_gateway_custody.py",
 ])
 @pytest.mark.parametrize("variant", ["exact", "suffix", "nested"])
-def test_gateway_custody_source_selects_both_consumers_exactly(workflow_name, event, path, variant):
-    workflow = yaml.load((ROOT / ".github/workflows" / workflow_name).read_text(), Loader=yaml.BaseLoader)
+def test_gateway_custody_source_selects_both_consumers_exactly(workflow, workflow_name, event, path, variant):
     candidate = path if variant == "exact" else path + ".bak" if variant == "suffix" else path.replace("/", "/nested/", 1)
     assert selected(candidate, workflow["on"][event]["paths"]) is (variant == "exact")
 
@@ -148,8 +163,7 @@ def test_gateway_custody_source_selects_both_consumers_exactly(workflow_name, ev
     ("tests/test_production_native_deadline.py.bak", False), ("tests/nested/test_production_native_deadline.py", False),
     ("scripts/production_native_deadline_notes.py", False), ("docs/production-native-deadline.md", False),
 ])
-def test_shared_native_deadline_selects_both_consumers_without_expanding_scope(workflow_name, event, path, expected):
-    workflow = yaml.load((ROOT / ".github/workflows" / workflow_name).read_text(), Loader=yaml.BaseLoader)
+def test_shared_native_deadline_selects_both_consumers_without_expanding_scope(workflow, workflow_name, event, path, expected):
     assert selected(path, workflow["on"][event]["paths"]) is expected
 
 
@@ -160,8 +174,7 @@ def test_shared_native_deadline_selects_both_consumers_without_expanding_scope(w
     ("scripts/private_release_diagnostics.py.bak", False), ("scripts/nested/private_release_diagnostics.py", False),
     ("tests/test_private_release_diagnostics.py.bak", False), ("tests/nested/test_private_release_diagnostics.py", False),
 ])
-def test_command_diagnostics_select_both_consumers(workflow_name, event, path, expected):
-    workflow = yaml.load((ROOT / ".github/workflows" / workflow_name).read_text(), Loader=yaml.BaseLoader)
+def test_command_diagnostics_select_both_consumers(workflow, workflow_name, event, path, expected):
     # private-release-config's existing master push glob already covers every
     # release helper, including lookalike suffixes. Do not silently narrow it.
     if workflow_name == "private-release-config.yml" and event == "push" and path == "scripts/private_release_diagnostics.py.bak":
@@ -169,8 +182,7 @@ def test_command_diagnostics_select_both_consumers(workflow_name, event, path, e
     assert selected(path, workflow["on"][event]["paths"]) is expected
 
 
-def test_original_resources_and_complete_native_steps_remain():
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_original_resources_and_complete_native_steps_remain(workflow):
     job = workflow["jobs"]["native-amd64"]
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] == "25"
@@ -183,8 +195,7 @@ def test_original_resources_and_complete_native_steps_remain():
         assert script in runs
 
 
-def test_bootstrap_uses_actual_checkout_and_original_build_evidence_without_system_cron():
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_bootstrap_uses_actual_checkout_and_original_build_evidence_without_system_cron(workflow):
     step = next(s for s in workflow["jobs"]["native-amd64"]["steps"]
                 if s.get("name") == "Build fixed sender and verify actual T0 activation")
     run = step["run"]
@@ -199,8 +210,7 @@ def test_bootstrap_uses_actual_checkout_and_original_build_evidence_without_syst
     assert "'--build-evidence'" in run and "sudo crontab" not in run and "sudo -n crontab" not in run
 
 
-def test_host_entry_proof_is_independent_and_does_not_replace_full_activation():
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_host_entry_proof_is_independent_and_does_not_replace_full_activation(workflow):
     job = workflow["jobs"]["isolated-host-ingress"]
     assert job["runs-on"] == "ubuntu-24.04" and job["timeout-minutes"] == "5"
     assert "services" not in job and "needs" not in job
@@ -229,8 +239,7 @@ def test_host_entry_proof_is_independent_and_does_not_replace_full_activation():
     assert not any("production_host_ingress_native.py" in s.get("run", "") for s in original["steps"])
 
 
-def test_full_activation_uses_private_clone_and_real_result_without_guard_overrides():
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_full_activation_uses_private_clone_and_real_result_without_guard_overrides(workflow):
     job = workflow['jobs']['native-amd64']
     run = _full_activation_step(workflow)['run']
     for required in ("'source/scripts/production_activation_host_native.py'", "'/usr/bin/sudo', '-n', '--'",
@@ -271,15 +280,35 @@ def _single_assignment(tree, name):
     return assignments[0]
 
 
-def _full_activation_tree(run):
+def _workflow_tree(run, output_name):
     blocks = re.findall(r"python -I -B - <<'PY'\n(.*?)^PY$", run, re.MULTILINE | re.DOTALL)
     trees = [ast.parse(block) for block in blocks]
-    selected = [tree for tree in trees if any(isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == "output" for target in node.targets)
-                and any(isinstance(value, ast.Constant) and value.value == "ACTIVATION_HOST_PROCESS"
-                        for value in ast.walk(node.value)) for node in tree.body)]
-    assert len(selected) == 1
-    return selected[0]
+    matches = [tree for tree in trees if any(
+        isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "output" for target in node.targets)
+        and any(isinstance(value, ast.Constant) and value.value == output_name for value in ast.walk(node.value))
+        for node in tree.body)]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def _full_activation_tree(run):
+    return _workflow_tree(run, "ACTIVATION_HOST_PROCESS")
+
+
+def _archive_command(tree, *, seconds, limit):
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == "archive"
+             and node.func.attr == "archive_command"]
+    assert len(calls) == 1 and any(isinstance(node, ast.Expr) and node.value is calls[0] for node in tree.body)
+    call = calls[0]
+    expected = {"seconds": seconds, "limit": limit, "child_umask": "0o077"}
+    assert len(call.args) == 2 and len(call.keywords) == len(expected)
+    assert {keyword.arg for keyword in call.keywords} == set(expected)
+    for arg, name in zip(call.args, ("args", "output"), strict=True):
+        _same_expression(arg, name)
+    for keyword in call.keywords:
+        _same_expression(keyword.value, expected[keyword.arg])
+    return call
 
 
 def _assert_full_activation_contract(run):
@@ -291,16 +320,7 @@ def _assert_full_activation_contract(run):
         "str(root / 'source/scripts/production_activation_host_native.py'), '--repo', str(root / 'source'), "
         "'--source', str(root / 'miniflux'), '--binary', str(root / 'miniflux-binary'), "
         "'--image-id', os.environ['AI_FILTER_NATIVE_BOOTSTRAP_IMAGE'], '--output', str(root / 'activation-originals'), '--gateway-custody']")
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-             and isinstance(node.func.value, ast.Name) and node.func.value.id == "archive" and node.func.attr == "archive_command"]
-    assert len(calls) == 1 and any(isinstance(node, ast.Expr) and node.value is calls[0] for node in tree.body)
-    call = calls[0]
-    assert len(call.args) == 2 and len(call.keywords) == 3
-    _same_expression(call.args[0], "args")
-    _same_expression(call.args[1], "output")
-    assert {keyword.arg for keyword in call.keywords} == {"seconds", "limit", "child_umask"}
-    for keyword in call.keywords:
-        _same_expression(keyword.value, {"seconds": "600", "limit": "512 * 1024", "child_umask": "0o077"}[keyword.arg])
+    call = _archive_command(tree, seconds="600", limit="512 * 1024")
     _same_expression(result.value, "json.loads(pathlib.Path(str(output) + '.stdout').read_bytes())")
     assertions = [node for node in tree.body if isinstance(node, ast.Assert)]
     assert len(assertions) == 4 and all(node.msg is None for node in assertions)
@@ -335,8 +355,7 @@ def _assert_private_clone_contract(run):
     ("result['activation']['gateway_custody'] is True", "result['activation']['gateway_custody'] is False"),
     ("['ACTUAL_CUSTODY_PROOF.json']['status'] == 'passed'", "['ACTUAL_CUSTODY_PROOF.json']['status'] != 'failed'"),
 ])
-def test_full_activation_ast_rejects_actual_drift_with_expected_text_left_as_decoy(before, after):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_full_activation_ast_rejects_actual_drift_with_expected_text_left_as_decoy(workflow, before, after):
     run = next(step["run"] for step in workflow["jobs"]["native-amd64"]["steps"]
                if step.get("name") == "Build fixed sender and verify actual T0 activation")
     block = next(block for block in re.findall(r"python -I -B - <<'PY'\n(.*?)^PY$", run, re.MULTILINE | re.DOTALL)
@@ -349,8 +368,7 @@ def test_full_activation_ast_rejects_actual_drift_with_expected_text_left_as_dec
 
 
 @pytest.mark.parametrize("mutation", ["missing_call", "duplicate_call", "mutated_args", "conditional_call"])
-def test_full_activation_ast_requires_exactly_one_real_unconditional_call(mutation):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_full_activation_ast_requires_exactly_one_real_unconditional_call(workflow, mutation):
     run = next(step["run"] for step in workflow["jobs"]["native-amd64"]["steps"]
                if step.get("name") == "Build fixed sender and verify actual T0 activation")
     call = "archive.archive_command(args, output, seconds=600, limit=512 * 1024, child_umask=0o077)"
@@ -369,8 +387,7 @@ def test_full_activation_ast_requires_exactly_one_real_unconditional_call(mutati
     ('"$GITHUB_WORKSPACE" "$native_stage/source"', '"$GITHUB_WORKSPACE" "$native_stage/other"'),
     ('= "$source_sha"', '= "$GITHUB_SHA"'),
 ])
-def test_full_root_clone_contract_rejects_drift_even_with_expected_comment(before, after):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_full_root_clone_contract_rejects_drift_even_with_expected_comment(workflow, before, after):
     run = next(step["run"] for step in workflow["jobs"]["native-amd64"]["steps"]
                if step.get("name") == "Build fixed sender and verify actual T0 activation")
     assert before in run
@@ -381,8 +398,7 @@ def test_full_root_clone_contract_rejects_drift_even_with_expected_comment(befor
 
 
 @pytest.mark.parametrize("field,value", [("if", "${{ false }}"), ("if", "always()"), ("continue-on-error", "true")])
-def test_full_activation_step_cannot_skip_or_ignore_the_original_gate(field, value):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_full_activation_step_cannot_skip_or_ignore_the_original_gate(workflow, field, value):
     _full_activation_step(workflow)[field] = value
     with pytest.raises(AssertionError):
         _full_activation_step(workflow)
@@ -444,8 +460,7 @@ def _assert_unstarted_stage_contract(workflow):
     assert ast.dump(actual) == ast.dump(ast.parse(UNSTARTED_CONTEXT_CODE))
 
 
-def test_skipped_stage_context_binds_real_outcomes_after_producers_before_unchanged_collector():
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_skipped_stage_context_binds_real_outcomes_after_producers_before_unchanged_collector(workflow):
     _assert_unstarted_stage_contract(workflow)
     _assert_priority_upload_contract(workflow)
 
@@ -454,8 +469,7 @@ def test_skipped_stage_context_binds_real_outcomes_after_producers_before_unchan
     "missing-id", "wrong-id", "duplicate-id", "skip-failure", "ignore-error", "outcome-success",
     "wrong-step", "missing-outcome", "invent-passed", "before-producer", "after-collector", "duplicate",
 ])
-def test_skipped_context_cannot_invent_success_ignore_failures_or_guess_step_state(mutation):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_skipped_context_cannot_invent_success_ignore_failures_or_guess_step_state(workflow, mutation):
     steps = workflow["jobs"]["native-amd64"]["steps"]
     record = _named_step(steps, UNSTARTED_CONTEXT_NAME)
     source = _named_step(steps, "Actual application image migration and closed multiworker startup")
@@ -515,14 +529,12 @@ def _assert_priority_upload_contract(workflow):
         assert config["retention-days"] == "14"
 
 
-def test_small_priority_artifact_uses_only_five_exact_prepared_paths_before_unchanged_full_archive():
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_small_priority_artifact_uses_only_five_exact_prepared_paths_before_unchanged_full_archive(workflow):
     _assert_priority_upload_contract(workflow)
 
 
 @pytest.mark.parametrize("removed", PRIORITY_FILES)
-def test_priority_artifact_cannot_omit_any_fixed_log_or_result_state(removed):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_priority_artifact_cannot_omit_any_fixed_log_or_result_state(workflow, removed):
     step = _named_step(workflow["jobs"]["native-amd64"]["steps"], PRIORITY_UPLOAD_NAME)
     step["with"]["path"] = "\n".join(path for path in step["with"]["path"].splitlines()
                                         if path != PREPARED_ROOT + removed)
@@ -538,8 +550,7 @@ def test_priority_artifact_cannot_omit_any_fixed_log_or_result_state(removed):
     "${{ runner.temp }}/production-native-bootstrap/activation-originals/",
     "/root/activation-originals/", "", PREPARED_ROOT,
 ])
-def test_priority_artifact_cannot_upload_raw_parent_glob_or_unprepared_paths(path):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_priority_artifact_cannot_upload_raw_parent_glob_or_unprepared_paths(workflow, path):
     step = _named_step(workflow["jobs"]["native-amd64"]["steps"], PRIORITY_UPLOAD_NAME)
     step["with"]["path"] = path
     with pytest.raises(AssertionError):
@@ -550,8 +561,7 @@ def test_priority_artifact_cannot_upload_raw_parent_glob_or_unprepared_paths(pat
     ("if", "success()"), ("if", "${{ false }}"), ("continue-on-error", "true"),
     ("uses", "actions/upload-artifact@v6"), ("env", {"RAW_SOURCE": "/root/private"}),
 ])
-def test_priority_artifact_cannot_skip_failed_runs_or_ignore_upload_errors(field, value):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_priority_artifact_cannot_skip_failed_runs_or_ignore_upload_errors(workflow, field, value):
     _named_step(workflow["jobs"]["native-amd64"]["steps"], PRIORITY_UPLOAD_NAME)[field] = value
     with pytest.raises(AssertionError):
         _assert_priority_upload_contract(workflow)
@@ -562,16 +572,14 @@ def test_priority_artifact_cannot_skip_failed_runs_or_ignore_upload_errors(field
     ("include-hidden-files", "false"), ("retention-days", "15"),
     ("name", "cutover-completion-${{ github.run_id }}-${{ github.run_attempt }}"),
 ])
-def test_priority_artifact_rejects_missing_file_lenience_or_archive_identity_drift(field, value):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_priority_artifact_rejects_missing_file_lenience_or_archive_identity_drift(workflow, field, value):
     _named_step(workflow["jobs"]["native-amd64"]["steps"], PRIORITY_UPLOAD_NAME)["with"][field] = value
     with pytest.raises(AssertionError):
         _assert_priority_upload_contract(workflow)
 
 
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "before-collector", "after-original", "interposed-write"])
-def test_priority_artifact_requires_one_upload_between_collector_and_full_archive(mutation):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_priority_artifact_requires_one_upload_between_collector_and_full_archive(workflow, mutation):
     steps = workflow["jobs"]["native-amd64"]["steps"]
     small = _named_step(steps, PRIORITY_UPLOAD_NAME)
     if mutation == "duplicate":
@@ -589,8 +597,7 @@ def test_priority_artifact_requires_one_upload_between_collector_and_full_archiv
 
 
 @pytest.mark.parametrize("mutation", ["missing-source", "extra-source", "raw-output", "ignored-error", "skip"])
-def test_priority_upload_preserves_real_four_source_collector_without_bypass(mutation):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_priority_upload_preserves_real_four_source_collector_without_bypass(workflow, mutation):
     prepare = _named_step(workflow["jobs"]["native-amd64"]["steps"], "Prepare evidence without following fixture links")
     if mutation == "missing-source":
         prepare["run"] = prepare["run"].replace('--source "production-startup=${RUNNER_TEMP}/production-startup"', "")
@@ -613,19 +620,8 @@ HOST131_BUILD = "Build locked sender from actual checkout for host131"
 HOST131_CASE = "Real host-loopback131 CLOSED migration restart and old-image rollback boundary"
 
 
-def _host131_tree(run, output_name):
-    blocks = re.findall(r"python -I -B - <<'PY'\n(.*?)^PY$", run, re.MULTILINE | re.DOTALL)
-    trees = [ast.parse(block) for block in blocks]
-    matches = [tree for tree in trees if any(
-        isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "output" for target in node.targets)
-        and any(isinstance(value, ast.Constant) and value.value == output_name for value in ast.walk(node.value))
-        for node in tree.body)]
-    assert len(matches) == 1
-    return matches[0]
-
-
 def _assert_host131_process(run):
-    tree = _host131_tree(run, "HOST131_PROCESS")
+    tree = _workflow_tree(run, "HOST131_PROCESS")
     for name, expression in (
         ("root", "pathlib.Path(os.environ['AI_FILTER_NATIVE_LOOPBACK_STAGE'])"),
         ("output", "pathlib.Path(os.environ['RUNNER_TEMP']) / 'host-loopback131' / 'HOST131_PROCESS'"),
@@ -641,16 +637,7 @@ def _assert_host131_process(run):
         "'--repo', str(root / 'source'), '--source', str(root / 'miniflux'), "
         "'--binary', str(root / 'miniflux-binary'), '--image-id', os.environ['AI_FILTER_NATIVE_LOOPBACK_IMAGE'], "
         "'--build-evidence', str(root / 'build'), '--output', str(root / 'originals')]")
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-             and isinstance(node.func.value, ast.Name) and node.func.value.id == "archive"
-             and node.func.attr == "archive_command"]
-    assert len(calls) == 1 and any(isinstance(node, ast.Expr) and node.value is calls[0] for node in tree.body)
-    call = calls[0]
-    assert len(call.args) == 2 and {key.arg for key in call.keywords} == {"seconds", "limit", "child_umask"}
-    for actual, expected in zip(call.args, ("args", "output"), strict=True):
-        _same_expression(actual, expected)
-    for keyword in call.keywords:
-        _same_expression(keyword.value, {"seconds": "240", "limit": "512 * 1024", "child_umask": "0o077"}[keyword.arg])
+    call = _archive_command(tree, seconds="240", limit="512 * 1024")
     assertions = [node for node in tree.body if isinstance(node, ast.Assert)]
     assert len(assertions) == 15
     _same_expression(_single_assignment(tree, "pg_checks").value, "files['LOOPBACK_PG_CHECKS.json']['content']")
@@ -698,22 +685,13 @@ def _assert_host131_job(workflow):
     for step in steps[:-2]:
         assert "if" not in step and "continue-on-error" not in step
     _assert_private_clone_contract(proof["run"])
-    tree = _host131_tree(proof["run"], "HOST_NAMESPACE_PROCESS")
+    tree = _workflow_tree(proof["run"], "HOST_NAMESPACE_PROCESS")
     code = _single_assignment(tree, "code")
     assert isinstance(code.value, ast.Constant)
     assert code.value.value == "import json,sys;sys.path.insert(0,sys.argv[1]);from scripts.sender_host_loopback_pg import _host;print(json.dumps({'status':'passed','host':_host()},sort_keys=True),flush=True)"
     args = _single_assignment(tree, "args")
     _same_expression(args.value, "['/usr/bin/sudo', '-n', '--', sys.executable, '-I', '-B', '-c', code, str(root / 'source')]")
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-             and isinstance(node.func.value, ast.Name) and node.func.value.id == "archive"
-             and node.func.attr == "archive_command"]
-    assert len(calls) == 1 and any(isinstance(node, ast.Expr) and node.value is calls[0] for node in tree.body)
-    call = calls[0]
-    assert len(call.args) == 2 and {key.arg for key in call.keywords} == {"seconds", "limit", "child_umask"}
-    for actual, expected in zip(call.args, ("args", "output"), strict=True):
-        _same_expression(actual, expected)
-    for keyword in call.keywords:
-        _same_expression(keyword.value, {"seconds": "15", "limit": "16 * 1024", "child_umask": "0o077"}[keyword.arg])
+    call = _archive_command(tree, seconds="15", limit="16 * 1024")
     _same_expression(_single_assignment(tree, "result").value, "json.loads(pathlib.Path(str(output) + '.stdout').read_bytes())")
     assertions = [node for node in tree.body if isinstance(node, ast.Assert)]
     assert len(assertions) == 1
@@ -748,8 +726,7 @@ def _assert_host131_job(workflow):
         "if-no-files-found": "error", "retention-days": "14"}
 
 
-def test_independent_host131_job_has_no_service_port_conflict_and_keeps_original_132_activation():
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_independent_host131_job_has_no_service_port_conflict_and_keeps_original_132_activation(workflow):
     _assert_host131_job(workflow)
     original = workflow["jobs"]["native-amd64"]
     assert original["services"]["postgres"]["ports"] == ["5432:5432"]
@@ -763,8 +740,7 @@ def test_independent_host131_job_has_no_service_port_conflict_and_keeps_original
     ("if", "${{ false }}"), ("continue-on-error", "true"), ("runs-on", "ubuntu-24.04-arm"),
     ("timeout-minutes", "13"),
 ])
-def test_host131_rejects_service_conflict_skip_dependency_emulation_or_time_drift(field, value):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_host131_rejects_service_conflict_skip_dependency_emulation_or_time_drift(workflow, field, value):
     workflow["jobs"][HOST131_JOB][field] = value
     with pytest.raises(AssertionError):
         _assert_host131_job(workflow)
@@ -803,8 +779,7 @@ def test_host131_rejects_service_conflict_skip_dependency_emulation_or_time_drif
     ("port_diagnostics.items() if value", "port_diagnostics.items() if not value"),
     ("'requested_runtime_equal', 'pg_running'}", "'requested_runtime_equal', 'pg_created'}"),
 ])
-def test_host131_ast_rejects_changed_runtime_or_limits_even_with_comment_decoy(before, after):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_host131_ast_rejects_changed_runtime_or_limits_even_with_comment_decoy(workflow, before, after):
     step = _named_step(workflow["jobs"][HOST131_JOB]["steps"], HOST131_CASE)
     assert before in step["run"]
     step["run"] = step["run"].replace(before, after, 1) + "\n# expected-decoy " + before
@@ -813,8 +788,7 @@ def test_host131_ast_rejects_changed_runtime_or_limits_even_with_comment_decoy(b
 
 
 @pytest.mark.parametrize("mutation", ["fake-proof", "missing-proof", "skip-proof", "ignore-case", "raw-upload", "lenient-upload", "relax-collector"])
-def test_host131_rejects_assumed_host_proof_or_missing_failure_evidence(mutation):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_host131_rejects_assumed_host_proof_or_missing_failure_evidence(workflow, mutation):
     steps = workflow["jobs"][HOST131_JOB]["steps"]
     if mutation == "fake-proof":
         step = _named_step(steps, HOST131_PROOF)
@@ -837,8 +811,7 @@ def test_host131_rejects_assumed_host_proof_or_missing_failure_evidence(mutation
 
 @pytest.mark.parametrize("step_name,seconds,limit", [(HOST131_PROOF, 15, "16 * 1024"), (HOST131_CASE, 240, "512 * 1024")])
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "conditional", "args-modified"])
-def test_host131_proof_and_case_require_one_actual_unconditional_bounded_process(step_name, seconds, limit, mutation):
-    workflow = yaml.load((ROOT / PATH).read_text(), Loader=yaml.BaseLoader)
+def test_host131_proof_and_case_require_one_actual_unconditional_bounded_process(workflow, step_name, seconds, limit, mutation):
     step = _named_step(workflow["jobs"][HOST131_JOB]["steps"], step_name)
     call = f"archive.archive_command(args, output, seconds={seconds}, limit={limit}, child_umask=0o077)"
     assert call in step["run"]

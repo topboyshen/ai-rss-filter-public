@@ -60,6 +60,7 @@ FILES = (
     "services/briefing.py", "services/market_quotes.py",
     "services/refresh.py",
     "scripts/release.sh",
+    "scripts/validate_lock_path.py",
     "scripts/cron_refresh.sh",
     "scripts/cron_event_enrichment.sh",
 )

@@ -2,11 +2,9 @@
 from copy import deepcopy
 import hashlib
 import json
-import os
 import stat
 import subprocess
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,74 +12,23 @@ from scripts import production_host_ingress_native as host
 from scripts import verify_production_activation_native as native
 from scripts import verify_miniflux_pause_native as common
 from services import admission_fence as gate
+from production_readiness_support import (
+    changed_row,
+    damage_evidence,
+    fail_sync_at,
+    malformed_marker,
+    private_evidence_mode as private_evidence_mode,
+    readiness_rig,
+    records,
+)
 
 
-@pytest.fixture(autouse=True)
-def private_evidence_mode():
-    previous = os.umask(0o077)
-    try:
-        yield
-    finally:
-        os.umask(previous)
+pytestmark = pytest.mark.usefixtures("private_evidence_mode")
 
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
-    harness = object.__new__(native.ActivationHarness)
-    harness.output, harness.sequence, harness.started = tmp_path, 0, time.monotonic()
-    harness.phase_deadline, harness.env = None, {}
-    harness.password, harness.token, harness.auth = "unused-password", "unused-token", "unused-auth"
-    harness.owner, harness.prefix, harness.network = "a" * 32, "synthetic-owned", "synthetic-network"
-    harness.names, harness.images, harness.created = {}, {}, []
-    harness.private_host_context = SimpleNamespace(
-        check=lambda **kwargs: None,
-        plan={"deadline": time.monotonic() + 60, "active_deadline": time.monotonic() + 40},
-        commands=SimpleNamespace(uncertain_mutation=False))
-    row = {
-        "Id": "b" * 64, "Name": "/synthetic-owned-pg", "Image": "sha256:" + "c" * 64,
-        "Created": "2026-10-30T00:00:00Z", "RestartCount": 0,
-        "Config": {"Labels": {common.LABEL: harness.owner}},
-        "State": {"Running": True, "Dead": False, "Restarting": False, "OOMKilled": False,
-                  "Pid": 12345, "StartedAt": "2026-10-30T00:00:01Z"},
-        "HostConfig": {"NetworkMode": harness.network, "PortBindings": {},
-                       "Memory": 384 * 1024**2, "MemorySwap": 384 * 1024**2,
-                       "PidsLimit": 64, "NanoCpus": 1_000_000_000,
-                       "Privileged": False, "SecurityOpt": ["no-new-privileges"]}}
-    value = SimpleNamespace(harness=harness, row=row, calls=[], results=[], inspect_rows=[],
-                            outer_rc=0, marker_change=None)
-
-    def run(argv, **kwargs):
-        args = argv[len(common.DOCKER):]
-        value.calls.append((list(args), kwargs))
-        if args[0] == "run":
-            return subprocess.CompletedProcess(argv, 0, row["Id"] + "\n", "")
-        if args[0] == "inspect":
-            observed = value.inspect_rows.pop(0) if value.inspect_rows else row
-            return subprocess.CompletedProcess(argv, 0, json.dumps([observed]), "")
-        assert args[0] == "exec", "synthetic transport refuses unexpected operations"
-        result = value.results.pop(0) if value.results else 0
-        if result == "timeout":
-            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial-not-ready")
-        if isinstance(result, BaseException):
-            raise result
-        if args[2:4] == ["/bin/sh", "-c"]:
-            marker = {"schema": 1, "probe": "pg_isready", "nonce": args[-1], "returncode": result}
-            stdout = json.dumps(marker, separators=(",", ":")) + "\n"
-            if value.marker_change:
-                stdout = value.marker_change(marker)
-            return subprocess.CompletedProcess(argv, value.outer_rc, stdout, "")
-        return subprocess.CompletedProcess(argv, result, "synthetic PostgreSQL status is nonempty\n", "")
-
-    monkeypatch.setattr(common.subprocess, "run", run)
-    # Exercise the actual launch binder and its actual original/receipt writes.
-    returned = harness.launch("pg", row["Image"], memory=384 * 1024**2, pids=64)
-    assert returned == row and harness.pg_launch_identity["Id"] == row["Id"]
-    value.calls.clear()
-    return value
-
-
-def probe_records(rig):
-    return [json.loads(path.read_bytes()) for path in sorted(rig.harness.output.glob("PG_READINESS_*.json"))]
+    return readiness_rig(tmp_path, monkeypatch, "pg")
 
 
 @pytest.mark.parametrize("rc,expected", [(0, True), (1, False), (2, False)])
@@ -90,11 +37,11 @@ def test_only_fixed_probe_classifies_actual_rc_with_nonempty_output(rig, rc, exp
     assert rig.harness.postgres_ready() is expected
     assert not rig.harness.private_host_context.commands.uncertain_mutation
     commands = [args for args, _ in rig.calls]
-    assert commands == [["inspect", rig.row["Id"]],
-                        ["exec", rig.row["Id"], "/bin/sh", "-c", native.PG_READINESS_PROBE,
+    assert commands == [["inspect", rig.rows["pg"]["Id"]],
+                        ["exec", rig.rows["pg"]["Id"], "/bin/sh", "-c", native.PG_READINESS_PROBE,
                          "pg-readiness", commands[1][-1]],
-                        ["inspect", rig.row["Id"]]]
-    record, = probe_records(rig)
+                        ["inspect", rig.rows["pg"]["Id"]]]
+    record, = records(rig)
     assert record["status"] == ("ready" if expected else "not_ready") and record["returncode"] == rc
     original = rig.harness.output / f"command-{record['sequence']:04d}.json"
     receipt = original.with_suffix(".result.json")
@@ -113,7 +60,7 @@ def test_not_ready_then_ready_is_not_sticky_and_keeps_both_receipts(rig):
     rig.results = [2, 0]
     assert rig.harness.postgres_ready() is False
     assert rig.harness.postgres_ready() is True
-    assert [row["returncode"] for row in probe_records(rig)] == [2, 0]
+    assert [row["returncode"] for row in records(rig)] == [2, 0]
     assert rig.harness.pg_readiness_counts == {"ready": 1, "not_ready": 1}
     assert not rig.harness.private_host_context.commands.uncertain_mutation
     assert len({args[-1] for args, _ in rig.calls if args[0] == "exec"}) == 2
@@ -133,7 +80,7 @@ def test_unconfirmed_results_remain_sticky_not_not_ready(rig, rc):
     with pytest.raises((gate.AdmissionError, ValueError)):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
-    assert not probe_records(rig)
+    assert not records(rig)
     assert len([args for args, _ in rig.calls if args[0] == "exec"]) == 1
     original = json.loads((rig.harness.output / "command-0004.json").read_bytes())
     assert original["rc"] == (None if rc == "timeout" else 0)
@@ -149,49 +96,17 @@ def test_exec_transport_failure_cannot_masquerade_as_inner_readiness(rig, outer_
     with pytest.raises((gate.AdmissionError, ValueError)):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
-    assert not probe_records(rig)
+    assert not records(rig)
 
 
 @pytest.mark.parametrize("fault", ["nonce", "schema", "probe", "extra", "missing", "not_json", "too_large", "list",
                                     "duplicate", "whitespace", "trailing"])
 def test_completion_marker_is_fresh_exact_and_bounded(rig, fault):
-    def change(marker):
-        if fault == "nonce":
-            marker["nonce"] = "0" * 64
-        elif fault == "schema":
-            marker["schema"] = True
-        elif fault == "probe":
-            marker["probe"] = "pg_dump"
-        elif fault == "extra":
-            marker["unchecked"] = True
-        elif fault == "missing":
-            del marker["returncode"]
-        elif fault == "not_json":
-            return "accepting connections"
-        elif fault == "too_large":
-            return json.dumps(marker) + " " * 512
-        elif fault == "list":
-            return json.dumps([marker])
-        elif fault == "duplicate":
-            return json.dumps(marker, separators=(",", ":")).replace('"schema":1,', '"schema":1,"schema":1,') + "\n"
-        elif fault == "whitespace":
-            return json.dumps(marker) + "\n"
-        elif fault == "trailing":
-            return json.dumps(marker, separators=(",", ":")) + "\ntrailing"
-
-        return json.dumps(marker)
-    rig.marker_change = change
+    rig.marker_change = lambda marker: malformed_marker(rig.role, fault, marker)
     with pytest.raises((gate.AdmissionError, ValueError)):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
-    assert not probe_records(rig)
-
-
-def set_nested(row, path, value):
-    parts = path.split(".")
-    for part in parts[:-1]:
-        row = row[part]
-    row[parts[-1]] = value
+    assert not records(rig)
 
 
 @pytest.mark.parametrize("path,value", [
@@ -205,30 +120,25 @@ def set_nested(row, path, value):
     ("State.Pid", True), ("State.StartedAt", ""), ("State.Dead", True),
     ("State.Restarting", True), ("State.OOMKilled", True), ("RestartCount", True)])
 def test_wrong_target_or_resource_identity_is_refused_before_probe(rig, path, value):
-    changed = deepcopy(rig.row)
-    if path.startswith("Config.Labels."):
-        changed["Config"]["Labels"][common.LABEL] = value
-    else:
-        set_nested(changed, path, value)
-    rig.inspect_rows = [changed]
+    changed = changed_row(rig.rows["pg"], path, value)
+    rig.inspect_rows["pg"] = [changed]
     with pytest.raises((gate.AdmissionError, ValueError)):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
     assert not any(args[0] == "exec" for args, _ in rig.calls)
-    assert not probe_records(rig)
+    assert not records(rig)
 
 
 @pytest.mark.parametrize("path,value", [
     ("Id", "e" * 64), ("Created", "2026-10-30T00:00:02Z"),
     ("RestartCount", 1), ("State.Pid", 12346), ("State.StartedAt", "2026-10-30T00:00:03Z")])
 def test_identity_drift_after_probe_is_sticky(rig, path, value):
-    changed = deepcopy(rig.row)
-    set_nested(changed, path, value)
-    rig.inspect_rows = [deepcopy(rig.row), changed]
+    changed = changed_row(rig.rows["pg"], path, value)
+    rig.inspect_rows["pg"] = [deepcopy(rig.rows["pg"]), changed]
     with pytest.raises(gate.AdmissionError):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
-    assert not probe_records(rig)
+    assert not records(rig)
     assert len([args for args, _ in rig.calls if args[0] == "exec"]) == 1
 
 
@@ -240,62 +150,21 @@ def test_generic_command_nonzero_retains_original_failure_behavior(rig, command)
     with pytest.raises(RuntimeError, match="failed rc=2"):
         rig.harness.command(command)
     assert rig.harness.private_host_context.commands.uncertain_mutation
-    assert not probe_records(rig)
+    assert not records(rig)
 
 
 @pytest.mark.parametrize("fault", ["receipt", "raw", "receipt_missing", "same_length"])
 def test_probe_requires_unchanged_real_raw_and_receipt(rig, monkeypatch, fault):
-    original_read = native.read_command_result
-    def damage(path, sequence, expected):
-        if sequence == 4:
-            receipt = path.with_suffix(".result.json")
-            if fault == "receipt":
-                data = json.loads(receipt.read_bytes())
-                data["returncode"] = 0 if data["returncode"] else 1
-                receipt.write_text(json.dumps(data))
-            elif fault == "receipt_missing":
-                receipt.rename(receipt.with_suffix(".retained"))
-            elif fault == "same_length":
-                before = path.stat()
-                raw = path.read_bytes()
-                altered = raw.replace(b"synthetic_pause", b"synthetic_false")
-                assert len(altered) == len(raw) and altered != raw
-                path.write_bytes(altered)
-                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-            else:
-                path.write_bytes(path.read_bytes() + b" ")
-        return original_read(path, sequence, expected)
-    monkeypatch.setattr(native, "read_command_result", damage)
+    damage_evidence(rig, monkeypatch, fault)
     with pytest.raises((gate.AdmissionError, host.ProofError, OSError)):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
-    assert not probe_records(rig)
+    assert not records(rig)
 
 
 @pytest.mark.parametrize("point", ["raw_sync", "receipt_sync", "readiness_sync"])
 def test_no_readiness_confirmation_when_durability_fails(rig, monkeypatch, point):
-    original_save, original_durable = common.save, host.durable
-    def save(path, value, **kwargs):
-        if point == "raw_sync" and path.name == "command-0004.json":
-            original_sync = os.fsync
-            with monkeypatch.context() as patch:
-                def fail_sync(fd):
-                    if stat.S_ISREG(os.fstat(fd).st_mode):
-                        raise OSError("synthetic original sync refused")
-                    return original_sync(fd)
-                patch.setattr(os, "fsync", fail_sync)
-                return original_save(path, value, **kwargs)
-        return original_save(path, value, **kwargs)
-    def durable(path, value):
-        target = (point == "receipt_sync" and path.name == "command-0004.result.json") or (
-            point == "readiness_sync" and path.name.startswith("PG_READINESS_"))
-        if target:
-            with monkeypatch.context() as patch:
-                patch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("synthetic sync refused")))
-                return original_durable(path, value)
-        return original_durable(path, value)
-    monkeypatch.setattr(common, "save", save)
-    monkeypatch.setattr(host, "durable", durable)
+    fail_sync_at(rig, monkeypatch, point)
     with pytest.raises(OSError, match="sync refused"):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
@@ -313,7 +182,7 @@ def test_context_refusal_stays_sticky(rig, phase):
     with pytest.raises(gate.AdmissionError, match="context drift"):
         rig.harness.postgres_ready()
     assert rig.harness.private_host_context.commands.uncertain_mutation
-    assert not probe_records(rig)
+    assert not records(rig)
 
 
 def test_shared_phase_budget_and_no_internal_retry(rig):
@@ -331,7 +200,7 @@ def test_without_private_context_keeps_existing_default_probe(rig):
         rig.harness.postgres_ready()
     assert [args for args, _ in rig.calls] == [
         ["exec", "synthetic-owned-pg", "pg_isready", "-U", "synthetic", "-d", "synthetic_pause"]]
-    assert not probe_records(rig)
+    assert not records(rig)
 
 
 @pytest.mark.parametrize("inner_rc", [0, 1, 2, 3, 127])

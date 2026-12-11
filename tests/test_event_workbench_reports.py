@@ -7,14 +7,6 @@ from services import event_weekly_report as weekly
 from test_event_daily_report import _evidence, _event, _report_event, _ts
 
 
-@pytest.fixture
-def database():
-    import db.database as db
-
-    db.init_db()
-    return db
-
-
 @pytest.mark.parametrize("load", [daily.load_daily_report, weekly.load_weekly_report])
 def test_corrections_selected_before_page_cutoff_and_pending_kept_separate(database, load, monkeypatch):
     monkeypatch.setattr(daily, "MAX_ITEMS_PER_BLOCK", 2)

@@ -462,6 +462,7 @@ def test_group_writable_refresh_execution_lock_is_rejected(runner_env):
     result = _run(env)
 
     assert result.returncode == 78
-    assert "not group/world-writable" in result.stderr
+    assert "lock must not be group/world-writable" in result.stderr
+    assert "refusing unsafe refresh execution lock path" in result.stdout
     assert not state.exists()
     assert not docker_log.exists()

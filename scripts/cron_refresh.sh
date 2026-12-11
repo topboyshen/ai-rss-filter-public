@@ -38,40 +38,8 @@ done
 # then compare the opened descriptor with the path to catch replacement races.
 # Production runs as root, while the effective-UID check keeps this testable
 # without weakening the root-owned production invariant.
-if ! python3 - "${LOCK_FILE}" <<'PY'
-import os
-import stat
-import sys
-
-path = sys.argv[1]
-euid = os.geteuid()
-
-if not os.path.isabs(path):
-    raise SystemExit("refresh lock path must be absolute")
-
-parent = os.path.realpath(os.path.dirname(path))
-try:
-    parent_stat = os.stat(parent)
-except OSError as exc:
-    raise SystemExit(f"cannot inspect refresh lock directory: {exc}")
-if not stat.S_ISDIR(parent_stat.st_mode):
-    raise SystemExit("refresh lock parent must be a directory")
-if parent_stat.st_uid != euid or stat.S_IMODE(parent_stat.st_mode) & 0o022:
-    raise SystemExit("refresh lock directory must be owned by the effective user and not group/world-writable")
-
-try:
-    lock_stat = os.lstat(path)
-except FileNotFoundError:
-    pass
-except OSError as exc:
-    raise SystemExit(f"cannot inspect refresh lock: {exc}")
-else:
-    if stat.S_ISLNK(lock_stat.st_mode) or not stat.S_ISREG(lock_stat.st_mode):
-        raise SystemExit("refresh lock must be a regular non-symlink file")
-    if lock_stat.st_uid != euid or stat.S_IMODE(lock_stat.st_mode) & 0o077:
-        raise SystemExit("refresh lock must be owned by the effective user and owner-only")
-PY
-then
+LOCK_VALIDATOR="$(dirname -- "${BASH_SOURCE[0]}")/validate_lock_path.py"
+if ! python3 "$LOCK_VALIDATOR" --owner-only "${LOCK_FILE}"; then
   log "error: refusing unsafe refresh lock path (${LOCK_FILE})"
   exit 78
 fi
@@ -80,26 +48,7 @@ if ! exec 9>>"${LOCK_FILE}"; then
   log "error: cannot open refresh lock (${LOCK_FILE})"
   exit 73
 fi
-if ! python3 - "${LOCK_FILE}" <<'PY'
-import os
-import stat
-import sys
-
-path = sys.argv[1]
-try:
-    path_stat = os.lstat(path)
-    fd_stat = os.fstat(9)
-except OSError as exc:
-    raise SystemExit(f"cannot verify opened refresh lock: {exc}")
-
-if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
-    raise SystemExit("opened refresh lock is not a regular non-symlink file")
-if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
-    raise SystemExit("refresh lock changed while it was being opened")
-if fd_stat.st_uid != os.geteuid() or stat.S_IMODE(fd_stat.st_mode) & 0o077:
-    raise SystemExit("opened refresh lock is not owner-only")
-PY
-then
+if ! python3 "$LOCK_VALIDATOR" --owner-only "${LOCK_FILE}" 9; then
   log "error: refresh lock verification failed (${LOCK_FILE})"
   exit 78
 fi

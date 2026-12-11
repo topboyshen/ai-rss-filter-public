@@ -20,7 +20,6 @@ from services import receiver_drain_transfer as transfer
 from services import sender_drain_contract as sender
 from services.webhook_receipts import ReceiptStore
 from tests.test_sender_drain_contract import synthetic_manifest
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 from tests.test_webhook_durable_delivery import CONTRACT, SECRET, delivery, raw_body, signed_post  # noqa: F401
 
 

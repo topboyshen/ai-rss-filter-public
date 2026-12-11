@@ -16,7 +16,6 @@ from types import SimpleNamespace
 import pytest
 
 from services import webhook_tasks
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 
 SECRET = "isolated-delivery-signing-secret"
 CONTRACT = "test:durable-delivery-contract"
@@ -24,7 +23,7 @@ FEED = "https://example.invalid/delivery-feed"
 
 
 @pytest.fixture
-def delivery(isolated_spool, monkeypatch):  # noqa: F811
+def delivery(isolated_spool, monkeypatch):
     import app as app_module
 
     webhook = isolated_spool

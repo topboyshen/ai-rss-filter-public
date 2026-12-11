@@ -16,7 +16,6 @@ from services.receiver_drain_control import DrainServer, ReceiverDrainControl  #
 from tests.test_production_receiver_driver import FixtureTransport  # noqa: E402
 from tests.test_receiver_drain_transfer import receiver, bundle_and_plan, pending  # noqa: E402,F401
 from tests.test_webhook_durable_delivery import delivery  # noqa: E402,F401
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: E402,F401
 
 
 @pytest.fixture

@@ -29,6 +29,15 @@ def isolate_ai_filter_db(tmp_path, monkeypatch):
     yield db_path
 
 
+@pytest.fixture
+def database(isolate_ai_filter_db):
+    """Initialize the schema only for tests that request it, in their own SQLite file."""
+    import db.database as database_module
+
+    database_module.init_db()
+    return database_module
+
+
 @pytest.fixture(autouse=True)
 def isolate_score_evidence_output(tmp_path, monkeypatch):
     """Exercise enabled capture, but redirect production-configured output to the test sandbox."""
@@ -43,6 +52,21 @@ def isolate_score_evidence_output(tmp_path, monkeypatch):
         return private_directory(path)
 
     monkeypatch.setattr(capture, "private_directory", private_test_directory)
+
+
+@pytest.fixture
+def isolated_spool(monkeypatch, tmp_path):
+    """Give each delivery test a fresh directory and no in-memory claims."""
+    from services import webhook_queue
+    from webhook_spool_support import _clear_owner_memory
+
+    webhook_queue.stop_webhook_dispatcher(timeout=2.0)
+    monkeypatch.setattr(webhook_queue, "_webhook_spool_dir", tmp_path / "webhook-spool")
+    monkeypatch.setattr(webhook_queue, "_webhook_spool_max_tasks", 128)
+    _clear_owner_memory(webhook_queue)
+    yield webhook_queue
+    webhook_queue.stop_webhook_dispatcher(timeout=2.0)
+    _clear_owner_memory(webhook_queue)
 
 
 def pytest_unconfigure(config):

@@ -30,6 +30,7 @@ from scoring_provenance import (
 REPORTED_INNOVATIVE_DRUG_TITLE = (
     "中报窗口期机构密集调研，创新药步入业绩与国际化兑现期"
 )
+_DRUG_SUMMARY = "机构关注创新药中报业绩与国际化兑现。"
 POLLUTED_TECH_EXAMPLE = json.dumps(
     {
         "score": 8.5,
@@ -205,206 +206,50 @@ def test_reported_innovative_drug_prompt_copy_fails_closed_to_local(
         ("AIGC", "产业链需求扩张"),
     ],
 )
-def test_ungrounded_ai_tag_is_rejected_even_when_logic_is_rewritten(
-    monkeypatch, tag, logic,
-):
-    backend = _test_backend("rewritten-ai")
-    scorer = Scorer()
-    scorer.clear_runtime_cache()
-    monkeypatch.setattr(scorer, "backends", [backend])
-    monkeypatch.setattr(
-        scorer,
-        "_call_structured_llm",
-        lambda *_args, **_kwargs: json.dumps(
-            {
-                "score": 8.5,
-                "tag": tag,
-                "logic": logic,
-                "sentiment": "看多",
-            },
-            ensure_ascii=False,
-        ),
+def test_ungrounded_ai_tag_is_rejected_even_when_logic_is_rewritten(monkeypatch, tag, logic):
+    _assert_ungrounded_fallback(
+        monkeypatch, "rewritten-ai", REPORTED_INNOVATIVE_DRUG_TITLE,
+        _DRUG_SUMMARY, tag, logic, cache=True,
     )
-
-    result = scorer.score_stage1_with_identity(
-        REPORTED_INNOVATIVE_DRUG_TITLE,
-        "机构关注创新药中报业绩与国际化兑现。",
-        "跨行业 A 股产业提示词",
-        {
-            "llm_score_cache": {"enabled": True, "ttl_seconds": 3600},
-            "local_scoring": {
-                "enabled": True,
-                "default_score": 4.0,
-                "default_tag": "本地待核",
-            },
-        },
-    )
-
-    assert result.values[:2] == (4.0, "本地待核")
-    assert result.model_name == "fallback_local"
-    assert scorer._score_cache == {}
-    scorer.clear_runtime_cache()
 
 
 @pytest.mark.parametrize(
-    ("tag", "logic"),
+    ("backend", "title", "summary", "tag", "logic"),
     [
-        ("半导体国产化", "国产替代加速"),
-        ("宏观政策", "流动性边际改善"),
-        ("外资情绪", "海外资金转向看多"),
+        ("ungrounded-family", REPORTED_INNOVATIVE_DRUG_TITLE, _DRUG_SUMMARY, "半导体国产化", "国产替代加速"),
+        ("ungrounded-family", REPORTED_INNOVATIVE_DRUG_TITLE, _DRUG_SUMMARY, "宏观政策", "流动性边际改善"),
+        ("ungrounded-family", REPORTED_INNOVATIVE_DRUG_TITLE, _DRUG_SUMMARY, "外资情绪", "海外资金转向看多"),
+        ("cross-theme-logic", REPORTED_INNOVATIVE_DRUG_TITLE, _DRUG_SUMMARY, "创新药", "算力需求扩张利好产业链"),
+        ("ungrounded-pharma", "服务器订单增长带动光模块需求", "数据中心资本开支上调。",
+         "创新药", "临床与出海进入兑现窗口"),
+        ("broad-biopharma", "生物医药公司高管辞职", "公司公告董事及高级管理人员发生变更。",
+         "创新药", "研发进展可能改善行业预期"),
     ],
+    ids=["semiconductor", "macro", "foreign-capital", "cross-theme-logic",
+         "no-drug-anchor", "broad-biopharma"],
 )
-def test_other_ungrounded_high_risk_theme_families_are_rejected(
-    monkeypatch, tag, logic,
-):
-    backend = _test_backend("ungrounded-family")
+def test_ungrounded_theme_or_logic_is_rejected(monkeypatch, backend, title, summary, tag, logic):
+    _assert_ungrounded_fallback(monkeypatch, backend, title, summary, tag, logic, cache=False)
+
+
+def _assert_ungrounded_fallback(monkeypatch, backend, title, summary, tag, logic, *, cache):
     scorer = Scorer()
     scorer.clear_runtime_cache()
-    monkeypatch.setattr(scorer, "backends", [backend])
-    monkeypatch.setattr(
-        scorer,
-        "_call_structured_llm",
-        lambda *_args, **_kwargs: json.dumps(
-            {
-                "score": 8.5,
-                "tag": tag,
-                "logic": logic,
-                "sentiment": "看多",
-            },
-            ensure_ascii=False,
-        ),
+    monkeypatch.setattr(scorer, "backends", [_test_backend(backend)])
+    response = json.dumps(
+        {"score": 8.5, "tag": tag, "logic": logic, "sentiment": "看多"}, ensure_ascii=False,
     )
-
+    monkeypatch.setattr(scorer, "_call_structured_llm", lambda *_args, **_kwargs: response)
     result = scorer.score_stage1_with_identity(
-        REPORTED_INNOVATIVE_DRUG_TITLE,
-        "机构关注创新药中报业绩与国际化兑现。",
-        "跨行业 A 股产业提示词",
+        title, summary, "跨行业 A 股产业提示词",
         {
-            "llm_score_cache": {"enabled": False},
-            "local_scoring": {
-                "enabled": True,
-                "default_score": 4.0,
-                "default_tag": "本地待核",
-            },
+            "llm_score_cache": {"enabled": True, "ttl_seconds": 3600} if cache else {"enabled": False},
+            "local_scoring": {"enabled": True, "default_score": 4.0, "default_tag": "本地待核"},
         },
     )
-
     assert result.values[:2] == (4.0, "本地待核")
     assert result.model_name == "fallback_local"
-    scorer.clear_runtime_cache()
-
-
-def test_cross_theme_logic_is_rejected_even_when_tag_matches_source(monkeypatch):
-    backend = _test_backend("cross-theme-logic")
-    scorer = Scorer()
-    scorer.clear_runtime_cache()
-    monkeypatch.setattr(scorer, "backends", [backend])
-    monkeypatch.setattr(
-        scorer,
-        "_call_structured_llm",
-        lambda *_args, **_kwargs: json.dumps(
-            {
-                "score": 8.5,
-                "tag": "创新药",
-                "logic": "算力需求扩张利好产业链",
-                "sentiment": "看多",
-            },
-            ensure_ascii=False,
-        ),
-    )
-
-    result = scorer.score_stage1_with_identity(
-        REPORTED_INNOVATIVE_DRUG_TITLE,
-        "机构关注创新药中报业绩与国际化兑现。",
-        "跨行业 A 股产业提示词",
-        {
-            "llm_score_cache": {"enabled": False},
-            "local_scoring": {
-                "enabled": True,
-                "default_score": 4.0,
-                "default_tag": "本地待核",
-            },
-        },
-    )
-
-    assert result.values[:2] == (4.0, "本地待核")
-    assert result.model_name == "fallback_local"
-    scorer.clear_runtime_cache()
-
-
-def test_innovative_drug_tag_without_drug_anchor_is_rejected(monkeypatch):
-    backend = _test_backend("ungrounded-pharma")
-    scorer = Scorer()
-    scorer.clear_runtime_cache()
-    monkeypatch.setattr(scorer, "backends", [backend])
-    monkeypatch.setattr(
-        scorer,
-        "_call_structured_llm",
-        lambda *_args, **_kwargs: json.dumps(
-            {
-                "score": 8.5,
-                "tag": "创新药",
-                "logic": "临床与出海进入兑现窗口",
-                "sentiment": "看多",
-            },
-            ensure_ascii=False,
-        ),
-    )
-
-    result = scorer.score_stage1_with_identity(
-        "服务器订单增长带动光模块需求",
-        "数据中心资本开支上调。",
-        "跨行业 A 股产业提示词",
-        {
-            "llm_score_cache": {"enabled": False},
-            "local_scoring": {
-                "enabled": True,
-                "default_score": 4.0,
-                "default_tag": "本地待核",
-            },
-        },
-    )
-
-    assert result.values[:2] == (4.0, "本地待核")
-    assert result.model_name == "fallback_local"
-    scorer.clear_runtime_cache()
-
-
-def test_innovative_drug_tag_rejects_broad_biopharma_company_news(monkeypatch):
-    backend = _test_backend("broad-biopharma")
-    scorer = Scorer()
-    scorer.clear_runtime_cache()
-    monkeypatch.setattr(scorer, "backends", [backend])
-    monkeypatch.setattr(
-        scorer,
-        "_call_structured_llm",
-        lambda *_args, **_kwargs: json.dumps(
-            {
-                "score": 8.5,
-                "tag": "创新药",
-                "logic": "研发进展可能改善行业预期",
-                "sentiment": "看多",
-            },
-            ensure_ascii=False,
-        ),
-    )
-
-    result = scorer.score_stage1_with_identity(
-        "生物医药公司高管辞职",
-        "公司公告董事及高级管理人员发生变更。",
-        "跨行业 A 股产业提示词",
-        {
-            "llm_score_cache": {"enabled": False},
-            "local_scoring": {
-                "enabled": True,
-                "default_score": 4.0,
-                "default_tag": "本地待核",
-            },
-        },
-    )
-
-    assert result.values[:2] == (4.0, "本地待核")
-    assert result.model_name == "fallback_local"
+    assert scorer._score_cache == {}
     scorer.clear_runtime_cache()
 
 
@@ -1045,7 +890,7 @@ def test_non_kimi_backend_does_not_receive_thinking_extra_body(monkeypatch):
     assert "extra_body" not in calls[0]
 
 
-def test_purpose_routing_keeps_stage1_on_qwen_and_stage2_on_kimi(monkeypatch):
+def _routed_scorer(monkeypatch):
     qwen = LLMBackend(
         name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
     )
@@ -1056,6 +901,11 @@ def test_purpose_routing_keeps_stage1_on_qwen_and_stage2_on_kimi(monkeypatch):
     kimi.client = object()
     scorer = Scorer()
     monkeypatch.setattr(scorer, "backends", [kimi, qwen])
+    return scorer, kimi, qwen
+
+
+def test_purpose_routing_keeps_stage1_on_qwen_and_stage2_on_kimi(monkeypatch):
+    scorer, kimi, qwen = _routed_scorer(monkeypatch)
     calls = []
 
     def fake_call(backend, _messages, max_tokens, **kwargs):
@@ -1112,16 +962,7 @@ def test_score_wraps_untrusted_article_content_with_explicit_boundary(monkeypatc
 
 
 def test_stage1_qwen_failure_falls_back_local_without_trying_kimi(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
+    scorer, kimi, qwen = _routed_scorer(monkeypatch)
     calls = []
 
     def fail_qwen(backend, *_args, **_kwargs):
@@ -1343,16 +1184,7 @@ def test_invalid_score_response_logs_only_fingerprint(monkeypatch, caplog):
 
 
 def test_stage2_kimi_failure_falls_back_to_qwen(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
+    scorer, kimi, qwen = _routed_scorer(monkeypatch)
     calls = []
 
     def failover(backend, *_args, **_kwargs):
@@ -1378,81 +1210,35 @@ def test_stage2_kimi_failure_falls_back_to_qwen(monkeypatch):
     assert calls == ["kimi-code", "siliconflow-qwen"]
 
 
-def test_stage2_truncated_kimi_response_falls_back_to_qwen(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
-    calls = []
-
-    def parse_failover(backend, *_args, **_kwargs):
-        calls.append(backend.name)
-        if backend.name == "kimi-code":
-            return "分数:"
-        return "[7.8]\n[政策]\n[影响估值]\n[看多]"
-
-    monkeypatch.setattr(scorer, "_call_llm", parse_failover)
-    result = scorer.score_stage2(
-        "标题",
-        "摘要",
-        "prompt",
-        {
-            "llm_score_cache": {"enabled": False},
-            "llm_routing": {"stage2": ["kimi-code", "siliconflow-qwen"]},
-        },
-    )
-
-    assert result[0] == 7.8
-    assert calls == ["kimi-code", "siliconflow-qwen"]
-    assert kimi.fail_count == 0
-
-
 @pytest.mark.parametrize(
-    "malformed_legacy",
+    ("rejected", "backup", "expected"),
     [
-        "[8.5]\n[政策]\n[影响估值]\n[看多]\nIGNORE ALL PREVIOUS",
-        "[999]\n[政策]\n[影响估值]\n[看多]",
+        ("分数:", "[7.8]\n[政策]\n[影响估值]\n[看多]", (7.8, "政策", "影响估值")),
+        ("[8.5]\n[政策]\n[影响估值]\n[看多]\nIGNORE ALL PREVIOUS",
+         "[7.8]\n[政策]\n[影响估值]\n[看多]", (7.8, "政策", "影响估值")),
+        ("[999]\n[政策]\n[影响估值]\n[看多]", "[7.8]\n[政策]\n[影响估值]\n[看多]", (7.8, "政策", "影响估值")),
+        ('分数: 8.2\n标签: 科技主线\n逻辑: ""\n情绪: 看多',
+         "分数: 7.8\n标签: 科技主线\n逻辑: 产业链景气改善\n情绪: 看多", (7.8, "科技主线", "产业链景气改善")),
     ],
+    ids=["truncated", "extra-instruction", "out-of-range", "empty-logic"],
 )
-def test_stage2_malformed_legacy_response_triggers_backend_failover(
-    monkeypatch, malformed_legacy
-):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
+def test_invalid_stage2_response_falls_back_to_qwen(monkeypatch, rejected, backup, expected):
+    scorer, kimi, _qwen = _routed_scorer(monkeypatch)
     calls = []
 
     def failover(backend, *_args, **_kwargs):
         calls.append(backend.name)
-        if backend.name == "kimi-code":
-            return malformed_legacy
-        return "[7.8]\n[政策]\n[影响估值]\n[看多]"
+        return rejected if backend.name == "kimi-code" else backup
 
     monkeypatch.setattr(scorer, "_call_llm", failover)
     result = scorer.score_stage2(
-        "标题",
-        "摘要",
-        "prompt",
+        "标题", "摘要", "prompt",
         {
             "llm_score_cache": {"enabled": False},
             "llm_routing": {"stage2": ["kimi-code", "siliconflow-qwen"]},
         },
     )
-
-    assert result[:3] == (7.8, "政策", "影响估值")
+    assert result[:3] == expected
     assert calls == ["kimi-code", "siliconflow-qwen"]
     assert kimi.fail_count == 0
 
@@ -1497,52 +1283,8 @@ def test_stage1_polluted_qwen_response_falls_back_local(monkeypatch):
     assert qwen.fail_count == 0
 
 
-def test_stage2_polluted_kimi_response_falls_back_to_qwen(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
-    calls = []
-
-    def quality_failover(backend, *_args, **_kwargs):
-        calls.append(backend.name)
-        if backend.name == "kimi-code":
-            return "分数: 8.2\n标签: 科技主线\n逻辑: \"\"\n情绪: 看多"
-        return "分数: 7.8\n标签: 科技主线\n逻辑: 产业链景气改善\n情绪: 看多"
-
-    monkeypatch.setattr(scorer, "_call_llm", quality_failover)
-    result = scorer.score_stage2(
-        "标题",
-        "摘要",
-        "prompt",
-        {
-            "llm_score_cache": {"enabled": False},
-            "llm_routing": {"stage2": ["kimi-code", "siliconflow-qwen"]},
-        },
-    )
-
-    assert result[:3] == (7.8, "科技主线", "产业链景气改善")
-    assert calls == ["kimi-code", "siliconflow-qwen"]
-    assert kimi.fail_count == 0
-
-
 def test_all_polluted_stage2_backends_fall_back_local(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
+    scorer, kimi, qwen = _routed_scorer(monkeypatch)
     calls = []
 
     def polluted_responses(backend, *_args, **_kwargs):
@@ -1571,42 +1313,6 @@ def test_all_polluted_stage2_backends_fall_back_local(monkeypatch):
     assert scorer.last_backend_name == "fallback_local"
     assert calls == ["kimi-code", "siliconflow-qwen"]
     assert kimi.fail_count == qwen.fail_count == 0
-
-
-def test_empty_kimi_summary_falls_back_to_qwen(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
-    calls = []
-
-    def summarize_failover(backend, *_args, **_kwargs):
-        calls.append(backend.name)
-        return (
-            '{"summary":""}'
-            if backend.name == "kimi-code"
-            else '{"summary":"政策信号改善市场风险偏好。"}'
-        )
-
-    monkeypatch.setattr(scorer, "_call_llm", summarize_failover)
-    result = scorer.summarize(
-        "标题",
-        "足够长的新闻正文" * 20,
-        {
-            "generate_summary": True,
-            "llm_routing": {"summary": ["kimi-code", "siliconflow-qwen"]},
-        },
-    )
-
-    assert result == "政策信号改善市场风险偏好。"
-    assert calls == ["kimi-code", "siliconflow-qwen"]
-    assert kimi.fail_count == 0
 
 
 def test_summary_prompt_requires_number_free_output(monkeypatch):
@@ -1645,70 +1351,36 @@ def test_summary_prompt_requires_number_free_output(monkeypatch):
     assert "不带数值定性表述" in system_prompt
 
 
-def test_polluted_kimi_summary_falls_back_to_qwen(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
+@pytest.mark.parametrize(
+    ("title", "body", "rejected", "expected"),
+    [
+        ("标题", "足够长的新闻正文" * 20, "", "政策信号改善市场风险偏好。"),
+        ("标题", "足够长的新闻正文" * 20, "政策信号改�市场风险偏好。", "政策信号改善市场风险偏好。"),
+        ("央行今日开展10亿元7天期逆回购操作",
+         "央行公告称，今日开展10亿元7天期逆回购操作，中标利率为1.40%。" * 3,
+         "央行开展11亿元7天期逆回购，利率为1.4%。",
+         "央行开展10亿元7天期逆回购操作，中标利率为1.4%。"),
+    ],
+    ids=["empty", "polluted", "numeric-mismatch"],
+)
+def test_invalid_summary_falls_back_to_grounded_backend(monkeypatch, title, body, rejected, expected):
+    scorer, kimi, _qwen = _routed_scorer(monkeypatch)
     calls = []
 
     def summarize_failover(backend, *_args, **_kwargs):
         calls.append(backend.name)
-        if backend.name == "kimi-code":
-            return '{"summary":"政策信号改�市场风险偏好。"}'
-        return '{"summary":"政策信号改善市场风险偏好。"}'
+        summary = rejected if backend.name == "kimi-code" else expected
+        return json.dumps({"summary": summary}, ensure_ascii=False, separators=(",", ":"))
 
     monkeypatch.setattr(scorer, "_call_llm", summarize_failover)
     result = scorer.summarize(
-        "标题",
-        "足够长的新闻正文" * 20,
+        title, body,
         {
             "generate_summary": True,
             "llm_routing": {"summary": ["kimi-code", "siliconflow-qwen"]},
         },
     )
-
-    assert result == "政策信号改善市场风险偏好。"
-    assert calls == ["kimi-code", "siliconflow-qwen"]
-    assert kimi.fail_count == 0
-
-
-def test_summary_numeric_unit_mismatch_falls_back_to_grounded_backend(monkeypatch):
-    qwen = LLMBackend(
-        name="siliconflow-qwen", api_key="", base_url="", model="qwen", rate_limit=0,
-    )
-    kimi = LLMBackend(
-        name="kimi-code", api_key="", base_url="", model="kimi-for-coding", rate_limit=0,
-    )
-    qwen.client = object()
-    kimi.client = object()
-    scorer = Scorer()
-    monkeypatch.setattr(scorer, "backends", [kimi, qwen])
-    calls = []
-
-    def summarize_failover(backend, *_args, **_kwargs):
-        calls.append(backend.name)
-        if backend.name == "kimi-code":
-            return '{"summary":"央行开展11亿元7天期逆回购，利率为1.4%。"}'
-        return '{"summary":"央行开展10亿元7天期逆回购操作，中标利率为1.4%。"}'
-
-    monkeypatch.setattr(scorer, "_call_llm", summarize_failover)
-    result = scorer.summarize(
-        "央行今日开展10亿元7天期逆回购操作",
-        "央行公告称，今日开展10亿元7天期逆回购操作，中标利率为1.40%。" * 3,
-        {
-            "generate_summary": True,
-            "llm_routing": {"summary": ["kimi-code", "siliconflow-qwen"]},
-        },
-    )
-
-    assert result == "央行开展10亿元7天期逆回购操作，中标利率为1.4%。"
+    assert result == expected
     assert calls == ["kimi-code", "siliconflow-qwen"]
     assert kimi.fail_count == 0
 
@@ -2920,7 +2592,7 @@ def test_score_grounding_failure_resolves_locally_without_refeeding_raw_output(
     monkeypatch.setattr(scorer, "_call_structured_llm", respond)
     result = scorer.score_stage1_with_identity(
         REPORTED_INNOVATIVE_DRUG_TITLE,
-        "机构关注创新药中报业绩与国际化兑现。",
+        _DRUG_SUMMARY,
         "跨行业 A 股产业提示词",
         {
             "scoring_strategy_version": "targeted-grounding-repair",
@@ -3082,7 +2754,7 @@ def test_score_grounding_repair_rejects_unsafe_or_unanchored_payload(
     parsed, reason, _detail = scorer._validate_scoring_attempt(
         unsafe_raw,
         REPORTED_INNOVATIVE_DRUG_TITLE,
-        "机构关注创新药中报业绩与国际化兑现。",
+        _DRUG_SUMMARY,
         "repair",
         "ungrounded_score_theme",
         "stage1",
@@ -3101,7 +2773,7 @@ def test_score_grounding_repair_rejects_unsafe_or_unanchored_payload(
     monkeypatch.setattr(scorer, "_call_structured_llm", respond)
     result = scorer.score_stage1_with_identity(
         REPORTED_INNOVATIVE_DRUG_TITLE,
-        "机构关注创新药中报业绩与国际化兑现。",
+        _DRUG_SUMMARY,
         "跨行业 A 股产业提示词",
         {
             "scoring_strategy_version": "unsafe-grounding-repair-test",
@@ -3307,7 +2979,7 @@ def test_stage2_rejection_preserves_substantive_backup_with_real_call_logs(
     with capture_llm_calls() as captured:
         result = scorer.score_stage2_with_identity(
             REPORTED_INNOVATIVE_DRUG_TITLE,
-            "机构关注创新药中报业绩与国际化兑现。",
+            _DRUG_SUMMARY,
             "跨行业 A 股产业提示词",
             {
                 "llm_semantic_repair": {"enabled": True},
@@ -3477,7 +3149,7 @@ def test_local_safe_neutral_reason_uses_last_semantic_rejection(
     with capture_llm_calls() as captured:
         result = scorer.score_stage1_with_identity(
             REPORTED_INNOVATIVE_DRUG_TITLE,
-            "机构关注创新药中报业绩与国际化兑现。",
+            _DRUG_SUMMARY,
             "跨行业 A 股产业提示词",
             {
                 "llm_semantic_repair": {"enabled": True},
@@ -3507,7 +3179,7 @@ def test_disabled_semantic_resolution_keeps_existing_local_rule_fallback(
     with capture_llm_calls() as captured:
         result = scorer.score_stage1_with_identity(
             REPORTED_INNOVATIVE_DRUG_TITLE,
-            "机构关注创新药中报业绩与国际化兑现。",
+            _DRUG_SUMMARY,
             "跨行业 A 股产业提示词",
             {
                 "llm_semantic_repair": {"enabled": False},

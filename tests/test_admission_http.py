@@ -11,7 +11,6 @@ from flask import Flask, Response
 
 from services import admission_fence as fence_module
 from services import admission_http
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 from tests.test_webhook_durable_delivery import delivery, raw_body, signed_post  # noqa: F401
 
 

@@ -13,14 +13,6 @@ def _ts(day, hour, minute=0, second=0):
     return int(datetime(2026, 10, day, hour, minute, second, tzinfo=TZ).timestamp())
 
 
-@pytest.fixture
-def database():
-    import db.database as database_module
-
-    database_module.init_db()
-    return database_module
-
-
 def _event(database, key, title, *, at, priority=7.0, event_type="policy"):
     from db.event_core import resolve_or_create_event
 

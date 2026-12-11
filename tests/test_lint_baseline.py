@@ -143,6 +143,10 @@ def test_redefinition_reference_lines_do_not_change_the_baseline(tmp_path):
     assert finding_counts([original], tmp_path) == finding_counts([moved], tmp_path)
 
 
-def test_legacy_postgres_script_remains_python311_parseable():
-    source = Path(__file__).resolve().parents[1] / "scripts" / "migrate_to_postgres.py"
-    ast.parse(source.read_text(encoding="utf-8"), feature_version=(3, 11))
+def test_operational_scripts_are_python311_parseable():
+    root = Path(__file__).resolve().parents[1]
+    for folder in ("scripts", "ops"):
+        sources = sorted((root / folder).rglob("*.py"))
+        assert sources, folder
+        for source in sources:
+            ast.parse(source.read_text(encoding="utf-8"), filename=str(source), feature_version=(3, 11))

@@ -11,51 +11,7 @@ import pytest
 
 from routes.webhook_routes import webhook_receiver
 from services import webhook_tasks
-
-
-@pytest.fixture
-def isolated_spool(monkeypatch, tmp_path):
-    from services import webhook_queue
-
-    webhook_queue.stop_webhook_dispatcher(timeout=2.0)
-    monkeypatch.setattr(
-        webhook_queue, "_webhook_spool_dir", tmp_path / "webhook-spool"
-    )
-    monkeypatch.setattr(webhook_queue, "_webhook_spool_max_tasks", 128)
-    with webhook_queue._webhook_inflight_lock:
-        webhook_queue._webhook_inflight.clear()
-        webhook_queue._webhook_claims.clear()
-        webhook_queue._webhook_retry_state.clear()
-
-    yield webhook_queue
-
-    webhook_queue.stop_webhook_dispatcher(timeout=2.0)
-    with webhook_queue._webhook_inflight_lock:
-        webhook_queue._webhook_inflight.clear()
-        webhook_queue._webhook_claims.clear()
-        webhook_queue._webhook_retry_state.clear()
-
-
-def _task(number=1):
-    return {
-        "feed_url": "https://example.com/feed",
-        "entries": [
-            {
-                "title": f"entry-{number}",
-                "url": f"https://example.com/{number}",
-                "content": "content",
-            }
-        ],
-    }
-
-
-def _pending_files(webhook_queue):
-    directory = webhook_queue._ensure_spool_dir()
-    return sorted(
-        path
-        for path in directory.glob("*.json")
-        if webhook_queue._is_digest(path.stem)
-    )
+from webhook_spool_support import _clear_owner_memory, _pending_files, _task
 
 
 def test_spooled_task_is_recovered_after_process_memory_loss(
@@ -70,10 +26,7 @@ def test_spooled_task_is_recovered_after_process_memory_loss(
     assert first_envelope["attempts"] == 1
 
     # Simulate a crashed owner and an expired durable lease.
-    with webhook_queue._webhook_inflight_lock:
-        webhook_queue._webhook_inflight.clear()
-        webhook_queue._webhook_claims.clear()
-        webhook_queue._webhook_retry_state.clear()
+    _clear_owner_memory(webhook_queue)
     with webhook_queue._locked_spool() as directory:
         envelope = webhook_queue._load_spooled_task(claimed_path)
         envelope["lease_until"] = 100.0
