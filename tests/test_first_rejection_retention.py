@@ -115,7 +115,7 @@ def rows(flush=True):
 
 @contextmanager
 def retention_after_processing(monkeypatch):
-    """Isolate config assertions from the producer's later diagnostic writes.
+    """Isolate evidence assertions from the producer's later diagnostic writes.
 
     Keep the real queue, worker, SQLite write and timeout, but let processing
     finish before the worker opens its connection. Busy/drop behavior is tested
@@ -1057,9 +1057,13 @@ def make_db(tmp_path, *rows_):
     return path
 
 
-def variants(model):
-    run(model, base_cfg(ON))
-    [good] = rows()
+@pytest.fixture
+def replay_variants(model, monkeypatch):
+    # The CLI needs one committed example. Exercise busy/drop semantics in
+    # the dedicated writer tests without racing fixture setup here.
+    with retention_after_processing(monkeypatch):
+        run(model, base_cfg(ON))
+    [good] = rows(flush=False)
     return {
         "match": good,
         "mismatch": dict(good, failure_reason="ungrounded_score_theme"),
@@ -1080,16 +1084,15 @@ def test_exit_code_precedence_table(replay_tool):
 
 
 def test_mixed_results_report_every_row_and_exit_with_the_highest_precedence(
-    replay_tool, model, tmp_path
+    replay_tool, replay_variants, tmp_path
 ):
-    v = variants(model)
     empty = tmp_path / "empty-code-root"
     empty.mkdir()
     reports = (
-        replay_tool.replay_rows([v["match"]], code_root=None, git_repo=None)
-        + replay_tool.replay_rows([v["mismatch"]], code_root=None, git_repo=None)
-        + replay_tool.replay_rows([v["not_replayable"]], code_root=None, git_repo=None)
-        + replay_tool.replay_rows([v["match"]], code_root=empty, git_repo=None)  # cannot run
+        replay_tool.replay_rows([replay_variants["match"]], code_root=None, git_repo=None)
+        + replay_tool.replay_rows([replay_variants["mismatch"]], code_root=None, git_repo=None)
+        + replay_tool.replay_rows([replay_variants["not_replayable"]], code_root=None, git_repo=None)
+        + replay_tool.replay_rows([replay_variants["match"]], code_root=empty, git_repo=None)  # cannot run
     )
     assert [r["status"] for r in reports] == [
         "match", "MISMATCH_SAME_VALIDATOR", "not_replayable", "error"]
@@ -1104,18 +1107,16 @@ def test_mixed_results_report_every_row_and_exit_with_the_highest_precedence(
     [(["match"], 0), (["not_replayable"], 3), (["mismatch"], 1),
      (["match", "mismatch", "not_replayable"], 1)],
 )
-def test_cli_exit_codes(replay_tool, model, tmp_path, capsys, names, expected):
-    v = variants(model)
-    db = make_db(tmp_path, *[v[n] for n in names])
+def test_cli_exit_codes(replay_tool, replay_variants, tmp_path, capsys, names, expected):
+    db = make_db(tmp_path, *[replay_variants[n] for n in names])
     assert replay_tool.main(["--db", db]) == expected
     assert f"exit_code {expected}" in capsys.readouterr().out
 
 
 def test_cli_execution_error_is_non_zero_even_with_other_good_rows(
-    replay_tool, model, tmp_path, capsys
+    replay_tool, replay_variants, tmp_path, capsys
 ):
-    v = variants(model)
-    db = make_db(tmp_path, v["match"])
+    db = make_db(tmp_path, replay_variants["match"])
     empty = tmp_path / "empty"
     empty.mkdir()
     assert replay_tool.main(["--db", db, "--code-root", str(empty)]) == 2  # was 0 before
@@ -1123,18 +1124,16 @@ def test_cli_execution_error_is_non_zero_even_with_other_good_rows(
     assert replay_tool.main(["--db", str(tmp_path / "missing.db")]) == 2
 
 
-def test_cli_json_carries_the_exit_code_and_summary(replay_tool, model, tmp_path, capsys):
-    v = variants(model)
-    db = make_db(tmp_path, v["match"], v["not_replayable"])
+def test_cli_json_carries_the_exit_code_and_summary(replay_tool, replay_variants, tmp_path, capsys):
+    db = make_db(tmp_path, replay_variants["match"], replay_variants["not_replayable"])
     assert replay_tool.main(["--db", db, "--json"]) == 3
     out = json.loads(capsys.readouterr().out)
     assert out["exit_code"] == 3 and out["summary"] == {"match": 1, "not_replayable": 1}
     assert len(out["rows"]) == 2
 
 
-def test_cli_process_exit_status_is_the_code(model, tmp_path):
-    v = variants(model)
-    db = make_db(tmp_path, v["mismatch"])
+def test_cli_process_exit_status_is_the_code(replay_variants, tmp_path):
+    db = make_db(tmp_path, replay_variants["mismatch"])
     done = subprocess.run([sys.executable, str(ROOT / "scripts" / "replay_first_rejection.py"),
                            "--db", db], capture_output=True, text=True, cwd=str(ROOT))
     assert done.returncode == 1
