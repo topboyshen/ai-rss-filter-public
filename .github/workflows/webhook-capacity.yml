@@ -6,7 +6,7 @@ permissions:
 on:
   pull_request:
     branches: [master]
-    paths:
+    paths: &watched_paths
       - 'routes/webhook_routes.py'
       - 'services/webhook*.py'
       - 'core/config.py'
@@ -22,20 +22,7 @@ on:
       - '.github/workflows/webhook-capacity.yml'
   push:
     branches: [master]
-    paths:
-      - 'routes/webhook_routes.py'
-      - 'services/webhook*.py'
-      - 'core/config.py'
-      - 'db/**'
-      - 'app.py'
-      - 'config.yaml'
-      - 'config/**'
-      - 'Dockerfile'
-      - 'requirements*.txt'
-      - 'tests/test_webhook*'
-      - 'scripts/webhook_capacity_probe.py'
-      - 'scripts/verify_webhook_capacity_native.py'
-      - '.github/workflows/webhook-capacity.yml'
+    paths: *watched_paths
   workflow_dispatch:
 
 concurrency:

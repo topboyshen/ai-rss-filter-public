@@ -126,12 +126,12 @@ def test_dashboard_auth_happens_before_database_work(monkeypatch):
 
 def test_backtest_parameters_cache_and_rate_surface_are_bounded(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import routes.security as security
 
     calls = []
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
 
@@ -146,16 +146,16 @@ def test_backtest_parameters_cache_and_rate_surface_are_bounded(monkeypatch):
         }
 
     monkeypatch.setattr(
-        dashboard_routes,
-        "_backtest_cache_contract",
+        model_quality_card,
+        "live_contract",
         lambda: ("score:test", "asset-map:test"),
     )
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "get_mapping_version",
         lambda: "asset-map:test",
     )
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", fake_backtest)
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", fake_backtest)
     with app_module.app.test_client() as client:
         first = client.get("/score-backtest?format=json&days=99999&min_score=99")
         second = client.get("/score-backtest?format=json&days=99999&min_score=99")
@@ -164,24 +164,24 @@ def test_backtest_parameters_cache_and_rate_surface_are_bounded(monkeypatch):
 
 
 def test_backtest_cache_contract_uses_effective_score_and_mapping_versions(monkeypatch):
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
 
     source_cfg = {"scoring_strategy_version": "score:base"}
-    monkeypatch.setattr(dashboard_routes, "load_config", lambda: source_cfg)
+    monkeypatch.setattr(model_quality_card, "load_config", lambda: source_cfg)
 
     def fake_resolve(cfg, *, register_snapshot):
         assert cfg is source_cfg
         assert register_snapshot is False
         return {"scoring_strategy_version": "score:effective"}
 
-    monkeypatch.setattr(dashboard_routes, "resolve_scoring_contract", fake_resolve)
+    monkeypatch.setattr(model_quality_card, "resolve_scoring_contract", fake_resolve)
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "get_mapping_version",
         lambda: "asset-map:effective",
     )
 
-    assert dashboard_routes._backtest_cache_contract() == (
+    assert model_quality_card.live_contract() == (
         "score:effective",
         "asset-map:effective",
     )
@@ -189,20 +189,20 @@ def test_backtest_cache_contract_uses_effective_score_and_mapping_versions(monke
 
 def test_backtest_cache_is_isolated_by_score_and_mapping_contract(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import routes.security as security
 
     contract = ["score:v1", "asset-map:v1"]
     backtest_calls = []
     mapping_calls = []
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
 
     monkeypatch.setattr(
-        dashboard_routes,
-        "_backtest_cache_contract",
+        model_quality_card,
+        "live_contract",
         lambda: tuple(contract),
     )
 
@@ -219,10 +219,10 @@ def test_backtest_cache_is_isolated_by_score_and_mapping_contract(monkeypatch):
         mapping_calls.append((days, current_contract))
         return {"contract": list(current_contract)}
 
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", fake_backtest)
-    monkeypatch.setattr(dashboard_routes, "run_mapping_validation", fake_mapping)
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", fake_backtest)
+    monkeypatch.setattr(model_quality_card, "run_mapping_validation", fake_mapping)
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "get_mapping_version",
         lambda: contract[1],
     )
@@ -264,24 +264,24 @@ def test_backtest_cache_is_isolated_by_score_and_mapping_contract(monkeypatch):
 
 def test_backtest_compute_contract_wins_when_feedback_changes_mid_request(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import routes.security as security
 
     live_contract = ["score:v1", "asset-map:v1"]
     backtest_calls = []
     mapping_calls = []
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
 
     monkeypatch.setattr(
-        dashboard_routes,
-        "_backtest_cache_contract",
+        model_quality_card,
+        "live_contract",
         lambda: tuple(live_contract),
     )
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "get_mapping_version",
         lambda: live_contract[1],
     )
@@ -300,8 +300,8 @@ def test_backtest_compute_contract_wins_when_feedback_changes_mid_request(monkey
         mapping_calls.append((days, current_contract))
         return {"contract": list(current_contract)}
 
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", fake_backtest)
-    monkeypatch.setattr(dashboard_routes, "run_mapping_validation", fake_mapping)
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", fake_backtest)
+    monkeypatch.setattr(model_quality_card, "run_mapping_validation", fake_mapping)
 
     with app_module.app.test_client() as client:
         first = client.get("/score-backtest?format=json&days=90")
@@ -311,35 +311,35 @@ def test_backtest_compute_contract_wins_when_feedback_changes_mid_request(monkey
     assert first.status_code == second.status_code == 200
     assert backtest_calls == [(90, None)]
     assert mapping_calls == [(90, ("score:v2-computed", "asset-map:v2-computed"))]
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        assert (90, None, "score:v1", "asset-map:v1") not in dashboard_routes._BACKTEST_CACHE
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        assert (90, None, "score:v1", "asset-map:v1") not in model_quality_card._BACKTEST_CACHE
         assert (
             90,
             None,
             "score:v2-computed",
             "asset-map:v2-computed",
-        ) in dashboard_routes._BACKTEST_CACHE
+        ) in model_quality_card._BACKTEST_CACHE
 
 
 def test_backtest_cache_is_bypassed_when_contract_is_unavailable(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import routes.security as security
 
     calls = []
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
 
-    monkeypatch.setattr(dashboard_routes, "_backtest_cache_contract", lambda: None)
+    monkeypatch.setattr(model_quality_card, "live_contract", lambda: None)
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "run_score_backtest",
         lambda **_kwargs: calls.append(True) or {"revision": len(calls), "buckets": []},
     )
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "run_mapping_validation",
         lambda **_kwargs: {},
     )
@@ -351,18 +351,18 @@ def test_backtest_cache_is_bypassed_when_contract_is_unavailable(monkeypatch):
     assert first.get_json()["revision"] == 1
     assert second.get_json()["revision"] == 2
     assert calls == [True, True]
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        assert dashboard_routes._BACKTEST_CACHE == {}
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        assert model_quality_card._BACKTEST_CACHE == {}
 
 
 def test_backtest_compact_and_full_views_share_production_selection_cache(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import routes.security as security
 
     calls = []
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
 
@@ -381,16 +381,16 @@ def test_backtest_compact_and_full_views_share_production_selection_cache(monkey
         }
 
     monkeypatch.setattr(
-        dashboard_routes,
-        "_backtest_cache_contract",
+        model_quality_card,
+        "live_contract",
         lambda: ("score:test", "asset-map:test"),
     )
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "get_mapping_version",
         lambda: "asset-map:test",
     )
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", fake_backtest)
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", fake_backtest)
     with app_module.app.test_client() as client:
         compact = client.get("/score-backtest?days=90&view=compact")
         full = client.get("/score-backtest?days=90")
@@ -405,19 +405,19 @@ def test_backtest_compact_and_full_views_share_production_selection_cache(monkey
 
 def test_backtest_does_not_wait_when_another_compute_is_running(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import routes.security as security
 
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
-    assert dashboard_routes._BACKTEST_COMPUTE_LOCK.acquire(blocking=False)
+    assert model_quality_card._BACKTEST_COMPUTE_LOCK.acquire(blocking=False)
     try:
         with app_module.app.test_client() as client:
             response = client.get("/score-backtest?days=12")
     finally:
-        dashboard_routes._BACKTEST_COMPUTE_LOCK.release()
+        model_quality_card._BACKTEST_COMPUTE_LOCK.release()
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "30"
 

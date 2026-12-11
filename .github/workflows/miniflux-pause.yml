@@ -5,7 +5,7 @@ permissions:
 
 on:
   pull_request:
-    paths:
+    paths: &watched_paths
       - 'ops/miniflux/**'
       - 'scripts/*miniflux*pause*.py'
       - 'scripts/miniflux_handoff_adapter.py'
@@ -51,50 +51,7 @@ on:
       - '.github/workflows/miniflux-pause.yml'
   push:
     branches: [master]
-    paths:
-      - 'ops/miniflux/**'
-      - 'scripts/*miniflux*pause*.py'
-      - 'scripts/miniflux_handoff_adapter.py'
-      - 'scripts/production_sender_driver.py'
-      - 'scripts/production_startup_pg_fixture.py'
-      - 'scripts/sender_drain_inventory.py'
-      - 'services/sender_drain_contract.py'
-      - 'services/receiver_drain*.py'
-      - 'services/admission_http.py'
-      - 'services/admission_fence.py'
-      - 'routes/webhook_routes.py'
-      - 'scripts/receiver_drain*.py'
-      - 'scripts/joint_drain_controller.py'
-      - 'scripts/verify_sender_receiver_joint_native.py'
-      - 'tests/test_sender_receiver_joint_native.py'
-      - 'tests/test_receiver_drain*.py'
-      - 'tests/test_joint_drain*.py'
-      - 'Dockerfile'
-      - 'requirements-prod.txt'
-      - 'tests/test_production_sender_driver.py'
-      - 'tests/test_sender_drain_contract.py'
-      - 'tests/test_sender_postgres_native.py'
-      - 'tests/test_sender_pg_deadlines.py'
-      - 'tests/test_production_startup_pg_fixture.py'
-      - 'requirements-ops.txt'
-      - 'scripts/miniflux_host_joint_native.py'
-      - 'scripts/miniflux_dump_selection.py'
-      - 'scripts/apply_miniflux_outbox.py'
-      - 'scripts/durable_handoff_cutover.py'
-      - 'scripts/observe_handoff_capacity.py'
-      - 'scripts/independent_drain_inventory.py'
-      - 'services/webhook_receipts.py'
-      - 'services/natural_score_continuations.py'
-      - 'scripts/handoff_*.py'
-      - 'scripts/verify_handoff_operations_native.py'
-      - 'tests/test_miniflux_pause*.py'
-      - 'tests/test_miniflux_handoff_adapter.py'
-      - 'tests/test_miniflux_host_joint_native.py'
-      - 'tests/test_miniflux_dump_selection.py'
-      - 'tests/test_miniflux_legacy_access.py'
-      - 'tests/test_handoff_capacity_observer.py'
-      - 'tests/test_independent_drain_inventory.py'
-      - '.github/workflows/miniflux-pause.yml'
+    paths: *watched_paths
 
   workflow_dispatch:
 

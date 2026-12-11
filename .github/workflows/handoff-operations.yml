@@ -6,7 +6,7 @@ permissions:
 on:
   pull_request:
     branches: [master]
-    paths:
+    paths: &watched_paths
       - 'services/webhook_receipts.py'
       - 'services/admission_fence.py'
       - 'services/receiver_handoff_control.py'
@@ -28,26 +28,7 @@ on:
       - '.github/workflows/handoff-operations.yml'
   push:
     branches: [master]
-    paths:
-      - 'services/webhook_receipts.py'
-      - 'services/admission_fence.py'
-      - 'services/receiver_handoff_control.py'
-      - 'scripts/production_receiver_driver.py'
-      - 'scripts/verify_production_receiver_native.py'
-      - 'scripts/handoff_runtime_adapter.py'
-      - 'scripts/handoff_host_cron.py'
-      - 'tests/test_production_receiver_driver.py'
-      - 'scripts/durable_handoff_cutover*.py'
-      - 'scripts/plan_webhook_receipt_trial.py'
-      - 'scripts/verify_handoff_operations_native.py'
-      - 'scripts/production_handoff_adapter.py'
-      - 'scripts/observe_handoff_capacity.py'
-      - 'tests/test_production_handoff_adapter.py'
-      - 'tests/test_handoff_capacity_observer.py'
-      - 'tests/test_durable_handoff_cutover.py'
-      - 'tests/test_webhook_receipt_trial_plan.py'
-      - 'tests/test_handoff_operations_native.py'
-      - '.github/workflows/handoff-operations.yml'
+    paths: *watched_paths
   workflow_dispatch:
 
 concurrency:

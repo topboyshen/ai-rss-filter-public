@@ -271,18 +271,18 @@ def _assert_static_entry(body):
 @pytest.mark.parametrize("query", ["days=90", "days=90&view=compact"])
 def test_score_backtest_http_contains_only_static_entry(neutral_browser, monkeypatch, query):
     from db import database
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
 
     client, _cfg, calls = neutral_browser
     _cache_row("公共卡片不应读取这条私有记录", reason="facts")
     result = _backtest_result()
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
-    monkeypatch.setattr(dashboard_routes, "_backtest_cache_contract",
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
+    monkeypatch.setattr(model_quality_card, "live_contract",
                         lambda: (STRATEGY, "asset-map:route-test"))
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", lambda **_kwargs: result)
-    monkeypatch.setattr(dashboard_routes, "run_mapping_validation", lambda **_kwargs: None)
-    monkeypatch.setattr(dashboard_routes, "bridge_preview_data_version", lambda *_args: "none")
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", lambda **_kwargs: result)
+    monkeypatch.setattr(model_quality_card, "run_mapping_validation", lambda **_kwargs: None)
+    monkeypatch.setattr(model_quality_card, "bridge_preview_data_version", lambda *_args: "none")
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("public widget must not query private cache records")
@@ -296,7 +296,7 @@ def test_score_backtest_http_contains_only_static_entry(neutral_browser, monkeyp
 
 def test_model_quality_snapshot_http_remains_file_only(neutral_browser, monkeypatch, tmp_path):
     from db import database
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import services.dashboard_snapshots as snapshots
     from services.backtest import render_backtest_compact_html
 
@@ -319,9 +319,9 @@ def test_model_quality_snapshot_http_remains_file_only(neutral_browser, monkeypa
         pytest.fail("snapshot serving must not open SQLite or compute live")
 
     monkeypatch.setattr(database.sqlite3, "connect", forbidden)
-    monkeypatch.setattr(dashboard_routes, "_backtest_cache_contract", forbidden)
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", forbidden)
-    monkeypatch.setattr(dashboard_routes, "run_mapping_validation", forbidden)
+    monkeypatch.setattr(model_quality_card, "live_contract", forbidden)
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", forbidden)
+    monkeypatch.setattr(model_quality_card, "run_mapping_validation", forbidden)
     response = client.get("/score-backtest?days=90&view=compact", base_url=BASE_URL)
     assert response.status_code == 200
     assert response.headers["X-Card-Snapshot-State"] == "ready"

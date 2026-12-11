@@ -43,15 +43,17 @@ def _snapshot_client(monkeypatch):
 
 
 def test_homepage_snapshot_routes_never_run_live_builders(monkeypatch):
+    from services import model_quality_card
+
     client, dashboard_routes, radar_routes, sse_engine = _snapshot_client(monkeypatch)
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("production Web homepage must not compute live")
 
     monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", forbidden)
-    monkeypatch.setattr(dashboard_routes, "_backtest_cache_contract", forbidden)
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", forbidden)
-    monkeypatch.setattr(dashboard_routes, "run_mapping_validation", forbidden)
+    monkeypatch.setattr(model_quality_card, "live_contract", forbidden)
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", forbidden)
+    monkeypatch.setattr(model_quality_card, "run_mapping_validation", forbidden)
     monkeypatch.setattr(radar_routes, "load_event_stream", forbidden)
     monkeypatch.setattr(sse_engine, "_load_from_db", forbidden)
 
@@ -436,6 +438,7 @@ def test_compact_renderer_marks_the_card_entry():
 def test_non_default_request_still_bypasses_the_snapshot(monkeypatch):
     import routes.dashboard_routes as dashboard_routes
     import services.dashboard_snapshots as snapshots
+    from services import model_quality_card
 
     calls = {"snapshot": 0}
 
@@ -446,20 +449,20 @@ def test_non_default_request_still_bypasses_the_snapshot(monkeypatch):
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
     monkeypatch.setattr(snapshots, "read_dashboard_snapshot", counting_read)
-    monkeypatch.setattr(dashboard_routes, "_backtest_cache_contract", lambda: None)
+    monkeypatch.setattr(model_quality_card, "live_contract", lambda: None)
     monkeypatch.setattr(
-        dashboard_routes, "run_score_backtest", lambda **kwargs: {"days": kwargs.get("days")}
+        model_quality_card, "run_score_backtest", lambda **kwargs: {"days": kwargs.get("days")}
     )
     monkeypatch.setattr(
-        dashboard_routes, "run_mapping_validation", lambda **kwargs: None
+        model_quality_card, "run_mapping_validation", lambda **kwargs: None
     )
     monkeypatch.setattr(
-        dashboard_routes,
-        "_computed_backtest_contract",
+        model_quality_card,
+        "computed_contract",
         lambda result: ("score:v1", "map:v1"),
     )
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "render_backtest_html",
         lambda result, mapping: "<section>live full</section>",
     )
