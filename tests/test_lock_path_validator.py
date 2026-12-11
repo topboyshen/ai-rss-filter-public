@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -182,19 +183,25 @@ def test_opened_descriptor_owns_its_safety_checks(
 
 
 @pytest.mark.parametrize("owner_only", [False, True])
-def test_trigger_and_worker_lock_modes_before_and_after_open(tmp_path, owner_only):
+def test_trigger_and_worker_lock_cli_before_and_after_open(tmp_path, monkeypatch, owner_only):
     lock = tmp_path / "task.lock"
-    VALIDATOR.validate_lock_path(str(lock), owner_only=owner_only)
+    flags = ["--owner-only"] if owner_only else []
+
+    def check(*args):
+        monkeypatch.setattr(sys, "argv", [str(HELPER), *flags, str(lock), *args])
+        runpy.run_path(str(HELPER), run_name="__main__")
+
+    check()
     with lock.open("w") as stream:
         fd = str(stream.fileno())
         lock.chmod(0o600)
-        VALIDATOR.validate_lock_path(str(lock), fd, owner_only=owner_only)
+        check(fd)
         lock.chmod(0o644)
         if owner_only:
             with pytest.raises(SystemExit, match="owner-only"):
-                VALIDATOR.validate_lock_path(str(lock), fd, owner_only=True)
+                check(fd)
         else:
-            VALIDATOR.validate_lock_path(str(lock), fd)
+            check(fd)
 
 
 def test_repeated_validation_preserves_path_descriptor_and_contents(tmp_path):
