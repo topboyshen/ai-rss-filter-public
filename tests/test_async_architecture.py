@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from webhook_spool_support import _task
+
 
 def _dispatch_in_process(start, log_path):
     from services import webhook_queue
@@ -29,31 +31,12 @@ def _dispatch_in_process(start, log_path):
 
 
 @pytest.fixture
-def async_spool(monkeypatch, tmp_path):
-    from services import webhook_queue
-
-    webhook_queue.stop_webhook_dispatcher(timeout=2)
-    monkeypatch.setattr(webhook_queue, "_webhook_spool_dir", tmp_path / "spool")
-    monkeypatch.setattr(webhook_queue, "_webhook_spool_max_tasks", 32)
-    monkeypatch.setattr(webhook_queue, "_webhook_max_attempts", 3)
-    monkeypatch.setattr(webhook_queue, "_webhook_lease_seconds", 30)
-    with webhook_queue._webhook_inflight_lock:
-        webhook_queue._webhook_inflight.clear()
-        webhook_queue._webhook_claims.clear()
-        webhook_queue._webhook_retry_state.clear()
-    yield webhook_queue
-    webhook_queue.stop_webhook_dispatcher(timeout=2)
-
-
-def _task(number=1):
-    return {
-        "feed_url": "https://example.com/feed",
-        "entries": [{
-            "title": f"entry-{number}",
-            "url": f"https://example.com/{number}",
-            "content": "content",
-        }],
-    }
+def async_spool(isolated_spool, monkeypatch, tmp_path):
+    monkeypatch.setattr(isolated_spool, "_webhook_spool_dir", tmp_path / "spool")
+    monkeypatch.setattr(isolated_spool, "_webhook_spool_max_tasks", 32)
+    monkeypatch.setattr(isolated_spool, "_webhook_max_attempts", 3)
+    monkeypatch.setattr(isolated_spool, "_webhook_lease_seconds", 30)
+    return isolated_spool
 
 
 def test_cross_process_atomic_claim_executes_digest_once(async_spool, tmp_path):

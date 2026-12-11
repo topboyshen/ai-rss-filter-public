@@ -18,6 +18,8 @@ on:
       - 'Dockerfile'
       - 'requirements*.txt'
       - 'tests/test_webhook*'
+      - 'tests/conftest.py'
+      - 'tests/webhook_spool_support.py'
       - 'scripts/webhook_capacity_probe.py'
       - 'scripts/verify_webhook_capacity_native.py'
       - '.github/workflows/webhook-capacity.yml'

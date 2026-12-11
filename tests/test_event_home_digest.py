@@ -11,14 +11,6 @@ from services.event_radar_query import EventRadarUnavailableError
 from test_event_daily_report import _block, _evidence, _event, _mapping, _report_event, _ts
 
 
-@pytest.fixture
-def database():
-    import db.database as database_module
-
-    database_module.init_db()
-    return database_module
-
-
 def _seed(database, key, title, *, day=5, hour=10, priority=7, stance="supports"):
     return _report_event(
         database, key, title, f"https://news.example/{key}", at=_ts(day, hour),

@@ -9,7 +9,6 @@ from services import event_weekly_report as weekly
 from services.event_daily_report import _clause_correction_kind, _headline_correction_kind
 from test_event_daily_report import _block, _report_event, _ts
 
-database = daily_helpers.database
 client = daily_helpers.client
 
 

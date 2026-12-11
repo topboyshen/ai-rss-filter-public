@@ -16,14 +16,6 @@ def _ts(value):
     return int(datetime.fromisoformat(value).replace(tzinfo=TZ).timestamp())
 
 
-@pytest.fixture
-def database():
-    import db.database as database_module
-
-    database_module.init_db()
-    return database_module
-
-
 def _event(database, title, at, *, key=None, priority=7.0):
     from db.event_core import resolve_or_create_event
 

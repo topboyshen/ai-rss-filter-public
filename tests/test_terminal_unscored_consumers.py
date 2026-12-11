@@ -15,9 +15,7 @@ from tests.test_natural_score_continuation import (
     FEED, LINK, PROMPT, SUMMARY, TITLE, _entry, _record, _rows,
     pipeline,  # noqa: F401
 )
-from tests.test_webhook_durable_spool import (
-    _pending_files, isolated_spool,  # noqa: F401
-)
+from webhook_spool_support import _pending_files
 from utils.helpers import FeedEntry
 
 _SOURCE_REJECTIONS = [

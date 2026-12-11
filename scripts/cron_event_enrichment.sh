@@ -136,40 +136,8 @@ PY
 
 # 锁路径校验与 cron_refresh.sh 相同：先验证父目录与已有 inode，
 # 打开后再比对描述符与路径，防替换竞争。
-if ! python3 - "${LOCK_FILE}" <<'PY'
-import os
-import stat
-import sys
-
-path = sys.argv[1]
-euid = os.geteuid()
-
-if not os.path.isabs(path):
-    raise SystemExit("enrichment lock path must be absolute")
-
-parent = os.path.realpath(os.path.dirname(path))
-try:
-    parent_stat = os.stat(parent)
-except OSError as exc:
-    raise SystemExit(f"cannot inspect enrichment lock directory: {exc}")
-if not stat.S_ISDIR(parent_stat.st_mode):
-    raise SystemExit("enrichment lock parent must be a directory")
-if parent_stat.st_uid != euid or stat.S_IMODE(parent_stat.st_mode) & 0o022:
-    raise SystemExit("enrichment lock directory must be owned by the effective user and not group/world-writable")
-
-try:
-    lock_stat = os.lstat(path)
-except FileNotFoundError:
-    pass
-except OSError as exc:
-    raise SystemExit(f"cannot inspect enrichment lock: {exc}")
-else:
-    if stat.S_ISLNK(lock_stat.st_mode) or not stat.S_ISREG(lock_stat.st_mode):
-        raise SystemExit("enrichment lock must be a regular non-symlink file")
-    if lock_stat.st_uid != euid or stat.S_IMODE(lock_stat.st_mode) & 0o077:
-        raise SystemExit("enrichment lock must be owned by the effective user and owner-only")
-PY
-then
+LOCK_VALIDATOR="$(dirname -- "${BASH_SOURCE[0]}")/validate_lock_path.py"
+if ! python3 "$LOCK_VALIDATOR" --owner-only "${LOCK_FILE}"; then
   log "error: refusing unsafe enrichment lock path (${LOCK_FILE})"
   exit 78
 fi
@@ -178,26 +146,7 @@ if ! exec 9>>"${LOCK_FILE}"; then
   log "error: cannot open enrichment lock (${LOCK_FILE})"
   exit 73
 fi
-if ! python3 - "${LOCK_FILE}" <<'PY'
-import os
-import stat
-import sys
-
-path = sys.argv[1]
-try:
-    path_stat = os.lstat(path)
-    fd_stat = os.fstat(9)
-except OSError as exc:
-    raise SystemExit(f"cannot verify opened enrichment lock: {exc}")
-
-if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
-    raise SystemExit("opened enrichment lock is not a regular non-symlink file")
-if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
-    raise SystemExit("enrichment lock changed while it was being opened")
-if fd_stat.st_uid != os.geteuid() or stat.S_IMODE(fd_stat.st_mode) & 0o077:
-    raise SystemExit("opened enrichment lock is not owner-only")
-PY
-then
+if ! python3 "$LOCK_VALIDATOR" --owner-only "${LOCK_FILE}" 9; then
   log "error: enrichment lock verification failed (${LOCK_FILE})"
   exit 78
 fi
@@ -206,48 +155,12 @@ if ! flock -n 9; then
   exit 0
 fi
 
-if ! python3 - "$RELEASE_LOCK_FILE" <<'PY'
-import os
-import stat
-import sys
-
-path = sys.argv[1]
-if not os.path.isabs(path):
-    raise SystemExit("release lock path must be absolute")
-parent = os.path.realpath(os.path.dirname(path))
-parent_stat = os.stat(parent)
-if parent_stat.st_uid != os.geteuid() or stat.S_IMODE(parent_stat.st_mode) & 0o022:
-    raise SystemExit("release lock directory ownership or mode is unsafe")
-try:
-    value = os.lstat(path)
-except FileNotFoundError:
-    pass
-else:
-    if stat.S_ISLNK(value.st_mode) or not stat.S_ISREG(value.st_mode):
-        raise SystemExit("release lock must be a regular non-symlink file")
-    if value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) & 0o022:
-        raise SystemExit("release lock ownership or mode is unsafe")
-PY
-then
+if ! python3 "$LOCK_VALIDATOR" "$RELEASE_LOCK_FILE"; then
   log "error: refusing unsafe release lock path (${RELEASE_LOCK_FILE})"
   exit 78
 fi
 exec 8>>"${RELEASE_LOCK_FILE}"
-if ! python3 - "$RELEASE_LOCK_FILE" <<'PY'
-import os
-import stat
-import sys
-
-path_stat = os.lstat(sys.argv[1])
-fd_stat = os.fstat(8)
-if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
-    raise SystemExit("opened release lock is unsafe")
-if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
-    raise SystemExit("release lock changed while opening")
-if fd_stat.st_uid != os.geteuid() or stat.S_IMODE(fd_stat.st_mode) & 0o022:
-    raise SystemExit("opened release lock ownership or mode is unsafe")
-PY
-then
+if ! python3 "$LOCK_VALIDATOR" "$RELEASE_LOCK_FILE" 8; then
   log "error: release lock verification failed (${RELEASE_LOCK_FILE})"
   exit 78
 fi
@@ -262,48 +175,7 @@ fi
 # SQLite writer lanes across their separate containers.  A busy enrichment run
 # is deliberately deferred to the next cron tick; leaving the last successful
 # heartbeat untouched lets the ops check detect persistent starvation as stale.
-if ! python3 - "$REFRESH_EXECUTION_LOCK_FILE" <<'PY'
-import os
-import stat
-import sys
-
-path = sys.argv[1]
-euid = os.geteuid()
-if not os.path.isabs(path):
-    raise SystemExit("refresh execution lock path must be absolute")
-
-parent = os.path.realpath(os.path.dirname(path))
-try:
-    parent_stat = os.stat(parent)
-except OSError as exc:
-    raise SystemExit(f"cannot inspect refresh execution lock directory: {exc}")
-if not stat.S_ISDIR(parent_stat.st_mode):
-    raise SystemExit("refresh execution lock parent must be a directory")
-if parent_stat.st_uid != euid or stat.S_IMODE(parent_stat.st_mode) & 0o022:
-    raise SystemExit(
-        "refresh execution lock directory must be owned by the effective user "
-        "and not group/world-writable"
-    )
-
-try:
-    lock_stat = os.lstat(path)
-except FileNotFoundError:
-    pass
-except OSError as exc:
-    raise SystemExit(f"cannot inspect refresh execution lock: {exc}")
-else:
-    if stat.S_ISLNK(lock_stat.st_mode) or not stat.S_ISREG(lock_stat.st_mode):
-        raise SystemExit("refresh execution lock must be a regular non-symlink file")
-    # Existing worker-created files may be 0644. Readability is harmless for an
-    # empty advisory lock; ownership and write permissions are the integrity
-    # boundary.
-    if lock_stat.st_uid != euid or stat.S_IMODE(lock_stat.st_mode) & 0o022:
-        raise SystemExit(
-            "refresh execution lock must be owned by the effective user and "
-            "not group/world-writable"
-        )
-PY
-then
+if ! python3 "$LOCK_VALIDATOR" "$REFRESH_EXECUTION_LOCK_FILE"; then
   log "error: refusing unsafe refresh execution lock path (${REFRESH_EXECUTION_LOCK_FILE})"
   exit 78
 fi
@@ -312,25 +184,7 @@ if ! exec 7>>"${REFRESH_EXECUTION_LOCK_FILE}"; then
   log "error: cannot open refresh execution lock (${REFRESH_EXECUTION_LOCK_FILE})"
   exit 73
 fi
-if ! python3 - "$REFRESH_EXECUTION_LOCK_FILE" <<'PY'
-import os
-import stat
-import sys
-
-path = sys.argv[1]
-try:
-    path_stat = os.lstat(path)
-    fd_stat = os.fstat(7)
-except OSError as exc:
-    raise SystemExit(f"cannot verify opened refresh execution lock: {exc}")
-if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
-    raise SystemExit("opened refresh execution lock is not a regular non-symlink file")
-if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
-    raise SystemExit("refresh execution lock changed while it was being opened")
-if fd_stat.st_uid != os.geteuid() or stat.S_IMODE(fd_stat.st_mode) & 0o022:
-    raise SystemExit("opened refresh execution lock ownership or mode is unsafe")
-PY
-then
+if ! python3 "$LOCK_VALIDATOR" "$REFRESH_EXECUTION_LOCK_FILE" 7; then
   log "error: refresh execution lock verification failed (${REFRESH_EXECUTION_LOCK_FILE})"
   exit 78
 fi

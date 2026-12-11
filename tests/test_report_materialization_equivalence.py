@@ -12,6 +12,7 @@ import pytest
 
 from services import event_daily_report as daily
 from services import provenance_shadow as provenance
+from report_publisher_support import legacy_resolve_publisher
 from utils.helpers import plain_text_from_markup
 
 
@@ -22,42 +23,8 @@ def _legacy_normalize_headline(text):
     return " ".join(daily._KEY_TOKEN_RE.findall(value))
 
 
-def _legacy_resolve_publisher(source_uri, source_name="", *, config=None):
-    registry = provenance._normalize_registry(config)
-    host = provenance._uri_host(source_uri)
-    domain_matches = [
-        (domain, metadata) for domain, metadata in registry["domains"].items()
-        if host == domain or host.endswith("." + domain)
-    ]
-    if domain_matches:
-        _match, metadata = max(domain_matches, key=lambda item: (len(item[0]), item[0]))
-        group, source_class, scopes = metadata
-        return dict(publisher_group=group, publisher_basis="registry_domain",
-                    source_class=source_class, first_party_scopes=list(scopes))
-    route_matches = []
-    for path in provenance._trusted_route_candidates(source_uri, source_name):
-        route_matches.extend(
-            (route, metadata) for route, metadata in registry["routes"].items()
-            if provenance._path_matches(path, route)
-        )
-    if route_matches:
-        _match, metadata = max(route_matches, key=lambda item: (len(item[0]), item[0]))
-        group, source_class, scopes = metadata
-        return dict(publisher_group=group, publisher_basis="registry_route",
-                    source_class=source_class, first_party_scopes=list(scopes))
-    publisher_domain = provenance._registrable_domain(host)
-    if publisher_domain:
-        domain_group = f"domain:{publisher_domain}"
-        if len(domain_group) > 128:
-            domain_group = "domainhash:" + provenance._fingerprint({"domain": publisher_domain})
-        return dict(publisher_group=domain_group, publisher_basis="registrable_domain",
-                    source_class="unknown", first_party_scopes=[])
-    return dict(publisher_group="unknown", publisher_basis="unknown",
-                source_class="unknown", first_party_scopes=[])
-
-
 def _legacy_outlet_key(item):
-    identity = _legacy_resolve_publisher(
+    identity = legacy_resolve_publisher(
         daily._publisher_url(item["source_uri"]), daily._publisher_url(item["source_name"]),
         config=daily._PUBLISHER_REGISTRY,
     )
@@ -204,7 +171,7 @@ def test_prepared_publisher_preserves_default_and_safe_outlet_identity(url, sour
     config = daily._PUBLISHER_REGISTRY
     registry = provenance._normalize_registry(config)
     frozen = copy.deepcopy(registry)
-    expected = _legacy_resolve_publisher(url, source, config=config)
+    expected = legacy_resolve_publisher(url, source, config=config)
     assert provenance.resolve_publisher(url, source, config=config) == expected
     assert provenance._resolve_publisher_with_registry(url, source, registry=registry) == expected
     assert registry == frozen

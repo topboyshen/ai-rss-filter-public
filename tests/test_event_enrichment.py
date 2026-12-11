@@ -1,14 +1,15 @@
-import hashlib
 import json
 
 import pytest
 
 from db.event_core import (
+    canonical_event_id,
     resolve_or_create_event,
     upsert_event_evidence,
     upsert_event_security,
     upsert_security,
 )
+from event_enrichment_support import _seed_event, seed_chip_equity
 from services.event_enrichment import (
     EVENT_MAPPING_CONTRACT_VERSION,
     EVENT_MAPPING_SEMANTIC_FINGERPRINT,
@@ -18,72 +19,9 @@ from services.event_enrichment import (
 )
 
 
-def _seed_event(
-    conn,
-    key,
-    title,
-    source,
-    occurred_at,
-    *,
-    priority=8.6,
-    excerpt="",
-    snapshot_text=None,
-    direction="看多",
-    legacy=False,
-):
-    event_id = resolve_or_create_event(
-        conn,
-        {"article_url_sha256": key},
-        title=title,
-        event_type="AI算力",
-        direction=direction,
-        priority=priority,
-        occurred_at=occurred_at,
-        available_at=occurred_at + 60,
-        strategy_version="strategy-v1",
-        model_version="model-v1",
-        now=occurred_at + 60,
-    )
-    from core.source_contract import ARTICLE_CLAIM_PREFIX
-
-    # Explicit publisher-body fixtures are historical contract inputs. Ordinary
-    # new titles use the real title-only identity, not a marker on AI excerpts.
-    legacy = legacy or bool(excerpt) or (snapshot_text is not None and snapshot_text != title)
-    snapshot = ((title + "\n" + excerpt if legacy else title) if snapshot_text is None else snapshot_text).strip()
-    digest = hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
-    upsert_event_evidence(
-        conn,
-        event_id,
-        source_uri=source,
-        claim_key=f"article:{key}" if legacy else ARTICLE_CLAIM_PREFIX + digest,
-        claim_text=title,
-        excerpt=excerpt,
-        snapshot_text=snapshot,
-        snapshot_hash=digest,
-        stance="supports",
-        reliability=0.88,
-        announcement_at=occurred_at,
-        observed_at=occurred_at + 60,
-        now=occurred_at + 60,
-    )
-    return event_id
-
-
-def test_retire_stale_mapping_uses_event_id_index_without_full_mapping_scan():
-    from db import database
-
-    database.init_db()
+def test_retire_stale_mapping_uses_event_id_index_without_full_mapping_scan(database):
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "retire-query-plan",
@@ -138,11 +76,7 @@ def test_retire_stale_mapping_uses_event_id_index_without_full_mapping_scan():
     assert not any(detail.startswith("SCAN mapping") for detail in plan), plan
 
 
-def test_duplicate_merge_keeps_highest_member_priority():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_duplicate_merge_keeps_highest_member_priority(database):
     duplicate_title = "同一产业事件由两个独立来源确认"
     with database.get_connection() as conn:
         earlier = _seed_event(
@@ -173,11 +107,7 @@ def test_duplicate_merge_keeps_highest_member_priority():
         ).fetchone()[0] == 6.5
 
 
-def test_same_source_exact_replay_merges_only_inside_narrow_window():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_same_source_exact_replay_merges_only_inside_narrow_window(database):
     duplicate_title = "同一来源短时间重复发布的完整产业事件标题"
     with database.get_connection() as conn:
         first = _seed_event(
@@ -217,11 +147,7 @@ def test_same_source_exact_replay_merges_only_inside_narrow_window():
         ]
 
 
-def test_same_source_replay_window_cannot_expand_by_transitive_pairs():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_same_source_replay_window_cannot_expand_by_transitive_pairs(database):
     title = "同一来源按固定窗口重复发布的完整产业事件标题"
     with database.get_connection() as conn:
         first = _seed_event(
@@ -251,11 +177,7 @@ def test_same_source_replay_window_cannot_expand_by_transitive_pairs():
         assert canonical_event_id(conn, last) == last
 
 
-def test_exact_merge_uses_full_title_not_truncated_prefix():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_exact_merge_uses_full_title_not_truncated_prefix(database):
     prefix = "这是一个超过旧版八十字符截断边界的事件标题" * 8
     with database.get_connection() as conn:
         approved = _seed_event(
@@ -299,11 +221,7 @@ def test_identity_key_keeps_fact_bearing_bracket_contents():
     )
 
 
-def test_same_source_equal_title_with_different_snapshot_is_not_merged():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_same_source_equal_title_with_different_snapshot_is_not_merged(database):
     title = "同一来源标题相同但正文事实发生变化的产业事件"
     with database.get_connection() as conn:
         first = _seed_event(
@@ -332,11 +250,7 @@ def test_same_source_equal_title_with_different_snapshot_is_not_merged():
         assert canonical_event_id(conn, second) == second
 
 
-def test_cross_source_equal_title_with_different_snapshot_is_not_merged():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_cross_source_equal_title_with_different_snapshot_is_not_merged(database):
     title = "两个独立来源使用同一标题但正文事实互相矛盾的产业事件"
     with database.get_connection() as conn:
         approved = _seed_event(
@@ -367,11 +281,7 @@ def test_cross_source_equal_title_with_different_snapshot_is_not_merged():
         assert conn.execute("SELECT COUNT(*) FROM event_merge_history").fetchone()[0] == 0
 
 
-def test_cross_source_equal_title_without_complete_snapshot_fails_closed():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_cross_source_equal_title_without_complete_snapshot_fails_closed(database):
     title = "两个独立来源同标题但一侧缺少冻结快照的产业事件"
     with database.get_connection() as conn:
         frozen = _seed_event(
@@ -399,80 +309,34 @@ def test_cross_source_equal_title_without_complete_snapshot_fails_closed():
         assert canonical_event_id(conn, missing) == missing
 
 
-def test_subdomains_of_one_publisher_are_not_independent_confirmation():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
-    title = "同一注册域的不同子域转载完全相同的产业事件标题"
+@pytest.mark.parametrize("title,key,subdomain,domain", [
+    ("同一注册域的不同子域转载完全相同的产业事件标题", "publisher-subdomain", "www", "publisher.example"),
+    ("同一中国注册域的新闻与接口子域转载相同产业事件标题", "publisher-com-cn", "news", "publisher.com.cn"),
+], ids=["single-label-suffix", "multi-label-suffix"])
+def test_subdomains_of_one_publisher_are_not_independent_confirmation(
+    database, title, key, subdomain, domain,
+):
     with database.get_connection() as conn:
         first = _seed_event(
-            conn,
-            "publisher-subdomain-www",
-            title,
-            "https://www.publisher.example/article-a",
-            1_000,
+            conn, f"{key}-{subdomain}", title, f"https://{subdomain}.{domain}/article-a", 1_000,
         )
         second = _seed_event(
-            conn,
-            "publisher-subdomain-api",
-            title,
-            "https://api.publisher.example/article-b",
-            1_000 + 3 * 3600,
+            conn, f"{key}-api", title, f"https://api.{domain}/article-b", 1_000 + 3 * 3600,
         )
         conn.commit()
-
-    result = resolve_event_graph(since=0)
 
     # Three hours is outside the same-publisher replay window but inside the
     # independent-confirmation window, so a full-host comparison would overmerge.
-    assert result["merged"] == 0
+    assert resolve_event_graph(since=0)["merged"] == 0
     with database.get_connection() as conn:
         assert canonical_event_id(conn, first) == first
         assert canonical_event_id(conn, second) == second
 
 
-def test_multi_label_suffix_subdomains_share_one_publisher_identity():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
-    title = "同一中国注册域的新闻与接口子域转载相同产业事件标题"
-    with database.get_connection() as conn:
-        first = _seed_event(
-            conn,
-            "publisher-com-cn-news",
-            title,
-            "https://news.publisher.com.cn/article-a",
-            1_000,
-        )
-        second = _seed_event(
-            conn,
-            "publisher-com-cn-api",
-            title,
-            "https://api.publisher.com.cn/article-b",
-            1_000 + 3 * 3600,
-        )
-        conn.commit()
-
-    result = resolve_event_graph(since=0)
-
-    assert result["merged"] == 0
-    with database.get_connection() as conn:
-        assert canonical_event_id(conn, first) == first
-        assert canonical_event_id(conn, second) == second
-
-
-def test_ineligible_exact_pair_does_not_consume_qualified_merge_budget(
-    monkeypatch,
-):
+def test_ineligible_exact_pair_does_not_consume_qualified_merge_budget(database, monkeypatch):
     from uuid import UUID
 
-    from db import database
     from db import event_core
-    from db.event_core import canonical_event_id
-
-    database.init_db()
     generated_ids = iter(str(UUID(int=index)) for index in range(1, 9))
     monkeypatch.setattr(event_core, "_new_uuid", lambda: next(generated_ids))
 
@@ -523,16 +387,10 @@ def test_ineligible_exact_pair_does_not_consume_qualified_merge_budget(
         assert canonical_event_id(conn, good_right) == good_left
 
 
-def test_third_source_cannot_wash_old_publisher_replay_into_merge_budget(
-    monkeypatch,
-):
+def test_third_source_cannot_wash_old_publisher_replay_into_merge_budget(database, monkeypatch):
     from uuid import UUID
 
-    from db import database
     from db import event_core
-    from db.event_core import canonical_event_id
-
-    database.init_db()
     generated_ids = iter(str(UUID(int=index)) for index in range(1, 7))
     monkeypatch.setattr(event_core, "_new_uuid", lambda: next(generated_ids))
     title = "第三方独立确认不得洗白同一发布方超窗重放的事件标题"
@@ -570,14 +428,10 @@ def test_third_source_cannot_wash_old_publisher_replay_into_merge_budget(
         assert canonical_event_id(conn, old_replay) == old_replay
 
 
-def test_each_merge_revalidates_after_prior_edge_expands_publishers(monkeypatch):
+def test_each_merge_revalidates_after_prior_edge_expands_publishers(database, monkeypatch):
     from uuid import UUID
 
-    from db import database
     from db import event_core
-    from db.event_core import canonical_event_id
-
-    database.init_db()
     generated_ids = iter(str(UUID(int=index)) for index in range(1, 7))
     monkeypatch.setattr(event_core, "_new_uuid", lambda: next(generated_ids))
     title = "同轮批量边不得把同发布方超窗重放一起洗入独立来源根"
@@ -620,11 +474,7 @@ def test_each_merge_revalidates_after_prior_edge_expands_publishers(monkeypatch)
         assert conn.execute("SELECT COUNT(*) FROM event_merge_history").fetchone()[0] == 1
 
 
-def test_qualified_merge_budget_converges_across_runs():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_qualified_merge_budget_converges_across_runs(database):
     with database.get_connection() as conn:
         first_title = "第一组需要在有限预算内最终收敛的独立确认事件"
         first_left = _seed_event(
@@ -658,11 +508,7 @@ def test_qualified_merge_budget_converges_across_runs():
         assert conn.execute("SELECT COUNT(*) FROM event_merge_history").fetchone()[0] == 2
 
 
-def test_hard_merge_outside_large_exact_bucket_window_is_not_starved():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_hard_merge_outside_large_exact_bucket_window_is_not_starved(database):
     title = "超大同标题桶中的合格冻结快照必须在线性预算内收敛"
     with database.get_connection() as conn:
         qualified_left = _seed_event(
@@ -705,8 +551,6 @@ def test_hard_merge_outside_large_exact_bucket_window_is_not_starved():
 def test_small_budget_collapses_replays_before_independent_confirmation(monkeypatch):
     from db import database
     from db import event_core
-    from db.event_core import canonical_event_id
-
     generated_ids = iter(
         [
             "00000000-0000-4000-8000-000000000001",
@@ -757,21 +601,9 @@ def test_small_budget_collapses_replays_before_independent_confirmation(monkeypa
         assert conn.execute("SELECT COUNT(*) FROM event_merge_history").fetchone()[0] == 2
 
 
-def test_similarity_write_budget_converges_without_rewriting_stable_prefix():
-    from db import database
-
-    database.init_db()
+def test_similarity_write_budget_converges_without_rewriting_stable_prefix(database):
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         event_ids = []
         for index, suffix in enumerate(("甲", "乙", "丙")):
             event_id = _seed_event(
@@ -811,22 +643,11 @@ def test_similarity_write_budget_converges_without_rewriting_stable_prefix():
         assert {int(row[0]) for row in rows} == {1}
 
 
-def test_similarity_edge_is_removed_when_current_basis_disappears():
-    from db import database
+def test_similarity_edge_is_removed_when_current_basis_disappears(database):
     from services.event_radar_query import _load_similar_events
 
-    database.init_db()
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         event_ids = []
         mapping_ids = []
         for index, suffix in enumerate(("甲", "乙")):
@@ -891,22 +712,11 @@ def test_similarity_edge_is_removed_when_current_basis_disappears():
         assert truncated is False
 
 
-def test_similarity_reconciles_out_of_scope_counterpart_for_recent_event():
-    from db import database
+def test_similarity_reconciles_out_of_scope_counterpart_for_recent_event(database):
     from services.event_radar_query import _load_similar_events
 
-    database.init_db()
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         old_event = _seed_event(
             conn,
             "similarity-cutoff-old",
@@ -984,22 +794,11 @@ def test_similarity_reconciles_out_of_scope_counterpart_for_recent_event():
         assert truncated is False
 
 
-def test_recent_merged_member_keeps_old_canonical_group_in_graph_scope():
-    from db import database
+def test_recent_merged_member_keeps_old_canonical_group_in_graph_scope(database):
     from db.event_core import merge_events
 
-    database.init_db()
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         old_root = _seed_event(
             conn,
             "similarity-recent-child-root",
@@ -1076,11 +875,9 @@ def test_recent_merged_member_keeps_old_canonical_group_in_graph_scope():
         ).fetchone()[0] == 0
 
 
-def test_similarity_reconciliation_does_not_own_old_old_edge_via_hydration():
-    from db import database
+def test_similarity_reconciliation_does_not_own_old_old_edge_via_hydration(database):
     from db.event_core import upsert_event_similarity
 
-    database.init_db()
     with database.get_connection() as conn:
         old_left = _seed_event(
             conn,
@@ -1143,14 +940,10 @@ def test_similarity_reconciliation_does_not_own_old_old_edge_via_hydration():
         ]
 
 
-def test_similarity_incident_query_batches_both_endpoints_and_deduplicates(
-    monkeypatch,
-):
-    from db import database
+def test_similarity_incident_query_batches_both_endpoints_and_deduplicates(database, monkeypatch):
     from db.event_core import upsert_event_similarity
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         event_ids = sorted(
             _seed_event(
@@ -1208,12 +1001,10 @@ def test_similarity_incident_query_batches_both_endpoints_and_deduplicates(
     assert [(row[0], row[1]) for row in center_rows] == expected_pairs
 
 
-def test_graph_rows_keep_complete_members_and_in_memory_merge_unions_them():
-    from db import database
+def test_graph_rows_keep_complete_members_and_in_memory_merge_unions_them(database):
     from db.event_core import merge_events
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         target = _seed_event(
             conn,
@@ -1258,12 +1049,10 @@ def test_graph_rows_keep_complete_members_and_in_memory_merge_unions_them():
     assert by_id[target]["member_ids"] == {target, child, source}
 
 
-def test_similarity_reconciliation_requeries_incident_edges_three_times(monkeypatch):
-    from db import database
+def test_similarity_reconciliation_requeries_incident_edges_three_times(database, monkeypatch):
     from db.event_core import upsert_event_similarity
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         left = _seed_event(
             conn,
@@ -1315,21 +1104,9 @@ def test_similarity_reconciliation_requeries_incident_edges_three_times(monkeypa
     assert phases[1] == phases[2] == phases[0]
 
 
-def test_out_of_window_mapping_retirement_has_durable_graph_handoff():
-    from db import database
-
-    database.init_db()
+def test_out_of_window_mapping_retirement_has_durable_graph_handoff(database):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         first = _seed_event(
             conn,
             "mapping-graph-handoff-first",
@@ -1415,23 +1192,11 @@ def test_out_of_window_mapping_retirement_has_durable_graph_handoff():
         ).fetchone()[0] == 0
 
 
-def test_graph_handoff_and_new_mapping_input_are_independent_obligations():
-    from db import database
-
-    database.init_db()
+def test_graph_handoff_and_new_mapping_input_are_independent_obligations(database):
     source_uri = "https://example.test/dual-replay-obligations"
     frozen_snapshot = "寒武纪算力产品进展\n原始冻结快照。"
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = resolve_or_create_event(
             conn,
             {"article_url_sha256": "dual-replay-obligations"},
@@ -1512,11 +1277,9 @@ def test_graph_handoff_and_new_mapping_input_are_independent_obligations():
         ).fetchone()[0] == 0
 
 
-def test_graph_dirty_root_is_acked_only_after_all_budgeted_edges_converge():
-    from db import database
+def test_graph_dirty_root_is_acked_only_after_all_budgeted_edges_converge(database):
     from db.event_core import upsert_event_similarity
 
-    database.init_db()
     with database.get_connection() as conn:
         root = _seed_event(
             conn,
@@ -1596,11 +1359,7 @@ def test_graph_dirty_root_is_acked_only_after_all_budgeted_edges_converge():
         ).fetchone()[0] == 0
 
 
-def test_suppressed_old_merge_keeps_both_dirty_roots_pending():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_suppressed_old_merge_keeps_both_dirty_roots_pending(database):
     duplicate_title = "历史独立来源同标题事件必须保留待合并标记"
     with database.get_connection() as conn:
         first = _seed_event(
@@ -1648,11 +1407,7 @@ def test_suppressed_old_merge_keeps_both_dirty_roots_pending():
         ).fetchone()[0] == 0
 
 
-def test_suppressed_old_merge_converges_after_merges_are_enabled():
-    from db import database
-    from db.event_core import canonical_event_id
-
-    database.init_db()
+def test_suppressed_old_merge_converges_after_merges_are_enabled(database):
     title = "被迁移门禁抑制的历史合并在正常路径恢复后应有限收敛"
     with database.get_connection() as conn:
         first = _seed_event(
@@ -1697,12 +1452,10 @@ def test_suppressed_old_merge_converges_after_merges_are_enabled():
         ).fetchone()[0] == 0
 
 
-def test_selected_merge_failure_keeps_dirty_roots_for_retry(monkeypatch):
-    from db import database
+def test_selected_merge_failure_keeps_dirty_roots_for_retry(database, monkeypatch):
     from db.event_core import EventCoreConflictError, canonical_event_id
     from services import event_enrichment
 
-    database.init_db()
     title = "已选中但落库失败的历史合并不得丢失重试义务"
     with database.get_connection() as conn:
         first = _seed_event(
@@ -1761,11 +1514,9 @@ def test_selected_merge_failure_keeps_dirty_roots_for_retry(monkeypatch):
         ).fetchone()[0] == 0
 
 
-def test_graph_dirty_ack_uses_generation_compare_and_swap(monkeypatch):
-    from db import database
+def test_graph_dirty_ack_uses_generation_compare_and_swap(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         event_id = _seed_event(
             conn,
@@ -1819,22 +1570,11 @@ def test_graph_dirty_ack_uses_generation_compare_and_swap(monkeypatch):
     assert settled["graph_dirty_groups_acked"] == 1
 
 
-def test_child_keyed_similarity_is_migrated_then_removed_when_basis_disappears():
-    from db import database
+def test_child_keyed_similarity_is_migrated_then_removed_when_basis_disappears(database):
     from db.event_core import merge_events, upsert_event_similarity
 
-    database.init_db()
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         duplicate_title = "寒武纪算力芯片订单进入交付阶段"
         root = _seed_event(
             conn,
@@ -1930,22 +1670,11 @@ def test_child_keyed_similarity_is_migrated_then_removed_when_basis_disappears()
         ).fetchone()[0] == 0
 
 
-def test_similarity_candidate_is_revalidated_inside_write_transaction(monkeypatch):
-    from db import database
+def test_similarity_candidate_is_revalidated_inside_write_transaction(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         mapping_ids = []
         for index, suffix in enumerate(("甲", "乙")):
             event_id = _seed_event(
@@ -1999,22 +1728,11 @@ def test_similarity_candidate_is_revalidated_inside_write_transaction(monkeypatc
         assert conn.execute("SELECT COUNT(*) FROM event_similarities").fetchone()[0] == 0
 
 
-def test_stable_similarity_is_reconciled_again_inside_write_transaction(monkeypatch):
-    from db import database
+def test_stable_similarity_is_reconciled_again_inside_write_transaction(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
-        security_id = upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        security_id = seed_chip_equity(conn)
         mapping_ids = []
         for index, suffix in enumerate(("甲", "乙")):
             event_id = _seed_event(
@@ -2071,12 +1789,9 @@ def test_stable_similarity_is_reconciled_again_inside_write_transaction(monkeypa
         assert conn.execute("SELECT COUNT(*) FROM event_similarities").fetchone()[0] == 0
 
 
-def test_irreversible_merge_is_revalidated_inside_write_transaction(monkeypatch):
-    from db import database
-    from db.event_core import canonical_event_id
+def test_irreversible_merge_is_revalidated_inside_write_transaction(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     title = "预检后证据发生变化时必须在写事务内拒绝合并的事件标题"
     with database.get_connection() as conn:
         first = _seed_event(
@@ -2136,12 +1851,9 @@ def test_irreversible_merge_is_revalidated_inside_write_transaction(monkeypatch)
         assert conn.execute("SELECT COUNT(*) FROM event_merge_history").fetchone()[0] == 0
 
 
-def test_canonical_group_evidence_blocks_seen_publisher_but_accepts_new_source():
-    from db import database
-    from db.event_core import canonical_event_id
+def test_canonical_group_evidence_blocks_seen_publisher_but_accepts_new_source(database):
     from services.event_enrichment import _event_graph_rows
 
-    database.init_db()
     replay_title = "Canonical publisher replay identity headline"
     independent_title = "Canonical independent publisher identity headline"
     with database.get_connection() as conn:
@@ -2327,10 +2039,7 @@ def test_event_enrichment_lanes_reconcile_graph_after_mapping_output_change(
     }
 
 
-def test_real_equity_mapping_is_bound_to_frozen_source_and_graph_is_unified():
-    from db import database
-
-    database.init_db()
+def test_real_equity_mapping_is_bound_to_frozen_source_and_graph_is_unified(database):
     with database.get_connection() as conn:
         upsert_security(
             conn,
@@ -2411,10 +2120,7 @@ def test_real_equity_mapping_is_bound_to_frozen_source_and_graph_is_unified():
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_data_provider_attribution_does_not_create_direct_equity_mapping():
-    from db import database
-
-    database.init_db()
+def test_data_provider_attribution_does_not_create_direct_equity_mapping(database):
     with database.get_connection() as conn:
         upsert_security(
             conn,
@@ -2488,10 +2194,7 @@ def test_data_provider_attribution_does_not_create_direct_equity_mapping():
     ]
 
 
-def test_broker_market_outlook_does_not_create_direct_equity_mapping():
-    from db import database
-
-    database.init_db()
+def test_broker_market_outlook_does_not_create_direct_equity_mapping(database):
     with database.get_connection() as conn:
         upsert_security(
             conn,
@@ -2533,21 +2236,9 @@ def test_broker_market_outlook_does_not_create_direct_equity_mapping():
     assert outlook_event != own_event
 
 
-def test_mapping_replay_ledger_advances_oldest_equal_timestamp_backlog_once():
-    from db import database
-
-    database.init_db()
+def test_mapping_replay_ledger_advances_oldest_equal_timestamp_backlog_once(database):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         for index in range(3):
             _seed_event(
                 conn,
@@ -2597,22 +2288,11 @@ def test_mapping_replay_ledger_advances_oldest_equal_timestamp_backlog_once():
         assert all((row[1], row[2]) == (1, 1) for row in revisions)
 
 
-def test_mapping_replay_reuses_bounded_connections_per_batch(monkeypatch):
-    from db import database
+def test_mapping_replay_reuses_bounded_connections_per_batch(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         for index in range(3):
             _seed_event(
                 conn,
@@ -2655,24 +2335,11 @@ def test_mapping_replay_reuses_bounded_connections_per_batch(monkeypatch):
     assert len(contract_calls) == 2
 
 
-def test_mapping_replay_external_security_master_commit_still_fails_closed(
-    monkeypatch,
-):
-    from db import database
+def test_mapping_replay_external_security_master_commit_still_fails_closed(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         for index in range(2):
             _seed_event(
                 conn,
@@ -2746,21 +2413,9 @@ def test_mapping_replay_external_security_master_commit_still_fails_closed(
         ).fetchone()[0] == "寒武纪新名称"
 
 
-def test_mapping_replay_root_limit_caps_dirty_and_pending_union():
-    from db import database
-
-    database.init_db()
+def test_mapping_replay_root_limit_caps_dirty_and_pending_union(database):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         for index in range(3):
             event_id = _seed_event(
                 conn,
@@ -2790,11 +2445,9 @@ def test_mapping_replay_root_limit_caps_dirty_and_pending_union():
     assert second["selected_groups"] == 1
 
 
-def test_full_dirty_mapping_page_skips_all_history_pending_scan():
-    from db import database
+def test_full_dirty_mapping_page_skips_all_history_pending_scan(database):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         event_ids = [
             _seed_event(
@@ -2834,21 +2487,9 @@ def test_full_dirty_mapping_page_skips_all_history_pending_scan():
     )
 
 
-def test_new_mapping_contract_seeds_old_current_outside_recent_window_once():
-    from db import database
-
-    database.init_db()
+def test_new_mapping_contract_seeds_old_current_outside_recent_window_once(database):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "mapping-contract-outside-cutoff",
@@ -2918,10 +2559,7 @@ def test_new_mapping_contract_seeds_old_current_outside_recent_window_once():
     assert second_status == first_status
 
 
-def test_mapping_migration_ignores_non_asset_benchmark_proxy():
-    from db import database
-
-    database.init_db()
+def test_mapping_migration_ignores_non_asset_benchmark_proxy(database):
     with database.get_connection() as conn:
         benchmark_id = upsert_security(
             conn,
@@ -2975,22 +2613,11 @@ def test_mapping_migration_ignores_non_asset_benchmark_proxy():
         ).fetchone()[0] == 1
 
 
-def test_mapping_replay_keeps_evidence_budget_without_splitting_groups():
-    from db import database
+def test_mapping_replay_keeps_evidence_budget_without_splitting_groups(database):
     from db.event_core import merge_events
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         first_root = _seed_event(
             conn,
             "mapping-budget-first-root",
@@ -3084,11 +2711,9 @@ def test_mapping_replay_keeps_evidence_budget_without_splitting_groups():
     assert third["deferred_groups"] == 0
 
 
-def test_mapping_replay_rejects_unbounded_canonical_group(monkeypatch):
-    from db import database
+def test_mapping_replay_rejects_unbounded_canonical_group(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         root_id = _seed_event(
             conn,
@@ -3109,21 +2734,9 @@ def test_mapping_replay_rejects_unbounded_canonical_group(monkeypatch):
         enrich_event_security_mappings(since=0)
 
 
-def test_dirty_group_without_base_evidence_is_retired_once_not_hot_looped():
-    from db import database
-
-    database.init_db()
+def test_dirty_group_without_base_evidence_is_retired_once_not_hot_looped(database):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = resolve_or_create_event(
             conn,
             {"article_url_sha256": "mapping-no-base-evidence"},
@@ -3167,11 +2780,9 @@ def test_dirty_group_without_base_evidence_is_retired_once_not_hot_looped():
         ).fetchone()[0] == 0
 
 
-def test_schema_upgrade_seeds_existing_base_and_orphan_rule_outputs():
-    from db import database
+def test_schema_upgrade_seeds_existing_base_and_orphan_rule_outputs(database):
     from db.event_core import init_event_core_schema
 
-    database.init_db()
     with database.get_connection() as conn:
         # Model a HEAD-like database: event core and old deterministic output
         # exist before any replay table or dirty trigger is installed.
@@ -3187,16 +2798,7 @@ def test_schema_upgrade_seeds_existing_base_and_orphan_rule_outputs():
         conn.execute("DROP TABLE event_mapping_replay_dirty_roots")
         conn.execute("DROP TABLE event_mapping_replay_ledger")
 
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         base_event = _seed_event(
             conn,
             "upgrade-seed-base",
@@ -3276,22 +2878,11 @@ def test_schema_upgrade_seeds_existing_base_and_orphan_rule_outputs():
         ).fetchone()[0] == 0
 
 
-def test_partial_replay_schema_reseeds_existing_rule_output():
-    from db import database
+def test_partial_replay_schema_reseeds_existing_rule_output(database):
     from db.event_core import init_event_core_schema
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = resolve_or_create_event(
             conn,
             {"article_url_sha256": "partial-replay-schema"},
@@ -3331,22 +2922,10 @@ def test_partial_replay_schema_reseeds_existing_rule_output():
         ) == (event_id, "schema_upgrade_seed")
 
 
-def test_out_of_window_canonical_input_version_replays_from_dirty_queue():
-    from db import database
-
-    database.init_db()
+def test_out_of_window_canonical_input_version_replays_from_dirty_queue(database):
     title = "寒武纪发布新一代人工智能算力芯片"
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "out-of-window-event-input",
@@ -3396,25 +2975,13 @@ def test_out_of_window_canonical_input_version_replays_from_dirty_queue():
         ) == ("看空", 2)
 
 
-def test_out_of_window_base_evidence_update_replays_from_dirty_queue():
-    from db import database
-
-    database.init_db()
+def test_out_of_window_base_evidence_update_replays_from_dirty_queue(database):
     source_uri = "https://example.test/out-of-window-base-input"
     initial_title = "某产业项目披露常规进展"
     initial_excerpt = "项目仍处于常规推进阶段。"
     frozen_snapshot = initial_title + "\n" + initial_excerpt
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = resolve_or_create_event(
             conn,
             {"article_url_sha256": "out-of-window-base-input"},
@@ -3481,22 +3048,11 @@ def test_out_of_window_base_evidence_update_replays_from_dirty_queue():
         ).fetchone()[0] == 1
 
 
-def test_mapping_replay_uses_canonical_direction_and_does_not_churn_revisions():
-    from db import database
+def test_mapping_replay_uses_canonical_direction_and_does_not_churn_revisions(database):
     from db.event_core import merge_events
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         root_id = _seed_event(
             conn,
             "mapping-direction-root",
@@ -3540,21 +3096,9 @@ def test_mapping_replay_uses_canonical_direction_and_does_not_churn_revisions():
         assert f":{EVENT_MAPPING_CONTRACT_VERSION}:" in str(rows[0][3])
 
 
-def test_mapping_replay_repairs_output_drift_from_older_writer():
-    from db import database
-
-    database.init_db()
+def test_mapping_replay_repairs_output_drift_from_older_writer(database):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "mapping-output-drift",
@@ -3612,24 +3156,12 @@ def test_mapping_replay_repairs_output_drift_from_older_writer():
         assert outputs == 1
 
 
-def test_superseded_terminal_mapping_generation_does_not_churn():
-    from db import database
-
-    database.init_db()
+def test_superseded_terminal_mapping_generation_does_not_churn(database):
     title = "寒武纪发布新一代人工智能算力芯片"
     excerpt = "寒武纪算力产品订单进入交付期。"
     source = "https://example.test/mapping-superseded-terminal"
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "mapping-superseded-terminal",
@@ -3685,22 +3217,11 @@ def test_superseded_terminal_mapping_generation_does_not_churn():
         ).fetchone()[0] == 2
 
 
-def test_terminal_output_drift_repair_failure_fails_lane_and_stays_dirty(monkeypatch):
-    from db import database
+def test_terminal_output_drift_repair_failure_fails_lane_and_stays_dirty(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "mapping-terminal-drift-failure",
@@ -3765,21 +3286,9 @@ def test_terminal_output_drift_repair_failure_fails_lane_and_stays_dirty(monkeyp
         ).fetchone()[0] == 0
 
 
-def test_mapping_replay_repairs_missing_terminal_output_after_rollback():
-    from db import database
-
-    database.init_db()
+def test_mapping_replay_repairs_missing_terminal_output_after_rollback(database):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "mapping-output-missing",
@@ -3814,10 +3323,7 @@ def test_mapping_replay_repairs_missing_terminal_output_after_rollback():
         assert tuple(current) == (initial["mapping_contract"], 2)
 
 
-def test_mapping_replay_repairs_partial_same_contract_output_drift():
-    from db import database
-
-    database.init_db()
+def test_mapping_replay_repairs_partial_same_contract_output_drift(database):
     with database.get_connection() as conn:
         for ticker, name in (("688256", "寒武纪"), ("603019", "中科曙光")):
             upsert_security(
@@ -3870,10 +3376,7 @@ def test_mapping_replay_repairs_partial_same_contract_output_drift():
         ).fetchone()[0] == 0
 
 
-def test_security_master_generation_replays_terminal_no_match():
-    from db import database
-
-    database.init_db()
+def test_security_master_generation_replays_terminal_no_match(database):
     with database.get_connection() as conn:
         event_id = _seed_event(
             conn,
@@ -3914,10 +3417,7 @@ def test_security_master_generation_replays_terminal_no_match():
         ).fetchone()[0] == 1
 
 
-def test_security_master_name_cache_invalidates_on_version_sum_change():
-    from db import database
-
-    database.init_db()
+def test_security_master_name_cache_invalidates_on_version_sum_change(database):
     with database.get_connection() as conn:
         upsert_security(
             conn,
@@ -3964,10 +3464,7 @@ def test_security_master_name_cache_invalidates_on_version_sum_change():
     assert "旧名称科技" not in names
 
 
-def test_same_name_security_resolution_is_stable_by_security_id_not_refresh_time():
-    from db import database
-
-    database.init_db()
+def test_same_name_security_resolution_is_stable_by_security_id_not_refresh_time(database):
     with database.get_connection() as conn:
         upsert_security(
             conn,
@@ -4004,10 +3501,7 @@ def test_same_name_security_resolution_is_stable_by_security_id_not_refresh_time
     assert str(second[0]) == "SSE:600001"
 
 
-def test_non_resolver_security_metadata_does_not_replay_or_advance_revision():
-    from db import database
-
-    database.init_db()
+def test_non_resolver_security_metadata_does_not_replay_or_advance_revision(database):
     with database.get_connection() as conn:
         upsert_security(
             conn,
@@ -4062,11 +3556,9 @@ def test_non_resolver_security_metadata_does_not_replay_or_advance_revision():
     assert tuple(after) == tuple(before)
 
 
-def test_empty_security_master_fails_closed_before_retirement():
-    from db import database
+def test_empty_security_master_fails_closed_before_retirement(database):
     from services.event_enrichment import MappingReplaySafetyError
 
-    database.init_db()
     with database.get_connection() as conn:
         upsert_security(
             conn,
@@ -4123,22 +3615,11 @@ def test_empty_security_master_fails_closed_before_retirement():
         ).fetchone()[0] == 0
 
 
-def test_mapping_replay_retires_child_outputs_after_pre_mapped_group_merge():
-    from db import database
+def test_mapping_replay_retires_child_outputs_after_pre_mapped_group_merge(database):
     from db.event_core import merge_events
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         root_id = _seed_event(
             conn,
             "mapping-premerge-root",
@@ -4196,22 +3677,10 @@ def test_mapping_replay_retires_child_outputs_after_pre_mapped_group_merge():
         ).fetchone()[0] == 0
 
 
-def test_mapping_replay_reacts_to_canonical_input_version_change():
-    from db import database
-
-    database.init_db()
+def test_mapping_replay_reacts_to_canonical_input_version_change(database):
     title = "寒武纪发布新一代人工智能算力芯片"
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "mapping-input-change",
@@ -4260,11 +3729,9 @@ def test_mapping_replay_reacts_to_canonical_input_version_change():
         ).fetchone()[0] == 2
 
 
-def test_mapping_replay_failures_are_bounded_and_lane_reports_degraded(monkeypatch):
-    from db import database
+def test_mapping_replay_failures_are_bounded_and_lane_reports_degraded(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         _seed_event(
             conn,
@@ -4304,24 +3771,13 @@ def test_mapping_replay_failures_are_bounded_and_lane_reports_degraded(monkeypat
         assert tuple(failure) == ("failed", 3, "ValueError")
 
 
-def test_mapping_replay_persistent_integrity_error_is_bounded(monkeypatch):
+def test_mapping_replay_persistent_integrity_error_is_bounded(database, monkeypatch):
     import sqlite3
 
-    from db import database
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         event_id = _seed_event(
             conn,
             "mapping-bounded-integrity-failure",
@@ -4367,11 +3823,9 @@ def test_mapping_replay_persistent_integrity_error_is_bounded(monkeypatch):
         ) == ("failed", 3, "IntegrityError")
 
 
-def test_out_of_window_exhausted_mapping_failure_remains_degraded(monkeypatch):
-    from db import database
+def test_out_of_window_exhausted_mapping_failure_remains_degraded(database, monkeypatch):
     from services import event_enrichment
 
-    database.init_db()
     with database.get_connection() as conn:
         _seed_event(
             conn,
@@ -4405,10 +3859,7 @@ def test_out_of_window_exhausted_mapping_failure_remains_degraded(monkeypatch):
     assert lane["mappings"]["exhausted_groups"] == 1
 
 
-def test_complete_replay_retires_obsolete_fossil_mappings_for_clean_energy_event():
-    from db import database
-
-    database.init_db()
+def test_complete_replay_retires_obsolete_fossil_mappings_for_clean_energy_event(database):
     with database.get_connection() as conn:
         securities = {}
         for exchange, ticker, name in (
@@ -4915,14 +4366,13 @@ def _core_table_content_snapshot(database):
 
 
 def test_standalone_shadow_runner_preserves_core_content_and_delete_journal(
+    database,
     monkeypatch, capsys
 ):
     import sys
 
-    from db import database
     import scripts.run_provenance_shadow as shadow_runner
 
-    database.init_db()
     with database.get_connection() as conn:
         _seed_event(
             conn,

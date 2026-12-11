@@ -1,11 +1,12 @@
 """Host-loopback's real prepare dispatch and its separate daemon drain proof."""
 import json
-import os
 import subprocess
 import time
 from types import MethodType, SimpleNamespace
 
 import pytest
+
+from production_readiness_support import private_evidence_mode as private_evidence_mode
 
 from scripts import production_sender_bootstrap_native as bootstrap
 from scripts import production_activation_host_native as isolated
@@ -14,13 +15,7 @@ from scripts import verify_production_activation_native as activation
 from services import admission_fence as gate
 
 
-@pytest.fixture(autouse=True)
-def private_evidence_mode():
-    previous = os.umask(0o077)
-    try:
-        yield
-    finally:
-        os.umask(previous)
+pytestmark = pytest.mark.usefixtures("private_evidence_mode")
 
 
 @pytest.fixture

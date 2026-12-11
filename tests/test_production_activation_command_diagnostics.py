@@ -1,12 +1,13 @@
 """Command diagnosis survives first-failure export without completing a failed run."""
 from contextlib import contextmanager
 import json
-import os
 from pathlib import Path
 import time
 from types import SimpleNamespace
 
 import pytest
+
+from production_readiness_support import private_evidence_mode as private_evidence_mode
 
 from scripts import private_release_diagnostics as diagnostics
 from scripts import production_activation_host_native as host_native
@@ -15,13 +16,7 @@ from scripts import verify_production_activation_native as native
 REPO = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture(autouse=True)
-def private_mode():
-    previous = os.umask(0o077)
-    try:
-        yield
-    finally:
-        os.umask(previous)
+pytestmark = pytest.mark.usefixtures("private_evidence_mode")
 
 
 def empty_summary():

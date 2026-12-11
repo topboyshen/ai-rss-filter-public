@@ -11,19 +11,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from production_readiness_support import private_evidence_mode as private_evidence_mode
+
 from scripts import production_host_ingress_native as host
 from scripts import verify_production_activation_native as native
 from scripts import verify_miniflux_pause_native as common
 from services import admission_fence as gate
 
 
-@pytest.fixture(autouse=True)
-def private_evidence_mode():
-    previous = os.umask(0o077)
-    try:
-        yield
-    finally:
-        os.umask(previous)
+pytestmark = pytest.mark.usefixtures("private_evidence_mode")
 
 
 @pytest.fixture

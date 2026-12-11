@@ -7,7 +7,12 @@ import pytest
 from db import database
 from services.quality_bridge import (
     QualityBridgeError,
+    _canonical_json,
     _classify,
+    _digest,
+    _hash_file,
+    _model_is_gpt,
+    _same_number,
     build_score_bridge_preview,
 )
 
@@ -308,150 +313,46 @@ def test_bridge_rejects_wrong_artifact_hash_without_members(tmp_path, monkeypatc
         assert connection.execute("SELECT COUNT(*) FROM backtest_signals").fetchone()[0] == 1
 
 
-# ============================================================================
+@pytest.mark.parametrize("value,expected", [
+    (None, "null"), ({}, "{}"), ({"test": "测试中文 🎉"}, '{"test":"测试中文 🎉"}'),
+])
+def test_canonical_json(value, expected):
+    assert _canonical_json(value) == expected
 
 
-# ============================================================================
-# Error Handling Tests for quality_bridge (P2 Phase 2) - Fixed
-# ============================================================================
+@pytest.mark.parametrize("value", [{}, None, {"test": "value"}])
+def test_digest_matches_canonical_sha256_and_is_stable(value):
+    expected = hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+    assert _digest(value) == _digest(value) == expected
 
 
+@pytest.mark.parametrize("model,expected", [(None, False), ("gpt-4", True), ("claude-3", False)])
+def test_model_is_gpt(model, expected):
+    assert _model_is_gpt(model) is expected
 
 
-
-def test_canonical_json_with_none():
-    """Test _canonical_json with None value."""
-    from services.quality_bridge import _canonical_json
-    result = _canonical_json(None)
-    assert isinstance(result, str)
-    assert result == "null"
-
-
-def test_canonical_json_with_empty_dict():
-    """Test _canonical_json with empty dict."""
-    from services.quality_bridge import _canonical_json
-    result = _canonical_json({})
-    assert isinstance(result, str)
-    assert result == "{}"
+@pytest.mark.parametrize("left,right,expected", [
+    (9.0, 9.0, True), (9.0, 8.0, False), (None, None, True), ("9.0", 9.0, True),
+    ("not-a-number", 9.0, False),
+])
+def test_same_number(left, right, expected):
+    assert _same_number(left, right) is expected
 
 
-def test_canonical_json_with_unicode():
-    """Test _canonical_json with unicode characters."""
-    from services.quality_bridge import _canonical_json
-    result = _canonical_json({"test": "测试中文 🎉"})
-    assert isinstance(result, str)
-    assert "测试中文" in result
-
-
-def test_digest_with_empty_dict():
-    """Test _digest with empty dict."""
-    from services.quality_bridge import _digest
-    result = _digest({})
-    assert isinstance(result, str)
-    assert len(result) == 64  # SHA-256 hex length
-
-
-def test_digest_with_none():
-    """Test _digest with None."""
-    from services.quality_bridge import _digest
-    result = _digest(None)
-    assert isinstance(result, str)
-    assert len(result) == 64
-
-
-def test_digest_consistency():
-    """Test _digest produces consistent results."""
-    from services.quality_bridge import _digest
-    data = {"test": "value"}
-    result1 = _digest(data)
-    result2 = _digest(data)
-    assert result1 == result2
-
-
-
-def test_model_is_gpt_with_none():
-    """Test _model_is_gpt with None."""
-    from services.quality_bridge import _model_is_gpt
-    result = _model_is_gpt(None)
-    assert isinstance(result, bool)
-    assert result is False
-
-
-def test_model_is_gpt_with_gpt_model():
-    """Test _model_is_gpt with GPT model name."""
-    from services.quality_bridge import _model_is_gpt
-    result = _model_is_gpt("gpt-4")
-    assert isinstance(result, bool)
-    assert result is True
-
-
-def test_model_is_gpt_with_non_gpt_model():
-    """Test _model_is_gpt with non-GPT model."""
-    from services.quality_bridge import _model_is_gpt
-    result = _model_is_gpt("claude-3")
-    assert isinstance(result, bool)
-    assert result is False
-
-
-def test_same_number_with_equal_numbers():
-    """Test _same_number with equal numbers."""
-    from services.quality_bridge import _same_number
-    result = _same_number(9.0, 9.0)
-    assert isinstance(result, bool)
-    assert result is True
-
-
-def test_same_number_with_different_numbers():
-    """Test _same_number with different numbers."""
-    from services.quality_bridge import _same_number
-    result = _same_number(9.0, 8.0)
-    assert isinstance(result, bool)
-    assert result is False
-
-
-def test_same_number_with_none():
-    """Test _same_number with None values."""
-    from services.quality_bridge import _same_number
-    result = _same_number(None, None)
-    assert isinstance(result, bool)
-
-
-def test_same_number_with_string_numbers():
-    """Test _same_number with string representations."""
-    from services.quality_bridge import _same_number
-    result = _same_number("9.0", 9.0)
-    assert isinstance(result, bool)
-
-
-def test_build_score_bridge_preview_with_empty_artifact():
-    """Test build_score_bridge_preview with minimal inputs."""
-    from services.quality_bridge import build_score_bridge_preview
-    import tempfile
-    from pathlib import Path
-    
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".db", delete=False) as f:
-        temp_path = f.name
-    
-    try:
-        result = build_score_bridge_preview(
-            artifact_path=temp_path,
-            artifact_sha256="test-hash",
-            target_strategy_version="v1",
-            target_mapping_version="v1"
+@pytest.mark.parametrize("digest,error,message", [
+    ("test-hash", ValueError, "expected artifact SHA-256"),
+    (hashlib.sha256(b"").hexdigest(), QualityBridgeError, "schema is incomplete"),
+])
+def test_build_score_bridge_preview_with_empty_artifact(tmp_path, digest, error, message):
+    artifact = tmp_path / "empty.db"
+    artifact.touch()
+    with pytest.raises(error, match=message):
+        build_score_bridge_preview(
+            artifact_path=artifact, artifact_sha256=digest,
+            target_strategy_version="v1", target_mapping_version="v1",
         )
-        assert isinstance(result, (dict, type(None)))
-    except Exception:
-        pass
-    finally:
-        Path(temp_path).unlink(missing_ok=True)
 
 
-def test_hash_file_with_nonexistent_file():
-    """Test _hash_file with nonexistent file returns empty string."""
-    from pathlib import Path
-    from services.quality_bridge import _hash_file
-    try:
-        result = _hash_file(Path("/nonexistent/file.txt"))
-        assert result == ""
-    except FileNotFoundError:
-        pass
+def test_hash_file_with_nonexistent_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        _hash_file(tmp_path / "missing.txt")

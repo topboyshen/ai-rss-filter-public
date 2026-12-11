@@ -13,7 +13,6 @@ from test_event_daily_report import (
     _report_event,
     _ts,
     client as _client_fixture,
-    database as _database_fixture,
 )
 from db.event_possible_same import (
     init_event_possible_same_schema,
@@ -21,8 +20,6 @@ from db.event_possible_same import (
 )
 from services.event_possible_same_qualify import record_possible_same
 
-# Imported pytest fixtures keep their markers and are discovered by these names.
-database = _database_fixture
 client = _client_fixture
 
 TITLE_A = "AI攻破密码？OpenAI、Anthropic齐发警告"

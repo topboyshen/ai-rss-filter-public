@@ -12,10 +12,7 @@ from test_event_daily_report import (
     _ts,
 )
 
-# Reuse the real database and authenticated Flask fixtures without rebuilding
-# their setup or weakening the final-page assertions.
 client = daily_helpers.client
-database = daily_helpers.database
 
 
 @pytest.mark.parametrize("title", [

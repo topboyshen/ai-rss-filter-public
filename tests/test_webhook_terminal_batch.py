@@ -3,7 +3,6 @@
 import copy
 import time
 from collections import OrderedDict
-from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -16,8 +15,7 @@ from tests.test_natural_score_continuation import (
     pipeline,  # noqa: F401
 )
 from tests.test_terminal_unscored_consumers import _processing_rows
-from tests.test_webhook_durable_spool import _pending_files, isolated_spool  # noqa: F401
-from tests.test_webhook_score_batch_deferral import _clear_owner_memory
+from webhook_spool_support import _claim, _clear_owner_memory, _finish, _pending_files
 
 LATER = LINK + "/later-in-same-batch"
 
@@ -52,22 +50,6 @@ def terminal_batch(pipeline, isolated_spool, monkeypatch):  # noqa: F811
         ],
     }
     return SimpleNamespace(p=p, webhook=webhook, task=task)
-
-
-def _claim(webhook):
-    claimed = webhook._claim_next_spooled_task(now=time.time() + 100_000)
-    assert claimed is not None
-    return claimed
-
-
-def _finish(webhook, path, envelope, outcome):
-    future = Future()
-    if isinstance(outcome, BaseException):
-        future.set_exception(outcome)
-    else:
-        future.set_result(outcome)
-    assert webhook._webhook_slots.acquire(blocking=False)
-    webhook._finish_spooled_task(future, path, envelope["digest"], envelope["owner"])
 
 
 def _restart_claim(webhook, path):

@@ -358,11 +358,9 @@ def test_event_page_uses_correlated_equity_filter_for_bounded_work():
     )
 
 
-def test_event_page_public_evidence_plan_is_keyed_by_event():
-    from db import database
+def test_event_page_public_evidence_plan_is_keyed_by_event(database):
     import services.event_radar_query as radar
 
-    database.init_db()
     with database.get_connection() as conn:
         probe = _ExplainConnection(conn)
         items, next_cursor, has_more = radar._load_event_page(
@@ -405,11 +403,9 @@ def test_event_page_public_evidence_plan_is_keyed_by_event():
     )
 
 
-def test_page_stock_chips_searches_current_mappings_by_event():
-    from db import database
+def test_page_stock_chips_searches_current_mappings_by_event(database):
     import services.event_radar_query as radar
 
-    database.init_db()
     root_event_id = str(uuid.uuid4())
     with database.get_connection() as conn:
         probe = _ExplainConnection(conn)

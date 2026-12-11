@@ -13,7 +13,6 @@ import pytest
 
 import core.config as config_module
 import routes.shared as shared
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 
 API_KEY = "reload-gate-test-key"
 FEED = "https://example.invalid/reload-gate-feed"
@@ -57,7 +56,7 @@ def _task(number=1):
 
 
 @pytest.fixture
-def reload_gate(tmp_path, monkeypatch, isolated_spool):  # noqa: F811
+def reload_gate(tmp_path, monkeypatch, isolated_spool):
     webhook = isolated_spool
     config_path = tmp_path / "config.yaml"
     _write_config(config_path)

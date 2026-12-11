@@ -51,14 +51,6 @@ def test_retired_mapping_outcome_is_audit_only():
 
 
 @pytest.fixture
-def database():
-    import db.database as database_module
-
-    database_module.init_db()
-    return database_module
-
-
-@pytest.fixture
 def radar_client(database, monkeypatch):
     import app as app_module
     import routes.event_radar_routes as radar_routes

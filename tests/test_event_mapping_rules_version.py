@@ -14,8 +14,8 @@ import hashlib
 from db.event_core import (
     record_event_mapping_replay,
     upsert_event_security,
-    upsert_security,
 )
+from event_enrichment_support import _seed_event, seed_chip_equity
 from services import event_enrichment
 from services.event_enrichment import (
     EVENT_MAPPING_CONTRACT_VERSION,
@@ -26,8 +26,6 @@ from services.event_enrichment import (
 
 def _seed_legacy_event(*args, **kwargs):
     """Only explicit isolated migration tests opt into historical inputs."""
-    from tests.test_event_enrichment import _seed_event
-
     return _seed_event(*args, **kwargs, legacy=True)
 
 
@@ -38,21 +36,9 @@ def _generation_prefix() -> str:
     )
 
 
-def test_enrichment_mapping_version_includes_asset_rules_fingerprint(monkeypatch):
-    from db import database
-
-    database.init_db()
+def test_enrichment_mapping_version_includes_asset_rules_fingerprint(database, monkeypatch):
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         conn.commit()
         before, _ = event_enrichment._mapping_contract_version(conn)
 
@@ -76,10 +62,7 @@ def test_enrichment_mapping_version_includes_asset_rules_fingerprint(monkeypatch
     assert EVENT_MAPPING_CONTRACT_VERSION == "event-mapping-store-v7"
 
 
-def test_same_generation_rules_hash_drift_does_not_seed_outdated_roots(monkeypatch):
-    from db import database
-
-    database.init_db()
+def test_same_generation_rules_hash_drift_does_not_seed_outdated_roots(database, monkeypatch):
     monkeypatch.setattr(
         event_enrichment,
         "get_mapping_version",
@@ -87,16 +70,7 @@ def test_same_generation_rules_hash_drift_does_not_seed_outdated_roots(monkeypat
     )
 
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         live_contract, _ = event_enrichment._mapping_contract_version(conn, include_legacy=True)
         live_master = live_contract.rsplit(":master-", 1)[1]
         same_gen_event = _seed_legacy_event(
@@ -166,27 +140,14 @@ def test_same_generation_rules_hash_drift_does_not_seed_outdated_roots(monkeypat
     assert dirty.get(cross_gen_event) == "mapping_contract_migration"
 
 
-def test_enrichment_write_stamps_rules_segment_under_v7_generation(monkeypatch):
-    from db import database
-    from tests.test_event_enrichment import _seed_event
-
-    database.init_db()
+def test_enrichment_write_stamps_rules_segment_under_v7_generation(database, monkeypatch):
     monkeypatch.setattr(
         event_enrichment,
         "get_mapping_version",
         lambda: "asset-map:writestamp01",
     )
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         _seed_event(
             conn,
             "rules-write-stamp",
@@ -218,9 +179,7 @@ def test_enrichment_write_stamps_rules_segment_under_v7_generation(monkeypatch):
 
 
 
-def test_same_generation_old_terminals_do_not_repend_when_rules_segment_added(
-    monkeypatch,
-):
+def test_same_generation_old_terminals_do_not_repend_when_rules_segment_added(database, monkeypatch):
     """All-history pending must accept pre-rules- same-gen terminals.
 
     Outdated seeding already keys the generation prefix. Pending selection and
@@ -228,9 +187,7 @@ def test_same_generation_old_terminals_do_not_repend_when_rules_segment_added(
     adding ``rules-`` under the same v7+manifest falsely bumped pending and
     cleared migration_complete even with zero dirty-queue seed.
     """
-    from db import database
 
-    database.init_db()
     monkeypatch.setattr(
         event_enrichment,
         "get_mapping_version",
@@ -238,16 +195,7 @@ def test_same_generation_old_terminals_do_not_repend_when_rules_segment_added(
     )
 
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         live_contract, _ = event_enrichment._mapping_contract_version(conn, include_legacy=True)
         master_fp = live_contract.rsplit(":master-", 1)[1]
         old_terminal = f"{_generation_prefix()}:master-{master_fp}"
@@ -321,13 +269,9 @@ def test_same_generation_old_terminals_do_not_repend_when_rules_segment_added(
     assert set(event_ids).isdisjoint(set(pending_roots))
 
 
-def test_master_fingerprint_change_still_pends_same_generation_terminals(
-    monkeypatch,
-):
+def test_master_fingerprint_change_still_pends_same_generation_terminals(database, monkeypatch):
     """Same-gen acceptance must not wildcard away security-master drift."""
-    from db import database
 
-    database.init_db()
     monkeypatch.setattr(
         event_enrichment,
         "get_mapping_version",
@@ -335,16 +279,7 @@ def test_master_fingerprint_change_still_pends_same_generation_terminals(
     )
 
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         live_contract, _ = event_enrichment._mapping_contract_version(conn, include_legacy=True)
         live_master = live_contract.rsplit(":master-", 1)[1]
         old_terminal = f"{_generation_prefix()}:master-{live_master}"
@@ -399,16 +334,14 @@ def test_master_fingerprint_change_still_pends_same_generation_terminals(
     assert status["migration_complete"] is False
 
 
-def test_same_generation_failed_exhausted_counts_toward_migration_gate(monkeypatch):
+def test_same_generation_failed_exhausted_counts_toward_migration_gate(database, monkeypatch):
     """Same-gen failed/attempts>=max must not report migration_complete.
 
     Pending exclusion already accepts same-gen failed terminals, so exhausted
     counting must use the same predicate; exact mapping_version equality left a
     hole where pending=0 and exhausted=0 falsely completed the gate.
     """
-    from db import database
 
-    database.init_db()
     monkeypatch.setattr(
         event_enrichment,
         "get_mapping_version",
@@ -416,16 +349,7 @@ def test_same_generation_failed_exhausted_counts_toward_migration_gate(monkeypat
     )
 
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         live_contract, _ = event_enrichment._mapping_contract_version(conn, include_legacy=True)
         master_fp = live_contract.rsplit(":master-", 1)[1]
         old_failed = f"{_generation_prefix()}:master-{master_fp}"
@@ -494,9 +418,7 @@ def test_same_generation_failed_exhausted_counts_toward_migration_gate(monkeypat
     assert status["migration_complete"] is False
 
 
-def test_master_fingerprint_change_queues_out_of_window_current_mappings(
-    monkeypatch,
-):
+def test_master_fingerprint_change_queues_out_of_window_current_mappings(database, monkeypatch):
     """Master drift must dirty-queue out-of-window current mappings.
 
     All-history pending (cutoff=0) can see master-mismatched terminals, but the
@@ -504,9 +426,7 @@ def test_master_fingerprint_change_queues_out_of_window_current_mappings(
     acceptance for outdated seeding must therefore treat live-master mismatch as
     outdated so queue inserts are > 0 under a non-zero cutoff.
     """
-    from db import database
 
-    database.init_db()
     monkeypatch.setattr(
         event_enrichment,
         "get_mapping_version",
@@ -514,16 +434,7 @@ def test_master_fingerprint_change_queues_out_of_window_current_mappings(
     )
 
     with database.get_connection() as conn:
-        upsert_security(
-            conn,
-            exchange="SSE",
-            ticker="688256",
-            name="寒武纪",
-            security_id="SSE:688256",
-            asset_type="equity",
-            aliases=["寒武纪", "688256"],
-            now=100,
-        )
+        seed_chip_equity(conn)
         live_contract, _ = event_enrichment._mapping_contract_version(conn, include_legacy=True)
         live_master = live_contract.rsplit(":master-", 1)[1]
         # Out-of-window relative to a recent cutoff of 5_000.

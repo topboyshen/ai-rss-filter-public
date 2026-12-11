@@ -26,7 +26,7 @@ def get_imports(file_path):
 def build_dependency_graph():
     """构建模块依赖图"""
     graph = defaultdict(set)
-    modules = ["core", "db", "services", "routes", "connectors", "ml", "utils"]
+    modules = ["core", "db", "services", "routes", "modules", "workers", "utils"]
     
     for module in modules:
         module_path = Path(module)

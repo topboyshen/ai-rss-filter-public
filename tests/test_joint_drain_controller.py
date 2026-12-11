@@ -13,7 +13,6 @@ import pytest
 from tests.test_receiver_drain_driver import driver  # noqa: F401
 from tests.test_receiver_drain_transfer import receiver, run_one, pending  # noqa: F401
 from tests.test_webhook_durable_delivery import delivery, raw_body, SECRET  # noqa: F401
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 from tests.test_production_sender_driver import setup, clear  # noqa: F401
 from services import receiver_drain_storage as disk
 from services import receiver_drain_transfer as transfer

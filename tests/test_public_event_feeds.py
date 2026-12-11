@@ -7,14 +7,6 @@ import pytest
 
 
 @pytest.fixture
-def database():
-    import db.database as database_module
-
-    database_module.init_db()
-    return database_module
-
-
-@pytest.fixture
 def public_events_client(database, monkeypatch):
     import app as app_module
     import routes.feed_routes as feed_routes

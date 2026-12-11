@@ -28,32 +28,29 @@ def descriptor(raw, media):
     return {"digest": digest(raw), "size": len(raw), "mediaType": media}
 
 
-@pytest.fixture
-def dataset(monkeypatch):
-    refs, data, urls = [], {}, []
-    for name in ("python", "postgres", "redis", "nginx"):
-        config = encoded({"os": "linux", "architecture": "amd64", "name": name})
-        layer = (name + "-fixed-layer").encode()
-        manifest = encoded({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": descriptor(config, "application/vnd.oci.image.config.v1+json"),
-            "layers": [descriptor(layer, "application/vnd.oci.image.layer.v1.tar+gzip")]})
-        platform = descriptor(manifest, "application/vnd.oci.image.manifest.v1+json")
-        platform["platform"] = {"os": "linux", "architecture": "amd64"}
-        index = encoded({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [platform]})
-        refs.append(name + "@" + digest(index))
-        for kind, raw, media in [("manifests", index, "application/vnd.oci.image.index.v1+json"),
-                                 ("manifests", manifest, "application/vnd.oci.image.manifest.v1+json"),
-                                 ("blobs", config, "application/octet-stream"), ("blobs", layer, "application/octet-stream")]:
-            data["https://registry-1.docker.io/v2/library/" + name + "/" + kind + "/" + digest(raw)] = (raw, media)
-    monkeypatch.setattr(registry, "FIXED_REFERENCES", tuple(refs))
-    monkeypatch.setattr(registry, "_require_root", lambda: None)
+def _add_image(data, name, repository, layer):
+    config = encoded({"os": "linux", "architecture": "amd64", "name": name})
+    manifest = encoded({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": descriptor(config, "application/vnd.oci.image.config.v1+json"),
+        "layers": [descriptor(layer, "application/vnd.oci.image.layer.v1.tar+gzip")]})
+    platform = descriptor(manifest, "application/vnd.oci.image.manifest.v1+json")
+    platform["platform"] = {"os": "linux", "architecture": "amd64"}
+    index = encoded({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [platform]})
+    for kind, raw, media in [("manifests", index, "application/vnd.oci.image.index.v1+json"),
+                             ("manifests", manifest, "application/vnd.oci.image.manifest.v1+json"),
+                             ("blobs", config, "application/octet-stream"), ("blobs", layer, "application/octet-stream")]:
+        data["https://registry-1.docker.io/v2/" + repository + "/" + kind + "/" + digest(raw)] = (raw, media)
+    return name + "@" + digest(index)
+
+
+def _install_responses(monkeypatch, data, urls, *, scope_prefix):
     @contextmanager
     def response(url, headers, deadline, *, token=False):
         registry.remaining(deadline)
         urls.append(url)
         assert headers.get("Accept-Encoding") == "identity"
         if token:
-            assert url.startswith("https://auth.docker.io/token?service=registry.docker.io&scope=repository%3Alibrary%2F")
+            assert url.startswith("https://auth.docker.io/token?service=registry.docker.io&scope=repository%3A" + scope_prefix)
             raw, media = b'{"token":"public.synthetic.token"}', "application/json"
         else:
             assert headers["Authorization"] == "Bearer public.synthetic.token"
@@ -62,7 +59,17 @@ def dataset(monkeypatch):
         stream.getheader = lambda key, default=None: {"Content-Length": str(len(raw)), "Content-Type": media}.get(key, default)
         yield stream, SimpleNamespace(sock=SimpleNamespace(settimeout=lambda value: None))
     monkeypatch.setattr(registry, "_response", response)
-    return tuple(refs), data, urls
+
+
+@pytest.fixture
+def dataset(monkeypatch):
+    data, urls = {}, []
+    refs = tuple(_add_image(data, name, "library/" + name, (name + "-fixed-layer").encode())
+                 for name in ("python", "postgres", "redis", "nginx"))
+    monkeypatch.setattr(registry, "FIXED_REFERENCES", refs)
+    monkeypatch.setattr(registry, "_require_root", lambda: None)
+    _install_responses(monkeypatch, data, urls, scope_prefix="library%2F")
+    return refs, data, urls
 
 
 @pytest.fixture
@@ -93,37 +100,9 @@ def test_named_profiles_are_exact_and_do_not_replace_the_default_four():
 @pytest.fixture
 def named_dataset(dataset, monkeypatch):
     refs, data, urls = dataset
-    config = encoded({"os": "linux", "architecture": "amd64", "name": "miniflux/miniflux"})
-    layer = b"fixed-miniflux131-layer"
-    manifest = encoded({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": descriptor(config, "application/vnd.oci.image.config.v1+json"),
-        "layers": [descriptor(layer, "application/vnd.oci.image.layer.v1.tar+gzip")]})
-    platform = descriptor(manifest, "application/vnd.oci.image.manifest.v1+json")
-    platform["platform"] = {"os": "linux", "architecture": "amd64"}
-    index = encoded({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [platform]})
-    old = "miniflux/miniflux@" + digest(index)
+    old = _add_image(data, "miniflux/miniflux", "miniflux/miniflux", b"fixed-miniflux131-layer")
     monkeypatch.setattr(registry, "MINIFLUX131_REF", old)
-    for kind, raw, media in [("manifests", index, "application/vnd.oci.image.index.v1+json"),
-                             ("manifests", manifest, "application/vnd.oci.image.manifest.v1+json"),
-                             ("blobs", config, "application/octet-stream"), ("blobs", layer, "application/octet-stream")]:
-        data["https://registry-1.docker.io/v2/miniflux/miniflux/" + kind + "/" + digest(raw)] = (raw, media)
-
-    @contextmanager
-    def response(url, headers, deadline, *, token=False):
-        registry.remaining(deadline)
-        urls.append(url)
-        assert headers.get("Accept-Encoding") == "identity"
-        if token:
-            assert url.startswith("https://auth.docker.io/token?service=registry.docker.io&scope=repository%3A")
-            raw, media = b'{"token":"public.synthetic.token"}', "application/json"
-        else:
-            assert headers["Authorization"] == "Bearer public.synthetic.token"
-            raw, media = data[url]
-        stream = io.BytesIO(raw)
-        stream.getheader = lambda key, default=None: {"Content-Length": str(len(raw)), "Content-Type": media}.get(key, default)
-        yield stream, SimpleNamespace(sock=SimpleNamespace(settimeout=lambda value: None))
-
-    monkeypatch.setattr(registry, "_response", response)
+    _install_responses(monkeypatch, data, urls, scope_prefix="")
     return refs, data, urls
 
 

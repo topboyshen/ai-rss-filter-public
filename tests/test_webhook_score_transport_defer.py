@@ -3,11 +3,7 @@ import time
 from concurrent.futures import Future
 
 from services import webhook_tasks
-from tests.test_webhook_durable_spool import (  # noqa: F401
-    _pending_files,
-    _task,
-    isolated_spool as isolated_spool,
-)
+from webhook_spool_support import _pending_files, _task
 
 
 def _finish(webhook_queue, result):
@@ -25,7 +21,7 @@ def _finish(webhook_queue, result):
     return webhook_queue._load_spooled_task(pending[0]), started
 
 
-def test_score_transport_retry_defers_without_attempt_until_cap(isolated_spool):  # noqa: F811
+def test_score_transport_retry_defers_without_attempt_until_cap(isolated_spool):
     webhook_queue = isolated_spool
     assert webhook_queue._persist_webhook_task(_task(42)) == "stored"
     for deferral in range(1, webhook_queue._SCORE_TRANSPORT_DEFERRAL_MAX + 1):
@@ -40,7 +36,7 @@ def test_score_transport_retry_defers_without_attempt_until_cap(isolated_spool):
     assert persisted["last_error"] == "score_transport_retry_defer_failed"
 
 
-def test_score_in_background_returns_marker_and_keeps_cursor(isolated_spool, monkeypatch):  # noqa: F811
+def test_score_in_background_returns_marker_and_keeps_cursor(isolated_spool, monkeypatch):
     webhook_queue = isolated_spool
     from core.processor import SCORE_DEFERRED_REASON
 
@@ -91,7 +87,7 @@ def _finish_outcome(webhook_queue, outcome):
     return webhook_queue._load_spooled_task(pending[0]), started
 
 
-def test_lock_and_transport_deferrals_keep_separate_counters(isolated_spool):  # noqa: F811
+def test_lock_and_transport_deferrals_keep_separate_counters(isolated_spool):
     import sqlite3
 
     webhook_queue = isolated_spool
@@ -141,7 +137,7 @@ def test_lock_and_transport_deferrals_keep_separate_counters(isolated_spool):  #
     assert persisted["last_error"] == "score_transport_retry_defer_failed"
 
 
-def test_transport_cap_does_not_consume_lock_budget(isolated_spool):  # noqa: F811
+def test_transport_cap_does_not_consume_lock_budget(isolated_spool):
     import sqlite3
 
     webhook_queue = isolated_spool
@@ -161,7 +157,7 @@ def test_transport_cap_does_not_consume_lock_budget(isolated_spool):  # noqa: F8
 
 def test_existing_deadline_is_narrowly_passed_without_breaking_legacy_double(
     isolated_spool, monkeypatch,
-):  # noqa: F811
+):
     monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda cfg, **_k: cfg)
     monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("p", "prompt"))
     monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
@@ -193,7 +189,7 @@ def test_existing_deadline_is_narrowly_passed_without_breaking_legacy_double(
 
 def test_delayed_retry_binds_the_original_envelope_receipt_clock(
     isolated_spool, tmp_path, monkeypatch
-):  # noqa: F811
+):
     webhook_queue = isolated_spool
     seen = []
 
@@ -230,7 +226,7 @@ def test_delayed_retry_binds_the_original_envelope_receipt_clock(
     assert seen == [(1_700_000_100, 1_700_000_000)]
 
 
-def test_sqlite_lock_during_article_scoring_returns_lock_marker(isolated_spool, monkeypatch):  # noqa: F811
+def test_sqlite_lock_during_article_scoring_returns_lock_marker(isolated_spool, monkeypatch):
     import sqlite3
 
     webhook_queue = isolated_spool
@@ -251,7 +247,7 @@ def test_sqlite_lock_during_article_scoring_returns_lock_marker(isolated_spool, 
     assert webhook_tasks.score_webhook_batch(task) == webhook_queue._SQLITE_LOCKED
 
 
-def test_lock_marker_from_article_worker_defers_without_attempt(isolated_spool):  # noqa: F811
+def test_lock_marker_from_article_worker_defers_without_attempt(isolated_spool):
     webhook_queue = isolated_spool
     assert webhook_queue._persist_webhook_task(_task(81)) == "stored"
 
@@ -264,7 +260,7 @@ def test_lock_marker_from_article_worker_defers_without_attempt(isolated_spool):
     assert persisted["next_attempt_at"] >= started + 5.0 - 0.5
 
 
-def test_sqlite_lock_after_a_committed_entry_keeps_the_batch_cursor(isolated_spool, monkeypatch):  # noqa: F811
+def test_sqlite_lock_after_a_committed_entry_keeps_the_batch_cursor(isolated_spool, monkeypatch):
     import sqlite3
 
     webhook_queue = isolated_spool

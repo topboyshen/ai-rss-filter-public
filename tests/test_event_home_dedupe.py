@@ -11,14 +11,6 @@ HANS_TITLE = "大族激光：预计前三季度归母净利润21.2亿元-22.2亿
 HANS_FORMAT_TITLE = "大族激光：预计前三季度归母净利润为21.20亿元-22.20亿元，同比增长145.55%-157.13%"
 
 
-@pytest.fixture
-def database():
-    import db.database as database_module
-
-    database_module.init_db()
-    return database_module
-
-
 def _seed(database, key, title, *, priority=8, hour=10, stance="supports"):
     return _report_event(
         database, key, title, f"https://news.example/{key}", at=_ts(15, hour),

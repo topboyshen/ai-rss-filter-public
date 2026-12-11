@@ -68,7 +68,8 @@ def _signal(link: str, available_at: int) -> dict:
     }
 
 
-def _seed_equity(database) -> None:
+@pytest.fixture
+def equity_db(database):
     with database.get_connection() as conn:
         from db.event_core import upsert_security
 
@@ -89,21 +90,27 @@ def _seed_equity(database) -> None:
             "UPDATE app_meta SET v = '1' WHERE k = 'mapping_validation_started_at'"
         )
         conn.commit()
+    return database
 
 
-def test_close_collector_materializes_exact_frozen_mapping_outcome(
-    monkeypatch,
-):
-    import db.database as database
+def _store_two_day_prices(equity_db):
+    equity_db.store_future_prices(
+        [
+            _price(EQUITY_SYMBOL, "2026-07-13", 100),
+            _price(EQUITY_SYMBOL, "2026-07-14", 110),
+            _price("sh000300", "2026-07-13", 1000),
+            _price("sh000300", "2026-07-14", 1010),
+        ]
+    )
 
-    database.init_db()
-    _seed_equity(database)
+
+def test_close_collector_materializes_exact_frozen_mapping_outcome(equity_db, monkeypatch):
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/event-outcome", available_at)
     )
-    database.store_future_prices(
+    equity_db.store_future_prices(
         [
             _price(EQUITY_SYMBOL, "2026-07-13", 100),
             _price(EQUITY_SYMBOL, "2026-07-14", 110),
@@ -113,13 +120,13 @@ def test_close_collector_materializes_exact_frozen_mapping_outcome(
             _price("sh000300", "2026-07-15", 990),
         ]
     )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
 
     result = materialize_event_outcomes("2026-07-14")
     assert result == {"eligible": 1, "materialized": 1}
     assert materialize_event_outcomes("2026-07-14") == result
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         row = conn.execute(
             "SELECT horizon, baseline_price, gross_return, benchmark_return, "
             "excess_return, mfe, mae, direction_hit, mapping_revision, revision, "
@@ -156,9 +163,9 @@ def test_close_collector_materializes_exact_frozen_mapping_outcome(
 
     # A corrected immutable-date close creates an auditable outcome revision;
     # it does not overwrite the old measurement.
-    database.store_future_prices([_price(EQUITY_SYMBOL, "2026-07-14", 112)])
+    equity_db.store_future_prices([_price(EQUITY_SYMBOL, "2026-07-14", 112)])
     materialize_event_outcomes("2026-07-14")
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         rows = conn.execute(
             "SELECT outcome_id, revision, is_current, gross_return, data_version "
             "FROM event_outcomes ORDER BY revision"
@@ -175,35 +182,23 @@ def test_close_collector_materializes_exact_frozen_mapping_outcome(
         ).fetchone()[0] == 2
 
 
-def test_stale_outcome_calculation_cannot_overwrite_newer_current_revision(
-    monkeypatch,
-):
-    import db.database as database
+def test_stale_outcome_calculation_cannot_overwrite_newer_current_revision(equity_db, monkeypatch):
     import services.event_outcomes as event_outcomes
     from db.event_core import EventCoreConflictError
 
-    database.init_db()
-    _seed_equity(database)
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/outcome-cas", available_at)
     )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 15:30"))
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 15:30"))
+    _store_two_day_prices(equity_db)
     stale_calculations = event_outcomes._read_candidates("2026-07-14")
     assert len(stale_calculations) == 1
 
     materialized_at = _ts("2026-07-14 16:00")
-    monkeypatch.setattr(database.time, "time", lambda: materialized_at)
-    database.store_future_prices([_price(EQUITY_SYMBOL, "2026-07-14", 112)])
+    monkeypatch.setattr(equity_db.time, "time", lambda: materialized_at)
+    equity_db.store_future_prices([_price(EQUITY_SYMBOL, "2026-07-14", 112)])
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 1,
         "materialized": 1,
@@ -220,7 +215,7 @@ def test_stale_outcome_calculation_cannot_overwrite_newer_current_revision(
     with pytest.raises(EventCoreConflictError, match="no longer current"):
         materialize_event_outcomes("2026-07-14")
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         rows = conn.execute(
             "SELECT revision, is_current, gross_return FROM event_outcomes"
         ).fetchall()
@@ -229,40 +224,27 @@ def test_stale_outcome_calculation_cannot_overwrite_newer_current_revision(
     assert rows[0][2] == pytest.approx(0.12)
 
 
-def test_collector_materializes_each_frozen_contract_without_cross_contract_dedup(
-    monkeypatch,
-):
-    import db.database as database
-
-    database.init_db()
-    _seed_equity(database)
+def test_collector_materializes_each_frozen_contract_without_cross_contract_dedup(equity_db, monkeypatch):
     old_at = _ts("2026-07-13 10:00")
     new_at = _ts("2026-07-13 10:01")
-    monkeypatch.setattr(database.time, "time", lambda: old_at)
-    assert database.store_backtest_signal({
+    monkeypatch.setattr(equity_db.time, "time", lambda: old_at)
+    assert equity_db.store_backtest_signal({
         **_signal("https://example.com/contract-old", old_at),
         "strategy_version": "strategy-v1:old",
     })
-    monkeypatch.setattr(database.time, "time", lambda: new_at)
-    assert database.store_backtest_signal({
+    monkeypatch.setattr(equity_db.time, "time", lambda: new_at)
+    assert equity_db.store_backtest_signal({
         **_signal("https://example.com/contract-new", new_at),
         "strategy_version": "strategy-v1:new",
     })
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
 
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 2,
         "materialized": 2,
     }
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         rows = conn.execute(
             "SELECT signal.strategy_version, COUNT(*) "
             "FROM event_outcomes AS outcome JOIN backtest_signals AS signal "
@@ -275,40 +257,28 @@ def test_collector_materializes_each_frozen_contract_without_cross_contract_dedu
     ]
 
 
-def test_collector_rejects_price_revisions_recorded_after_outcome_creation(
-    monkeypatch,
-):
-    import db.database as database
+def test_collector_rejects_price_revisions_recorded_after_outcome_creation(equity_db, monkeypatch):
     from db.event_core import EventCoreConflictError
 
-    database.init_db()
-    _seed_equity(database)
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/future-price-revision", available_at)
     )
 
     # The deterministic revision IDs may already be knowable, but the source
     # snapshots themselves were not available at the attempted outcome time.
     outcome_at = _ts("2026-07-14 16:00")
-    monkeypatch.setattr(database.time, "time", lambda: outcome_at + 3600)
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: outcome_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: outcome_at + 3600)
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: outcome_at)
 
     with pytest.raises(
         EventCoreConflictError,
         match="missing or future price revision",
     ):
         materialize_event_outcomes("2026-07-14")
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM event_outcomes").fetchone()[0] == 0
 
 
@@ -322,28 +292,26 @@ def test_collector_rejects_price_revisions_recorded_after_outcome_creation(
     ids=("future-baseline", "future-measurement", "future-source"),
 )
 def test_frozen_outcome_rejects_market_timestamps_after_creation(
+    equity_db,
     monkeypatch,
     baseline_offset,
     measured_offset,
     source_offset,
 ):
-    import db.database as database
     from db.event_core import EventCoreConflictError, upsert_event_outcome
     from services.event_outcomes import (
         OUTCOME_DATA_VERSION_PREFIX,
         OUTCOME_METHOD_VERSION,
     )
 
-    database.init_db()
-    _seed_equity(database)
     available_at = _ts("2026-07-13 10:00")
     created_at = _ts("2026-07-15 16:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/future-market-timestamp", available_at)
     )
 
-    monkeypatch.setattr(database.time, "time", lambda: created_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: created_at)
     prices = [
         _price(EQUITY_SYMBOL, "2026-07-13", 100),
         _price(EQUITY_SYMBOL, "2026-07-14", 110),
@@ -352,9 +320,9 @@ def test_frozen_outcome_rejects_market_timestamps_after_creation(
     ]
     for price in prices:
         price["ts"] = created_at + source_offset
-    database.store_future_prices(prices)
+    equity_db.store_future_prices(prices)
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         frozen = conn.execute(
             "SELECT signal.id, signal.event_id, signal.available_at, "
             "snapshot.security_id, snapshot.mapping_id "
@@ -394,28 +362,18 @@ def test_frozen_outcome_rejects_market_timestamps_after_creation(
         assert conn.execute("SELECT COUNT(*) FROM event_outcomes").fetchone()[0] == 0
 
 
-def test_radar_keeps_pending_status_separate_by_frozen_contract(monkeypatch):
-    import db.database as database
+def test_radar_keeps_pending_status_separate_by_frozen_contract(equity_db, monkeypatch):
     from services.event_radar_query import load_event_radar
 
-    database.init_db()
-    _seed_equity(database)
     old_at = _ts("2026-07-13 10:00")
     new_at = _ts("2026-07-13 10:01")
     link = "https://example.com/radar-contract-status"
-    monkeypatch.setattr(database.time, "time", lambda: old_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: old_at)
+    assert equity_db.store_backtest_signal(
         {**_signal(link, old_at), "strategy_version": "strategy-v1:old"}
     )
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 1,
         "materialized": 1,
@@ -423,11 +381,11 @@ def test_radar_keeps_pending_status_separate_by_frozen_contract(monkeypatch):
 
     # The newer contract deliberately has no materialized result yet.  An
     # actual T+1 row from the old contract must not suppress its pending T+1.
-    monkeypatch.setattr(database.time, "time", lambda: new_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: new_at)
+    assert equity_db.store_backtest_signal(
         {**_signal(link, new_at), "strategy_version": "strategy-v1:new"}
     )
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         event_id = str(
             conn.execute(
                 "SELECT event_id FROM backtest_signals ORDER BY id LIMIT 1"
@@ -437,7 +395,7 @@ def test_radar_keeps_pending_status_separate_by_frozen_contract(monkeypatch):
     # The query now freezes the same availability boundary for events, signals
     # and outcomes.  Read after the already-materialized old result exists,
     # rather than at the newer signal's earlier recording timestamp.
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
     radar = load_event_radar(event_id=event_id, tab="market")
     t1 = [item for item in radar["detail"]["outcomes"] if item["horizon"] == "T+1"]
     assert {
@@ -451,7 +409,7 @@ def test_radar_keeps_pending_status_separate_by_frozen_contract(monkeypatch):
     # Simulate a corrupt/imported row that names deterministic revision UUIDs
     # before those immutable source snapshots were recorded.  Radar must retain
     # it for audit but refuse to treat the method as supported.
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         first_recorded_at = int(
             conn.execute(
                 "SELECT MIN(recorded_at) FROM future_price_revisions"
@@ -473,26 +431,16 @@ def test_radar_keeps_pending_status_separate_by_frozen_contract(monkeypatch):
     assert old_actual["method_supported"] is False
 
 
-def test_radar_pending_state_uses_the_transaction_read_boundary(monkeypatch):
-    import db.database as database
+def test_radar_pending_state_uses_the_transaction_read_boundary(equity_db, monkeypatch):
     import services.event_radar_query as radar_query
 
-    database.init_db()
-    _seed_equity(database)
     signal_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: signal_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: signal_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/frozen-radar-read", signal_at)
     )
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    with database.get_connection() as conn:
+    _store_two_day_prices(equity_db)
+    with equity_db.get_connection() as conn:
         event_id = str(
             conn.execute("SELECT event_id FROM backtest_signals LIMIT 1").fetchone()[0]
         )
@@ -506,7 +454,7 @@ def test_radar_pending_state_uses_the_transaction_read_boundary(monkeypatch):
         lambda: _ts("2026-07-13 10:01"),
     )
     monkeypatch.setattr(
-        database.time, "time", lambda: _ts("2026-07-15 16:00")
+        equity_db.time, "time", lambda: _ts("2026-07-15 16:00")
     )
     pending_t1 = next(
         item
@@ -520,32 +468,22 @@ def test_radar_pending_state_uses_the_transaction_read_boundary(monkeypatch):
     assert pending_t1["data_status"] == "not_due"
 
 
-def test_radar_does_not_report_price_data_recorded_after_read_boundary(monkeypatch):
-    import db.database as database
+def test_radar_does_not_report_price_data_recorded_after_read_boundary(equity_db, monkeypatch):
     import services.event_radar_query as radar_query
 
-    database.init_db()
-    _seed_equity(database)
     signal_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: signal_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: signal_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/future-recorded-price", signal_at)
     )
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         event_id = str(
             conn.execute("SELECT event_id FROM backtest_signals LIMIT 1").fetchone()[0]
         )
 
     recorded_later = _ts("2026-07-15 16:00")
-    monkeypatch.setattr(database.time, "time", lambda: recorded_later)
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
+    monkeypatch.setattr(equity_db.time, "time", lambda: recorded_later)
+    _store_two_day_prices(equity_db)
 
     boundary = {"value": _ts("2026-07-14 16:00")}
     monkeypatch.setattr(
@@ -575,36 +513,26 @@ def test_radar_does_not_report_price_data_recorded_after_read_boundary(monkeypat
     assert after["tradability_status"] == "trading_ohlc"
 
 
-def test_same_current_mapping_new_signal_is_not_hidden_by_old_actual(monkeypatch):
-    import db.database as database
+def test_same_current_mapping_new_signal_is_not_hidden_by_old_actual(equity_db, monkeypatch):
     from services.event_radar_query import load_event_radar
 
-    database.init_db()
-    _seed_equity(database)
     first_at = _ts("2026-07-13 10:00")
     link = "https://example.com/same-current-mapping-new-signal"
-    monkeypatch.setattr(database.time, "time", lambda: first_at)
-    assert database.store_backtest_signal(_signal(link, first_at))
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    monkeypatch.setattr(equity_db.time, "time", lambda: first_at)
+    assert equity_db.store_backtest_signal(_signal(link, first_at))
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 1,
         "materialized": 1,
     }
 
     second_at = _ts("2026-07-15 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: second_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: second_at)
+    assert equity_db.store_backtest_signal(
         {**_signal(link, second_at), "revision_key": "follow-up"}
     )
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         signals = conn.execute(
             "SELECT signal.id, signal.event_id, frozen.mapping_id, "
             "frozen.mapping_revision FROM backtest_signals AS signal "
@@ -629,37 +557,27 @@ def test_same_current_mapping_new_signal_is_not_hidden_by_old_actual(monkeypatch
     assert {item["mapping_current"] for item in t1} == {True}
 
 
-def test_folded_materialized_mappings_do_not_reappear_as_false_pending(monkeypatch):
-    import db.database as database
+def test_folded_materialized_mappings_do_not_reappear_as_false_pending(equity_db, monkeypatch):
     from db.event_core import merge_events
     from services.event_radar_query import load_event_radar
 
-    database.init_db()
-    _seed_equity(database)
     first_at = _ts("2026-07-13 10:00")
     second_at = _ts("2026-07-13 10:01")
-    monkeypatch.setattr(database.time, "time", lambda: first_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: first_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/folded-actual-one", first_at)
     )
-    monkeypatch.setattr(database.time, "time", lambda: second_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: second_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/folded-actual-two", second_at)
     )
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 2,
         "materialized": 2,
     }
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         event_ids = [
             str(row[0])
             for row in conn.execute(
@@ -688,17 +606,13 @@ def test_folded_materialized_mappings_do_not_reappear_as_false_pending(monkeypat
     assert t1[0]["mapping_current"] is True
 
 
-def test_after_close_signal_uses_event_day_close_and_recovers_due_backlog(monkeypatch):
-    import db.database as database
-
-    database.init_db()
-    _seed_equity(database)
+def test_after_close_signal_uses_event_day_close_and_recovers_due_backlog(equity_db, monkeypatch):
     available_at = _ts("2026-07-13 15:10")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
-    database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
+    equity_db.store_backtest_signal(
         _signal("https://example.com/after-close", available_at)
     )
-    database.store_future_prices(
+    equity_db.store_future_prices(
         [
             _price(EQUITY_SYMBOL, "2026-07-13", 90),
             _price(EQUITY_SYMBOL, "2026-07-14", 100),
@@ -712,7 +626,7 @@ def test_after_close_signal_uses_event_day_close_and_recovers_due_backlog(monkey
             _price("sh000300", "2026-07-17", 1020),
         ]
     )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-17 16:00"))
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-17 16:00"))
 
     # A signal observed after close uses the next session close as the
     # event-study baseline.  A later run catches up every due configured
@@ -721,7 +635,7 @@ def test_after_close_signal_uses_event_day_close_and_recovers_due_backlog(monkey
         "eligible": 2,
         "materialized": 2,
     }
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         rows = conn.execute(
             "SELECT horizon, baseline_price, gross_return, baseline_at "
             "FROM event_outcomes ORDER BY horizon"
@@ -733,15 +647,11 @@ def test_after_close_signal_uses_event_day_close_and_recovers_due_backlog(monkey
         assert all(row[3] == _ts("2026-07-14 15:00") for row in rows)
 
 
-def test_latest_retraction_does_not_resurrect_older_selected_revision(monkeypatch):
-    import db.database as database
-
-    database.init_db()
-    _seed_equity(database)
+def test_latest_retraction_does_not_resurrect_older_selected_revision(equity_db, monkeypatch):
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
     base = _signal("https://example.com/retracted", available_at)
-    assert database.store_backtest_signal(base)
+    assert equity_db.store_backtest_signal(base)
     retracted = {
         **base,
         "available_at": available_at + 60,
@@ -752,33 +662,22 @@ def test_latest_retraction_does_not_resurrect_older_selected_revision(monkeypatc
         "signal_stage": "radar",
         "selected": False,
     }
-    monkeypatch.setattr(database.time, "time", lambda: available_at + 60)
-    assert database.store_backtest_signal(retracted)
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at + 60)
+    assert equity_db.store_backtest_signal(retracted)
+    _store_two_day_prices(equity_db)
 
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 0,
         "materialized": 0,
     }
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM event_outcomes").fetchone()[0] == 0
 
 
-def test_materializes_exact_four_horizons_for_real_equity(monkeypatch):
-    import db.database as database
-
-    database.init_db()
-    _seed_equity(database)
+def test_materializes_exact_four_horizons_for_real_equity(equity_db, monkeypatch):
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/four-horizons", available_at)
     )
     prices = []
@@ -792,14 +691,14 @@ def test_materializes_exact_four_horizons_for_real_equity(monkeypatch):
                 _price(symbol, "2026-08-10", base * 1.20),
             ]
         )
-    database.store_future_prices(prices)
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-08-10 16:00"))
+    equity_db.store_future_prices(prices)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-08-10 16:00"))
 
     assert materialize_event_outcomes("2026-08-10") == {
         "eligible": 4,
         "materialized": 4,
     }
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         rows = conn.execute(
             "SELECT horizon, security_id, benchmark_security_id, method_version, "
             "observation_state FROM event_outcomes ORDER BY measured_at"
@@ -813,19 +712,16 @@ def test_materializes_exact_four_horizons_for_real_equity(monkeypatch):
         assert all(row[4] == "complete" for row in rows)
 
 
-def test_signal_freezes_exact_mapping_and_automated_revision_inherits_it(monkeypatch):
+def test_signal_freezes_exact_mapping_and_automated_revision_inherits_it(equity_db, monkeypatch):
     import sqlite3
 
-    import db.database as database
 
-    database.init_db()
-    _seed_equity(database)
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
     base = _signal("https://example.com/frozen-snapshot", available_at)
-    assert database.store_backtest_signal(base)
+    assert equity_db.store_backtest_signal(base)
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         frozen = conn.execute(
             "SELECT ledger_signal_id, mapping_id, event_id, security_id, "
             "mapping_revision, signal_available_at, captured_at "
@@ -840,7 +736,7 @@ def test_signal_freezes_exact_mapping_and_automated_revision_inherits_it(monkeyp
             )
 
     revised_at = available_at + 60
-    monkeypatch.setattr(database.time, "time", lambda: revised_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: revised_at)
     revision = {
         **base,
         "available_at": revised_at,
@@ -853,8 +749,8 @@ def test_signal_freezes_exact_mapping_and_automated_revision_inherits_it(monkeyp
         # A later automated stage does not receive the original candidates.
         "security_candidates": [],
     }
-    assert database.store_backtest_signal(revision)
-    with database.get_connection() as conn:
+    assert equity_db.store_backtest_signal(revision)
+    with equity_db.get_connection() as conn:
         rows = conn.execute(
             "SELECT frozen.ledger_signal_id, frozen.mapping_id "
             "FROM backtest_signal_securities AS frozen ORDER BY frozen.ledger_signal_id"
@@ -863,22 +759,17 @@ def test_signal_freezes_exact_mapping_and_automated_revision_inherits_it(monkeyp
         assert rows[0][1] == rows[1][1]
 
 
-def test_automated_revision_after_event_merge_keeps_frozen_mapping_identity(
-    monkeypatch,
-):
-    import db.database as database
+def test_automated_revision_after_event_merge_keeps_frozen_mapping_identity(equity_db, monkeypatch):
     from db.event_core import merge_events, resolve_or_create_event
 
-    database.init_db()
-    _seed_equity(database)
     available_at = _ts("2026-07-13 10:00")
     link = "https://example.com/frozen-merge-radar"
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
     base = _signal(link, available_at)
-    assert database.store_backtest_signal(base)
+    assert equity_db.store_backtest_signal(base)
 
     revised_at = available_at + 60
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         base_row = conn.execute(
             "SELECT id, event_id, event_version, event_mapping_id "
             "FROM backtest_signals WHERE link = ?",
@@ -917,7 +808,7 @@ def test_automated_revision_after_event_merge_keeps_frozen_mapping_identity(
         )
         conn.commit()
 
-    monkeypatch.setattr(database.time, "time", lambda: revised_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: revised_at)
     revision = {
         **base,
         "available_at": revised_at,
@@ -933,9 +824,9 @@ def test_automated_revision_after_event_merge_keeps_frozen_mapping_identity(
         "event_version": target_version,
         "security_candidates": [],
     }
-    assert database.store_backtest_signal(revision)
+    assert equity_db.store_backtest_signal(revision)
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         rows = conn.execute(
             "SELECT id, event_id, event_mapping_id FROM backtest_signals "
             "WHERE link = ? ORDER BY id",
@@ -955,29 +846,26 @@ def test_automated_revision_after_event_merge_keeps_frozen_mapping_identity(
         assert inherited_mapping_ids == frozen_mapping_ids
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
-    state = database.get_backtest_signal_states([link], "strategy-v1")[link][
+    state = equity_db.get_backtest_signal_states([link], "strategy-v1")[link][
         "latest"
     ]
     assert state["event_id"] == target_event_id
     assert state["recorded_event_id"] == source_event_id
 
 
-def test_mapping_added_after_signal_cannot_create_v5_outcome(monkeypatch):
-    import db.database as database
+def test_mapping_added_after_signal_cannot_create_v5_outcome(equity_db, monkeypatch):
     from db.event_core import upsert_event_security
 
-    database.init_db()
-    _seed_equity(database)
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
     signal = {
         **_signal("https://example.com/late-mapping", available_at),
         "raw_title": "没有证券名称的宏观事件",
         "mapped_theme": "宏观",
         "security_candidates": [],
     }
-    assert database.store_backtest_signal(signal)
-    with database.get_connection() as conn:
+    assert equity_db.store_backtest_signal(signal)
+    with equity_db.get_connection() as conn:
         event_id = conn.execute(
             "SELECT event_id FROM backtest_signals LIMIT 1"
         ).fetchone()[0]
@@ -997,32 +885,22 @@ def test_mapping_added_after_signal_cannot_create_v5_outcome(monkeypatch):
             now=available_at + 3600,
         )
         conn.commit()
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
+    _store_two_day_prices(equity_db)
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 0,
         "materialized": 0,
     }
 
 
-def test_retired_but_frozen_mapping_still_materializes(monkeypatch):
-    import db.database as database
+def test_retired_but_frozen_mapping_still_materializes(equity_db, monkeypatch):
     from db.event_core import upsert_event_security
 
-    database.init_db()
-    _seed_equity(database)
     available_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: available_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: available_at)
+    assert equity_db.store_backtest_signal(
         _signal("https://example.com/retired-frozen", available_at)
     )
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         frozen_mapping_id, event_id = conn.execute(
             "SELECT mapping_id, event_id FROM backtest_signal_securities LIMIT 1"
         ).fetchone()
@@ -1044,20 +922,13 @@ def test_retired_but_frozen_mapping_still_materializes(monkeypatch):
             (frozen_mapping_id,),
         ).fetchone()[0] == 0
         conn.commit()
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 1,
         "materialized": 1,
     }
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         assert conn.execute(
             "SELECT mapping_id FROM event_outcomes LIMIT 1"
         ).fetchone()[0] == frozen_mapping_id
@@ -1076,32 +947,38 @@ def test_retired_but_frozen_mapping_still_materializes(monkeypatch):
     assert outcome["direction_hit_rate"] is None
 
 
-def test_retired_mapping_outcome_does_not_enter_reactivated_cohort(monkeypatch):
-    import db.database as database
+def _revise_mapping(conn, event_id):
     from db.event_core import upsert_event_security
+
+    return upsert_event_security(
+        conn,
+        event_id,
+        EQUITY_ID,
+        relation_type="direct",
+        direction="看空",
+        confidence=0.95,
+        relevance=10.0,
+        rationale="中间规则修订",
+        mapping_version="asset-map:v2",
+        now=_ts("2026-07-15 09:00"),
+    )
+
+
+def test_retired_mapping_outcome_does_not_enter_reactivated_cohort(equity_db, monkeypatch):
     from services.event_radar_query import load_event_radar
 
-    database.init_db()
-    _seed_equity(database)
     first_at = _ts("2026-07-13 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: first_at)
+    monkeypatch.setattr(equity_db.time, "time", lambda: first_at)
     link = "https://example.com/reactivated-mapping-cohort"
-    assert database.store_backtest_signal(_signal(link, first_at))
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    assert equity_db.store_backtest_signal(_signal(link, first_at))
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 1,
         "materialized": 1,
     }
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         event_id = str(
             conn.execute("SELECT event_id FROM backtest_signals LIMIT 1").fetchone()[0]
         )
@@ -1110,24 +987,13 @@ def test_retired_mapping_outcome_does_not_enter_reactivated_cohort(monkeypatch):
                 "SELECT mapping_id FROM backtest_signal_securities LIMIT 1"
             ).fetchone()[0]
         )
-        replacement = upsert_event_security(
-            conn,
-            event_id,
-            EQUITY_ID,
-            relation_type="direct",
-            direction="看空",
-            confidence=0.95,
-            relevance=10.0,
-            rationale="中间规则修订",
-            mapping_version="asset-map:v2",
-            now=_ts("2026-07-15 09:00"),
-        )
+        replacement = _revise_mapping(conn, event_id)
         assert replacement != old_mapping_id
         conn.commit()
 
     second_at = _ts("2026-07-15 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: second_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: second_at)
+    assert equity_db.store_backtest_signal(
         {**_signal(link, second_at), "revision_key": "reactivated"}
     )
     pending_t1 = [
@@ -1142,7 +1008,7 @@ def test_retired_mapping_outcome_does_not_enter_reactivated_cohort(monkeypatch):
         for item in pending_t1
     } == {(True, False), (False, True)}
 
-    database.store_future_prices(
+    equity_db.store_future_prices(
         [
             _price(EQUITY_SYMBOL, "2026-07-15", 112),
             _price(EQUITY_SYMBOL, "2026-07-16", 115),
@@ -1150,7 +1016,7 @@ def test_retired_mapping_outcome_does_not_enter_reactivated_cohort(monkeypatch):
             _price("sh000300", "2026-07-16", 1030),
         ]
     )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-16 16:00"))
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-16 16:00"))
     assert materialize_event_outcomes("2026-07-16") == {
         "eligible": 1,
         "materialized": 1,
@@ -1168,35 +1034,22 @@ def test_retired_mapping_outcome_does_not_enter_reactivated_cohort(monkeypatch):
     assert current["direction_hit_rate"] is None
 
 
-def test_distinct_link_reactivation_materializes_current_mapping_and_keeps_history(
-    monkeypatch,
-):
-    import db.database as database
-    from db.event_core import upsert_event_security
+def test_distinct_link_reactivation_materializes_current_mapping_and_keeps_history(equity_db, monkeypatch):
     from services.event_radar_query import load_event_radar
 
-    database.init_db()
-    _seed_equity(database)
     first_at = _ts("2026-07-13 10:00")
     first_link = "https://example.com/reactivated-mapping-old-source"
     second_link = "https://example.com/reactivated-mapping-new-source"
-    monkeypatch.setattr(database.time, "time", lambda: first_at)
-    assert database.store_backtest_signal(_signal(first_link, first_at))
-    database.store_future_prices(
-        [
-            _price(EQUITY_SYMBOL, "2026-07-13", 100),
-            _price(EQUITY_SYMBOL, "2026-07-14", 110),
-            _price("sh000300", "2026-07-13", 1000),
-            _price("sh000300", "2026-07-14", 1010),
-        ]
-    )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-14 16:00"))
+    monkeypatch.setattr(equity_db.time, "time", lambda: first_at)
+    assert equity_db.store_backtest_signal(_signal(first_link, first_at))
+    _store_two_day_prices(equity_db)
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-14 16:00"))
     assert materialize_event_outcomes("2026-07-14") == {
         "eligible": 1,
         "materialized": 1,
     }
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         old_signal = conn.execute(
             "SELECT signal.id, signal.event_id, frozen.mapping_id, "
             "frozen.mapping_revision FROM backtest_signals AS signal "
@@ -1216,27 +1069,16 @@ def test_distinct_link_reactivation_materializes_current_mapping_and_keeps_histo
             ).fetchall()
         }
         assert old_outcome_revisions
-        intermediate_mapping_id = upsert_event_security(
-            conn,
-            event_id,
-            EQUITY_ID,
-            relation_type="direct",
-            direction="看空",
-            confidence=0.95,
-            relevance=10.0,
-            rationale="中间规则修订",
-            mapping_version="asset-map:v2",
-            now=_ts("2026-07-15 09:00"),
-        )
+        intermediate_mapping_id = _revise_mapping(conn, event_id)
         assert intermediate_mapping_id != old_mapping_id
         conn.commit()
 
     second_at = _ts("2026-07-15 10:00")
-    monkeypatch.setattr(database.time, "time", lambda: second_at)
-    assert database.store_backtest_signal(
+    monkeypatch.setattr(equity_db.time, "time", lambda: second_at)
+    assert equity_db.store_backtest_signal(
         {**_signal(second_link, second_at), "event_id": event_id}
     )
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         new_signal = conn.execute(
             "SELECT signal.id, frozen.mapping_id, frozen.mapping_revision "
             "FROM backtest_signals AS signal "
@@ -1262,7 +1104,7 @@ def test_distinct_link_reactivation_materializes_current_mapping_and_keeps_histo
             new_mapping_id: 1,
         }
 
-    database.store_future_prices(
+    equity_db.store_future_prices(
         [
             _price(EQUITY_SYMBOL, "2026-07-15", 112),
             _price(EQUITY_SYMBOL, "2026-07-16", 115),
@@ -1270,11 +1112,11 @@ def test_distinct_link_reactivation_materializes_current_mapping_and_keeps_histo
             _price("sh000300", "2026-07-16", 1030),
         ]
     )
-    monkeypatch.setattr(database.time, "time", lambda: _ts("2026-07-16 16:00"))
+    monkeypatch.setattr(equity_db.time, "time", lambda: _ts("2026-07-16 16:00"))
     result = materialize_event_outcomes("2026-07-16")
     assert result["materialized"] >= 1
 
-    with database.get_connection() as conn:
+    with equity_db.get_connection() as conn:
         current_outcome = conn.execute(
             "SELECT mapping_revision, signal_ledger_id FROM event_outcomes "
             "WHERE mapping_id = ? AND horizon = 'T+1' AND is_current = 1",
@@ -1309,188 +1151,50 @@ def test_distinct_link_reactivation_materializes_current_mapping_and_keeps_histo
     } == {(False, 1), (True, 1)}
 
 
-# ============================================================================
-
-
-# ============================================================================
-# Boundary and Error Handling Tests (P2 Phase 2) - Fixed
-# ============================================================================
-
-
-def test_baseline_trade_date_with_zero_timestamp():
-    """Test baseline_trade_date with zero timestamp."""
+@pytest.mark.parametrize("available_at", [0, -1000])
+def test_baseline_trade_date_rejects_nonpositive_timestamps(available_at):
     from services.event_outcomes import baseline_trade_date
-    result = baseline_trade_date(available_at=0)
-    # Should handle gracefully
-    assert result is None or isinstance(result, str)
 
-
-def test_baseline_trade_date_with_negative_timestamp():
-    """Test baseline_trade_date with negative timestamp."""
-    from services.event_outcomes import baseline_trade_date
-    result = baseline_trade_date(available_at=-1000)
-    # Should handle gracefully
-    assert result is None or isinstance(result, str)
-
-
+    assert baseline_trade_date(available_at) is None
 
 
 def test_horizon_trade_date_with_invalid_date():
-    """Test horizon_trade_date with invalid date format."""
     from services.event_outcomes import horizon_trade_date
-    try:
-        result = horizon_trade_date(baseline_date="invalid-date", offset=1)
-        assert result is None or isinstance(result, str)
-    except (ValueError, Exception):
-        pass
+
+    assert horizon_trade_date("invalid-date", 1) is None
 
 
-def test_direction_hit_for_return_with_zero_return():
-    """Test direction_hit_for_return with zero return."""
-    from services.event_outcomes import direction_hit_for_return
-    result = direction_hit_for_return(direction="看多", gross_return=0.0)
-    assert result is False or result is None
-
-
-def test_direction_hit_for_return_with_extreme_return():
-    """Test direction_hit_for_return with extreme return value."""
-    from services.event_outcomes import direction_hit_for_return
-    result = direction_hit_for_return(direction="看多", gross_return=999999.0)
-    assert isinstance(result, (bool, type(None)))
-
-
-def test_direction_hit_for_return_with_invalid_direction():
-    """Test direction_hit_for_return with invalid direction."""
-    from services.event_outcomes import direction_hit_for_return
-    result = direction_hit_for_return(direction="invalid", gross_return=0.05)
-    assert result is None or isinstance(result, bool)
-
-
-def test_normalize_mapping_relation_with_none():
-    """Test normalize_mapping_relation with None."""
-    from services.event_outcomes import normalize_mapping_relation
-    result = normalize_mapping_relation(value=None)
-    assert isinstance(result, str)
-
-
-def test_normalize_mapping_relation_with_empty_string():
-    """Test normalize_mapping_relation with empty string."""
-    from services.event_outcomes import normalize_mapping_relation
-    result = normalize_mapping_relation(value="")
-    assert isinstance(result, str)
-
-
-def test_normalize_mapping_relation_with_integer():
-    """Test normalize_mapping_relation with integer."""
-    from services.event_outcomes import normalize_mapping_relation
-    result = normalize_mapping_relation(value=123)
-    assert isinstance(result, str)
-
-
-
-def test_materialize_event_outcomes_with_invalid_date():
-    """Test materialize_event_outcomes with invalid date format."""
-    from services.event_outcomes import materialize_event_outcomes
-    try:
-        result = materialize_event_outcomes(target_date="invalid-date")
-        assert isinstance(result, dict)
-    except (ValueError, Exception):
-        pass
-
-
-
-
-
-def test_horizon_trade_date_with_zero_offset():
-    """Test horizon_trade_date with zero offset."""
+@pytest.mark.parametrize("offset", [0, -5])
+def test_horizon_trade_date_rejects_invalid_offset(offset):
     from services.event_outcomes import horizon_trade_date
-    try:
-        result = horizon_trade_date(baseline_date="2024-01-15", offset=0)
-        # offset=0 may raise ValueError for invalid horizon
-        assert result is None or isinstance(result, str)
-    except ValueError:
-        # Expected for invalid horizon value
-        pass
+
+    with pytest.raises(ValueError, match="outcome horizon"):
+        horizon_trade_date("2024-01-15", offset)
 
 
-def test_horizon_trade_date_with_negative_offset():
-    """Test horizon_trade_date with negative offset."""
-    from services.event_outcomes import horizon_trade_date
-    try:
-        result = horizon_trade_date(baseline_date="2024-01-15", offset=-5)
-        # Negative offset may raise ValueError
-        assert result is None or isinstance(result, str)
-    except ValueError:
-        # Expected for invalid horizon value
-        pass
+@pytest.mark.parametrize("direction,gross_return,expected", [
+    ("看多", 0.0, False), ("看多", 999999.0, True), ("invalid", 0.05, None),
+])
+def test_direction_hit_for_return_boundaries(direction, gross_return, expected):
+    from services.event_outcomes import direction_hit_for_return
+
+    assert direction_hit_for_return(direction, gross_return) is expected
 
 
-def test_materialize_event_outcomes_with_none_target_date():
-    """Test materialize_event_outcomes with None target_date (uses today)."""
-    from services.event_outcomes import materialize_event_outcomes
-    try:
-        result = materialize_event_outcomes(target_date=None)
-        assert isinstance(result, dict)
-    except Exception:
-        # May fail if database not available
-        pass
+@pytest.mark.parametrize("value", [None, "", 123])
+def test_unknown_mapping_relations_normalize_to_empty(value):
+    from services.event_outcomes import normalize_mapping_relation
+
+    assert normalize_mapping_relation(value) == ""
 
 
-def test_materialize_event_outcomes_with_future_date():
-    """Test materialize_event_outcomes with future date."""
-    from services.event_outcomes import materialize_event_outcomes
-    try:
-        result = materialize_event_outcomes(target_date="2099-12-31")
-        assert isinstance(result, dict)
-    except Exception:
-        # May fail if database not available
-        pass
+@pytest.mark.parametrize("target_date", ["invalid-date", None, "2099-12-31", "2000-01-01"])
+def test_empty_database_materializes_no_outcomes(database, target_date):
+    assert materialize_event_outcomes(target_date) == {"eligible": 0, "materialized": 0}
 
 
-def test_materialize_event_outcomes_with_past_date():
-    """Test materialize_event_outcomes with very old date."""
-    from services.event_outcomes import materialize_event_outcomes
-    try:
-        result = materialize_event_outcomes(target_date="2000-01-01")
-        assert isinstance(result, dict)
-    except Exception:
-        # May fail if database not available or no data
-        pass
+def test_uninitialized_database_does_not_silently_hide_missing_outcomes():
+    import sqlite3
 
-
-def test_build_score_bridge_preview_with_empty_artifact():
-    """Test build_score_bridge_preview with minimal inputs."""
-    from services.quality_bridge import build_score_bridge_preview
-    import tempfile
-    from pathlib import Path
-    
-    # Create temp empty file
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".db", delete=False) as f:
-        temp_path = f.name
-    
-    try:
-        result = build_score_bridge_preview(
-            artifact_path=temp_path,
-            artifact_sha256="test-hash",
-            target_strategy_version="v1",
-            target_mapping_version="v1"
-        )
-        assert isinstance(result, (dict, type(None)))
-    except Exception:
-        # Expected to fail with invalid artifact
-        pass
-    finally:
-        Path(temp_path).unlink(missing_ok=True)
-
-
-def test_hash_file_with_nonexistent_file():
-    """Test _hash_file with nonexistent file returns empty string."""
-    from pathlib import Path
-    from services.quality_bridge import _hash_file
-    try:
-        result = _hash_file(Path("/nonexistent/file.txt"))
-        # Should return empty string on error
-        assert result == ""
-    except FileNotFoundError:
-        # Acceptable to raise
-        pass
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        materialize_event_outcomes()

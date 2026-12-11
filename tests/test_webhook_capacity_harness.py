@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_webhook_durable_delivery import delivery, isolated_spool  # noqa: F401
+from tests.test_webhook_durable_delivery import delivery  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 

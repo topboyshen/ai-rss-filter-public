@@ -11,10 +11,9 @@ from core import processor
 from tests.test_natural_score_continuation import (
     FEED, LINK, SUMMARY, TITLE, _record, _rows, pipeline,  # noqa: F401
 )
-from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
-from tests.test_webhook_score_batch_deferral import _clear_owner_memory
+from webhook_spool_support import _claim, _clear_owner_memory, _finish
 from tests.test_webhook_terminal_batch import (
-    LATER, _claim, _finish, _terminal, terminal_batch,  # noqa: F401
+    LATER, _terminal, terminal_batch,  # noqa: F401
 )
 
 

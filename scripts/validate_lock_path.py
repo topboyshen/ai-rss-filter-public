@@ -5,7 +5,8 @@ import stat
 import sys
 
 
-def validate_lock_path(path: str, raw_fd: str = "") -> None:
+def validate_lock_path(path: str, raw_fd: str = "", *, owner_only: bool = False) -> None:
+    """Cron triggers are private. Worker and release locks may also be readable."""
     euid = os.geteuid()
     if not os.path.isabs(path):
         raise SystemExit("lock path must be absolute")
@@ -32,6 +33,8 @@ def validate_lock_path(path: str, raw_fd: str = "") -> None:
         raise SystemExit("lock must be a regular non-symlink file")
     if path_stat.st_uid != euid:
         raise SystemExit("lock must be owned by the effective user")
+    if owner_only and stat.S_IMODE(path_stat.st_mode) & 0o077:
+        raise SystemExit("lock must be owner-only")
     if stat.S_IMODE(path_stat.st_mode) & 0o022:
         raise SystemExit("lock must not be group/world-writable")
     if raw_fd:
@@ -48,9 +51,12 @@ def validate_lock_path(path: str, raw_fd: str = "") -> None:
             raise SystemExit("lock changed while it was being opened")
         if descriptor_stat.st_uid != euid:
             raise SystemExit("opened lock is not owned by the effective user")
+        if owner_only and stat.S_IMODE(descriptor_stat.st_mode) & 0o077:
+            raise SystemExit("opened lock must be owner-only")
         if stat.S_IMODE(descriptor_stat.st_mode) & 0o022:
             raise SystemExit("opened lock is group/world-writable")
 
 
 if __name__ == "__main__":
-    validate_lock_path(*sys.argv[1:])
+    private = sys.argv[1:2] == ["--owner-only"]
+    validate_lock_path(*(sys.argv[2:] if private else sys.argv[1:]), owner_only=private)
