@@ -120,7 +120,8 @@ def _plan(plan):
 
 def _contract_context(permit, plan, *, active):
     contract_path = Path(permit["config"]["private_contract_path"])
-    contract, _manifest, digest = private.load(contract_path, ROOT, require_fresh=active)
+    contract, manifest, digest = private.load(contract_path, ROOT, require_fresh=active)
+    lifecycle.require_workbench_off(contract, manifest)
     source = permit["source"]
     gate._require(contract["source_sha"] == source["revision"] == plan["source_sha"]
                   and contract["source_tree"] == source["tree"] and digest == source["private_contract_sha256"]

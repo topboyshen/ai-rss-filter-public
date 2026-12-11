@@ -1,0 +1,350 @@
+"""Offline producer lifecycle. Only synthetic files, systemd state and Docker rows."""
+from contextlib import contextmanager
+import hashlib
+import os
+import time
+
+import pytest
+
+from scripts import legacy_producer_control as control
+from services.production_release_lock import retained_release_lock
+from test_production_legacy_takeover import case as legacy_case, save  # noqa: F401
+
+legacy, gate = control.legacy, control.gate
+
+
+@pytest.fixture
+def open_window(legacy_case, monkeypatch):  # noqa: F811 (shared pytest fixture)
+    p = legacy_case
+    base = p.evidence.parent
+    release_path = base / "release.lock"
+    release_path.touch(mode=0o600)
+    root = base / "producers"
+    root.mkdir(mode=0o700)
+    original_line = b"* * * * * /synthetic/refresh\n"
+    paused = b"# schedule-guard paused " + hashlib.sha256(original_line).hexdigest().encode() + b"\n"
+    original = p.before + original_line
+    p.plan["cron"]["before"] = save(base / "staged", p.before + paused)
+    p.plan["cron"]["after_sha256"] = hashlib.sha256(p.after + paused).hexdigest()
+    save(p.path, p.plan)
+    p.state.cron = original
+    p.state.timers = {"synthetic-clock.timer": {"enabled": True, "active": True}}
+    p.state.ngeneration = 1
+    p.state.actions = []
+    p.state.reload_ok = True
+    policies = {}
+    for role, row in p.state.rows.items():
+        policy = {"Name": "unless-stopped", "MaximumRetryCount": 0}
+        if role == "worker":
+            policy = {"Name": "on-failure", "MaximumRetryCount": 3}
+        if role == "api":
+            policy = dict(control.NO_RESTART)
+        policies[role] = dict(policy)
+        row["HostConfig"]["RestartPolicy"] = policy
+
+    original_bound = legacy._bound
+    original_metadata = legacy._metadata
+    def bound(rec, *, executable=False):
+        if rec["path"] in ("/usr/bin/systemctl", "/usr/bin/busctl"):
+            return b""
+        return original_bound(rec, executable=executable)
+    def metadata(rec):
+        if rec["path"] not in ("/usr/bin/systemctl", "/usr/bin/busctl"):
+            original_metadata(rec)
+    monkeypatch.setattr(legacy, "_bound", bound)
+    monkeypatch.setattr(legacy, "_metadata", metadata)
+    monkeypatch.setattr(control.ProducerControl, "_timer", lambda self, name: dict(p.state.timers[name]))
+
+    def run(self, cmd):
+        p.state.actions.append(cmd)
+        if cmd[1] == "update":
+            policy = cmd[2].removeprefix("--restart=").split(":")
+            row = next(row for row in p.state.rows.values() if row["Id"] == cmd[-1])
+            row["HostConfig"]["RestartPolicy"] = {"Name": policy[0], "MaximumRetryCount": int(policy[1]) if len(policy) > 1 else 0}
+        else:
+            action, name = cmd[1:]
+            assert action in ("enable", "disable", "start", "stop")
+            field = "enabled" if action in ("enable", "disable") else "active"
+            p.state.timers[name][field] = action in ("enable", "start")
+        return b""
+    monkeypatch.setattr(legacy.NativeTransport, "_run", run)
+    def install(self, binary, path):
+        p.install(self, binary, path)
+        p.state.ngeneration += 1
+    def generation(self, raw):
+        assert raw == p.state.cron
+        return str(p.state.ngeneration)
+    monkeypatch.setattr(legacy.NativeTransport, "cron_install", install)
+    monkeypatch.setattr(legacy.NativeTransport, "cron_generation", generation)
+    monkeypatch.setattr(legacy.NativeTransport, "cron_reload", lambda *args: {"source": "cron"} if p.state.reload_ok else None)
+    p.root, p.release_path = root, release_path
+    original_record = save(base / "full", original)
+    @contextmanager
+    def open_operation():
+        with retained_release_lock(release_path) as release, legacy.locked_takeover(p.path, p.evidence) as cap:
+            plan = {"legacy_sha256": gate._hash(cap.plan), "release_lock": release.identity,
+                    "source_sha256": control.source_sha256(), "original_cron": original_record,
+                    "systemctl": {"path": "/usr/bin/systemctl"}, "busctl": {"path": "/usr/bin/busctl"},
+                    "restart_policies": policies, "state_directory": control.file_identity(root, directory=True),
+                    "timers": {name: {"timer_sha256": "a" * 64, "service_sha256": "b" * 64,
+                             "next_us": p.state.due, "persistent": False, "stamp_mtime_ns": 0} for name in p.state.timers}}
+            yield control.ProducerControl(cap, release, plan, root), p
+    p.state.due = time.time_ns() // 1000 + 3600 * 1000000
+    return open_operation
+
+
+@pytest.fixture
+def window(open_window):
+    with open_window() as pair:
+        yield pair
+
+
+def test_restart_reacquires_both_locks_and_only_queries_original_operation(open_window):
+    with open_window() as (first, state):
+        assert first.hold() == "held"
+        mutations = len(state.state.actions), len(state.state.calls)
+    with pytest.raises(gate.AdmissionError, match="not live"):
+        first.query()
+    with open_window() as (second, state):
+        assert second.query() == "held"
+        assert mutations == (len(state.state.actions), len(state.state.calls))
+        with pytest.raises(gate.AdmissionError, match="already attempted"):
+            second.hold()
+        assert second.withdraw(lambda: None) == "withdrawn"
+
+
+def test_hold_reconnect_cold_and_never_reopen_after_term(window):
+    guard, p = window
+    assert guard.hold() == "held"
+    assert all(row["HostConfig"]["RestartPolicy"] == control.NO_RESTART for row in p.state.rows.values())
+    assert list(p.state.timers.values()) == [{"active": False, "enabled": False}]
+    reconnect = control.ProducerControl(guard.cap, guard.release, guard.p, p.root)
+    assert reconnect.query() == "held"
+    assert reconnect.cap.stop()["status"] == "registered_legacy_runtime_stopped"
+    assert reconnect.query() == "held"
+    assert len([call for call in p.state.calls if call[0] == "cron_install"]) == 1
+    mutations = len(p.state.actions), len(p.state.calls)
+    with pytest.raises(gate.AdmissionError, match="termination"):
+        reconnect.withdraw(lambda: None)
+    assert mutations == (len(p.state.actions), len(p.state.calls))
+
+
+def test_withdraw_confirms_original_table_reload_and_exact_retry_count(window):
+    guard, p = window
+    assert guard.hold() == "held"
+    assert guard.withdraw(lambda: None) == "withdrawn"
+    assert len(p.state.calls) == 2
+    assert p.state.cron == guard.original
+    assert guard._has("withdraw.cron.confirmed")
+    assert p.state.rows["worker"]["HostConfig"]["RestartPolicy"] == {"Name": "on-failure", "MaximumRetryCount": 3}
+    assert list(p.state.timers.values()) == [{"active": True, "enabled": True}]
+    assert guard.query() == "withdrawn"
+    with pytest.raises(gate.AdmissionError, match="already attempted"):
+        guard.withdraw(lambda: None)
+    p.state.ngeneration += 1
+    with pytest.raises(gate.AdmissionError, match="generation changed"):
+        guard.query()
+
+
+def test_withdraw_after_cold_cron_adoption_before_first_term(window, monkeypatch):
+    guard, p = window
+    guard.hold()
+    original = guard.cap._observe
+    def interrupt(phase):
+        if phase == "sender":
+            raise InterruptedError
+        return original(phase)
+    monkeypatch.setattr(guard.cap, "_observe", interrupt)
+    with pytest.raises(InterruptedError):
+        guard.cap.stop()
+    assert len(p.state.calls) == 1
+    assert guard.query() == "held"
+    assert guard.withdraw(lambda: None) == "withdrawn"
+    assert p.state.cron == guard.original
+
+
+def test_lost_ack_after_timer_disable_allows_only_exact_undo(window, monkeypatch):
+    guard, p = window
+    run = guard.cap.transport._run
+    def disconnect(command):
+        run(command)
+        raise ConnectionError("lost acknowledgement")
+    monkeypatch.setattr(guard.cap.transport, "_run", disconnect)
+    with pytest.raises(ConnectionError):
+        guard.hold()
+    monkeypatch.setattr(guard.cap.transport, "_run", run)
+    assert guard.query() == "partial"
+    assert guard.withdraw(lambda: None) == "withdrawn"
+    assert [command[1] for command in p.state.actions] == ["disable", "enable"]
+    assert len(p.state.calls) == 2 and p.state.cron == guard.original
+
+
+def test_unresolved_intent_cannot_reopen(window, monkeypatch):
+    guard, p = window
+    def uncertain(command):
+        raise TimeoutError
+    monkeypatch.setattr(guard.cap.transport, "_run", uncertain)
+    with pytest.raises(TimeoutError):
+        guard.hold()
+    with pytest.raises(gate.AdmissionError, match="unresolved"):
+        guard.withdraw(lambda: None)
+    assert len(p.state.calls) == 1 and p.state.cron == guard.cap.after and not guard._has("withdraw")
+
+
+@pytest.mark.parametrize("fault", ["ingress", "cron", "children", "boot", "deadline", "restart"])
+def test_unknown_or_unsuitable_state_does_not_reopen(window, fault, monkeypatch):
+    guard, p = window
+    guard.hold()
+    def ingress():
+        if fault == "ingress":
+            raise gate.AdmissionError("ingress unverified")
+    if fault == "cron":
+        p.state.cron += b"# external change\n"
+    elif fault == "children":
+        p.state.children = [{"pid": 10}]
+    elif fault == "boot":
+        monkeypatch.setattr(guard.cap.transport, "host_boot", lambda: "another-boot")
+    elif fault == "deadline":
+        monkeypatch.setattr(time, "time_ns", lambda: next(iter(guard.p["timers"].values()))["next_us"] * 1000)
+    elif fault == "restart":
+        p.state.rows["sender"]["RestartCount"] += 1
+    count = len(p.state.actions), len(p.state.calls)
+    with pytest.raises(gate.AdmissionError):
+        guard.withdraw(ingress)
+    assert count == (len(p.state.actions), len(p.state.calls))
+    if fault == "boot":
+        monkeypatch.setattr(guard.cap.transport, "host_boot", lambda: guard.cap.plan["host_boot_id"])
+
+
+def test_written_original_without_reload_has_no_success_receipt(window, monkeypatch):
+    guard, p = window
+    guard.hold()
+    p.state.reload_ok = False
+    monkeypatch.setattr(legacy, "CRON_RELOAD_SECONDS", 0)
+    with pytest.raises(gate.AdmissionUncertain, match="reload unconfirmed"):
+        guard.withdraw(lambda: None)
+    assert p.state.cron == guard.original
+    assert not guard._has("withdrawn") and guard.query() == "partial"
+
+
+def test_original_restart_policies_and_cron_inventory_strict():
+    with pytest.raises(gate.AdmissionError):
+        control._policy({"Name": "always", "MaximumRetryCount": True})
+    with pytest.raises(gate.AdmissionError):
+        control._table(b"@reboot /unreviewed\n", b"@reboot /unreviewed\n", b"@reboot /unreviewed\n")
+    with pytest.raises(gate.AdmissionError):
+        control._table(b"PATH=/bin\n", b"# replaced\n", b"# replaced\n")
+
+
+def test_native_timer_fingerprint_and_install_targets(tmp_path, monkeypatch):
+    monkeypatch.setattr(legacy, "ROOT_UID", os.geteuid())
+    unit = tmp_path / "test.timer"
+    for body, ok in [(b"[Install]\nWantedBy=timers.target\n", True),
+                     (b"[Install]\nWantedBy=timers.target\nAlso=other.timer\n", False)]:
+        unit.write_bytes(body)
+        if ok:
+            control._unit_file(unit, hashlib.sha256(body).hexdigest(), timer=True)
+        else:
+            with pytest.raises(gate.AdmissionError, match="installation targets"):
+                control._unit_file(unit, hashlib.sha256(body).hexdigest(), timer=True)
+
+
+@pytest.mark.parametrize("drift", ["", "unexpected-activation", "overdue", "service-busy", "boot-timer"])
+def test_native_systemd_readback_constrains_activation_and_clock(drift, monkeypatch):
+    from types import SimpleNamespace
+    name, svc = "sample-clock.timer", "sample-clock.service"
+    rows = {}
+    for unit in (name, svc):
+        rows[unit] = dict(Id=unit, LoadState="loaded", ActiveState="inactive", SubState="dead",
+                          UnitFileState="static", Job="", Transient="no", NeedDaemonReload="no",
+                          FragmentPath="/etc/systemd/system/" + unit, DropInPaths="")
+    rows[name].update(ActiveState="active", SubState="waiting", UnitFileState="enabled", Triggers=svc,
+                      Persistent="no", Unit=svc, WantedBy="timers.target", RequiredBy="", UpheldBy="",
+                      BoundBy="", RequisiteOf="", TriggeredBy="")
+    rows[svc].update(TriggeredBy=name, MainPID="0", ControlPID="0", Type="oneshot")
+    if drift == "unexpected-activation":
+        rows[name]["RequiredBy"] = "some-other.target"
+    if drift == "service-busy":
+        rows[svc]["MainPID"] = "7"
+    def run(argv):
+        if argv[0] == "/usr/bin/busctl":
+            assert argv[:6] == ["/usr/bin/busctl", "--system", "get-property", "org.freedesktop.systemd1",
+                               "/org/freedesktop/systemd1/unit/sample_2dclock_2etimer", "org.freedesktop.systemd1.Timer"]
+            if argv[-1] == "NextElapseUSecRealtime":
+                return b"t 12\n" if drift != "overdue" else b"t 8\n"
+            assert argv[-1] == "NextElapseUSecMonotonic"
+            return b"t 0\n" if drift != "boot-timer" else b"t 10\n"
+        assert argv[:4] == ["/usr/bin/systemctl", "--no-pager", "--all", "show"]
+        values = rows[argv[4]]
+        return "".join(f"{key}={values[key]}\n" for key in argv[5].removeprefix("--property=").split(",")).encode()
+    obj = control.ProducerControl.__new__(control.ProducerControl)
+    obj.cap = SimpleNamespace(transport=SimpleNamespace(_run=run))
+    obj.p = {"systemctl": {"path": "/usr/bin/systemctl"}, "busctl": {"path": "/usr/bin/busctl"},
+             "timers": {name: {"timer_sha256": "a" * 64, "service_sha256": "b" * 64, "persistent": False,
+                               "next_us": 12}}}
+    monkeypatch.setattr(control, "_unit_file", lambda *a, **k: None)
+    if drift:
+        with pytest.raises(gate.AdmissionError):
+            obj._timer(name)
+    else:
+        assert obj._timer(name) == {"active": True, "enabled": True}
+
+
+def test_same_bytes_installed_by_a_different_writer_cannot_be_overwritten(window):
+    guard, state = window
+    guard.hold()
+    state.state.ngeneration += 1
+    with pytest.raises(gate.AdmissionError, match="generation"):
+        guard.withdraw(lambda: None)
+    assert not guard._has("withdraw")
+
+
+def test_health_and_every_other_job_are_removed_before_any_policy_or_timer_change(window, monkeypatch):
+    guard, p = window
+    original = guard.cap.transport._run
+    def verify_cold(command):
+        assert p.state.cron == guard.cap.after
+        assert all(not line.strip() or line.lstrip().startswith((b"#", b"MAILTO="))
+                   for line in p.state.cron.splitlines())
+        assert guard._has("hold.cron.confirmed")
+        return original(command)
+    monkeypatch.setattr(guard.cap.transport, "_run", verify_cold)
+    assert guard.hold() == "held"
+    assert len(p.state.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["receipt", "generation", "staged", "withdrawal", "operation", "directory"])
+def test_takeover_rejects_unowned_cold_evidence_before_any_mutation(window, change):
+    guard, p = window
+    guard.hold()
+    ref = guard.cap.root / legacy.PRODUCER_HOLD
+    if change == "receipt":
+        data = gate._read(ref)
+        gate._write(ref, {**data, "receipt_sha256": "0" * 64})
+    elif change == "operation":
+        gate._write(ref, {**gate._read(ref), "operation_id": "0" * 64})
+    elif change == "directory":
+        gate._write(ref, {**gate._read(ref), "legacy_directory": guard.directory})
+    elif change == "generation":
+        p.state.ngeneration += 1
+    elif change == "staged":
+        p.state.cron = guard.cap.before
+    else:
+        guard._mark("withdraw")
+    with pytest.raises(gate.AdmissionError):
+        guard.cap.stop()
+    assert len(p.state.calls) == 1
+    assert {path.name for path in guard.cap.root.iterdir()} == {legacy.PRODUCER_HOLD}
+
+
+def test_uncertain_cold_reload_cannot_arm_health_or_issue_term(window, monkeypatch):
+    guard, p = window
+    p.state.reload_ok = False
+    monkeypatch.setattr(legacy, "CRON_RELOAD_SECONDS", 0)
+    with pytest.raises(gate.AdmissionUncertain):
+        guard.hold()
+    assert p.state.cron == guard.cap.after and len(p.state.calls) == 1
+    assert guard.query() == "partial"
+    with pytest.raises(gate.AdmissionUncertain):
+        guard.withdraw(lambda: None)
+    assert len(p.state.calls) == 1 and not p.state.actions

@@ -96,7 +96,7 @@ def manifest_input(paths, project, operation, workers, binding):
         ("data", "/app/data/business", False), ("fence", "/app/data/admission_fence", False),
         ("grants", "/app/data/startup_contract", True), ("slots", "/app/data/startup_slots", False))]
     mounts.append({"type": "bind", "source": private.RUNTIME, "target": "/app/config.yaml", "read_only": True})
-    environment = {"AI_FILTER_CONFIG_PATH": "/app/config.yaml", "AI_FILTER_API_KEY": "${AI_FILTER_API_KEY:?}",
+    environment = {"AI_FILTER_EVENT_WORKBENCH": "off", "AI_FILTER_CONFIG_PATH": "/app/config.yaml", "AI_FILTER_API_KEY": "${AI_FILTER_API_KEY:?}",
         "AI_FILTER_DB_PATH": "/app/data/business/fixture.db", "AI_FILTER_ADMISSION_MODE": "enforced",
         "AI_FILTER_ADMISSION_ROOT": "/app/data/admission_fence", "AI_FILTER_ADMISSION_BINDING": json.dumps(binding, sort_keys=True),
         "AI_FILTER_PRODUCTION_STARTUP_OPERATION": operation, "AI_FILTER_PRODUCTION_STARTUP_ROOT": "/app/data/startup_contract"}

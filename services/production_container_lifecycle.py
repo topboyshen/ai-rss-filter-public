@@ -84,6 +84,13 @@ def _roles(contract, manifest):
     return roles
 
 
+def require_workbench_off(contract, manifest):
+    roles = _roles(contract, manifest)
+    gate._require(all(manifest["services"][name]["environment"].get("AI_FILTER_EVENT_WORKBENCH") == "off"
+                      for name in roles.values()), "production workbench must be explicitly off in both roles")
+    return roles
+
+
 def _service(record):
     return record["Config"]["Labels"].get("com.docker.compose.service")
 
@@ -203,7 +210,7 @@ def create(session, runtime_root, state, evidence, *, operation_id, paths, web_w
                   "exact normalized runtime path mapping required")
     _create_scope(manifest)
     _new_operation(evidence)
-    roles = _roles(contract, manifest)
+    roles = require_workbench_off(contract, manifest)
     previous = _before_create(contract, manifest, roles, legacy=legacy, private_digest=private_digest)
     custody = _custody(contract, manifest, previous, legacy=legacy, private_digest=private_digest)
     intent = _intent_binding(session, roots, operation_id, private_digest, roles, previous,

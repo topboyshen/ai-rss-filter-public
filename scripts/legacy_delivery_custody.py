@@ -159,7 +159,9 @@ def challenge(plan, phase, roster, process, sender=None):
     # observations cannot stand for zero. No unsolicited release is supported.
     counters = ["manual", "scheduled", "not_queued", "worker_jobs", "async_integrations",
                 "untracked", "unconfirmed_deliveries", "legacy_restarts"]
-    if phase in {"preflight", "sender"}:
+    if phase == "prepare":
+        counters = ["untracked", "unconfirmed_deliveries"]
+    if phase in {"prepare", "preflight", "sender"}:
         gate._require(sender is not None and isinstance(response, dict) and "snapshots" in response,
                       "missing frozen legacy sender evidence")
         snapshots = response.pop("snapshots")
