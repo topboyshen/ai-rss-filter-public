@@ -82,7 +82,6 @@ from core.briefing_assembly import (
 )
 from core.asset_mapping import (
     classify_policy_region,
-    get_mapping_version,
     is_a_share_market_stress,
     is_consumption_policy,
 )
@@ -96,13 +95,7 @@ from core.theme_rules import (
 )
 from services.digest import _push_digest_to_telegram
 from services.quant_market_context import attach_quant_market_context
-from services.backtest import (
-    render_backtest_compact_html,
-    render_backtest_html,
-    run_score_backtest,
-)
-from services.mapping_validation import run_mapping_validation
-from services.quality_bridge_preview import bridge_preview_data_version
+from services import model_quality_card
 from services.release_info import release_version
 from services.dashboard_ops import build_dashboard_ops
 from services.briefing_reading import render_briefing_reading_html
@@ -110,11 +103,6 @@ from core.processor import _is_quiet_mode
 
 logger = logging.getLogger(__name__)
 dash_bp = Blueprint("dash", __name__)
-_BACKTEST_CACHE: dict = {}
-_BACKTEST_CACHE_LOCK = threading.Lock()
-_BACKTEST_COMPUTE_LOCK = threading.Lock()
-_BACKTEST_CACHE_TTL_SEC = 300.0
-_BACKTEST_CACHE_MAX_ENTRIES = 16
 _BRIEFING_LLM_CACHE_TTL_SEC = 600
 _BRIEFING_CACHE_VERSION = 4
 _OPS_WIDGET_CACHE: dict = {}
@@ -423,54 +411,6 @@ def _dashboard_snapshot_response(
     if generated_at:
         response.headers["X-Card-Snapshot-Generated-At"] = generated_at
     return response
-
-
-def _backtest_cache_contract() -> tuple[str, str] | None:
-    """Return the live score/mapping contract used to isolate cached audits.
-
-    A contract lookup failure disables the server cache for that request.  A
-    result from an unidentified contract must never be reused as if it belonged
-    to a later scoring fingerprint or asset-mapping implementation.
-    """
-    try:
-        cfg = resolve_scoring_contract(load_config(), register_snapshot=False)
-        strategy_version = str(cfg.get("scoring_strategy_version") or "").strip()
-        mapping_version = str(get_mapping_version() or "").strip()
-    except Exception:
-        logger.warning(
-            "Model-quality cache contract unavailable; bypassing cache",
-            exc_info=True,
-        )
-        return None
-    if not strategy_version or not mapping_version:
-        return None
-    return strategy_version, mapping_version
-
-
-def _computed_backtest_contract(result: dict) -> tuple[str, str] | None:
-    """Bind a completed score result to the exact contracts it evaluated.
-
-    Either contract can change while a request is running. Cache and mapping
-    assembly therefore follow both versions returned by the computation, never
-    an optimistic pre-compute lookup or a later live mapping version.
-    """
-    strategy_version = str(result.get("strategy_version") or "").strip()
-    mapping_version = str(result.get("mapping_version") or "").strip()
-    if not strategy_version or not mapping_version:
-        return None
-    return strategy_version, mapping_version
-
-
-def _computed_bridge_data_version(result: dict) -> str:
-    """Bind a cached result to the bridge manifest it actually rendered."""
-    comparison = result.get("audited_compatibility")
-    if not isinstance(comparison, dict):
-        return "none"
-    preview = comparison.get("bridge_preview")
-    if not isinstance(preview, dict):
-        return "none"
-    value = str(preview.get("data_version") or "").strip()
-    return value or "none"
 
 
 def _auth_error():
@@ -2465,82 +2405,16 @@ def score_backtest_widget():
         )
         if snapshot_response is not None:
             return snapshot_response
-    cache_contract = _backtest_cache_contract()
-    bridge_data_version = (
-        bridge_preview_data_version(*cache_contract)
-        if cache_contract is not None
-        else "none"
-    )
-    cache_key = (
-        (days, min_score, *cache_contract)
-        if cache_contract is not None
-        else None
-    )
-    now = time.time()
-    with _BACKTEST_CACHE_LOCK:
-        cached = _BACKTEST_CACHE.get(cache_key) if cache_key is not None else None
-        cached_bridge_version = (
-            str(cached[3]) if cached is not None and len(cached) > 3 else "none"
+    try:
+        result, mapping_validation = model_quality_card.load_research(days, min_score)
+    except model_quality_card.BacktestBusy:
+        response = Response(
+            json.dumps({"error": "backtest_busy", "retry_after": 30}),
+            status=503,
+            mimetype="application/json",
         )
-        if (
-            cached
-            and now - cached[0] < _BACKTEST_CACHE_TTL_SEC
-            and cached_bridge_version == bridge_data_version
-        ):
-            result = cached[1]
-            mapping_validation = cached[2]
-        else:
-            result = None
-            mapping_validation = None
-    if result is None:
-        if not _BACKTEST_COMPUTE_LOCK.acquire(blocking=False):
-            response = Response(
-                json.dumps({"error": "backtest_busy", "retry_after": 30}),
-                status=503,
-                mimetype="application/json",
-            )
-            response.headers["Retry-After"] = "30"
-            return response
-        try:
-            with _BACKTEST_CACHE_LOCK:
-                cached = (
-                    _BACKTEST_CACHE.get(cache_key)
-                    if cache_key is not None
-                    else None
-                )
-                cached_bridge_version = (
-                    str(cached[3])
-                    if cached is not None and len(cached) > 3
-                    else "none"
-                )
-                if (
-                    cached
-                    and time.time() - cached[0] < _BACKTEST_CACHE_TTL_SEC
-                    and cached_bridge_version == bridge_data_version
-                ):
-                    result = cached[1]
-                    mapping_validation = cached[2]
-            if result is None:
-                result = run_score_backtest(days=days, min_score=min_score)
-                computed_contract = _computed_backtest_contract(result)
-                mapping_validation = run_mapping_validation(
-                    days=days,
-                    current_contract=computed_contract,
-                )
-                if computed_contract is not None:
-                    computed_cache_key = (days, min_score, *computed_contract)
-                    computed_bridge_version = _computed_bridge_data_version(result)
-                    with _BACKTEST_CACHE_LOCK:
-                        _BACKTEST_CACHE[computed_cache_key] = (
-                            time.time(),
-                            result,
-                            mapping_validation,
-                            computed_bridge_version,
-                        )
-                        while len(_BACKTEST_CACHE) > _BACKTEST_CACHE_MAX_ENTRIES:
-                            _BACKTEST_CACHE.pop(next(iter(_BACKTEST_CACHE)))
-        finally:
-            _BACKTEST_COMPUTE_LOCK.release()
+        response.headers["Retry-After"] = "30"
+        return response
     if request.args.get("format", "html").lower() == "json":
         payload = dict(result)
         payload["mapping_validation"] = mapping_validation
@@ -2549,8 +2423,8 @@ def score_backtest_widget():
         request.args.get("view", "").strip().lower() == "compact"
         or _bool_arg("compact")
     )
-    renderer = render_backtest_compact_html if compact_view else render_backtest_html
-    rsp = Response(renderer(result, mapping_validation), mimetype="text/html")
+    html = model_quality_card.render_research(result, mapping_validation, compact=compact_view)
+    rsp = Response(html, mimetype="text/html")
     # Widget-Title 必须为 ASCII：gunicorn/Werkzeug 以 latin-1 编码响应头，中文会导致 400/502。
     # 面板可见标题由 glance.yml 与 render_backtest_html 内的中文徽标提供。
     rsp.headers["Widget-Title"] = "Score Backtest"

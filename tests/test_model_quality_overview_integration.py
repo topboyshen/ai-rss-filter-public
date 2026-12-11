@@ -1,12 +1,14 @@
 """The public quality overview reads worker snapshots, never private records."""
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Event
 
 import pytest
 from flask import Flask
 
-from services import backtest, dashboard_snapshots
+from services import backtest, dashboard_snapshots, model_quality_card
 from tests.test_model_quality_sample_explanation import _result as _research_result
 
 
@@ -91,26 +93,26 @@ def _research_app(monkeypatch, result=None, mapping=None):
 
     result = overview_fixture_result() if result is None else result
     mapping = overview_fixture_mapping() if mapping is None else mapping
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
     monkeypatch.setattr(
-        dashboard_routes, "_backtest_cache_contract", lambda: (STRATEGY, MAPPING)
+        model_quality_card, "live_contract", lambda: (STRATEGY, MAPPING)
     )
     monkeypatch.setattr(
-        dashboard_routes, "bridge_preview_data_version", lambda *_args: "none"
+        model_quality_card, "bridge_preview_data_version", lambda *_args: "none"
     )
     monkeypatch.setattr(
-        dashboard_routes, "run_score_backtest", lambda **_kwargs: result
+        model_quality_card, "run_score_backtest", lambda **_kwargs: result
     )
     monkeypatch.setattr(
-        dashboard_routes, "run_mapping_validation", lambda **_kwargs: mapping
+        model_quality_card, "run_mapping_validation", lambda **_kwargs: mapping
     )
     app = Flask(__name__)
     app.config["TESTING"] = True
     app.register_blueprint(dashboard_routes.dash_bp)
-    return app, dashboard_routes, result
+    return app, result
 
 
 def _forbid_private_reads(monkeypatch):
@@ -146,7 +148,7 @@ def test_actual_live_route_renders_overview_and_closed_research_without_new_read
     monkeypatch, path
 ):
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
-    app, _routes, result = _research_app(monkeypatch)
+    app, result = _research_app(monkeypatch)
     before = deepcopy(result)
     _forbid_private_reads(monkeypatch)
 
@@ -166,7 +168,7 @@ def test_actual_live_route_renders_overview_and_closed_research_without_new_read
 
 
 def _snapshot_app(monkeypatch, tmp_path, state="unknown"):
-    app, routes, _result = _research_app(monkeypatch)
+    app, _result = _research_app(monkeypatch)
     directory = tmp_path / "dashboard_snapshots"
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(directory))
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
@@ -184,7 +186,7 @@ def _snapshot_app(monkeypatch, tmp_path, state="unknown"):
         db_path=tmp_path / "cache.db",
     )
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
-    return app, routes, html
+    return app, html
 
 
 @pytest.mark.parametrize(
@@ -200,14 +202,14 @@ def test_canonical_public_views_read_same_snapshot_without_live_queries(
 ):
     from db import database
 
-    app, routes, expected = _snapshot_app(monkeypatch, tmp_path)
+    app, expected = _snapshot_app(monkeypatch, tmp_path)
     forbidden = _forbid_private_reads(monkeypatch)
     for name in (
-        "_backtest_cache_contract",
+        "live_contract",
         "run_score_backtest",
         "run_mapping_validation",
     ):
-        monkeypatch.setattr(routes, name, forbidden)
+        monkeypatch.setattr(model_quality_card, name, forbidden)
     monkeypatch.setattr(database, "get_connection", forbidden)
     monkeypatch.setattr(database, "get_read_only_connection", forbidden)
 
@@ -237,7 +239,7 @@ def test_canonical_public_views_read_same_snapshot_without_live_queries(
 def test_custom_or_json_view_is_not_replaced_by_default_snapshot(monkeypatch, path):
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
-    app, _routes, _result = _research_app(monkeypatch)
+    app, _result = _research_app(monkeypatch)
     forbidden = _forbid_private_reads(monkeypatch)
     monkeypatch.setattr(dashboard_snapshots, "read_dashboard_snapshot", forbidden)
 
@@ -260,7 +262,7 @@ def test_worker_collects_only_after_contract_validation_without_mutating_result(
 
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
-    app, routes, result = _research_app(monkeypatch)
+    _app, result = _research_app(monkeypatch)
     result["buckets"] = [{
         "bucket": "8.0-8.9", "samples": 4, "avg_score": 8.2,
         "mapping_coverage": 25.0, "asset_t1_direction_samples": 4,
@@ -270,8 +272,8 @@ def test_worker_collects_only_after_contract_validation_without_mutating_result(
     calls = []
     before = deepcopy(result)
     monkeypatch.setattr(
-        routes,
-        "_backtest_cache_contract",
+        model_quality_card,
+        "live_contract",
         lambda: ("score:before-compute", "map:before-compute"),
     )
 
@@ -280,7 +282,7 @@ def test_worker_collects_only_after_contract_validation_without_mutating_result(
         return {"available": False, "strategy_version": version, "hours": 24}
 
     monkeypatch.setattr(model_quality_overview, "collect_processing_overview", collect)
-    rendered = dashboard_snapshots._render_model_quality_card(app)
+    rendered = dashboard_snapshots._render_model_quality_card()
 
     assert calls == [STRATEGY]
     assert rendered.strategy_version == STRATEGY
@@ -288,16 +290,48 @@ def test_worker_collects_only_after_contract_validation_without_mutating_result(
     assert result == before
     assert "_processing_overview" not in result
     assert "_include_full_research" not in result
-    assert routes._BACKTEST_CACHE
+    assert model_quality_card._BACKTEST_CACHE
     assert all(
         not {"_processing_overview", "_include_full_research"}.intersection(cached[1])
-        for cached in routes._BACKTEST_CACHE.values()
+        for cached in model_quality_card._BACKTEST_CACHE.values()
     )
     first_screen, _research = _sections(rendered.html)
     assert "处理状态暂不可用" in first_screen
     assert '<details class="quality-full-statistics">' in _research
     assert "8.0-8.9" in _research and "映射资产 T+1方向" in _research
     assert "100.0%" not in rendered.html  # Existing maturity rules still apply.
+
+
+def test_live_compact_request_stays_independent_during_snapshot_render(monkeypatch):
+    from services import model_quality_overview
+
+    app, _ = _research_app(monkeypatch)
+    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
+    collecting, resume = Event(), Event()
+    calls = []
+
+    def collect(version):
+        calls.append(version)
+        collecting.set()
+        assert resume.wait(timeout=10)
+        return {"available": False}
+
+    def compact(result, mapping):
+        return "<p>snapshot</p>" if result.get("_include_full_research") else "<p>live</p>"
+
+    monkeypatch.setattr(model_quality_overview, "collect_processing_overview", collect)
+    monkeypatch.setattr(model_quality_card, "render_backtest_compact_html", compact)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(dashboard_snapshots._render_model_quality_card)
+        try:
+            assert collecting.wait(timeout=10)
+            response = app.test_client().get("/score-backtest?view=compact")
+            assert response.status_code == 200
+            assert response.get_data(as_text=True) == "<p>live</p>"
+        finally:
+            resume.set()
+        assert pending.result(timeout=10).html == "<p>snapshot</p>"
+    assert calls == [STRATEGY]
 
 
 @pytest.mark.parametrize("marker", [None, False, "true", 1])
@@ -330,7 +364,7 @@ def test_worker_rejects_invalid_contract_before_processing_collection(
         mapping["data_complete"] = False
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
-    app, _routes, _result = _research_app(monkeypatch, result, mapping)
+    _research_app(monkeypatch, result, mapping)
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("processing collection must follow the computed-contract checks")
@@ -339,7 +373,7 @@ def test_worker_rejects_invalid_contract_before_processing_collection(
         model_quality_overview, "collect_processing_overview", forbidden
     )
     with pytest.raises(dashboard_snapshots.DashboardSnapshotBuildError):
-        dashboard_snapshots._render_model_quality_card(app)
+        dashboard_snapshots._render_model_quality_card()
 
 
 @pytest.mark.parametrize(
@@ -354,7 +388,7 @@ def test_worker_rejects_invalid_contract_before_processing_collection(
 def test_testonly_states_survive_real_snapshot_publication_and_read(
     monkeypatch, tmp_path, state, expected
 ):
-    app, _routes, html = _snapshot_app(monkeypatch, tmp_path, state)
+    app, html = _snapshot_app(monkeypatch, tmp_path, state)
     _forbid_private_reads(monkeypatch)
 
     response = app.test_client().get("/score-backtest")
@@ -389,7 +423,7 @@ def test_worker_publishes_aggregate_allowlist_without_backend_or_article_details
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
     monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:test-quality-overview")
-    app, _routes, result = _research_app(monkeypatch)
+    _app, result = _research_app(monkeypatch)
     paths = dict(
         overview_fixture_result("populated")["_processing_overview"]["final_paths"]
     )
@@ -428,7 +462,7 @@ def test_worker_publishes_aggregate_allowlist_without_backend_or_article_details
 
     monkeypatch.setattr(neutral_records, "read_neutral_records", private_reader)
     monkeypatch.setattr(model_quality_overview, "score_quality_snapshot", telemetry)
-    rendered = dashboard_snapshots._render_model_quality_card(app)
+    rendered = dashboard_snapshots._render_model_quality_card()
     assert calls == [(STRATEGY, 24)]
     assert "_processing_overview" not in result
     for private in (*PRIVATE_MARKERS, "private-path-sentinel"):

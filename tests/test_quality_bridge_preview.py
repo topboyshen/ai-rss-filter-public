@@ -311,23 +311,23 @@ def test_bridge_preview_renders_separately_and_escapes_dynamic_content():
 
 def test_route_cache_is_invalidated_when_bridge_manifest_changes(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
     import routes.security as security
 
     bridge_version = ["none"]
     calls = []
-    with dashboard_routes._BACKTEST_CACHE_LOCK:
-        dashboard_routes._BACKTEST_CACHE.clear()
+    with model_quality_card._BACKTEST_CACHE_LOCK:
+        model_quality_card._BACKTEST_CACHE.clear()
     with security._rate_limit_lock:
         security._rate_limit_store.clear()
 
     monkeypatch.setattr(
-        dashboard_routes,
-        "_backtest_cache_contract",
+        model_quality_card,
+        "live_contract",
         lambda: ("score:current", "asset-map:v1"),
     )
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "bridge_preview_data_version",
         lambda *_args: bridge_version[0],
     )
@@ -346,9 +346,9 @@ def test_route_cache_is_invalidated_when_bridge_manifest_changes(monkeypatch):
             }
         return result
 
-    monkeypatch.setattr(dashboard_routes, "run_score_backtest", fake_backtest)
+    monkeypatch.setattr(model_quality_card, "run_score_backtest", fake_backtest)
     monkeypatch.setattr(
-        dashboard_routes,
+        model_quality_card,
         "run_mapping_validation",
         lambda **_kwargs: {},
     )

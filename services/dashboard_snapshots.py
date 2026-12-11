@@ -56,7 +56,6 @@ _REQUIRED_FIELDS = frozenset(
 _OPTIONAL_FIELDS = frozenset(
     {"strategy_version", "mapping_version", "data_version"}
 )
-_MODEL_RENDER_LOCK = threading.Lock()
 _MODEL_COORDINATION_THREAD_LOCK = threading.RLock()
 _MODEL_COORDINATION_LOCK_FILE = ".model_quality.lock"
 _MODEL_INVALIDATION_FILE = ".model_quality.invalid"
@@ -806,9 +805,9 @@ def _response_html(response: Any, card: str) -> str:
 
 
 def _current_model_quality_contract() -> tuple[str, str]:
-    from routes.dashboard_routes import _backtest_cache_contract
+    from services.model_quality_card import live_contract
 
-    contract = _backtest_cache_contract()
+    contract = live_contract()
     if (
         not isinstance(contract, tuple)
         or len(contract) != 2
@@ -818,77 +817,42 @@ def _current_model_quality_contract() -> tuple[str, str]:
     return contract[0].strip(), contract[1].strip()
 
 
-def _render_model_quality_card(app: Any) -> _RenderedCard:
-    # Capture the exact computed contract passed into the renderer.  Looking at
-    # the pre-request config alone is insufficient because dynamic feedback can
-    # change its strategy fingerprint while a long calculation is running.
-    from routes import dashboard_routes
+def _render_model_quality_card() -> _RenderedCard:
+    from services import model_quality_card
     from services.model_quality_overview import collect_processing_overview
 
-    captured: dict[str, str] = {}
-    with _MODEL_RENDER_LOCK:
-        # A snapshot publication is a coherence boundary, not a normal public
-        # cache read.  The route's five-minute in-process cache is keyed by the
-        # scoring/mapping contract but not SQLite data_version; retaining it
-        # here could label pre-refresh HTML with a post-refresh data_version.
-        with dashboard_routes._BACKTEST_CACHE_LOCK:
-            dashboard_routes._BACKTEST_CACHE.clear()
-        original_renderer = dashboard_routes.render_backtest_compact_html
+    try:
+        result, mapping = model_quality_card.load_research(90, None, fresh=True)
+    except model_quality_card.BacktestBusy as exc:
+        raise DashboardSnapshotBuildError("model-quality research is busy") from exc
+    computed = model_quality_card.computed_contract(result)
+    if computed is None:
+        raise DashboardSnapshotBuildError("computed model-quality contract is unavailable")
+    if not isinstance(mapping, dict):
+        raise DashboardSnapshotBuildError("mapping-validation contract is unavailable")
+    if mapping.get("data_complete") is not True:
+        raise DashboardSnapshotBuildError("mapping-validation data is incomplete")
+    if computed != model_quality_card.computed_contract(mapping):
+        raise DashboardSnapshotBuildError("score and mapping contracts do not match")
 
-        def capturing_renderer(
-            result: dict[str, Any], mapping: dict[str, Any]
-        ) -> str:
-            computed = dashboard_routes._computed_backtest_contract(result)
-            if computed is None:
-                raise DashboardSnapshotBuildError(
-                    "computed model-quality contract is unavailable"
-                )
-            if not isinstance(mapping, dict):
-                raise DashboardSnapshotBuildError(
-                    "mapping-validation contract is unavailable"
-                )
-            if mapping.get("data_complete") is not True:
-                raise DashboardSnapshotBuildError(
-                    "mapping-validation data is incomplete"
-                )
-            mapping_contract = (
-                str(mapping.get("strategy_version") or "").strip(),
-                str(mapping.get("mapping_version") or "").strip(),
-            )
-            if computed != mapping_contract:
-                raise DashboardSnapshotBuildError(
-                    "score and mapping contracts do not match"
-                )
-            captured["strategy_version"], captured["mapping_version"] = computed
-            # Publish anonymous counts only; do not mutate the cached research
-            # result or read private article/neutral-record details here.
-            view_result = dict(result)
-            view_result["_processing_overview"] = collect_processing_overview(computed[0])
-            view_result["_include_full_research"] = True
-            return original_renderer(view_result, mapping)
-
-        dashboard_routes.render_backtest_compact_html = capturing_renderer
-        try:
-            with app.test_client() as client:
-                response = client.get(CARD_PATHS["model_quality"])
-        finally:
-            dashboard_routes.render_backtest_compact_html = original_renderer
-    html = _response_html(response, "model_quality")
-    if not captured:
-        raise DashboardSnapshotBuildError(
-            "model-quality response did not expose its computed contract"
-        )
+    # Only the published view includes anonymous processing counts and full
+    # research details. Other readers may share the unmodified cached result.
+    strategy_version, mapping_version = computed
+    view = dict(result)
+    view["_processing_overview"] = collect_processing_overview(strategy_version)
+    view["_include_full_research"] = True
+    html = model_quality_card.render_research(view, mapping, compact=True)
     return _RenderedCard(
-        html=html,
+        html=_validated_html(html),
         generated_at=_utc_now(),
-        strategy_version=captured["strategy_version"],
-        mapping_version=captured["mapping_version"],
+        strategy_version=strategy_version,
+        mapping_version=mapping_version,
     )
 
 
 def _render_card(app: Any, card: str) -> _RenderedCard:
     if card == "model_quality":
-        return _render_model_quality_card(app)
+        return _render_model_quality_card()
     with app.test_client() as client:
         response = client.get(CARD_PATHS[card])
     return _RenderedCard(

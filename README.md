@@ -136,15 +136,15 @@ export AI_FILTER_SESSION_SECRET="$(openssl rand -hex 32)"
 python app.py
 ```
 
-另开终端验证：
+Web 角色分别使用 API 密钥和 Dashboard 会话签名密钥。保持上面的进程运行，在另一终端检查健康状态和 RSS 输出。
 
 ```bash
 curl -fsS http://127.0.0.1:5000/health
 curl -fsS 'http://127.0.0.1:5000/feed/rss?min_score=8&hours=48'
 ```
 
-新数据库尚未由 Worker 导入资讯时，第二个请求会返回结构合法但没有条目的 RSS，这是
-预期结果，不代表启动失败。需要持续采集和异步评分时，请部署完整生产拓扑。
+第一个请求应返回 `OK`。新数据库尚未由 Worker 导入资讯时，第二个请求应返回没有条目的 RSS。
+需要持续采集和异步评分时，请部署完整生产拓扑。
 
 `app.py` 不会自动读取 `.env`。本地开发请显式导出环境变量；生产 Docker Compose 将
 `.env` 用作插值输入，仅把各角色需要的凭据显式投影到容器。行为参数随 `config.yaml`

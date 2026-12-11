@@ -463,64 +463,37 @@ def test_model_quality_data_version_drift_preserves_last_good(
     )["html"] == "<section>old quality</section>"
 
 
-def test_model_quality_builder_clears_route_cache_before_render(monkeypatch):
-    import routes.dashboard_routes as dashboard_routes
+def test_model_quality_builder_bypasses_live_cache_and_publishes_fresh_result(monkeypatch):
+    from services import model_quality_card as quality
+    from services import model_quality_overview
 
-    dashboard_routes._BACKTEST_CACHE = {("stale",): (1, {"old": True}, {})}
-    monkeypatch.setattr(
-        dashboard_routes,
-        "render_backtest_compact_html",
-        lambda result, _mapping: f"<div>{result['marker']}</div>",
-    )
+    contract = ("score:v1", "asset-map:v1")
+    versions = iter(("old", "fresh"))
 
-    class Response:
-        status_code = 200
-        mimetype = "text/html"
+    def backtest(**_kwargs):
+        return {"marker": next(versions), "strategy_version": contract[0], "mapping_version": contract[1]}
 
-        @staticmethod
-        def get_data():
-            return b"<div>fresh</div>"
+    mapping = {"strategy_version": contract[0], "mapping_version": contract[1], "data_complete": True}
+    monkeypatch.setattr(quality, "_BACKTEST_CACHE", {})
+    monkeypatch.setattr(quality, "live_contract", lambda: contract)
+    monkeypatch.setattr(quality, "bridge_preview_data_version", lambda *_args: "none")
+    monkeypatch.setattr(quality, "run_score_backtest", backtest)
+    monkeypatch.setattr(quality, "run_mapping_validation", lambda **_kwargs: mapping)
+    monkeypatch.setattr(model_quality_overview, "collect_processing_overview", lambda _strategy: {})
+    monkeypatch.setattr(quality, "render_backtest_compact_html", lambda result, _mapping: f"<div>{result['marker']}</div>")
 
-    class Client:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        @staticmethod
-        def get(path):
-            assert path == snapshots.CARD_PATHS["model_quality"]
-            assert dashboard_routes._BACKTEST_CACHE == {}
-            dashboard_routes.render_backtest_compact_html(
-                {
-                    "marker": "fresh",
-                    "strategy_version": "score:v1",
-                    "mapping_version": "asset-map:v1",
-                },
-                {
-                    "strategy_version": "score:v1",
-                    "mapping_version": "asset-map:v1",
-                    "data_complete": True,
-                },
-            )
-            return Response()
-
-    class App:
-        @staticmethod
-        def test_client():
-            return Client()
-
-    rendered = snapshots._render_model_quality_card(App())
-    assert rendered.html == "<div>fresh</div>"
-    assert rendered.strategy_version == "score:v1"
-    assert rendered.mapping_version == "asset-map:v1"
+    result, _ = quality.load_research(90, None)
+    assert result["marker"] == "old"
+    rendered = snapshots._render_model_quality_card()
+    assert (rendered.html, rendered.strategy_version, rendered.mapping_version) == ("<div>fresh</div>", *contract)
+    result, _ = quality.load_research(90, None)
+    assert result["marker"] == "fresh"
 
 
 def test_model_quality_incomplete_mapping_preserves_last_good(
     snapshot_env, monkeypatch
 ):
-    import routes.dashboard_routes as dashboard_routes
+    from services import model_quality_card
 
     directory, database = snapshot_env
     with sqlite3.connect(database) as connection:
@@ -540,48 +513,9 @@ def test_model_quality_incomplete_mapping_preserves_last_good(
         "_current_model_quality_contract",
         lambda: ("score:v1", "asset-map:v1"),
     )
-    monkeypatch.setattr(
-        dashboard_routes,
-        "render_backtest_compact_html",
-        lambda _result, _mapping: "<section>incomplete quality</section>",
-    )
-
-    class Response:
-        status_code = 200
-        mimetype = "text/html"
-
-        @staticmethod
-        def get_data():
-            return b"<section>incomplete quality</section>"
-
-    class Client:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        @staticmethod
-        def get(path):
-            assert path == snapshots.CARD_PATHS["model_quality"]
-            dashboard_routes.render_backtest_compact_html(
-                {
-                    "strategy_version": "score:v1",
-                    "mapping_version": "asset-map:v1",
-                },
-                {
-                    "strategy_version": "score:v1",
-                    "mapping_version": "asset-map:v1",
-                    "data_complete": False,
-                    "status": "data_failed",
-                },
-            )
-            return Response()
-
-    class App:
-        @staticmethod
-        def test_client():
-            return Client()
+    result = {"strategy_version": "score:v1", "mapping_version": "asset-map:v1"}
+    mapping = {**result, "data_complete": False, "status": "data_failed"}
+    monkeypatch.setattr(model_quality_card, "load_research", lambda *args, **kwargs: (result, mapping))
 
     with pytest.raises(
         snapshots.DashboardSnapshotBuildError,
@@ -589,7 +523,7 @@ def test_model_quality_incomplete_mapping_preserves_last_good(
     ):
         snapshots._build_one_dashboard_snapshot(
             "model_quality",
-            App(),
+            object(),
             snapshot_dir=directory,
             db_path=database,
         )
