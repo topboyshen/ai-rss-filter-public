@@ -1,0 +1,388 @@
+"""Normalize Miniflux deliveries and score webhook batches through the common processor."""
+
+import hashlib
+import inspect
+import json
+import logging
+import os
+import sqlite3
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from core.article_identity import per_item_link, shared_section_urls
+from core.config import config
+from core.processor import (
+    SCORE_DEFERRED_REASON, SCORE_TERMINAL_UNSCORED_REASON, _coerce_entry_epoch, process_entry,
+)
+from core.prompts import resolve_prompt
+from core.scorer import Scorer
+from core.user_feedback import resolve_scoring_contract
+from db.database import DB
+from services.news_processing_trace import processing_origin
+from utils.helpers import clean_html, plain_text_from_markup
+
+logger = logging.getLogger(__name__)
+
+
+def _cfg():
+    return config.cfg
+
+
+def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+_webhook_max_entries = _bounded_env_int("MAX_ENTRIES_PER_WEBHOOK", 50, 1, 100)
+_webhook_task_deadline_seconds = _bounded_env_int(
+    "WEBHOOK_TASK_DEADLINE_SECONDS", 300, 30, 1800
+)
+
+_MAX_TITLE_CHARS = 512
+_MAX_URL_CHARS = 2048
+_MAX_CONTENT_BYTES = 20 * 1024
+
+_SQLITE_LOCKED = "sqlite_database_locked"
+_SCORE_BUDGET_RETRY = "score_budget_retry"
+_SCORE_TRANSPORT_RETRY = "score_transport_retry"
+_WEBHOOK_PARTIAL = "webhook_terminal_unscored"
+_DELIVERY_CONTRACT_CHANGED = "delivery_contract_changed"
+
+
+@dataclass(frozen=True)
+class WebhookBatchProgress:
+    """Resume a claimed batch and durably checkpoint each completed entry."""
+
+    deadline: float = field(
+        default_factory=lambda: time.monotonic() + _webhook_task_deadline_seconds
+    )
+    checkpoint: Callable[..., None] | None = None
+    next_entry_index: int = 0
+    passed: int = 0
+    filtered: int = 0
+    terminal: int = 0
+    receipt_contract: str | None = None
+    received_at: int | None = None
+
+
+def _clip_text(value: Any, max_chars: int) -> str:
+    return str(value or "").strip()[:max_chars]
+
+
+def _clip_utf8(value: Any, max_bytes: int) -> str:
+    raw = str(value or "").strip().encode("utf-8")
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8")
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def delivery_strategy() -> str:
+    return str(resolve_scoring_contract(_cfg()).get("scoring_strategy_version") or "unknown")
+
+
+def _queue_committed_dashboard_inputs() -> None:
+    from services.dashboard_snapshot_updates import enqueue_pending_realtime_snapshot
+
+    enqueue_pending_realtime_snapshot()
+
+
+def _record_webhook_feed_health(
+    feed_url: str, feed_name: str, passed_count: int, filtered_count: int,
+    terminal_count: int = 0,
+) -> None:
+    """极速路由器模式：更新 feed_health（累加本次批次统计）。"""
+    try:
+        DB.update_feed_health(
+            url=feed_url,
+            name=feed_name,
+            response_time_ms=0,
+            success=not terminal_count,
+            articles_total=passed_count + filtered_count + terminal_count,
+            articles_passed=passed_count,
+            avg_score=None,
+            error=f"终止未评分 {terminal_count} 条" if terminal_count else None,
+        )
+    except Exception as e:
+        logger.error("[Webhook] Failed to update feed_health: %s", e)
+
+
+def _checkpoint_terminal_entry(callback, entry_index, link, cfg, passed, filtered) -> None:
+    if callback is None:
+        raise RuntimeError("terminal entry requires a durable batch checkpoint")
+    strategy = str(cfg.get("scoring_strategy_version") or "").strip()
+    callback(entry_index + 1, passed, filtered, terminal_outcome={
+        "entry_index": entry_index,
+        "article_key": hashlib.sha256(f"{link.strip()}\0{strategy}".encode()).hexdigest(),
+        "strategy_version": strategy,
+        "outcome": SCORE_TERMINAL_UNSCORED_REASON,
+        "recorded_at": time.time(),
+    })
+
+
+def _finish_webhook_batch(feed_url, feed_name, passed, filtered, terminal) -> bool | str:
+    # Ingestion is not a full source sweep and cannot clear a failed refresh.
+    if passed + filtered > 0:
+        try:
+            DB.set_app_meta("last_ingestion", str(int(time.time())))
+        except Exception as exc:
+            logger.error("[Webhook] Failed to update ingestion timestamp: %s", exc)
+    if terminal:
+        _record_webhook_feed_health(feed_url, feed_name, passed, filtered, terminal)
+    else:
+        _record_webhook_feed_health(feed_url, feed_name, passed, filtered)
+    logger.info("[Webhook] Batch done: %d passed, %d filtered, %d terminal from %s",
+                passed, filtered, terminal, feed_url)
+    return _WEBHOOK_PARTIAL if terminal else True
+
+
+def _is_sqlite_locked(exc: BaseException | None) -> bool:
+    """True for SQLite ``database is locked`` anywhere in the cause chain."""
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, sqlite3.OperationalError) and "database is locked" in str(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
+def _defer_on_sqlite_lock(exc: BaseException, entry_title: str | None = None) -> bool:
+    """True when a busy writer must defer instead of spending an attempt."""
+    if not _is_sqlite_locked(exc):
+        return False
+    if entry_title is None:
+        logger.warning("[Webhook] SQLite busy outside an entry; deferring")
+    else:
+        logger.warning(
+            "[Webhook] SQLite busy while scoring '%s...'; deferring",
+            entry_title[:40],
+        )
+    return True
+
+
+@dataclass(frozen=True)
+class _ScoreBudgetRetry:
+    retry_at: float
+
+
+def score_webhook_batch(
+    task: dict, *, progress: WebhookBatchProgress | None = None
+) -> bool | str | _ScoreBudgetRetry:
+    """Process a delivery from its last durable cursor, within its claim deadline."""
+    try:
+        cfg = resolve_scoring_contract(_cfg(), register_snapshot=True)
+        progress = progress or WebhookBatchProgress()
+        expected = progress.receipt_contract
+        if expected and expected != str(cfg.get("scoring_strategy_version") or "unknown"):
+            return _DELIVERY_CONTRACT_CHANGED
+        scorer = Scorer()
+        few_shot_context = str(cfg.get("_few_shot_context") or "")
+        feed_url = DB.canonical_feed_url(cfg, task["feed_url"])
+        prompt_text = resolve_prompt(feed_url, cfg)[1]
+        notify_threshold = _find_notify_threshold(cfg, feed_url)
+        feed_cfg = DB.get_feed_config(cfg, feed_url)
+        feed_name = str(feed_cfg.get("name") or "").strip() or feed_url.rsplit("/", 1)[-1]
+        passed_count = progress.passed
+        filtered_count = progress.filtered
+        terminal_count = progress.terminal
+        entries = task["entries"]
+        deadline = progress.deadline
+        progress_callback = progress.checkpoint or (lambda _index, _passed, _filtered: None)
+
+        try:
+            accepts_coordination_deadline = (
+                "coordination_deadline" in inspect.signature(process_entry).parameters
+            )
+        except (TypeError, ValueError):
+            accepts_coordination_deadline = False
+
+        for entry_index, entry_data in enumerate(
+            entries[progress.next_entry_index:], start=progress.next_entry_index
+        ):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "[Webhook] task deadline reached before entry %d", entry_index
+                )
+                return False
+            title = plain_text_from_markup(entry_data.get("title", ""))
+            link = entry_data.get("url", "") or entry_data.get("link", "")
+            content = entry_data.get("content", "") or entry_data.get("summary", "")
+
+            if content and ("<" in content and ">" in content):
+                content = clean_html(content)
+            # A link can still identify terminated work even when this
+            # delivery's title is empty. Let the processor check that identity
+            # before its normal invalid-source rejection; never skip its audit.
+            if not link:
+                progress_callback(entry_index + 1, passed_count, filtered_count)
+                continue
+
+            wrapper = _WebhookEntry(
+                title, link, content, published_at=entry_data.get("published_at"),
+                received_at=progress.received_at,
+            )
+            try:
+                with processing_origin("webhook"):
+                    process_kwargs = {
+                        "recent_entries": [],
+                        "prompt_text": prompt_text,
+                        "cfg": cfg,
+                        "scorer": scorer,
+                        "feed_url": feed_url,
+                        "notify_threshold": notify_threshold,
+                        "few_shot_context": few_shot_context,
+                    }
+                    if accepts_coordination_deadline:
+                        process_kwargs["coordination_deadline"] = deadline
+                    scored_entry, reason = process_entry(wrapper, **process_kwargs)
+            except Exception as e:
+                if _defer_on_sqlite_lock(e, title):
+                    return _SQLITE_LOCKED
+                logger.warning("[Webhook] process_entry failed for '%s...': %s", title[:40], e)
+                # The durable task is the retry boundary.  A partial batch must
+                # remain in the spool when any entry fails, otherwise a 202
+                # acknowledgement could silently lose that entry.
+                return False
+
+            if reason == SCORE_DEFERRED_REASON:
+                retry_at = getattr(wrapper, "score_budget_retry_at", None)
+                if retry_at:
+                    return _ScoreBudgetRetry(retry_at)
+                return _SCORE_TRANSPORT_RETRY  # nothing persisted; cursor stays
+            if reason == SCORE_TERMINAL_UNSCORED_REASON:
+                _checkpoint_terminal_entry(
+                    progress.checkpoint, entry_index, link, cfg, passed_count, filtered_count,
+                )
+                terminal_count += 1
+                continue
+            status = "passed" if scored_entry is not None else "filtered"
+            if status == "passed":
+                passed_count += 1
+            else:
+                filtered_count += 1
+
+            logger.info(
+                "[Webhook] %s → %s (%s) | '%s'",
+                status,
+                reason,
+                feed_url.rsplit("/", 1)[-1] if "/" in feed_url else feed_url,
+                title[:60],
+            )
+
+            # Atomic input revisions survive a later batch failure.
+            progress_callback(entry_index + 1, passed_count, filtered_count)
+        return _finish_webhook_batch(feed_url, feed_name, passed_count, filtered_count, terminal_count)
+    except Exception as e:
+        if _defer_on_sqlite_lock(e):
+            return _SQLITE_LOCKED
+        logger.exception("[Webhook] background scorer crashed: %s", e)
+        return False
+    finally:
+        _queue_committed_dashboard_inputs()
+
+
+# Shared section pages (e.g. the CLS telegraph, which RSSHub hands to
+# Miniflux as the URL of every item) get a stable per-item link here.  The
+# rule itself lives in ``core.article_identity`` together with the identity
+# digest and the NFC text form; extend the list via
+# ``webhook_shared_section_urls`` in the config.
+
+
+def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
+    """Clip/clean Miniflux entries into the durable task shape."""
+    shared = shared_section_urls(cfg)
+    normalized_entries = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        content = entry.get("content", "") or entry.get("summary", "")
+        if content and "<" in str(content) and ">" in str(content):
+            content = clean_html(str(content))
+        source_title = plain_text_from_markup(entry.get("title", ""))
+        title = _clip_text(source_title, _MAX_TITLE_CHARS)
+        url = _clip_text(entry.get("url", "") or entry.get("link", ""), _MAX_URL_CHARS)
+        published_at = None
+        for key in (
+            "published_at", "published", "pubDate", "date_published",
+            "created_at", "updated_at", "updated",
+        ):
+            published_at = _coerce_entry_epoch(entry.get(key))
+            if published_at is not None:
+                break
+        normalized = {
+            "title": title,
+            "url": _clip_text(per_item_link(entry, url, source_title, shared), _MAX_URL_CHARS),
+            "content": _clip_utf8(content, _MAX_CONTENT_BYTES),
+        }
+        if published_at is not None:
+            normalized["published_at"] = published_at
+        normalized_entries.append(normalized)
+    return normalized_entries
+
+
+class _WebhookEntry:
+    """Minimal entry wrapper compatible with process_entry"""
+
+    def __init__(
+        self, title: str, link: str, summary: str = "",
+        published_at=None, received_at=None,
+    ):
+        self.title = title
+        self.link = link
+        self.summary = summary
+        self.published_at = published_at
+        self.received_at = received_at
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+
+class WebhookPayloadError(ValueError):
+    def __init__(self, message, status=400, **details):
+        super().__init__(message)
+        self.payload = {"error": message, **details}
+        self.status = status
+
+
+def normalize_webhook_delivery(body: bytes) -> dict:
+    """The one normalization path, frozen once for a controlled transfer."""
+    try:
+        payload = json.loads(body)
+    except Exception as error:
+        raise WebhookPayloadError("Invalid JSON") from error
+    if not isinstance(payload, dict) or "entries" not in payload:
+        raise WebhookPayloadError("Missing entries")
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        raise WebhookPayloadError("entries must be an array")
+    if len(entries) > _webhook_max_entries:
+        raise WebhookPayloadError("Too many entries", 413, max_entries=_webhook_max_entries)
+    return normalized_delivery_task(payload)
+
+
+def normalized_delivery_task(payload: dict) -> dict:
+    """Reconstruct the persisted task, including older deliveries accepted under a larger limit."""
+    cfg = _cfg()
+    feed_info = payload.get("feed", {})
+    if not isinstance(feed_info, dict):
+        feed_info = {}
+    normalized_entries = _normalize_webhook_entries(payload["entries"], cfg)
+    raw_feed_url = _clip_text(
+        feed_info.get("feed_url", "unknown"), _MAX_URL_CHARS
+    )
+    return {
+        # Canonicalize before hashing/persisting the durable task.  Otherwise
+        # Miniflux's pre-rewrite URL and the container URL can occupy two queue
+        # slots and emit the same article twice.
+        "feed_url": DB.canonical_feed_url(cfg, raw_feed_url),
+        "entries": normalized_entries,
+    }
+
+
+def _find_notify_threshold(cfg: dict, feed_url: str) -> float:
+    return DB.get_feed_thresholds(cfg, feed_url)["notify"]

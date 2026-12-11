@@ -74,12 +74,13 @@ def card_client(monkeypatch):
     import routes.event_radar_routes as routes
     import routes.security as security
     import services.ingestion_status as ingestion
+    from services import event_home_digest
     import routes.dashboard_routes as dashboard
 
     security._rate_limit_store.clear()
     monkeypatch.setattr(dashboard, "_dashboard_snapshot_response", lambda *a, **k: None)
     monkeypatch.setattr(ingestion, "read_refresh_coverage", lambda: ("complete", "20/20"))
-    monkeypatch.setattr(routes, "load_home_event_digest", lambda: {
+    monkeypatch.setattr(event_home_digest, "load_home_event_digest", lambda: {
         "date": "2026-11-06", "cutoff_label": "已存截止", "data_state": "ok",
         "freshness": {"stale": False, "latest_label": "已存时间"},
         "highlights": [{"event_id": "fixed-event", "title": "真实样例标题", "block": "new"}],

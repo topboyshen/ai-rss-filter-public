@@ -625,9 +625,9 @@ def _webhook_context(payload):
 
 
 def test_webhook_exact_replay_is_not_resubmitted(monkeypatch, tmp_path):
-    import routes.webhook_routes as webhook_routes
+    from services import webhook_queue
 
-    monkeypatch.setattr(webhook_routes, "_webhook_spool_dir", tmp_path / "spool")
+    monkeypatch.setattr(webhook_queue, "_webhook_spool_dir", tmp_path / "spool")
     payload = {"entries": [{"title": "a", "url": "https://example.com"}]}
     context, receiver = _webhook_context(payload)
     with context:
@@ -643,11 +643,11 @@ def test_webhook_exact_replay_is_not_resubmitted(monkeypatch, tmp_path):
 
 
 def test_webhook_queue_rejection_releases_replay_reservation(monkeypatch):
-    import routes.webhook_routes as webhook_routes
+    from services import webhook_queue
 
     outcomes = iter([("full", None), ("stored", {"state": "accepted"})])
     monkeypatch.setattr(
-        webhook_routes, "_submit_webhook_delivery", lambda *_args: next(outcomes)
+        webhook_queue, "submit_webhook_delivery", lambda *_args: next(outcomes)
     )
     payload = {"entries": []}
     context, receiver = _webhook_context(payload)

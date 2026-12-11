@@ -255,7 +255,7 @@ def reload_config():
                 ),
             }, ensure_ascii=False), status=409, mimetype="application/json")
         if candidate_version != current_version:
-            from routes.webhook_routes import undrained_delivery_count
+            from services.webhook_queue import undrained_delivery_count
 
             undrained = undrained_delivery_count(candidate_version)
             if undrained is None:
@@ -418,9 +418,9 @@ def refresh():
     if not enabled_feeds:
         return json.dumps({"status": "ok", "message": "config.yaml 中没有启用的 feeds", "results": []}, ensure_ascii=False)
 
-    from routes.webhook_routes import _submit_background_task
+    from services.webhook_queue import submit_background_task
 
-    outcome = _submit_background_task({
+    outcome = submit_background_task({
         "task_type": "refresh",
         "request_window": int(time.time() // 60),
     })

@@ -176,6 +176,8 @@ def test_rendering_supplied_contract_metadata_never_opens_database(monkeypatch, 
 
 
 def test_live_route_uses_actual_event_score_contract_without_writes(tmp_path, monkeypatch):
+    from routes.dashboard_routes import glance_sse_widget
+
     path = _database(tmp_path, monkeypatch, event_version=HISTORICAL)
     before = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
@@ -186,7 +188,7 @@ def test_live_route_uses_actual_event_score_contract_without_writes(tmp_path, mo
         {"raw_title": title, "status": "ok", "mentions": []} for title in titles
     ])
     app = Flask(__name__)
-    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
     response = app.test_client().get("/glance-sse?min_score=7")
 
     assert response.status_code == 200

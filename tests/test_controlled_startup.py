@@ -296,8 +296,8 @@ def run_worker_frozen(monkeypatch):
     from types import SimpleNamespace
     import worker_main
     import routes.shared as shared
-    import routes.webhook_routes as webhook
-    import routes.dashboard_routes as dashboard
+    from services import webhook_queue as webhook
+    from services import market_quotes
     import services.shared_cache as cache
     import services.worker_health as health
     import services.quant_market_context as quant
@@ -316,8 +316,8 @@ def run_worker_frozen(monkeypatch):
     monkeypatch.setattr(cache, "redis_ping", lambda: True)
     monkeypatch.setattr(worker_main, "threading", SimpleNamespace(Event=StopImmediately))
     monkeypatch.setattr(worker_main.signal, "signal", lambda *_a: None)
-    monkeypatch.setattr(dashboard, "_ensure_quotes_refresher", lambda: live)
-    monkeypatch.setattr(dashboard, "stop_quotes_refresher", lambda **_k: None)
+    monkeypatch.setattr(market_quotes, "ensure_quotes_refresher", lambda: live)
+    monkeypatch.setattr(market_quotes, "stop_quotes_refresher", lambda **_k: None)
     monkeypatch.setattr(webhook, "start_webhook_dispatcher", lambda: live)
     monkeypatch.setattr(webhook, "stop_webhook_dispatcher", lambda **_k: True)
     monkeypatch.setattr(webhook, "webhook_dispatcher_alive", lambda: True)

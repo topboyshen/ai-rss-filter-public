@@ -16,7 +16,7 @@ import pytest
 
 @pytest.fixture
 def spool(monkeypatch, tmp_path):
-    import routes.webhook_routes as wr
+    import services.webhook_queue as wr
 
     wr.stop_webhook_dispatcher(timeout=2.0)
     monkeypatch.setattr(wr, "_webhook_spool_dir", tmp_path / "spool")

@@ -114,9 +114,14 @@ def setup(args):
     socket.socket.connect_ex = forbidden
     socket.create_connection = forbidden
     sys.path.insert(0, "/app")
-    webhook = importlib.import_module("routes.webhook_routes")
-    webhook.process_entry = forbidden
-    webhook.Scorer = forbidden
+    # The immutable baseline implements both roles inside its route module.
+    if "services/webhook_queue.py" in expected:
+        webhook = importlib.import_module("services.webhook_queue")
+        tasks = importlib.import_module("services.webhook_tasks")
+    else:
+        webhook = tasks = importlib.import_module("routes.webhook_routes")
+    tasks.process_entry = forbidden
+    tasks.Scorer = forbidden
     app = importlib.import_module("app").app
     app.config["TESTING"] = True
     require(not webhook.webhook_dispatcher_alive(), "dispatcher unexpectedly active")
@@ -125,6 +130,9 @@ def setup(args):
 
 
 def normalize(webhook, raw):
+    if webhook.__name__ != "routes.webhook_routes":
+        from services.webhook_tasks import normalize_webhook_delivery
+        return normalize_webhook_delivery(raw)
     payload = json.loads(raw)
     return {"feed_url": webhook.DB.canonical_feed_url(webhook._cfg(), payload["feed"]["feed_url"]),
             "entries": webhook._normalize_webhook_entries(payload["entries"], webhook._cfg())}
@@ -170,9 +178,14 @@ def census(spool, module):
 def fixture(webhook, module, raw, revision):
     ident = digest(raw)
     task = normalize(webhook, raw)
+    if webhook.__name__ == "routes.webhook_routes":
+        strategy = webhook._delivery_strategy()
+    else:
+        from services.webhook_tasks import delivery_strategy
+        strategy = delivery_strategy()
     record = {"schema": 1, "durable": True, "delivery_id": ident, "body_sha256": ident,
               "task_digest": webhook._task_digest(task), "primary_delivery_id": ident,
-              "accepted_strategy": webhook._delivery_strategy(), "accepted_revision": revision,
+              "accepted_strategy": strategy, "accepted_revision": revision,
               "accepted_at": 1792627200.0, "status": "completed",
               "completion": {"synthetic_storage_fixture": True},
               "raw_body_b64": base64.b64encode(raw).decode(), "task": task}

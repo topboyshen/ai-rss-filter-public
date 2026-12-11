@@ -63,9 +63,9 @@ def post_worker_init(worker):
 
     # role=all is kept for local development. Production recurring jobs remain
     # isolated in the worker or host scheduler.
-    from routes.dashboard_routes import _ensure_quotes_refresher
-    _ensure_quotes_refresher()
-    from routes.webhook_routes import start_webhook_dispatcher
+    from services.market_quotes import ensure_quotes_refresher
+    ensure_quotes_refresher()
+    from services.webhook_queue import start_webhook_dispatcher
     start_webhook_dispatcher()
 
 

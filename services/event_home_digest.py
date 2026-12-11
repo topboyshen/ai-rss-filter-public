@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 import ipaddress
 import logging
+from pathlib import Path
 import re
 import sqlite3
 import time
@@ -17,16 +18,23 @@ from typing import Any
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from jinja2 import Environment, FileSystemLoader
+
 from core.briefing_copies import display_copy_key
 from db.database import get_read_only_connection
 from services import event_daily_report as daily
 from services.event_radar_query import EventRadarUnavailableError, _safe_external_url
+from services.navigation_origins import dashboard_origin
 from utils.helpers import plain_text_from_markup
 
 logger = logging.getLogger(__name__)
 MAX_HOME_READ_SECONDS = 5.0
 MAX_HIGHLIGHTS = 3
 MAX_CORRECTIONS = 2
+_HOME_TEMPLATES = Environment(
+    loader=FileSystemLoader(Path(__file__).resolve().parents[1] / "templates"),
+    autoescape=True,
+)
 
 # Only explicit monetary/percentage decimals are presentation-equivalent.
 # Never Decimal-normalize bare dates, versions, identifiers, or units themselves.
@@ -321,3 +329,16 @@ def load_home_event_digest(*, now: int | None = None) -> dict[str, Any]:
     except (sqlite3.Error, OSError, RuntimeError) as exc:
         logger.warning("Home event digest read failed: %s", type(exc).__name__)
         raise EventRadarUnavailableError("home event digest is unavailable") from exc
+
+
+def render_home_event_card() -> tuple[str, str]:
+    """Render the default event digest and its coverage state for Web and Worker."""
+    from services.ingestion_status import read_refresh_coverage
+
+    digest = load_home_event_digest()
+    coverage_state, coverage_text = read_refresh_coverage()
+    html = _HOME_TEMPLATES.get_template("event_home_digest.html").render(
+        digest=digest, dashboard_origin=dashboard_origin(),
+        coverage_state=coverage_state, coverage_text=coverage_text,
+    )
+    return html, coverage_state

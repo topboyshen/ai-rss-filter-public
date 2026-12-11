@@ -62,12 +62,12 @@ def _retry_pending_dashboard_publication() -> None:
 def _bootstrap_dashboard_publication() -> None:
     """Initialize scheduled statistics separately from cheap dirty-input cards."""
     try:
-        from routes.webhook_routes import _submit_background_task
+        from services.webhook_queue import submit_background_task
         from services.dashboard_snapshots import snapshots_enabled
         from services.release_info import release_version
 
         if snapshots_enabled():
-            outcome = _submit_background_task({
+            outcome = submit_background_task({
                 "task_type": "dashboard_snapshot_refresh",
                 "snapshot_version": 1,
                 "release_version": release_version(),
@@ -109,12 +109,12 @@ def run_business(*, activation=None) -> int:
             raise RuntimeError("activation dependency preparation failed")
         return 2
 
-    from routes.webhook_routes import (
+    from services.webhook_queue import (
         start_webhook_dispatcher,
         stop_webhook_dispatcher,
         webhook_dispatcher_alive,
     )
-    from routes.dashboard_routes import _ensure_quotes_refresher, stop_quotes_refresher
+    from services.market_quotes import ensure_quotes_refresher, stop_quotes_refresher
     from services.worker_health import (
         HEALTH_WRITE_INTERVAL_SECONDS,
         close_worker_health_resources,
@@ -135,7 +135,7 @@ def run_business(*, activation=None) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    quotes_thread = _ensure_quotes_refresher()
+    quotes_thread = ensure_quotes_refresher()
     dispatcher_thread = start_webhook_dispatcher()
     quant_context_thread = start_quant_market_context_poller()
     score_continuation_thread = start_score_continuation_worker(stop)
@@ -208,8 +208,8 @@ def run_business(*, activation=None) -> int:
 
 
 def _worker_subsystems(threads, activation):
-    from routes.dashboard_routes import _ensure_quotes_refresher, stop_quotes_refresher
-    from routes.webhook_routes import start_webhook_dispatcher
+    from services.market_quotes import ensure_quotes_refresher, stop_quotes_refresher
+    from services.webhook_queue import start_webhook_dispatcher
     from services.quant_market_context import (quant_context_enabled, start_quant_market_context_poller, stop_quant_market_context_poller)
     quotes_thread, dispatcher_thread, quant_context_thread = (threads[key] for key in ("quotes", "dispatcher", "quant_context"))
     score_continuation_thread = threads.get("score_continuations")
@@ -231,7 +231,7 @@ def _worker_subsystems(threads, activation):
 
     if quotes_thread is None or not quotes_thread.is_alive():
         stop_quotes_refresher(timeout=0.0)
-        quotes_thread = _ensure_quotes_refresher()
+        quotes_thread = ensure_quotes_refresher()
     if dispatcher_thread is None or not dispatcher_thread.is_alive():
         dispatcher_thread = start_webhook_dispatcher()
     if quant_context_enabled() and (

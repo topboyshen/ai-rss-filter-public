@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from services import webhook_tasks
 from tests.test_webhook_durable_spool import isolated_spool  # noqa: F401
 
 SECRET = "isolated-delivery-signing-secret"
@@ -34,20 +35,20 @@ def delivery(isolated_spool, monkeypatch):  # noqa: F811
     monkeypatch.setenv("MINIFLUX_WEBHOOK_SECRET", SECRET)
     monkeypatch.setenv("AI_FILTER_REVISION", "a" * 40)
     monkeypatch.setenv("AI_FILTER_VERSION", "test-durable-delivery")
-    monkeypatch.setattr(webhook, "_cfg", lambda: cfg)
-    monkeypatch.setattr(webhook, "resolve_scoring_contract", lambda value, **_kw: value)
-    monkeypatch.setattr(webhook, "Scorer", lambda: object())
-    monkeypatch.setattr(webhook, "resolve_prompt", lambda *_a: ("default", "isolated prompt"))
-    monkeypatch.setattr(webhook, "_find_notify_threshold", lambda *_a: 99.0)
-    monkeypatch.setattr(webhook, "_queue_committed_dashboard_inputs", lambda: None)
-    monkeypatch.setattr(webhook.DB, "set_app_meta", lambda *_a: None)
-    monkeypatch.setattr(webhook.DB, "update_feed_health", lambda **_kw: None)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda value, **_kw: value)
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: object())
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("default", "isolated prompt"))
+    monkeypatch.setattr(webhook_tasks, "_find_notify_threshold", lambda *_a: 99.0)
+    monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
+    monkeypatch.setattr(webhook_tasks.DB, "set_app_meta", lambda *_a: None)
+    monkeypatch.setattr(webhook_tasks.DB, "update_feed_health", lambda **_kw: None)
 
     def score(entry, **kwargs):
         calls.append((entry.link, kwargs["cfg"]["scoring_strategy_version"]))
         return None, "filtered"
 
-    monkeypatch.setattr(webhook, "process_entry", score)
+    monkeypatch.setattr(webhook_tasks, "process_entry", score)
     return SimpleNamespace(webhook=webhook, app=app_module.app, cfg=cfg, calls=calls)
 
 
@@ -109,7 +110,7 @@ def test_process_memory_duplicate_cannot_acknowledge_failed_durable_write(delive
         calls.append((task, exact_body))
         return "full", None
 
-    monkeypatch.setattr(delivery.webhook, "_submit_webhook_delivery", unavailable)
+    monkeypatch.setattr(delivery.webhook, "submit_webhook_delivery", unavailable)
     response = signed_post(delivery, body)
     assert response.status_code == 503
     assert len(calls) == 1 and calls[0][1] == body
@@ -208,12 +209,24 @@ def test_worker_requires_all_entries_before_completed_receipt(delivery):
     assert delivery.calls == []
 
 
-def test_real_claim_execute_complete_and_duplicate_query_never_rescore(delivery):
-    body = raw_body()
+@pytest.mark.parametrize("cursor", [False, None, "0", 1])
+def test_empty_webhook_rejects_corrupt_stored_progress(delivery, cursor):
+    body = raw_body(entries=[])
+    receipt(signed_post(delivery, body), body)
+    path, task = claim(delivery)
+    path.write_text(json.dumps(dict(task, next_entry_index=cursor)))
+    assert not delivery.webhook._complete_spooled_task(path, task["digest"], task["owner"])
+    assert path.is_file()
+    receipt(signed_post(delivery, body, "/webhook/receipt"), body)
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_real_claim_execute_complete_and_duplicate_query_never_rescore(delivery, count):
+    body = raw_body() if count else raw_body(entries=[])
     assert signed_post(delivery, body).status_code == 202
     path, envelope = claim(delivery)
     assert delivery.webhook._execute_claimed_spooled_task(path, envelope) is True
-    assert len(delivery.calls) == 1
+    assert len(delivery.calls) == count
     assert delivery.webhook._complete_spooled_task(path, envelope["digest"], envelope["owner"]) is True
     assert not path.exists()
     receipt(signed_post(delivery, body, "/webhook/receipt"), body, "completed")
@@ -221,7 +234,7 @@ def test_real_claim_execute_complete_and_duplicate_query_never_rescore(delivery)
     assert response.status_code == 202
     receipt(response, body, "completed")
     assert delivery.webhook._claim_next_spooled_task(now=time.time() + 1000) is None
-    assert len(delivery.calls) == 1
+    assert len(delivery.calls) == count
 
 
 def test_stale_worker_cannot_complete_another_owners_delivery(delivery):
@@ -446,10 +459,10 @@ def test_mixed_terminal_batch_retains_negative_outcome_and_processes_later_entry
     def mixed(entry, **_kwargs):
         seen.append(entry.link)
         if "/1?" in entry.link:
-            return None, delivery.webhook.SCORE_TERMINAL_UNSCORED_REASON
+            return None, webhook_tasks.SCORE_TERMINAL_UNSCORED_REASON
         return None, "filtered"
 
-    monkeypatch.setattr(delivery.webhook, "process_entry", mixed)
+    monkeypatch.setattr(webhook_tasks, "process_entry", mixed)
     assert signed_post(delivery, body).status_code == 202
     path, envelope = claim(delivery)
     assert delivery.webhook._execute_claimed_spooled_task(path, envelope) == delivery.webhook._WEBHOOK_PARTIAL
@@ -533,27 +546,27 @@ def no_network(*args, **kwargs):
 socket.socket.connect = no_network
 socket.create_connection = no_network
 import app
-from routes import webhook_routes as w
+from services import webhook_queue as w, webhook_tasks
 from services.webhook_receipts import ReceiptError, ReceiptStore
 mode = sys.argv[1]
 extra = {}
 cfg = {"scoring_strategy_version": "test:durable-delivery-contract",
        "feeds": [{"url": "https://example.invalid/delivery-feed", "name": "Synthetic"}]}
-w._cfg = lambda: cfg
-w.resolve_scoring_contract = lambda value, **kw: value
-w.Scorer = lambda: object()
-w.resolve_prompt = lambda *args: ("default", "synthetic")
-w._find_notify_threshold = lambda *args: 99.0
-w._queue_committed_dashboard_inputs = lambda: None
-w.DB.set_app_meta = lambda *args: None
-w.DB.update_feed_health = lambda **kw: None
+webhook_tasks._cfg = lambda: cfg
+webhook_tasks.resolve_scoring_contract = lambda value, **kw: value
+webhook_tasks.Scorer = lambda: object()
+webhook_tasks.resolve_prompt = lambda *args: ("default", "synthetic")
+webhook_tasks._find_notify_threshold = lambda *args: 99.0
+webhook_tasks._queue_committed_dashboard_inputs = lambda: None
+webhook_tasks.DB.set_app_meta = lambda *args: None
+webhook_tasks.DB.update_feed_health = lambda **kw: None
 calls = []
 def fake_process(entry, **kw):
     calls.append(entry.link)
     if "terminal" in mode:
-        return None, w.SCORE_TERMINAL_UNSCORED_REASON
+        return None, webhook_tasks.SCORE_TERMINAL_UNSCORED_REASON
     return None, "filtered"
-w.process_entry = fake_process
+webhook_tasks.process_entry = fake_process
 body = bytes.fromhex(sys.argv[2])
 headers = {"Content-Type": "application/json", "X-Miniflux-Signature":
     hmac.new(os.environ["MINIFLUX_WEBHOOK_SECRET"].encode(), body, hashlib.sha256).hexdigest()}

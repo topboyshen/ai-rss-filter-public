@@ -29,7 +29,7 @@ from flask import Flask
 
 import core.processor as processor
 import routes.feed_routes as feed_routes
-import routes.webhook_routes as webhook_routes
+from services import webhook_tasks
 import services.refresh as refresh
 from core.prompts import (
     BUILTIN_PROMPTS,
@@ -168,14 +168,14 @@ def _run_webhook(cfg, url, tag):
         "entries": [{"title": _title(tag), "url": f"https://invalid.test/{tag}",
                      "content": f"{_title(tag)}，公司公告披露新增产能与订单细节。"}],
     }
-    return webhook_routes._score_in_background(task)
+    return webhook_tasks.score_webhook_batch(task)
 
 
 @pytest.mark.parametrize("default_body", [True, False], ids=["cfg-default", "builtin-default"])
 @pytest.mark.parametrize("case,feed,expected", _CONFIGURED, ids=[c[0] for c in _CONFIGURED])
 def test_webhook_configured_feed(monkeypatch, model, default_body, case, feed, expected):
     cfg = _cfg(default_body=default_body, feeds=[feed])
-    monkeypatch.setattr(webhook_routes, "_cfg", lambda: cfg)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: cfg)
     assert _run_webhook(cfg, feed["url"], "w1") is True
     _assert_scored_with(model, "w1", cfg, expected)
 
@@ -183,7 +183,7 @@ def test_webhook_configured_feed(monkeypatch, model, default_body, case, feed, e
 @pytest.mark.parametrize("case,url,expected", _UNCONFIGURED, ids=[c[0] for c in _UNCONFIGURED])
 def test_webhook_unconfigured_feed(monkeypatch, model, case, url, expected):
     cfg = _cfg(feeds=[_CONFIGURED[0][1]])
-    monkeypatch.setattr(webhook_routes, "_cfg", lambda: cfg)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: cfg)
     assert _run_webhook(cfg, url, "w2") is True
     _assert_scored_with(model, "w2", cfg, expected)
 
@@ -192,7 +192,7 @@ def test_webhook_yaml_host_alias_uses_the_configured_prompt(monkeypatch, model):
     feed = {"url": f"{_BASE}/wallstreetcn/live", "prompt": "industry"}
     cfg = _cfg(feeds=[feed])
     cfg["_runtime_feed_url_aliases"] = {feed["url"]: ["http://127.0.0.1:1200/wallstreetcn/live"]}
-    monkeypatch.setattr(webhook_routes, "_cfg", lambda: cfg)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: cfg)
     assert _run_webhook(cfg, "http://127.0.0.1:1200/wallstreetcn/live", "w3") is True
     _assert_scored_with(model, "w3", cfg, "industry")
 
@@ -279,7 +279,7 @@ def test_prompt_name_for_body_never_claims_the_feed_prompt_for_other_text():
 def test_caller_supplied_foreign_text_is_stored_as_what_was_sent(monkeypatch, model):
     feed = {"url": f"{_BASE}/gov/csrc/news", "prompt": "macro"}
     cfg = _cfg(feeds=[feed])
-    cfg = webhook_routes.resolve_scoring_contract(cfg, register_snapshot=True)
+    cfg = webhook_tasks.resolve_scoring_contract(cfg, register_snapshot=True)
     entry = type("E", (), {"title": _title("c1"), "link": "https://invalid.test/c1",
                            "summary": f"{_title('c1')}，公司公告披露新增产能与订单细节。",
                            "get": lambda self, k, d=None: getattr(self, k, d)})()
@@ -309,7 +309,7 @@ def test_new_strategy_version_rescores_and_leaves_old_ledger_rows_untouched(
                 (link, version),
             ).fetchall()
 
-    monkeypatch.setattr(webhook_routes, "_cfg", lambda: old)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: old)
     assert _run_webhook(old, feed["url"], "s1") is True
     old_rows = ledger("contract-old")
     assert len(old_rows) == 1 and len(model) == 1
@@ -317,7 +317,7 @@ def test_new_strategy_version_rescores_and_leaves_old_ledger_rows_untouched(
     assert _run_webhook(old, feed["url"], "s1") is True
     assert len(model) == 1 and ledger("contract-old") == old_rows
 
-    monkeypatch.setattr(webhook_routes, "_cfg", lambda: new)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: new)
     assert _run_webhook(new, feed["url"], "s1") is True
     # New contract: the link is scored again (one more model call)...
     assert len(model) == 2

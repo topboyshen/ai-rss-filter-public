@@ -75,7 +75,7 @@ def test_briefing_query_returns_canonical_event_and_current_version(event_db):
     _insert_article(database, link=link, event_id=source_id)
 
     from services.intelligence_query import query_briefing_tuples
-    from routes.dashboard_routes import _briefing_article_from_row
+    from services.briefing import _briefing_article_from_row
 
     rows = query_briefing_tuples(
         {"threshold": {"pass": 7}}, min_score=7, hours=48, limit=5
@@ -145,7 +145,7 @@ def test_dedupe_does_not_treat_broken_event_reference_as_legacy(event_db):
 
 
 def test_webhook_success_uses_durable_scoring_result_without_broadcast(monkeypatch):
-    import routes.webhook_routes as webhook_routes
+    from services import webhook_tasks
 
     event_id = "e3f5489a-af8f-4c62-a58f-baa6dfd95e31"
     scored = SimpleNamespace(
@@ -155,9 +155,9 @@ def test_webhook_success_uses_durable_scoring_result_without_broadcast(monkeypat
         event_version=4,
     )
     processed_titles = []
-    monkeypatch.setattr(webhook_routes, "Scorer", lambda: object())
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: object())
     monkeypatch.setattr(
-        webhook_routes,
+        webhook_tasks,
         "_cfg",
         lambda: {
             "feeds": [
@@ -166,17 +166,17 @@ def test_webhook_success_uses_durable_scoring_result_without_broadcast(monkeypat
         },
     )
     monkeypatch.setattr(
-        webhook_routes, "resolve_prompt", lambda *_args: ("default", "prompt")
+        webhook_tasks, "resolve_prompt", lambda *_args: ("default", "prompt")
     )
-    monkeypatch.setattr(webhook_routes, "_find_notify_threshold", lambda *_args: 9)
+    monkeypatch.setattr(webhook_tasks, "_find_notify_threshold", lambda *_args: 9)
     def _process_entry(entry, *_args, **_kwargs):
         processed_titles.append(entry.title)
         return scored, "scored"
 
-    monkeypatch.setattr(webhook_routes, "process_entry", _process_entry)
-    monkeypatch.setattr(webhook_routes.DB, "set_app_meta", lambda *_args: None)
-    monkeypatch.setattr(webhook_routes.DB, "update_feed_health", lambda **_kwargs: None)
-    assert webhook_routes._score_in_background(
+    monkeypatch.setattr(webhook_tasks, "process_entry", _process_entry)
+    monkeypatch.setattr(webhook_tasks.DB, "set_app_meta", lambda *_args: None)
+    monkeypatch.setattr(webhook_tasks.DB, "update_feed_health", lambda **_kwargs: None)
+    assert webhook_tasks.score_webhook_batch(
         {
             "feed_url": "https://rss.example/source",
             "entries": [

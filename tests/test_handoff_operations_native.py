@@ -72,6 +72,9 @@ class OperationsNativeGateTests(unittest.TestCase):
                 MODULE.check_state(state, "sha256:fixture")
 
     def test_governance_sources_and_tests_cannot_silently_drop_from_native_gate(self):
+        for source in ("services/webhook_queue.py", "services/webhook_tasks.py",
+                       "services/briefing.py", "services/market_quotes.py"):
+            self.assertIn(source, MODULE.FILES)
         for source, test in (("production_handoff_adapter.py", "test_production_handoff_adapter.py"),
                              ("observe_handoff_capacity.py", "test_handoff_capacity_observer.py")):
             with self.subTest(source=source):

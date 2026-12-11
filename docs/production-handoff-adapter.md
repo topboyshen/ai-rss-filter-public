@@ -9,7 +9,7 @@
 - `app.py` 的 `before_request` 负责 webhook 验签和 OPTIONS，不是全入口停流登记。
 - `routes/feed_routes.py` 的 `/filter`、`/filter/multi` 冷路径可直接调用 `process_feed`；局部并发信号量不受自然刷新 flock 控制。
 - `routes/admin_routes.py` 的 `/refresh`、`routes/dashboard_routes.py` 的 briefing LLM 可自行入队；`/feedback` 还会写库并触发投影。
-- `services/refresh.py` 的 `.refresh-execution.lock` 仅约束使用它的路径。`routes/webhook_routes.py` 的 spool flock 序列化队列变更，但不是所有 API 请求/后台生产者的屏障。
+- `services/refresh.py` 的 `.refresh-execution.lock` 仅约束使用它的路径。该版本 `routes/webhook_routes.py` 的 spool flock（现位于 `services/webhook_queue.py`） 序列化队列变更，但不是所有 API 请求/后台生产者的屏障。
 - `worker_main.py` 会自行恢复后台子系统、补投首页任务；只停外部 NGINX 入口不等于这些生产者停止。
 - cron 维护哨兵覆盖定时刷新/增强，不覆盖手动调用和全部写路径。Compose 内 API 暴露5000端口，现有 gateway 是统一转发；不能凭更改 gateway 就认定直连、已有连接和旁路关闭。
 - 本 Compose 不提供实际 Miniflux 旧异步发送、外部 cron/手工进程及网络旁路的完整身份和在途证明。旧请求没有冻结原始 body 时，当前 entry 行不能重建原消息身份。

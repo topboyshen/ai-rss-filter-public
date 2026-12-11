@@ -83,7 +83,7 @@ def _assert_release_dirty(repo, env, relative):
 def test_actual_atomic_spool_write_keeps_git_and_release_guard_clean(
     clean_repo, monkeypatch, target_name,
 ):
-    from routes import webhook_routes
+    from services import webhook_queue
 
     repo, env = clean_repo
     spool = repo / "data" / "webhook_spool"
@@ -100,8 +100,8 @@ def test_actual_atomic_spool_write_keeps_git_and_release_guard_clean(
         return os.replace(source, destination)
 
     isolated_os = SimpleNamespace(**{**vars(os), "replace": inspect_before_replace})
-    monkeypatch.setattr(webhook_routes, "os", isolated_os)
-    webhook_routes._atomic_write(spool, target, b'{"synthetic":true}')
+    monkeypatch.setattr(webhook_queue, "os", isolated_os)
+    webhook_queue._atomic_write(spool, target, b'{"synthetic":true}')
 
     assert len(observed) == 1
     assert not observed[0].exists()

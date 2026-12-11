@@ -64,7 +64,8 @@ def _digest(value) -> str:
 
 def _implementation_digest() -> str:
     paths = ("ops/retire_shared_section_event.py", "services/event_enrichment.py",
-             "db/event_core.py", "routes/webhook_routes.py")
+             "db/event_core.py", "routes/webhook_routes.py",
+             "core/article_identity.py", "services/webhook_tasks.py")
     return _digest({path: hashlib.sha256((ROOT / path).read_bytes()).hexdigest() for path in paths})
 
 

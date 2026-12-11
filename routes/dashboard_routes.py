@@ -14,6 +14,7 @@ from utils.beijing_time import beijing_now, beijing_fromtimestamp
 from html import escape as html_escape
 from flask import Blueprint, Response, request, render_template_string, redirect
 
+import sse_engine
 from routes.security import rate_limit
 from routes.ops_feed_layout import OPS_FEED_LAYOUT_STYLE
 from routes.browser_auth import (
@@ -28,18 +29,14 @@ from routes.shared import (
     _cfg,
     check_api_key,
     feed_unavailable_response,
-    scorer,
     DB,
     flush_stats,
     is_refresh_job_running,
     _staleness_info,
     DASHBOARD_TEMPLATE,
-    _quotes_cache_lock,
-    _quotes_refresh_lock,
-    _quotes_cache,
-    QUOTES_CACHE_TTL_SEC,
 )
 from db import database
+from services.market_quotes import cached_quotes_html
 from services.navigation_origins import briefing_public_base, news_home_origin
 from db.database import db_lock, get_connection
 from scoring_provenance import (
@@ -55,93 +52,34 @@ from utils.helpers import (
     escape_xml,
     feed_data_health,
     format_article_display_title,
-    normalize_direction,
     safe_http_url,
 )
+from core.briefing_assembly import normalize_briefing_policy
 from core.digest_engine import (
-    aggregate_themes,
-    briefing_evidence_fingerprint,
-    briefing_representative_articles,
-    briefing_source_confirmation,
-    briefing_source_metrics,
-    briefing_theme_sort_key,
-    canonical_theme_name,
-    render_digest,
-    render_themes_html,
     dedupe_articles,
     enrich_article_analysis,
+    render_digest,
+    render_themes_html,
 )
 from core.briefing_copies import display_copy_key
 from services.display_title_fold import fold_briefing_rows, normalize_display_headline
-from core.briefing_assembly import (
-    assemble_briefing_candidates,
-    briefing_candidate_multiplier,
-    briefing_policy_fingerprint,
-    normalize_briefing_grounding_policy,
-    normalize_briefing_policy,
-)
-from core.asset_mapping import (
-    classify_policy_region,
-    is_a_share_market_stress,
-    is_consumption_policy,
-)
 from core.config import load_config
 from core.user_feedback import resolve_scoring_contract
-from core.theme_rules import (
-    article_primary_theme_text,
-    is_broad_macro_theme_tag,
-    is_subscription_only_theme,
-    theme_display_name,
-)
 from services.digest import _push_digest_to_telegram
 from services.quant_market_context import attach_quant_market_context
 from services import model_quality_card
 from services.release_info import release_version
 from services.dashboard_ops import build_dashboard_ops
-from services.briefing_reading import render_briefing_reading_html
+from services import briefing as briefing_service
 from core.processor import _is_quiet_mode
 
 logger = logging.getLogger(__name__)
 dash_bp = Blueprint("dash", __name__)
-_BRIEFING_LLM_CACHE_TTL_SEC = 600
-_BRIEFING_CACHE_VERSION = 4
 _OPS_WIDGET_CACHE: dict = {}
 _OPS_WIDGET_CACHE_LOCK = threading.Lock()
 _OPS_SUMMARY_CACHE_TTL_SEC = 30.0
 _OPS_FEEDS_CACHE_TTL_SEC = 60.0
 _OPS_WIDGET_CACHE_MAX_ENTRIES = 8
-
-
-_SNAPSHOT_DEFAULT_MAX_AGE_SECONDS = 14400.0
-
-
-def _snapshot_max_age_seconds() -> float:
-    """Bound for a missed expected refresh, not a mere age hint.
-
-    Refresh runs leave a ~2h planned gap overnight and on weekends, so the
-    default follows the existing ``staleness_warn_seconds`` convention
-    (14400s) instead of the 300s task coalescing window; a normal wait for
-    the next cycle must not read as stale.  Non-finite values (inf/nan) or
-    non-positive values fall back to the default so the check can never be
-    permanently disabled by configuration.
-    """
-    import math
-
-    raw = str(os.environ.get("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS") or "").strip()
-    if raw:
-        try:
-            candidate = float(raw)
-        except ValueError:
-            candidate = 0.0
-        if math.isfinite(candidate) and candidate > 0:
-            return max(60.0, min(candidate, 86400.0))
-    try:
-        value = float(load_config().get("staleness_warn_seconds") or 0)
-    except Exception:
-        value = 0.0
-    if not math.isfinite(value) or value <= 0:
-        value = _SNAPSHOT_DEFAULT_MAX_AGE_SECONDS
-    return max(60.0, min(value, 86400.0))
 
 
 def _snapshot_age_seconds(generated_at: str) -> float | None:
@@ -175,12 +113,6 @@ _QUALITY_CARD_ENTRY_PATTERN = re.compile(
 def _without_quality_card_entry(html: str) -> str:
     """The full page already exposes the inline 完整市场指标 entry."""
     return _QUALITY_CARD_ENTRY_PATTERN.sub("", str(html or ""), count=1)
-
-
-_READING_WINDOW_START = re.compile(
-    r'\s*<div class="home-news-reading"[^>]*>\s*<div\b[^>]*>\s*<div>'
-    r'\s*<div class="home-news-window"[^>]*>[^<]*(?=</div>|<span\b)'
-)
 
 
 def _prepend_stale_banner(
@@ -218,7 +150,7 @@ def _prepend_stale_banner(
         f'{claim}当前数据状态未知，以下为最近一次成功快照，仅供参考。</div>'
     )
     html = str(html or "")
-    window = _READING_WINDOW_START.match(html)
+    window = sse_engine.READING_WINDOW_START.match(html)
     if window is not None:
         # The reading shell is flattened with display:contents in Glance.
         # A new root sibling shifts the sidebar's row and separates feature
@@ -261,7 +193,7 @@ def _prepend_realtime_snapshot_time(html: str, generated_at: str) -> str:
     """
     from zoneinfo import ZoneInfo
 
-    window = _READING_WINDOW_START.match(html)
+    window = sse_engine.READING_WINDOW_START.match(html)
     if window is None:
         return html
     try:
@@ -277,51 +209,6 @@ def _prepend_realtime_snapshot_time(html: str, generated_at: str) -> str:
         f'页面数据快照：{escape_xml(local)}（北京时间；非新闻发布时间）</span>'
     )
     return html[:window.end()] + annotation + html[window.end():]
-
-
-_INGESTION_COVERAGE = re.compile(
-    r'<span class="dashboard-ingestion-coverage"(?P<attributes>[^>]*)>[^<]*</span>'
-)
-_INGESTION_STATE = re.compile(r'\bdata-state="([^"]*)"')
-
-
-def _insert_realtime_ingestion_coverage(html: str, state: str, text: str) -> tuple[str, str]:
-    """Publish coverage inside the edition header, not a new grid sibling."""
-    window = _READING_WINDOW_START.match(html)
-    if window is None:
-        return html, "unknown"
-    annotation = (
-        f'<span class="dashboard-ingestion-coverage" data-state="{state}" role="status" '
-        'style="display:block;font-size:12px;line-height:1.7;max-width:100%;'
-        'white-space:normal;overflow-wrap:anywhere;'
-        'color:var(--color-text-subdue,inherit);">'
-        f'{escape_xml(text)}（随页面快照发布）</span>'
-    )
-    return html[:window.end()] + annotation + html[window.end():], state
-
-
-def _prepend_realtime_ingestion_coverage(html: str) -> tuple[str, str]:
-    """Worker/live builds read once; production Web uses the published marker."""
-    from services.ingestion_status import read_refresh_coverage
-
-    state, text = read_refresh_coverage()
-    return _insert_realtime_ingestion_coverage(html, state, text)
-
-
-def _published_realtime_ingestion_coverage(html: str) -> tuple[str, str]:
-    """Only infer whitelisted state from the digest-validated snapshot HTML."""
-    from services.ingestion_status import describe_refresh_coverage
-
-    markers = list(_INGESTION_COVERAGE.finditer(html))
-    if len(markers) == 1:
-        states = list(_INGESTION_STATE.finditer(markers[0].group("attributes")))
-        if len(states) == 1 and states[0].group(1) in {"complete", "incomplete", "unknown", "noop"}:
-            return html, states[0].group(1)
-    # Old/invalid artifacts have no trustworthy coverage. Never query DB on
-    # the Web path or preserve a contradictory completeness claim.
-    html = _INGESTION_COVERAGE.sub("", html)
-    state, text = describe_refresh_coverage(None)
-    return _insert_realtime_ingestion_coverage(html, state, text)
 
 
 def _dashboard_snapshot_response(
@@ -348,7 +235,7 @@ def _dashboard_snapshot_response(
         return None
 
     try:
-        from services.dashboard_snapshots import read_dashboard_snapshot
+        from services.dashboard_snapshots import read_dashboard_snapshot, snapshot_max_age_seconds
 
         snapshot = read_dashboard_snapshot(
             card,
@@ -375,7 +262,7 @@ def _dashboard_snapshot_response(
         generated_at = str(snapshot.get("generated_at") or "")
         if card == "realtime":
             html = _prepend_realtime_snapshot_time(html, generated_at)
-            html, ingestion_state = _published_realtime_ingestion_coverage(html)
+            html, ingestion_state = sse_engine.published_realtime_ingestion_coverage(html)
         age_seconds = _snapshot_age_seconds(generated_at)
         if age_seconds is None:
             state = "ready"
@@ -387,7 +274,7 @@ def _dashboard_snapshot_response(
                 html, generated_at, age_seconds, reason="future"
             )
             state = "stale"
-        elif age_seconds > _snapshot_max_age_seconds():
+        elif age_seconds > snapshot_max_age_seconds():
             html = _prepend_stale_banner(
                 html, generated_at, age_seconds, reason="expired"
             )
@@ -411,6 +298,57 @@ def _dashboard_snapshot_response(
     if generated_at:
         response.headers["X-Card-Snapshot-Generated-At"] = generated_at
     return response
+
+
+def _parse_realtime_min_score(raw_value: str | None) -> float | None:
+    """Parse the optional public score filter and reject non-finite values."""
+    if raw_value is None or not str(raw_value).strip():
+        return None
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_score must be a number from 0 through 10") from exc
+    if not math.isfinite(value) or not 0.0 <= value <= 10.0:
+        raise ValueError("min_score must be a finite number from 0 through 10")
+    return value
+
+
+def glance_sse_widget() -> Response:
+    """Glance extension widget: DB 回退渲染的实时重点情报卡片。
+
+    Glance 通过 extension cache 定时刷新该 HTML。
+
+    查询参数:
+      feed_url — 仅展示指定 RSS 源的高分条目（与 config feeds.url 一致）
+    """
+    if not request.args:
+        snapshot_response = _dashboard_snapshot_response(
+            "realtime",
+            title="Priority Intelligence",
+            cache_seconds=30,
+        )
+        if snapshot_response is not None:
+            return snapshot_response
+    feed_url = (request.args.get("feed_url") or "").strip() or None
+    explicit_min_score = request.args.get("min_score")
+    try:
+        min_score = _parse_realtime_min_score(explicit_min_score)
+    except ValueError as exc:
+        return Response(str(exc), status=400, mimetype="text/plain")
+
+    try:
+        from services.dashboard_snapshots import snapshots_enabled
+        from services.shared_cache import process_role
+
+        strict_snapshot_build = snapshots_enabled() and process_role() == "worker"
+    except Exception:
+        strict_snapshot_build = False
+    html = sse_engine.render_realtime_card(
+        feed_url=feed_url, min_score=min_score, strict=strict_snapshot_build,
+    )
+    if not strict_snapshot_build:
+        html, _ = sse_engine.prepend_realtime_ingestion_coverage(html)
+    return Response(html, mimetype="text/html")
 
 
 def _auth_error():
@@ -471,500 +409,6 @@ def _bounded_float_arg(name: str, default, minimum: float, maximum: float):
     return max(minimum, min(maximum, value))
 
 
-def _briefing_default_hours(cfg=None):
-    """Return the one bounded default window shared by every Briefing view."""
-    cfg = _cfg() if cfg is None else cfg
-    section = cfg.get("briefing") if isinstance(cfg, dict) else None
-    section = section if isinstance(section, dict) else {}
-    raw = section.get("default_hours", 24)
-    try:
-        hours = int(raw)
-    except (TypeError, ValueError):
-        hours = 24
-    return max(1, min(168, hours))
-
-
-def _briefing_theme_rules(cfg=None):
-    cfg = _cfg() if cfg is None else cfg
-    rules = cfg.get("briefing_themes", []) or []
-    normalized = []
-    for rule in rules:
-        if not isinstance(rule, dict):
-            continue
-        # Compatibility-only union themes remain valid RSS subscriptions, but
-        # must never become a display/quota bucket in 今日情报 Briefing.
-        if bool(rule.get("subscription_only")):
-            continue
-        name = str(rule.get("name") or "").strip()
-        keywords = [str(k).strip() for k in (rule.get("keywords") or []) if str(k).strip()]
-        if name and keywords:
-            normalized.append((name, keywords))
-    return normalized
-
-
-def _briefing_article_text(article):
-    return " ".join(
-        str(article.get(key) or "")
-        for key in ("title", "raw_title", "tag", "logic", "summary")
-    )
-
-
-def _briefing_source_text(article):
-    """Publisher-owned text used for geographic and factual boundaries."""
-    return " ".join(
-        str(article.get(key) or "") for key in ("title", "raw_title")
-    )
-
-
-_BRIEFING_DOMESTIC_MACRO_SOURCE_ANCHORS = (
-    "中国央行", "中国人民银行", "人民银行", "央行", "逆回购", "MLF", "LPR",
-    "降准", "降息", "社融", "M1", "M2", "净投放", "货币政策", "人民币",
-    "国务院", "国常会", "政治局", "财政部", "证监会", "外汇管理局",
-    "国家发展改革委", "发改委", "国家金融监督管理总局", "金融监管总局",
-    "中央金融工作会议", "中央汇金", "资本市场", "稳增长", "宏观调控",
-    "公开市场操作", "基础货币", "存款准备金", "利率互换", "财政政策",
-    "跨境人民币", "互联互通", "国债期货",
-)
-
-
-def _has_broad_macro_tag(article):
-    return is_broad_macro_theme_tag(article.get("tag"))
-
-
-def _has_supported_briefing_source_evidence(article, cfg=None):
-    """Validate broad model tags against publisher-owned title fields."""
-    source_view = {
-        key: article.get(key)
-        for key in ("title", "raw_title", "tag")
-    }
-    if classify_policy_region(source_view) in {"foreign", "mixed"}:
-        return False
-    if _is_a_share_market_stress(source_view) or _is_consumption_policy(source_view):
-        return True
-    source_text = " ".join(
-        str(article.get(key) or "") for key in ("title", "raw_title")
-    )
-    if any(anchor in source_text for anchor in _BRIEFING_DOMESTIC_MACRO_SOURCE_ANCHORS):
-        return True
-    return any(
-        keyword in source_text
-        for _theme, keywords in _briefing_theme_rules(cfg)
-        for keyword in keywords
-    )
-
-
-def _is_unsupported_broad_macro_tag(article, cfg=None):
-    return (
-        _has_broad_macro_tag(article)
-        and not _has_supported_briefing_source_evidence(article, cfg=cfg)
-    )
-
-
-def _is_a_share_market_stress(article):
-    return is_a_share_market_stress(article)
-
-
-def _is_consumption_policy(article):
-    return is_consumption_policy(article)
-
-
-def _briefing_direction_for_article(article, raw_direction=None):
-    raw = article.get("direction") if raw_direction is None else raw_direction
-    direction = normalize_direction(raw or "", text=_briefing_article_text(article))
-    # “指数跌超/集体收跌/普跌”是客观价格方向。仅在模型给出中性或旧数据
-    # 缺失方向时做受限纠偏；显式看多/看空仍由结构化结果优先。
-    if direction == "中性" and _is_a_share_market_stress(article):
-        return "看空"
-    return direction
-
-
-def _briefing_theme_for_article(article, cfg=None):
-    # Market-wide moves and one national policy event often mention several
-    # sectors.  Resolve these structural themes before broad configurable
-    # keywords such as “涨停” or “AI”, otherwise one event is split or mislabeled.
-    source_view = {
-        key: article.get(key)
-        for key in ("title", "raw_title")
-    }
-    if _is_a_share_market_stress(source_view):
-        return "A股极端行情"
-    if _is_consumption_policy(source_view):
-        return "扩内需政策"
-    # Geographic identity is authoritative before broad terms such as 央行、
-    # 降息、财政政策 are compared with configured domestic theme keywords.
-    policy_region = classify_policy_region(source_view)
-    if policy_region == "foreign":
-        return "海外宏观政策"
-    if policy_region == "mixed":
-        return "海外宏观与市场联动"
-    text = article_primary_theme_text(article, cfg)
-    for theme, keywords in _briefing_theme_rules(cfg):
-        if any(keyword in text for keyword in keywords):
-            return canonical_theme_name(theme)
-    tag = str(article.get("tag") or "").strip()
-    if tag and tag not in {"FastPass", "未知"} and not tag.isdigit():
-        if is_subscription_only_theme(cfg, tag):
-            return "其他高分情报"
-        compact_tag = tag.replace(" ", "")
-        if any(alias in compact_tag for alias in ("AI算力", "算力基建", "数字中国")):
-            return canonical_theme_name("AI 算力链")
-        if "国家级" in compact_tag and "政策" in compact_tag:
-            return canonical_theme_name("国家产业政策")
-        if _has_broad_macro_tag(article):
-            return "国内宏观政策"
-        return canonical_theme_name(tag)
-    return "其他高分情报"
-
-
-_BRIEFING_STRONG_OMNIBUS_PATTERNS = [
-    "财经早知道", "早餐FM-Radio", "早餐FM Radio",
-]
-
-_BRIEFING_SOFT_OMNIBUS_PATTERNS = [
-    "早知道", "早上好，今天是", "24小时热点", "过去24小时", "新闻汇总",
-    "一网打尽", "今日要闻", "隔夜要闻", "早间新闻精选", "新闻精选",
-    "盘前必读", "晨报", "早报", "早餐",
-]
-
-_BRIEFING_OMNIBUS_STRUCTURE_PATTERNS = [
-    "十大消息", "十件大事", "要闻一览", "消息一览", "新闻汇总", "多条消息",
-]
-
-_BRIEFING_OMNIBUS_TOPIC_MARKERS = [
-    "中俄", "中美", "商务部", "财政", "税收", "个税", "印花税", "央行", "美联储",
-    "英伟达", "AI", "人工智能", "算力", "黄金", "原油", "房地产", "股市", "债券",
-]
-
-
-def _is_omnibus_briefing_article(article):
-    title = f"{article.get('title', '')} {article.get('raw_title', '')}"
-    if any(pattern in title for pattern in _BRIEFING_STRONG_OMNIBUS_PATTERNS):
-        return True
-    text = f"{title} {article.get('summary', '')}"
-    if not any(pattern in text for pattern in _BRIEFING_SOFT_OMNIBUS_PATTERNS):
-        return False
-    if any(pattern in text for pattern in _BRIEFING_OMNIBUS_STRUCTURE_PATTERNS):
-        return True
-    marker_count = sum(1 for marker in _BRIEFING_OMNIBUS_TOPIC_MARKERS if marker in text)
-    # One monetary event can naturally contain two broad markers.  “央行购金”
-    # is not an omnibus merely because both 央行 and 黄金 occur in its title.
-    if (
-        marker_count == 2
-        and "央行" in text
-        and "黄金" in text
-        and any(pattern in text for pattern in ("购金", "增持黄金", "黄金储备"))
-    ):
-        return False
-    return marker_count >= 2
-
-
-def _article_has_theme_contamination(article):
-    title = str(article.get("title") or "")
-    logic = str(article.get("logic") or "")
-    summary = str(article.get("summary") or "")
-    ai_hit = any(k in f"{title} {logic} {summary}" for k in ["英伟达", "NVIDIA", "AI", "人工智能", "算力", "GPU", "光模块"])
-    macro_hit = any(k in f"{title} {logic} {summary}" for k in ["中俄", "中美", "商务部", "财政", "税收", "个税", "印花税", "央行", "美联储"])
-    return ai_hit and macro_hit and _is_omnibus_briefing_article(article)
-
-
-_BRIEFING_A_SHARE_ANCHORS = [
-    "A股", "中国央行", "中国人民银行", "人民银行", "央行今日", "央行开展",
-    "北向资金", "社融", "M2", "M1", "人民币", "沪深", "上证", "深证", "创业板",
-    "科创板", "港股", "中概", "国常会", "政治局", "证监会", "财政部", "商务部",
-]
-
-_BRIEFING_FOREIGN_MACRO_NOISE_PATTERNS = [
-    "美联储隔夜逆回购", "隔夜逆回购协议", "固定利率逆回购", "RRP", "交易对手",
-    "美联储", "美国5月CPI", "美国CPI", "美核心通胀", "核心通胀", "CPI创",
-    "加息概率大于降息", "短期内加息概率", "不降息、不加息", "不加息也不降息",
-    "既不加息也不降息", "降息概率", "加息概率", "降息梦", "能源冲击延续",
-    "加拿大央行", "欧洲央行", "高盛：", "Apollo联席总裁", "宏观脱水",
-]
-
-
-def _has_a_share_anchor(text):
-    return any(anchor in text for anchor in _BRIEFING_A_SHARE_ANCHORS)
-
-
-def _is_foreign_macro_briefing_noise(article):
-    text = _briefing_source_text(article)
-    region = classify_policy_region(article)
-    if region == "mixed" or _has_a_share_anchor(text):
-        return False
-    if region == "foreign":
-        return True
-    return any(
-        pattern in text for pattern in _BRIEFING_FOREIGN_MACRO_NOISE_PATTERNS
-    )
-
-
-_BRIEFING_AI_CHAIN_ANCHORS = [
-    "算力", "光模块", "光电芯片", "芯片", "半导体", "国产替代", "服务器",
-    "资本开支", "数据中心", "液冷", "PCB", "CPO", "英伟达", "NVIDIA", "甲骨文",
-]
-
-_BRIEFING_PURE_FOREIGN_TECH_PATTERNS = [
-    "OpenAI据悉", "俄亥俄州", "租赁", "海外数据中心",
-]
-
-
-def _is_pure_foreign_tech_noise(article):
-    text = " ".join(str(article.get(k) or "") for k in ("title", "raw_title", "tag", "logic", "summary"))
-    if _has_a_share_anchor(text):
-        return False
-    if not any(pattern in text for pattern in _BRIEFING_PURE_FOREIGN_TECH_PATTERNS):
-        return False
-    return not any(anchor in text for anchor in _BRIEFING_AI_CHAIN_ANCHORS)
-
-
-def _is_briefing_noise(article, cfg=None):
-    if not isinstance(article, dict):
-        return False
-    if _is_omnibus_briefing_article(article):
-        return True
-    if _is_unsupported_broad_macro_tag(article, cfg=cfg):
-        return True
-    if _article_has_theme_contamination(article):
-        return True
-    if _is_foreign_macro_briefing_noise(article):
-        return True
-    if _is_pure_foreign_tech_noise(article):
-        return True
-    text = f"{article.get('title', '')} {article.get('tag', '')} {article.get('logic', '')}"
-    hard_noise_patterns = ["ETF", "LOF", "赎回业务", "申购", "中签", "可转债", "股权登记", "除权除息"]
-    if any(pattern in text for pattern in hard_noise_patterns):
-        return True
-    noise_patterns = [
-        "减持", "停牌", "复牌", "撤销退市风险警示", "风险警示", "简称变更",
-        "ST", "*ST", "回购进展",
-    ]
-    protect_patterns = ["存储", "SSD", "长鑫", "兆易创新", "大普微", "华工科技", "黄金", "债券", "央行"]
-    return any(pattern in text for pattern in noise_patterns) and not any(pattern in text for pattern in protect_patterns)
-
-
-def _briefing_representative_articles(group, limit=3):
-    return briefing_representative_articles(group, limit=limit)
-
-
-def _briefing_theme_insight(group, max_score):
-    event_count = len(group)
-    update_count = sum(max(1, int(article.get("duplicate_count") or 1)) for article in group)
-    if event_count == 1:
-        return f"单条 {max_score:.1f} 分信号，处于观察窗口"
-    return f"{event_count} 个去重事件、{update_count} 条更新，最高 {max_score:.1f} 分"
-
-
-def _briefing_why_now(group, hours):
-    """Build a source-title-anchored reason without another model call."""
-    top = group[0]
-    title = format_article_display_title(
-        str(top.get("title") or ""),
-        str(top.get("raw_title") or "") or None,
-    ).strip()
-    if len(title) > 54:
-        title = title[:53].rstrip() + "…"
-    title = title or "该高分事件"
-    return f"近{hours}小时出现“{title}”，已进入主题观察窗口"
-
-
-def _briefing_overall_assessment(themes, hours):
-    if not themes:
-        return "暂无有效高分情报"
-    summary = "；".join(
-        f"{theme_display_name(theme.get('theme', '高分情报'))}"
-        f"（{theme.get('direction', '中性')}）"
-        for theme in themes[:3]
-    )
-    return f"近{hours}小时主线：{summary}"
-
-
-def _briefing_market_impact(themes):
-    directions = {theme.get("direction") for theme in themes}
-    if "看多" in directions and "看空" in directions:
-        return "政策利好与市场风险信号并存，优先观察指数修复、成交额和市场广度"
-    if "看空" in directions:
-        return "风险信号占优，优先观察市场广度、成交额和政策对冲是否改善"
-    if "看多" in directions:
-        return "利好信号占优，仍需用成交放大和价格趋势验证持续性"
-    return "方向尚未形成共识，等待更多事件与资产价格反馈"
-
-
-def _prepare_briefing_candidates(articles_info, *, limit, cfg=None):
-    """Build the one shared, read-side corpus used by local and LLM Briefing."""
-    cfg = _cfg() if cfg is None else cfg
-    filtered_articles = []
-    for article in articles_info:
-        if _is_briefing_noise(article, cfg=cfg):
-            continue
-        normalized = dict(article)
-        normalized["direction"] = _briefing_direction_for_article(normalized)
-        filtered_articles.append(normalized)
-    surface = "briefing" if normalize_briefing_policy(cfg)["enabled"] else None
-    deduped = [
-        enrich_article_analysis(article, trusted_only=True)
-        for article in dedupe_articles(filtered_articles, display_surface=surface)
-    ]
-    selected, audit = assemble_briefing_candidates(
-        deduped,
-        cfg,
-        limit=limit,
-        theme_resolver=_briefing_theme_for_article,
-    )
-    primary_themes = list(audit.get("selected_primary_themes") or [])
-    assembly_enabled = bool(audit.get("enabled"))
-    prepared = []
-    for index, article in enumerate(selected):
-        cloned = dict(article)
-        if assembly_enabled:
-            cloned["briefing_article_id"] = f"a{index + 1}"
-            cloned["briefing_theme"] = canonical_theme_name(
-                primary_themes[index]
-                if index < len(primary_themes) and primary_themes[index]
-                else _briefing_theme_for_article(cloned, cfg=cfg)
-            )
-        else:
-            for key in tuple(cloned):
-                if key.startswith("briefing_"):
-                    cloned.pop(key, None)
-        prepared.append(cloned)
-    audit = dict(audit)
-    excluded = audit.get("excluded") if isinstance(audit.get("excluded"), dict) else {}
-    quota_suppressed = int(excluded.get("theme_limit") or 0) + int(
-        excluded.get("theme_cap") or 0
-    )
-    audit.update({
-        "raw_input_count": len(articles_info or []),
-        "noise_excluded_count": len(articles_info or []) - len(filtered_articles),
-        "deduplicated_count": len(deduped),
-        "quota_suppressed_count": quota_suppressed,
-        "limit_suppressed_count": int(excluded.get("target_limit") or 0),
-        "candidate_multiplier": briefing_candidate_multiplier(cfg),
-        "grounding_policy": normalize_briefing_grounding_policy(cfg),
-        "scope": "briefing_presentation_only",
-    })
-    return prepared, audit
-
-
-def _local_briefing_from_articles(articles_info, hours=24, limit=None, cfg=None):
-    from collections import defaultdict
-    cfg = _cfg() if cfg is None else cfg
-    requested_limit = len(articles_info or []) if limit is None else max(0, int(limit))
-    filtered_articles, assembly_audit = _prepare_briefing_candidates(
-        articles_info,
-        limit=requested_limit,
-        cfg=cfg,
-    )
-    assembly_enabled = bool(assembly_audit.get("enabled"))
-    groups = defaultdict(list)
-    for article in filtered_articles:
-        theme = (
-            str(article.get("briefing_theme") or "其他高分情报")
-            if assembly_enabled
-            else _briefing_theme_for_article(article, cfg=cfg)
-        )
-        groups[theme].append(article)
-    themes = []
-    for tag, group in groups.items():
-        group = sorted(
-            group,
-            key=lambda article: (
-                float(article.get("score") or 0),
-                int(article.get("created_at") or 0),
-            ),
-            reverse=True,
-        )
-        avg_score = sum(float(a.get("score") or 0) for a in group) / max(1, len(group))
-        max_score = max(float(a.get("score") or 0) for a in group)
-        top = group[0]
-        analysis = enrich_article_analysis(top, trusted_only=True)
-        source_metrics = briefing_source_metrics(group)
-        source_count = source_metrics["source_count"]
-        top_event_source_count = source_metrics["top_event_source_count"]
-        impact_parts = []
-        if analysis.get("assets"):
-            impact_parts.append(f"影响资产：{analysis['assets']}")
-        if analysis.get("sectors"):
-            impact_parts.append(f"关注板块：{analysis['sectors']}")
-        from core.digest_engine import infer_theme_direction
-        theme_result = {
-            "theme": tag,
-            "theme_display_name": theme_display_name(tag),
-            "direction": infer_theme_direction(group),
-            "importance": round(max_score * 0.7 + avg_score * 0.3, 1),
-            "insight": _briefing_theme_insight(group, max_score),
-            "source_confirmation": briefing_source_confirmation(group),
-            "action": analysis.get("watch", "关注后续验证"),
-            # The score rationale belongs to the scoring card.  Repeating it
-            # here made “为什么现在重要” and “评分理由” indistinguishable.
-            "background": "",
-            "why_it_matters": _briefing_why_now(group, hours),
-            "market_impact": "；".join(impact_parts) or "等待资产价格确认",
-            "articles": _briefing_representative_articles(group, limit=3),
-            "evidence_fingerprint": briefing_evidence_fingerprint(group),
-            "signal_count": sum(max(1, int(a.get("duplicate_count") or 1)) for a in group),
-            "source_count": source_count,
-            "top_event_source_count": top_event_source_count,
-            "latest_at": max(int(a.get("created_at") or 0) for a in group),
-        }
-        if assembly_enabled:
-            theme_result["grounding"] = {
-                "status": "local_derived",
-                "fields": {
-                    field: {"status": "local_derived", "reason": "deterministic_rule"}
-                    for field in ("insight", "why_it_matters", "market_impact", "action")
-                },
-            }
-            theme_result["direction_validation"] = {
-                "status": "local_consensus",
-                "evidence_direction": infer_theme_direction(group),
-            }
-        themes.append(theme_result)
-    themes.sort(key=briefing_theme_sort_key, reverse=True)
-    theme_limit = normalize_briefing_policy(cfg)["max_themes"] if assembly_enabled else 4
-    themes = themes[:theme_limit]
-    bearish = next(
-        (
-            theme for theme in themes
-            if theme.get("direction") == "看空" and float(theme.get("importance") or 0) >= 8.0
-        ),
-        None,
-    )
-    result = {
-        "themes": themes,
-        "overall_assessment": _briefing_overall_assessment(themes, hours),
-        "market_impact": _briefing_market_impact(themes) if filtered_articles else "",
-        "background": "",
-        "why_it_matters": (
-            "仅汇总入选主题及其来源支持情况" if assembly_enabled else ""
-        ),
-        "risk_alert": (
-            f"{bearish.get('theme')}出现高分看空信号，注意下跌扩散与流动性压力"
-            if bearish else ""
-        ),
-        "action_hint": "优先查看近期高分主题及其价格反馈",
-        "confidence": min(0.86, 0.5 + 0.03 * len(filtered_articles)) if filtered_articles else 0.0,
-        "article_count": len(filtered_articles),
-        "data_as_of": (
-            beijing_fromtimestamp(max(int(a.get("created_at") or 0) for a in filtered_articles)).isoformat()
-            if filtered_articles else ""
-        ),
-        "generated_at": beijing_now().isoformat(),
-    }
-    if assembly_enabled:
-        result.update({
-            "briefing_input_count": len(filtered_articles),
-            "candidate_count": int(assembly_audit.get("deduplicated_count") or 0),
-            "quota_suppressed_count": int(
-                assembly_audit.get("quota_suppressed_count") or 0
-            ),
-            "briefing_assembly": assembly_audit,
-            "briefing_policy_fingerprint": briefing_policy_fingerprint(cfg),
-            "source": "local",
-            "articles": filtered_articles,
-        })
-    return result
-
-
 def _is_clean_summary_article(row):
     link, title, raw_title, score, tag, logic, summary, created_at = row[:8]
     tag_text = str(tag or "").strip()
@@ -982,232 +426,6 @@ def _is_clean_summary_article(row):
     if any(x in title_text for x in hard_noise):
         return False
     return True
-
-
-def _briefing_article_from_row(row):
-    raw_direction = row[9] if len(row) > 9 else ""
-    article = {
-        "link": row[0],
-        "title": format_article_display_title(row[1], row[2]),
-        "raw_title": row[2],
-        "score": row[3],
-        "tag": row[4],
-        "logic": row[5],
-        "summary": row[6],
-        "created_at": row[7],
-        "feed_url": row[8] if len(row) > 8 else "",
-        "event_id": row[10] if len(row) > 10 else "",
-        "event_version": int(row[11] or 0) if len(row) > 11 else 0,
-        "first_seen_at": int(row[12] or 0) if len(row) > 12 else 0,
-    }
-    article["direction"] = _briefing_direction_for_article(article, raw_direction=raw_direction)
-    return article
-
-
-def _article_ingest_timestamp(article):
-    """First sighting wins; publish time is only a legacy fallback."""
-    try:
-        return int(article.get("first_seen_at") or article.get("created_at") or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _article_time_label(article):
-    """Render the same ingest clock on every Briefing surface."""
-    stamp = _article_ingest_timestamp(article)
-    return beijing_fromtimestamp(stamp).strftime("%m-%d %H:%M") if stamp else ""
-
-
-def _briefing_articles_from_rows(rows):
-    """Map Briefing rows to articles with the shared ingest clock."""
-    articles = []
-    for row in rows:
-        article = _briefing_article_from_row(row)
-        article["time"] = _article_time_label(article)
-        articles.append(article)
-    return articles
-
-
-def _briefing_rows_fingerprint(rows):
-    payload = [
-        [str(value or "") for value in row[:12]]
-        for row in rows
-    ]
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=False)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _briefing_llm_cache_name(hours, min_score, limit, feed_url, _rows=None):
-    cfg = _cfg()
-    identity = {
-        "cache_version": _BRIEFING_CACHE_VERSION,
-        "cache_mode": "stable-ttl-v1",
-        "hours": int(hours),
-        "min_score": min_score,
-        "limit": int(limit),
-        "feed_url": str(feed_url or ""),
-        "strategy": str(cfg.get("scoring_strategy_version") or ""),
-        "briefing_policy": briefing_policy_fingerprint(cfg),
-    }
-    encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return "briefing:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _get_cached_briefing_llm(cache_name):
-    from services.shared_cache import get_shared_json
-
-    cached = get_shared_json(cache_name)
-    if cached and isinstance(cached.get("result"), dict):
-        return cached["result"]
-    return None
-
-
-def _queue_briefing_llm_refresh(hours, min_score, limit, feed_url, _rows=None):
-    from routes.webhook_routes import _submit_background_task
-
-    task = {
-        "task_type": "briefing_refresh",
-        "cache_version": _BRIEFING_CACHE_VERSION,
-        "request_window": int(time.time() // _BRIEFING_LLM_CACHE_TTL_SEC),
-        "hours": int(hours),
-        "min_score": min_score,
-        "limit": int(limit),
-        "feed_url": str(feed_url or ""),
-        "briefing_policy": briefing_policy_fingerprint(_cfg()),
-    }
-    outcome = _submit_background_task(task)
-    if outcome == "full":
-        logger.warning("[Briefing] durable background queue is full")
-    return outcome
-
-
-def _is_allowed_briefing_feed(feed_url):
-    feed_url = str(feed_url or "").strip()
-    if not feed_url:
-        return True
-    cfg = _cfg()
-    allowed = {
-        str(feed.get("url") or "").strip()
-        for feed in (cfg.get("feeds") or [])
-        if str(feed.get("url") or "").strip()
-    }
-    aliases = cfg.get("_runtime_feed_url_aliases") or {}
-    if isinstance(aliases, dict):
-        for canonical, originals in aliases.items():
-            allowed.add(str(canonical or "").strip())
-            if isinstance(originals, (list, tuple)):
-                allowed.update(str(value or "").strip() for value in originals)
-    return feed_url in allowed
-
-
-def _select_briefing_result(rows, articles_info, *, hours, min_score, limit, feed_url, use_llm):
-    local = _local_briefing_from_articles(
-        articles_info,
-        hours=hours,
-        limit=limit,
-        cfg=_cfg(),
-    )
-    if not use_llm:
-        return local, "local"
-    if not rows:
-        return local, "empty"
-    if feed_url and not _is_allowed_briefing_feed(feed_url):
-        logger.warning("[Briefing] rejected unconfigured feed filter from LLM queue")
-        return local, "invalid-feed"
-    cache_name = _briefing_llm_cache_name(hours, min_score, limit, feed_url, rows)
-    cached = _get_cached_briefing_llm(cache_name)
-    if cached is not None:
-        return cached, "hit"
-    outcome = _queue_briefing_llm_refresh(hours, min_score, limit, feed_url, rows)
-    return local, outcome
-
-
-def run_briefing_refresh_command(task):
-    from services.admission_fence import admission, current_kind
-
-    with admission("briefing_worker", kind=current_kind()):
-        return _run_briefing_refresh_admitted(task)
-
-
-def _run_briefing_refresh_admitted(task):
-    """Worker-only command: compute LLM Briefing and publish it via Redis."""
-    from services.shared_cache import set_shared_json
-
-    if int(task.get("cache_version") or 0) != _BRIEFING_CACHE_VERSION:
-        logger.info("[Briefing] discarded stale cache-version task")
-        return True
-    cfg = _cfg()
-    task_policy = str(task.get("briefing_policy") or "").strip()
-    current_policy = briefing_policy_fingerprint(cfg)
-    if task_policy and task_policy != current_policy:
-        logger.info("[Briefing] discarded stale policy-fingerprint task")
-        return True
-    hours = max(
-        1,
-        min(168, int(task.get("hours") or _briefing_default_hours(cfg))),
-    )
-    limit = max(1, min(50, int(task.get("limit") or 12)))
-    raw_min_score = task.get("min_score")
-    min_score = None if raw_min_score is None else max(0.0, min(10.0, float(raw_min_score)))
-    feed_url = str(task.get("feed_url") or "")[:2048]
-    if feed_url and not _is_allowed_briefing_feed(feed_url):
-        logger.warning("[Briefing] rejected worker task with unconfigured feed filter")
-        return True
-    rows = _get_briefing_articles(
-        min_score=min_score,
-        limit=limit,
-        hours=hours,
-        feed_url=feed_url or None,
-        overfetch=True,
-    )
-    articles = _briefing_articles_from_rows(rows)
-    enriched, assembly_audit = _prepare_briefing_candidates(
-        articles,
-        limit=limit,
-        cfg=cfg,
-    )
-    cache_name = _briefing_llm_cache_name(hours, min_score, limit, feed_url, rows)
-    if _get_cached_briefing_llm(cache_name) is not None:
-        return True
-    result = aggregate_themes(
-        enriched,
-        scorer=scorer,
-        period_hours=hours,
-        cfg=cfg,
-        limit=limit,
-        assembly_audit=assembly_audit,
-    )
-    if result.get("source") != "llm":
-        logger.warning("[Briefing] LLM aggregation degraded; retrying without caching fallback")
-        return False
-    result.update({
-        "period_hours": hours,
-        "min_score": min_score,
-        "status": "ok",
-        "candidate_fingerprint": _briefing_rows_fingerprint(rows),
-    })
-    return set_shared_json(
-        cache_name,
-        {"result": result},
-        _BRIEFING_LLM_CACHE_TTL_SEC,
-    )
-
-
-def _briefing_tuple_from_article(article):
-    return (
-        article.get("link", ""),
-        article.get("title", ""),
-        article.get("raw_title", ""),
-        article.get("score"),
-        article.get("tag", ""),
-        article.get("logic", ""),
-        article.get("summary", ""),
-        article.get("created_at"),
-        article.get("feed_url", ""),
-        normalize_direction(article.get("direction", ""), text=article.get("title", "")),
-        article.get("event_id", ""),
-        int(article.get("event_version") or 0),
-    )
 
 
 def _get_dashboard_summary_articles(min_score=None, limit=12, hours=48):
@@ -1274,40 +492,6 @@ def _get_recent_high_score_count(min_score=None, hours=48):
         if float(score) >= threshold:
             count += 1
     return count
-
-
-def _get_briefing_articles(
-    min_score=None,
-    limit=12,
-    hours=24,
-    feed_url=None,
-    *,
-    overfetch=False,
-):
-    """Briefing 专用数据源：统一情报查询层高分视图。"""
-    from services.intelligence_query import query_briefing_tuples
-
-    cfg = _cfg()
-    multiplier = (
-        briefing_candidate_multiplier(cfg)
-        if overfetch and normalize_briefing_policy(cfg)["enabled"]
-        else 1
-    )
-    query_limit = min(500, max(1, int(limit)) * multiplier)
-    # Keep the SQL scan budget approximately unchanged: the enlarged Python
-    # candidate pool replaces, rather than multiplies, the historical x80 scan.
-    sql_candidate_multiplier = max(1, 80 // multiplier)
-    return query_briefing_tuples(
-        cfg,
-        min_score=min_score,
-        limit=query_limit,
-        hours=hours,
-        feed_url=feed_url,
-        noise_filter=lambda article: _is_briefing_noise(article, cfg=cfg),
-        candidate_multiplier=sql_candidate_multiplier,
-    )
-
-
 
 
 def _feed_score_category(score_path, score, threshold, error_type=""):
@@ -1631,252 +815,10 @@ def _quotes_placeholder_html():
     )
 
 
-_MARKET_QUOTE_SYMBOLS = ("sh000001", "sz399001", "sz399006", "usQQQ")
-_MARKET_QUOTE_SYMBOL_KEYS = {symbol.casefold() for symbol in _MARKET_QUOTE_SYMBOLS}
-
-
-def _quote_refresh_role_allowed() -> bool:
-    """Production Web processes are cache readers and must never fetch quotes."""
-    from services.shared_cache import process_role
-
-    return process_role() in {"worker", "all"}
-
-
-def _validated_market_snapshot(quotes, captured_at: int):
-    """Return ordered quotes and DB rows only when the complete batch is valid."""
-    import math
-
-    if not isinstance(quotes, dict):
-        raise ValueError("quote response must be a mapping")
-
-    by_symbol = {}
-    for quote in quotes.values():
-        if not isinstance(quote, dict):
-            raise ValueError("quote record must be a mapping")
-        symbol = quote.get("symbol")
-        if not isinstance(symbol, str):
-            raise ValueError("quote symbol is missing")
-        key = symbol.casefold()
-        if key not in _MARKET_QUOTE_SYMBOL_KEYS or key in by_symbol:
-            raise ValueError("unexpected or duplicate quote symbol")
-        by_symbol[key] = quote
-
-    if set(by_symbol) != _MARKET_QUOTE_SYMBOL_KEYS:
-        raise ValueError("incomplete quote response")
-
-    trade_date = beijing_fromtimestamp(captured_at).strftime("%Y-%m-%d")
-    ordered = []
-    rows = []
-    for expected_symbol in _MARKET_QUOTE_SYMBOLS:
-        quote = by_symbol[expected_symbol.casefold()]
-        name = quote.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("quote name is missing")
-
-        numeric = {}
-        for field in ("price", "last_close", "change_amt", "change_pct"):
-            value = quote.get(field)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"invalid quote field: {field}")
-            value = float(value)
-            if not math.isfinite(value):
-                raise ValueError(f"non-finite quote field: {field}")
-            numeric[field] = value
-        if numeric["price"] <= 0 or numeric["last_close"] <= 0:
-            raise ValueError("quote prices must be positive")
-
-        normalized = {
-            **quote,
-            "symbol": expected_symbol,
-            "name": name.strip(),
-            **numeric,
-        }
-        ordered.append(normalized)
-        rows.append(
-            {
-                "symbol": expected_symbol,
-                "name": normalized["name"],
-                "price": numeric["price"],
-                "prev_close": numeric["last_close"],
-                "change_amt": numeric["change_amt"],
-                "change_pct": numeric["change_pct"],
-                "ts": captured_at,
-                "trade_date": trade_date,
-            }
-        )
-    return ordered, rows
-
-
-def _refresh_quotes_cache():
-    from services.admission_fence import AdmissionClosed, admission
-
-    try:
-        with admission("quotes_poll", kind="intake"):
-            return _refresh_quotes_admitted()
-    except AdmissionClosed:
-        return False
-
-
-def _refresh_quotes_admitted():
-    if not _quote_refresh_role_allowed():
-        logger.error("[Quotes] web role attempted to start market refresh")
-        return False
-    if not _quotes_refresh_lock.acquire(blocking=False):
-        return False
-    try:
-        from db.database import store_market_prices
-        from modules.a_stock_data import tencent_quote
-        from services.refresh import refresh_execution_lock
-        from services.shared_cache import redis_enabled, set_shared_json
-
-        captured_at = int(time.time())
-        quotes = tencent_quote(list(_MARKET_QUOTE_SYMBOLS))
-        ordered_quotes, snapshot_rows = _validated_market_snapshot(quotes, captured_at)
-
-        cells = []
-        for quote in ordered_quotes:
-            is_up = quote["change_amt"] >= 0
-            color_style = "color:#e74c3c" if is_up else "color:#3498db"
-            sign = "\u25b2" if is_up else "\u25bc"
-            cells.append(
-                '<div style="background:linear-gradient(135deg,hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 7%),0.74),hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 2%),0.46));'
-                "border-radius:18px;padding:13px 14px;"
-                "border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.16);"
-                "box-shadow:0 10px 28px rgba(0,0,0,.16);"
-                'min-width:0;backdrop-filter:blur(10px);">'
-                '<div style="font-size:11px;color:var(--color-text-subdue,inherit);'
-                'margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
-                + html_escape(quote["name"])
-                + "</div>"
-                '<div style="font-size:18px;font-weight:800;color:var(--color-text-base,inherit);'
-                'letter-spacing:-0.035em;line-height:1.05;">'
-                + html_escape(f'{quote["price"]:.2f}')
-                + "</div>"
-                '<div style="font-size:12px;margin-top:7px;font-weight:700;'
-                + color_style
-                + '">'
-                + sign
-                + " "
-                + html_escape(f'{quote["change_amt"]:+.2f}')
-                + ' <span style="opacity:0.78">('
-                + html_escape(f'{quote["change_pct"]:+.2f}')
-                + "%)</span></div></div>"
-            )
-
-        html = (
-            '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;">'
-            + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px;">'
-            + "".join(cells)
-            + "</div></div>"
-        )
-
-        shared_ok = set_shared_json(
-            "quotes",
-            {"html": html, "ts": captured_at},
-            int(QUOTES_CACHE_TTL_SEC * 2),
-        )
-        if redis_enabled() and not shared_ok:
-            logger.warning("[Quotes] Redis shared-cache write failed")
-            return False
-
-        # Persist only after the full response and shared-cache publication pass.
-        # Event enrichment holds this cross-process writer lock around its long
-        # BEGIN IMMEDIATE transaction.  The compatibility table is a replaceable
-        # latest snapshot, so defer one frame instead of waiting on SQLite and
-        # turning an otherwise fresh Redis publication into a refresh failure.
-        with refresh_execution_lock() as persistence_lock_acquired:
-            if persistence_lock_acquired:
-                store_market_prices(snapshot_rows)
-            else:
-                logger.info(
-                    "[Quotes] SQLite persistence deferred: refresh writer busy"
-                )
-        with _quotes_cache_lock:
-            _quotes_cache["html"] = html
-            _quotes_cache["ts"] = captured_at
-        return True
-    except Exception as e:
-        logger.warning("[Quotes] 行情后台刷新失败: %s", str(e)[:120])
-        return False
-    finally:
-        _quotes_refresh_lock.release()
-
-
-# 常驻行情刷新线程（每 worker 一条）：启动即预热，TTL 过半即续期，失败短间隔重试。
-# 请求路径只读缓存，永不发起外部请求。
-_quotes_refresher_started = False
-_quotes_refresher_start_lock = threading.Lock()
-_quotes_refresher_stop = threading.Event()
-_quotes_refresher_thread: threading.Thread | None = None
-QUOTES_REFRESH_INTERVAL_SEC = QUOTES_CACHE_TTL_SEC / 2
-QUOTES_RETRY_INTERVAL_SEC = 15.0
-
-
-def _quotes_refresher_loop():
-    while not _quotes_refresher_stop.is_set():
-        ok = _refresh_quotes_cache()
-        _quotes_refresher_stop.wait(
-            QUOTES_REFRESH_INTERVAL_SEC if ok else QUOTES_RETRY_INTERVAL_SEC
-        )
-
-
-def _ensure_quotes_refresher():
-    global _quotes_refresher_started, _quotes_refresher_thread
-    if not _quote_refresh_role_allowed():
-        return None
-
-    if (
-        _quotes_refresher_started
-        and _quotes_refresher_thread is not None
-        and _quotes_refresher_thread.is_alive()
-    ):
-        return _quotes_refresher_thread
-    with _quotes_refresher_start_lock:
-        if (
-            _quotes_refresher_started
-            and _quotes_refresher_thread is not None
-            and _quotes_refresher_thread.is_alive()
-        ):
-            return _quotes_refresher_thread
-        if _quotes_refresher_started:
-            logger.error("[Quotes] refresher thread died; starting replacement")
-            _quotes_refresher_started = False
-            _quotes_refresher_thread = None
-        _quotes_refresher_stop.clear()
-        _quotes_refresher_thread = threading.Thread(
-            target=_quotes_refresher_loop, name="quotes-refresher", daemon=True
-        )
-        _quotes_refresher_thread.start()
-        _quotes_refresher_started = True
-        return _quotes_refresher_thread
-
-
-def stop_quotes_refresher(timeout: float = 10.0) -> bool:
-    global _quotes_refresher_started, _quotes_refresher_thread
-    _quotes_refresher_stop.set()
-    thread = _quotes_refresher_thread
-    if thread is not None:
-        thread.join(timeout=timeout)
-    stopped = thread is None or not thread.is_alive()
-    if stopped:
-        with _quotes_refresher_start_lock:
-            _quotes_refresher_started = False
-            _quotes_refresher_thread = None
-    return stopped
-
-
 @dash_bp.route("/quotes")
 def quotes():
-    from services.shared_cache import get_shared_json
-
-    shared = get_shared_json("quotes")
-    if shared and isinstance(shared.get("html"), str):
-        return _quotes_response(shared["html"])
-    with _quotes_cache_lock:
-        cached_html = _quotes_cache["html"]
-    if cached_html is not None:
-        return _quotes_response(cached_html)
-    return _quotes_response(_quotes_placeholder_html())
+    html = cached_quotes_html()
+    return _quotes_response(html if html is not None else _quotes_placeholder_html())
 
 
 def _feedback_strategy_version() -> str:
@@ -1885,9 +827,9 @@ def _feedback_strategy_version() -> str:
 
 
 def _enqueue_dashboard_snapshot_refresh(invalidation_token: str) -> str:
-    from routes.webhook_routes import _submit_background_task
+    from services.webhook_queue import submit_background_task
 
-    return _submit_background_task(
+    return submit_background_task(
         {
             "task_type": "dashboard_snapshot_refresh",
             "snapshot_version": 1,
@@ -1996,17 +938,17 @@ def dashboard():
     summary_articles = _safe_dashboard_summary_articles(
         _get_dashboard_summary_articles(limit=20, hours=48)
     )
-    briefing_hours = _briefing_default_hours(cfg)
-    briefing_rows = _get_briefing_articles(
+    briefing_hours = briefing_service.default_hours(cfg)
+    briefing_rows = briefing_service.get_briefing_articles(
         limit=12,
         hours=briefing_hours,
         overfetch=True,
     )
-    briefing_articles = _briefing_articles_from_rows(briefing_rows)
+    briefing_articles = briefing_service.articles_from_rows(briefing_rows)
     for article in briefing_articles:
         article["link"] = safe_http_url(article.get("link"))
     briefing = attach_quant_market_context(
-        _local_briefing_from_articles(
+        briefing_service.local_briefing_from_articles(
             briefing_articles,
             hours=briefing_hours,
             limit=12,
@@ -2328,7 +1270,7 @@ def briefing_card_widget():
     use_llm = _bool_arg("llm")
     if use_llm and not check_api_key():
         return _auth_error()
-    hours = _bounded_int_arg("hours", _briefing_default_hours(), 1, 168)
+    hours = _bounded_int_arg("hours", briefing_service.default_hours(), 1, 168)
     limit = _bounded_int_arg("limit", 12, 1, 50)
     min_score = _bounded_float_arg("min_score", None, 0.0, 10.0)
     feed_url = request.args.get("feed_url", request.args.get("url", "")).strip()[:2048]
@@ -2350,25 +1292,9 @@ def briefing_card_widget():
         )
         if snapshot_response is not None:
             return snapshot_response
-    rows = _get_briefing_articles(
-        min_score=min_score,
-        limit=limit,
-        hours=hours,
-        feed_url=feed_url or None,
-        overfetch=True,
+    html, refresh_state = briefing_service.render_briefing_card(
+        hours=hours, min_score=min_score, limit=limit, feed_url=feed_url, use_llm=use_llm,
     )
-    articles_info = _briefing_articles_from_rows(rows)
-    briefing, refresh_state = _select_briefing_result(
-        rows,
-        articles_info,
-        hours=hours,
-        min_score=min_score,
-        limit=limit,
-        feed_url=feed_url,
-        use_llm=use_llm,
-    )
-    briefing = attach_quant_market_context(briefing)
-    html = render_briefing_reading_html(briefing, hours)
     rsp = Response(html, mimetype="text/html")
     rsp.headers["Widget-Title"] = "Briefing"
     rsp.headers["Widget-Content-Type"] = "html"
@@ -2493,7 +1419,7 @@ def briefing():
         response.headers["Allow"] = "POST"
         return response
 
-    hours = _bounded_int_arg("hours", _briefing_default_hours(), 1, 168)
+    hours = _bounded_int_arg("hours", briefing_service.default_hours(), 1, 168)
     min_score = _bounded_float_arg("min_score", None, 0.0, 10.0)
     limit = _bounded_int_arg("limit", 20, 1, 50)
     format_type = request.args.get('format', 'json', type=str).lower()
@@ -2501,7 +1427,7 @@ def briefing():
         return feed_unavailable_response()
 
     try:
-        rows = _get_briefing_articles(min_score=min_score, limit=limit, hours=hours, overfetch=True)
+        rows = briefing_service.get_briefing_articles(min_score=min_score, limit=limit, hours=hours, overfetch=True)
     except Exception as exc:
         if format_type != "rss":
             raise
@@ -2520,13 +1446,12 @@ def briefing():
         content, mimetype = _render_briefing_content(empty_result, format_type, hours, min_score, limit)
         return Response(content, mimetype=mimetype)
 
-    articles_info = _briefing_articles_from_rows(rows)
-
+    articles_info = briefing_service.articles_from_rows(rows)
     enriched_articles = dedupe_articles([
         enrich_article_analysis(article, trusted_only=True)
         for article in articles_info
     ])
-    aggregation, refresh_state = _select_briefing_result(
+    aggregation, refresh_state = briefing_service.select_briefing_result(
         rows,
         articles_info,
         hours=hours,
@@ -2577,7 +1502,7 @@ def glance_widget():
     """A股情报卡片，专为 glance extension widget 设计"""
     # Overfetch then fold punctuation/exact-normalized duplicates so a limit
     # of 15 unique headlines is not eaten by comma/space twins.
-    rows = _get_briefing_articles(limit=60, hours=48)
+    rows = briefing_service.get_briefing_articles(limit=60, hours=48)
     summary_articles = fold_briefing_rows(
         [tuple(row[:8]) for row in rows], limit=15,
     )

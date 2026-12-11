@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from services import webhook_tasks
 from tests.test_webhook_durable_spool import _pending_files, _task, isolated_spool  # noqa: F401
 
 
@@ -37,16 +38,16 @@ def _clear_owner_memory(webhook):
 @pytest.fixture
 def batch_env(isolated_spool, monkeypatch):  # noqa: F811
     webhook = isolated_spool
-    monkeypatch.setattr(webhook, "Scorer", lambda: object())
-    monkeypatch.setattr(webhook, "_cfg", lambda: {})
-    monkeypatch.setattr(webhook, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
-    monkeypatch.setattr(webhook, "resolve_prompt", lambda *_a: ("p", "prompt"))
-    monkeypatch.setattr(webhook, "_find_notify_threshold", lambda *_a: 9)
-    monkeypatch.setattr(webhook.DB, "canonical_feed_url", lambda _cfg, url: url)
-    monkeypatch.setattr(webhook.DB, "get_feed_config", lambda *_a: {"name": "test source"})
-    monkeypatch.setattr(webhook.DB, "set_app_meta", lambda *_a: None)
-    monkeypatch.setattr(webhook.DB, "update_feed_health", lambda **_kw: None)
-    monkeypatch.setattr(webhook, "_queue_committed_dashboard_inputs", lambda: None)
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: object())
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: {})
+    monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("p", "prompt"))
+    monkeypatch.setattr(webhook_tasks, "_find_notify_threshold", lambda *_a: 9)
+    monkeypatch.setattr(webhook_tasks.DB, "canonical_feed_url", lambda _cfg, url: url)
+    monkeypatch.setattr(webhook_tasks.DB, "get_feed_config", lambda *_a: {"name": "test source"})
+    monkeypatch.setattr(webhook_tasks.DB, "set_app_meta", lambda *_a: None)
+    monkeypatch.setattr(webhook_tasks.DB, "update_feed_health", lambda **_kw: None)
+    monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
     return webhook
 
 
@@ -73,7 +74,7 @@ def test_six_entries_each_defer_twice_then_all_finish_through_durable_spool(
         completed.append(entry.link)
         return None, "filtered"
 
-    monkeypatch.setattr(webhook, "process_entry", process)
+    monkeypatch.setattr(webhook_tasks, "process_entry", process)
     task = _task()
     task["entries"] = [
         {"title": f"entry-{n}", "url": f"https://example.com/{n}", "content": "c"}

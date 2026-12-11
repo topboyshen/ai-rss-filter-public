@@ -39,7 +39,8 @@ PIDS = 256
 CASES = ("allocation", "gradient", "bytes", "maxbody", "partial", "restart", "enospc",
          "alias", "alias-restart", "alias-sync", "alias-capacity", "alias-intent", "alias-intent-restart",
          "alias-inventory")
-SOURCE_FILES = ("app.py", "routes/webhook_routes.py", "services/webhook_receipts.py")
+BASELINE_SOURCE_FILES = ("app.py", "routes/webhook_routes.py", "services/webhook_receipts.py")
+SOURCE_FILES = (*BASELINE_SOURCE_FILES, "services/webhook_queue.py", "services/webhook_tasks.py")
 
 
 def save(path, value):
@@ -253,7 +254,8 @@ def build_image(docker, repo, out, role, revision, run_id):
     if (image["Architecture"] != "amd64" or labels.get("org.opencontainers.image.revision") != revision
             or labels.get("io.ai-filter.source.identity") != source_identity):
         raise ValueError("candidate image platform/revision identity mismatch")
-    source_hashes = {name: sha(context / name) for name in SOURCE_FILES}
+    sources = BASELINE_SOURCE_FILES if role == "baseline" else SOURCE_FILES
+    source_hashes = {name: sha(context / name) for name in sources}
     record = {"tag": tag, "image_id": image["Id"], "revision": revision, **provenance,
               "source_identity": source_identity, "source_sha256": source_hashes, "image_created": image["Created"]}
     save(folder / "IMAGE.json", record)

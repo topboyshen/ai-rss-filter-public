@@ -157,7 +157,6 @@ def test_similar_direction_falls_back_to_title_only_for_legacy_rows():
 
 def test_briefing_route_keeps_direction_after_display_title_cleanup(monkeypatch):
     import app as app_module
-    import routes.dashboard_routes as dashboard
 
     row = (
         "https://example.com/a",
@@ -171,7 +170,7 @@ def test_briefing_route_keeps_direction_after_display_title_cleanup(monkeypatch)
         "https://feed.example/rss",
         "看空",
     )
-    monkeypatch.setattr(dashboard, "_get_briefing_articles", lambda **_kwargs: [row])
+    monkeypatch.setattr("services.briefing.get_briefing_articles", lambda **_kwargs: [row])
 
     with app_module.app.test_client() as client:
         response = client.get("/briefing-card")

@@ -8,6 +8,10 @@ on:
     branches: [master]
     paths: &watched_paths
       - 'services/webhook_receipts.py'
+      - 'services/webhook_queue.py'
+      - 'services/webhook_tasks.py'
+      - 'services/briefing.py'
+      - 'services/market_quotes.py'
       - 'services/admission_fence.py'
       - 'services/receiver_handoff_control.py'
       - 'scripts/production_receiver_driver.py'

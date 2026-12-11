@@ -398,7 +398,7 @@ def test_receipt_rename_requires_real_file_and_directory_sync_before_business(ac
 
 def test_subsystem_death_after_pulse_never_enters_ordinary_restart_lane(activation_case, monkeypatch):
     import worker_main
-    from routes import dashboard_routes, webhook_routes
+    from services import market_quotes, webhook_queue
     from services import quant_market_context
     p = activation_case
     with locked(p) as session:
@@ -414,8 +414,8 @@ def test_subsystem_death_after_pulse_never_enters_ordinary_restart_lane(activati
                 thread.join(1)
         monkeypatch.setattr(handle, "pulse", race)
         monkeypatch.setattr(quant_market_context, "quant_context_enabled", lambda: False)
-        monkeypatch.setattr(dashboard_routes, "_ensure_quotes_refresher", lambda: pytest.fail("unreviewed quotes restart"))
-        monkeypatch.setattr(webhook_routes, "start_webhook_dispatcher", lambda: pytest.fail("unreviewed dispatcher restart"))
+        monkeypatch.setattr(market_quotes, "ensure_quotes_refresher", lambda: pytest.fail("unreviewed quotes restart"))
+        monkeypatch.setattr(webhook_queue, "start_webhook_dispatcher", lambda: pytest.fail("unreviewed dispatcher restart"))
         with pytest.raises(RuntimeError, match="restart forbidden"):
             worker_main._worker_subsystems(dict(handle.threads), handle)
 

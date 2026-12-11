@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from services import webhook_tasks
 from services import admission_fence as gate
 from services import receiver_drain_storage as disk
 from services import receiver_drain_transfer as transfer
@@ -164,7 +165,7 @@ def test_actual_missing_application_limit_is_not_a_default_allowance(receiver, m
 def test_direct_shared_persist_cannot_bypass_actual_admission(receiver, phase):
     if phase == "frozen":
         receiver.fence.freeze("4" * 64, 2, "synthetic frozen direct-write test")
-    task = receiver.delivery.webhook.normalize_webhook_delivery(raw_body())
+    task = webhook_tasks.normalize_webhook_delivery(raw_body())
     with pytest.raises(gate.AdmissionClosed):
         receiver.delivery.webhook.persist_delivery_locked(receiver.delivery.webhook._webhook_spool_dir, task, raw_body())
     assert pending(receiver) == []
@@ -207,7 +208,7 @@ def test_lost_reply_queries_same_operation_never_normalizes_or_scores_twice(rece
     first = receiver.control.prepare(request)
     with pytest.raises(gate.AdmissionError, match="query exact"):
         receiver.control.prepare(request)
-    monkeypatch.setattr(receiver.delivery.webhook, "normalize_webhook_delivery", lambda *_: pytest.fail("renormalized"))
+    monkeypatch.setattr(webhook_tasks, "normalize_webhook_delivery", lambda *_: pytest.fail("renormalized"))
     assert transfer.DrainTransfer(receiver.fence).query(request["operation_id"]) == first
     assert signed_post(receiver.delivery, raw_body()).status_code == 202
     assert len(pending(receiver)) == 1 and receiver.delivery.calls == []
@@ -245,7 +246,7 @@ def test_queue_capacity_partial_transfer_preserves_pending_and_exact_recovery(re
     assert len(pending(receiver)) == 1 and len(list((receiver.root / "sender-originals").glob("*.body"))) == 2
     assert signed_post(receiver.delivery, raw_body()).status_code == 503
     run_one(receiver)
-    monkeypatch.setattr(receiver.delivery.webhook, "normalize_webhook_delivery", lambda *_: pytest.fail("re-normalized partial"))
+    monkeypatch.setattr(webhook_tasks, "normalize_webhook_delivery", lambda *_: pytest.fail("re-normalized partial"))
     result = receiver.control.query(request["operation_id"])
     assert result["state"] == "complete" and result["confirmed"] == 2
     run_one(receiver)
@@ -313,7 +314,7 @@ def test_completed_last_batch_recovers_after_expiry_and_exhaustion_without_busin
     clock = gate._elapsed
     monkeypatch.setattr(gate, "_elapsed", lambda: clock() + 7201)
     monkeypatch.setattr(receiver.delivery.webhook, "persist_delivery_locked", lambda *_: pytest.fail("new business transfer"))
-    monkeypatch.setattr(receiver.delivery.webhook, "normalize_webhook_delivery", lambda *_: pytest.fail("re-normalized"))
+    monkeypatch.setattr(webhook_tasks, "normalize_webhook_delivery", lambda *_: pytest.fail("re-normalized"))
     result = receiver.control.query(request["operation_id"])
     assert result["state"] == "complete" and result["confirmed"] == 1
     assert pending(receiver)[0].read_bytes() == before

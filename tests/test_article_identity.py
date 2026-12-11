@@ -172,7 +172,7 @@ def test_combined_entry_point_matches_the_two_runtime_steps():
 
 
 def test_webhook_normalisation_uses_the_shared_rule(monkeypatch):
-    from routes import webhook_routes
+    from services import webhook_tasks
 
     calls = []
     real = ai.per_item_link
@@ -181,8 +181,8 @@ def test_webhook_normalisation_uses_the_shared_rule(monkeypatch):
         calls.append(url)
         return real(entry, url, title, shared)
 
-    monkeypatch.setattr(webhook_routes, "per_item_link", spy)
-    out = webhook_routes._normalize_webhook_entries(
+    monkeypatch.setattr(webhook_tasks, "per_item_link", spy)
+    out = webhook_tasks._normalize_webhook_entries(
         [{"title": "x", "url": "https://www.cls.cn/telegraph", "hash": "h1"}], {}
     )
     assert calls == ["https://www.cls.cn/telegraph"]
@@ -198,9 +198,9 @@ def test_identity_module_is_outside_the_scoring_fingerprint():
 
 
 def test_webhook_normalisation_keeps_upstream_publish_time():
-    from routes import webhook_routes
+    from services import webhook_tasks
 
-    out = webhook_routes._normalize_webhook_entries(
+    out = webhook_tasks._normalize_webhook_entries(
         [{
             "title": "x",
             "url": "https://example.test/a",
@@ -210,7 +210,7 @@ def test_webhook_normalisation_keeps_upstream_publish_time():
     )
     assert out[0]["published_at"] == 1795838400
 
-    missing = webhook_routes._normalize_webhook_entries(
+    missing = webhook_tasks._normalize_webhook_entries(
         [{"title": "y", "url": "https://example.test/b"}], {}
     )
     assert "published_at" not in missing[0]
@@ -222,7 +222,7 @@ def test_webhook_entry_publish_time_reaches_the_processor():
     # 2026-11-28 04:00:00 UTC, four hours before the 08:00 ingest.
     entry = {"published_at": 1795838400}
     wrapper = __import__(
-        "routes.webhook_routes", fromlist=["_WebhookEntry"]
+        "services.webhook_tasks", fromlist=["_WebhookEntry"]
     )._WebhookEntry("t", "https://example.test/a", "s", published_at=entry["published_at"])
     assert _parsed_entry_timestamp(wrapper) == 1795838400
     assert _entry_timestamp(wrapper) == 1795838400
@@ -258,18 +258,15 @@ def test_coerce_entry_epoch_normalizes_supported_shapes(value, expected):
 
 
 def test_webhook_receipt_clock_is_bound_outside_the_task_identity():
-    from routes import webhook_routes
+    from services import webhook_tasks
 
-    out = webhook_routes._normalize_webhook_entries(
+    out = webhook_tasks._normalize_webhook_entries(
         [{"title": "x", "url": "https://example.test/a"}], {}
     )
     assert "received_at" not in out[0]
 
-    wrapper = webhook_routes._WebhookEntry("x", "https://example.test/a", "")
-    webhook_routes._task_execution_context.received_at = 1_700_000_100
-    try:
-        webhook_routes._bind_webhook_times(wrapper, {"published_at": 100})
-    finally:
-        del webhook_routes._task_execution_context.received_at
+    wrapper = webhook_tasks._WebhookEntry(
+        "x", "https://example.test/a", published_at=100, received_at=1_700_000_100,
+    )
     assert wrapper.published_at == 100
     assert wrapper.received_at == 1_700_000_100

@@ -379,6 +379,7 @@ def test_unverifiable_cached_verdict_requires_proof_of_exclusion(
 @pytest.mark.parametrize("base", ["", "https://example.invalid", "http://127.0.0.1:8000", "http://localhost"])
 def test_briefing_rss_requires_configured_external_base(monkeypatch, base):
     from routes import dashboard_routes
+    from services import briefing
 
     monkeypatch.setenv("PUBLIC_BASE_URL", base)
     monkeypatch.delenv("AI_FILTER_PUBLIC_DASHBOARD_ORIGIN", raising=False)
@@ -389,14 +390,14 @@ def test_briefing_rss_requires_configured_external_base(monkeypatch, base):
     assert response.headers["Cache-Control"] == "no-store"
 
     monkeypatch.setenv("AI_FILTER_PUBLIC_DASHBOARD_ORIGIN", "https://briefing.example.org")
-    monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", lambda **_kw: [])
+    monkeypatch.setattr(briefing, "get_briefing_articles", lambda **_kw: [])
     monkeypatch.setattr(dashboard_routes, "attach_quant_market_context", lambda result: result)
     response = app.test_client().get("/briefing?format=rss&hours=48")
     assert response.status_code == 200
     assert ET.fromstring(response.data).findtext("channel/link") == (
         "https://briefing.example.org/briefing?format=html&hours=48"
     )
-    monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", unavailable)
+    monkeypatch.setattr(briefing, "get_briefing_articles", unavailable)
     response = app.test_client().get("/briefing?format=rss")
     assert response.status_code == 503
 

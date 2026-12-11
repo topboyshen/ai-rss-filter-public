@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from routes.dashboard_routes import _prepend_realtime_snapshot_time, _prepend_stale_banner
+from routes.dashboard_routes import _prepend_realtime_snapshot_time, _prepend_stale_banner, glance_sse_widget
 import sse_engine
 from test_home_news_reading import _entry
 
@@ -182,7 +182,7 @@ def test_real_realtime_snapshot_response_preserves_home_shell(tmp_path, monkeypa
     stored = path.read_bytes()
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
     app = Flask(__name__)
-    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
     security._rate_limit_store.clear()
     try:
         response = app.test_client().get("/glance-sse")

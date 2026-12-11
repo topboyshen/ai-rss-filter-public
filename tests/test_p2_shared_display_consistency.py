@@ -132,7 +132,9 @@ def test_realtime_snapshot_web_and_radar_share_one_fixture(
         __name__, template_folder=str(Path(__file__).resolve().parents[1] / "templates")
     )
     app.config["TESTING"] = True
-    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    from routes.dashboard_routes import glance_sse_widget
+
+    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
     app.register_blueprint(radar.event_radar_bp)
     client = app.test_client()
 
@@ -146,7 +148,7 @@ def test_realtime_snapshot_web_and_radar_share_one_fixture(
     assert live.status_code == 200
     assert "X-Card-Snapshot-State" not in live.headers
     built = dashboard_snapshots._build_one_dashboard_snapshot(
-        "realtime", app, snapshot_dir=snapshot_dir
+        "realtime", snapshot_dir=snapshot_dir
     )
     persisted = dashboard_snapshots.read_dashboard_snapshot(
         "realtime", snapshot_dir=snapshot_dir

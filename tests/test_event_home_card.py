@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from flask import Flask
 import pytest
 
+from services import event_home_digest
 from test_event_daily_report import _report_event, _ts
 
 
@@ -30,7 +31,6 @@ def client(monkeypatch):
 
 def _seed(monkeypatch):
     import db.database as database
-    import routes.event_radar_routes as routes
     from services.event_home_digest import load_home_event_digest
 
     events = []
@@ -43,7 +43,7 @@ def _seed(monkeypatch):
                   at=_ts(5, 11), priority=1)
     _report_event(database, "request", "交易所要求乙公司澄清", "https://news.example/request",
                   at=_ts(5, 11), priority=7)
-    monkeypatch.setattr(routes, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
+    monkeypatch.setattr(event_home_digest, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
     return events
 
 
@@ -83,21 +83,20 @@ def test_real_worker_artifact_web_read_never_queries_or_rebuilds(client, monkeyp
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
     # Real loader, template, worker writer and Web reader. No simulated read envelope.
     digest = load_home_event_digest()
-    built = client.get("/event-radar-card?limit=8").get_data(as_text=True)
+    built = snapshots._build_one_dashboard_snapshot("event_radar")["html"]
     assert 'href="https://dashboard.example.test/dashboard/events/daily?' in built
     assert 'href="https://dashboard.example.test/dashboard/events/weekly?' in built
-    snapshots.write_dashboard_snapshot("event_radar", built)
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
     monkeypatch.delenv("AI_FILTER_PUBLIC_DASHBOARD_ORIGIN")
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("Web requests must use only the published artifact")
 
-    monkeypatch.setattr(routes, "load_home_event_digest", forbidden)
+    monkeypatch.setattr(event_home_digest, "load_home_event_digest", forbidden)
     monkeypatch.setattr(routes, "load_daily_report", forbidden)
     monkeypatch.setattr(routes, "load_event_stream", forbidden)
     monkeypatch.setattr(coverage, "read_refresh_coverage", forbidden)
-    monkeypatch.setattr(routes, "dashboard_origin", forbidden)
+    monkeypatch.setattr(event_home_digest, "dashboard_origin", forbidden)
     import db.database as database
     monkeypatch.setattr(database, "get_read_only_connection", forbidden)
     response = client.get("/event-radar-card?limit=8")
@@ -111,7 +110,6 @@ def test_real_worker_artifact_web_read_never_queries_or_rebuilds(client, monkeyp
 @pytest.mark.parametrize("case", ["low_new", "reposted_denial"])
 def test_fresh_empty_home_does_not_claim_no_changes(client, monkeypatch, case):
     import db.database as database
-    import routes.event_radar_routes as routes
     from services.event_daily_report import load_daily_report
     from services.event_home_digest import load_home_event_digest
 
@@ -130,7 +128,7 @@ def test_fresh_empty_home_does_not_claim_no_changes(client, monkeypatch, case):
     digest = load_home_event_digest(now=_ts(5, 12))
     assert digest["data_state"] == "ok" and not digest["freshness"]["stale"]
     assert digest["highlights"] == [] and digest["corrections"] == []
-    monkeypatch.setattr(routes, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
+    monkeypatch.setattr(event_home_digest, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
     body = client.get("/event-radar-card?limit=8").get_data(as_text=True)
     assert "暂无达到首页展示门槛的事件变化，更多内容见日报" in body
     assert "未识别到新变化" not in body
@@ -141,7 +139,6 @@ def test_fresh_empty_home_does_not_claim_no_changes(client, monkeypatch, case):
 @pytest.mark.parametrize("case", ["unknown", "stale"])
 def test_unknown_or_stale_empty_home_never_uses_normal_empty_copy(client, monkeypatch, case):
     import db.database as database
-    import routes.event_radar_routes as routes
     from services.event_home_digest import load_home_event_digest
 
     if case == "stale":
@@ -150,7 +147,7 @@ def test_unknown_or_stale_empty_home_never_uses_normal_empty_copy(client, monkey
     digest = load_home_event_digest(now=_ts(5, 12))
     assert digest["data_state"] == ("stale" if case == "stale" else "before_coverage")
     assert digest["highlights"] == [] and digest["corrections"] == []
-    monkeypatch.setattr(routes, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
+    monkeypatch.setattr(event_home_digest, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
     body = client.get("/event-radar-card?limit=8").get_data(as_text=True)
     assert "证据不足，暂无法判断当前事件变化；不代表没有发生。" in body
     assert "暂无达到首页展示门槛的事件变化" not in body
@@ -168,13 +165,13 @@ def test_failed_build_is_503_and_preserves_published_artifact(client, monkeypatc
     def failed():
         raise routes.EventRadarUnavailableError("private database details")
 
-    monkeypatch.setattr(routes, "load_home_event_digest", failed)
+    monkeypatch.setattr(event_home_digest, "load_home_event_digest", failed)
     response = client.get("/event-radar-card?limit=8")
     assert response.status_code == 503
     assert response.headers["Cache-Control"] == "no-store"
     assert "private database" not in response.get_data(as_text=True)
     with pytest.raises(snapshots.DashboardSnapshotBuildError):
-        snapshots._build_one_dashboard_snapshot("event_radar", client.application)
+        snapshots._build_one_dashboard_snapshot("event_radar")
     assert (tmp_path / "snapshots/event_radar.json").read_bytes() == previous
 
 
@@ -211,13 +208,12 @@ def test_expired_event_snapshot_retains_body_and_stale_warning(client, monkeypat
 
 def test_home_content_and_sources_are_escaped(client, monkeypatch):
     import db.database as database
-    import routes.event_radar_routes as routes
     from services.event_home_digest import load_home_event_digest
 
     title = '<svg/onload=alert(1)>公司否认收购传闻'
     _report_event(database, "hostile", title, "https://news.example/x?a=1&b=2",
                   at=_ts(5, 11), priority=7)
-    monkeypatch.setattr(routes, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
+    monkeypatch.setattr(event_home_digest, "load_home_event_digest", lambda: load_home_event_digest(now=_ts(5, 12)))
     body = client.get("/event-radar-card?limit=8").get_data(as_text=True)
     assert "<svg" not in body and "&lt;svg/onload" in body
     assert 'target="_blank" rel="noopener noreferrer"' in body

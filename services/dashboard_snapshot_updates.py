@@ -124,10 +124,10 @@ def _enqueue_pending_realtime_admitted() -> str:
         now = int(time.time())
         if 0 <= now - state["published_at"] < REALTIME_MERGE_SECONDS:
             return "coalesced"
-        from routes.webhook_routes import _submit_background_task
+        from services.webhook_queue import submit_background_task
         from services.release_info import release_version
 
-        return _submit_background_task({
+        return submit_background_task({
             "task_type": "dashboard_realtime_refresh",
             "snapshot_version": 1,
             "release_version": release_version(),

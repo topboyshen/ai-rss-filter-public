@@ -17,6 +17,8 @@ from types import SimpleNamespace
 import pytest
 from flask import Flask
 
+from services import webhook_tasks
+from services import webhook_queue
 import routes.webhook_routes as webhook_routes
 from core import processor
 from db import database
@@ -73,10 +75,10 @@ def cfg(monkeypatch):
             {"url": FEED, "name": "财联社电报", "pass_threshold": 6.0, "aggregation_threshold": 6.0},
         ],
     }
-    monkeypatch.setattr(webhook_routes, "_cfg", lambda: config)
-    monkeypatch.setattr(webhook_routes, "resolve_scoring_contract", lambda c, **_k: c)
-    monkeypatch.setattr(webhook_routes, "resolve_prompt", lambda *_a: ("industry", "fixed prompt"))
-    monkeypatch.setattr(webhook_routes, "_find_notify_threshold", lambda *_a: 99.0)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: config)
+    monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda c, **_k: c)
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("industry", "fixed prompt"))
+    monkeypatch.setattr(webhook_tasks, "_find_notify_threshold", lambda *_a: 99.0)
     monkeypatch.setenv("MINIFLUX_WEBHOOK_SECRET", SECRET)
     return config
 
@@ -88,7 +90,7 @@ def deliver(cfg, monkeypatch):
     app.register_blueprint(webhook_routes.webhook_bp)
     queued = []
     monkeypatch.setattr(
-        webhook_routes, "_submit_webhook_delivery",
+        webhook_queue, "submit_webhook_delivery",
         lambda task, *_a, **_k: queued.append(task) or ("stored", {"state": "accepted"}),
     )
 
@@ -107,8 +109,8 @@ def deliver(cfg, monkeypatch):
 
 
 def _score(task, monkeypatch, calls):
-    monkeypatch.setattr(webhook_routes, "Scorer", lambda: CountingScorer(calls))
-    assert webhook_routes._score_in_background(task) is not False
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: CountingScorer(calls))
+    assert webhook_tasks.score_webhook_batch(task) is not False
 
 
 def _telegraph(entry_hash, title, entry_id):
@@ -304,4 +306,5 @@ def test_fix_stays_outside_the_scoring_strategy_fingerprint():
     assert core_config._strategy_fingerprint(base) == core_config._strategy_fingerprint(with_override)
     src = open(core_config.__file__, encoding="utf-8").read()
     fingerprint_body = src.split("def _strategy_code_fingerprint", 1)[1].split("def _strategy_fingerprint", 1)[0]
-    assert "routes/webhook_routes.py" not in fingerprint_body
+    for source in ("routes/webhook_routes.py", "services/webhook_tasks.py", "services/webhook_queue.py"):
+        assert source not in fingerprint_body

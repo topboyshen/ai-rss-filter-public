@@ -6,7 +6,7 @@ from flask import Flask
 import pytest
 
 from core.digest_engine import render_themes_html
-from services import briefing_reading
+from services import briefing, briefing_reading
 
 
 def _result(count=5):
@@ -171,17 +171,16 @@ def _app():
 def test_worker_uses_same_homepage_profile_and_complete_result(monkeypatch):
     from services import dashboard_snapshots as snapshots
 
-    app, routes = _app()
     result = _result()
     calls = []
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
-    monkeypatch.setattr(routes, "_briefing_default_hours", lambda: 48)
-    monkeypatch.setattr(routes, "_get_briefing_articles", lambda **kw: calls.append(kw) or [])
-    monkeypatch.setattr(routes, "_select_briefing_result", lambda *args, **kw: (result, "local"))
-    monkeypatch.setattr(routes, "attach_quant_market_context", lambda value: value)
+    monkeypatch.setattr(briefing, "default_hours", lambda: 48)
+    monkeypatch.setattr(briefing, "get_briefing_articles", lambda **kw: calls.append(kw) or [])
+    monkeypatch.setattr(briefing, "select_briefing_result", lambda *args, **kw: (result, "local"))
+    monkeypatch.setattr(briefing, "attach_quant_market_context", lambda value: value)
 
-    rendered = snapshots._render_card(app, "briefing")
+    rendered = snapshots._render_card("briefing")
 
     assert snapshots.CARD_PATHS["briefing"] == "/briefing-card?min_score=7&limit=12"
     assert calls == [{"min_score": 7.0, "limit": 12, "hours": 48, "feed_url": None, "overfetch": True}]
@@ -191,7 +190,7 @@ def test_worker_uses_same_homepage_profile_and_complete_result(monkeypatch):
 def test_web_homepage_serves_same_worker_snapshot_without_live_work(monkeypatch):
     from services import dashboard_snapshots as snapshots
 
-    app, routes = _app()
+    app, _routes = _app()
     html = briefing_reading.render_briefing_reading_html(_result(), 48)
     reads = []
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
@@ -206,8 +205,8 @@ def test_web_homepage_serves_same_worker_snapshot_without_live_work(monkeypatch)
     def forbidden(*_args, **_kwargs):
         pytest.fail("Web must serve the worker snapshot without any new live work")
 
-    for name in ("_get_briefing_articles", "_select_briefing_result", "attach_quant_market_context", "render_briefing_reading_html"):
-        monkeypatch.setattr(routes, name, forbidden)
+    for name in ("get_briefing_articles", "select_briefing_result", "attach_quant_market_context", "render_briefing_reading_html"):
+        monkeypatch.setattr(briefing, name, forbidden)
     response = app.test_client().get("/briefing-card?min_score=7&limit=12")
     assert response.status_code == 200
     assert response.headers["X-Card-Snapshot-State"] == "ready"
@@ -221,11 +220,11 @@ def test_full_briefing_html_route_keeps_original_rendering(monkeypatch):
     result = _result()
     expected = render_themes_html(result, 48)
     monkeypatch.setattr(routes, "_cfg", lambda: {})
-    monkeypatch.setattr(routes, "_get_briefing_articles", lambda **kw: [("row",)])
-    monkeypatch.setattr(routes, "_briefing_article_from_row", lambda row: {"title": "原文"})
+    monkeypatch.setattr(briefing, "get_briefing_articles", lambda **kw: [("row",)])
+    monkeypatch.setattr(briefing, "_briefing_article_from_row", lambda row: {"title": "原文"})
     monkeypatch.setattr(routes, "enrich_article_analysis", lambda value, **kw: value)
     monkeypatch.setattr(routes, "dedupe_articles", lambda values: values)
-    monkeypatch.setattr(routes, "_select_briefing_result", lambda *args, **kw: (result, "local"))
+    monkeypatch.setattr(briefing, "select_briefing_result", lambda *args, **kw: (result, "local"))
     monkeypatch.setattr(routes, "attach_quant_market_context", lambda value: value)
     response = app.test_client().get("/briefing?format=html&hours=48")
     assert response.status_code == 200
@@ -238,11 +237,11 @@ def test_full_briefing_html_route_adds_dashboard_back_link_for_browsers(monkeypa
     result = _result()
     expected = render_themes_html(result, 48)
     monkeypatch.setattr(routes, "_cfg", lambda: {})
-    monkeypatch.setattr(routes, "_get_briefing_articles", lambda **kw: [("row",)])
-    monkeypatch.setattr(routes, "_briefing_article_from_row", lambda row: {"title": "原文"})
+    monkeypatch.setattr(briefing, "get_briefing_articles", lambda **kw: [("row",)])
+    monkeypatch.setattr(briefing, "_briefing_article_from_row", lambda row: {"title": "原文"})
     monkeypatch.setattr(routes, "enrich_article_analysis", lambda value, **kw: value)
     monkeypatch.setattr(routes, "dedupe_articles", lambda values: values)
-    monkeypatch.setattr(routes, "_select_briefing_result", lambda *args, **kw: (result, "local"))
+    monkeypatch.setattr(briefing, "select_briefing_result", lambda *args, **kw: (result, "local"))
     monkeypatch.setattr(routes, "attach_quant_market_context", lambda value: value)
 
     response = app.test_client().get(
@@ -271,11 +270,11 @@ def test_briefing_rss_links_reopen_the_same_public_selection(monkeypatch, empty)
 
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://reports.example")
     monkeypatch.setattr(routes, "_cfg", lambda: {})
-    monkeypatch.setattr(routes, "_get_briefing_articles", read_articles)
-    monkeypatch.setattr(routes, "_briefing_article_from_row", lambda row: {"title": "原文"})
+    monkeypatch.setattr(briefing, "get_briefing_articles", read_articles)
+    monkeypatch.setattr(briefing, "_briefing_article_from_row", lambda row: {"title": "原文"})
     monkeypatch.setattr(routes, "enrich_article_analysis", lambda value, **kw: value)
     monkeypatch.setattr(routes, "dedupe_articles", lambda values: values)
-    monkeypatch.setattr(routes, "_select_briefing_result", lambda *args, **kw: (_result(), "local"))
+    monkeypatch.setattr(briefing, "select_briefing_result", lambda *args, **kw: (_result(), "local"))
     monkeypatch.setattr(routes, "attach_quant_market_context", lambda value: value)
     client = app.test_client()
     rss = client.get("/briefing?format=rss&hours=40&min_score=6.75&limit=3&key=private")
@@ -298,18 +297,17 @@ def test_briefing_rss_links_reopen_the_same_public_selection(monkeypatch, empty)
 def test_guid_tracks_evidence_beyond_representative_links_and_event_revisions(monkeypatch):
     from xml.etree import ElementTree
     from core.digest_engine import render_themes_rss
-    from routes import dashboard_routes as routes
 
     def prepare(articles, **kwargs):
         return articles, {"enabled": True}
 
-    monkeypatch.setattr(routes, "_prepare_briefing_candidates", prepare)
+    monkeypatch.setattr(briefing, "_prepare_briefing_candidates", prepare)
     group = [dict(title=f"事件{n}", briefing_theme="投资", score=9-n, created_at=100+n,
                   link=f"https://news.example/{n}", event_id=f"e{n}", event_version=1,
                   feed_url="https://news.example/rss") for n in range(4)]
 
     def identity(articles):
-        result = routes._local_briefing_from_articles(articles, cfg={})
+        result = briefing.local_briefing_from_articles(articles, cfg={})
         assert [a["link"] for a in result["themes"][0]["articles"]] == [group[0]["link"]]
         return ElementTree.fromstring(render_themes_rss(result, 24)).findtext("channel/item/guid")
 
@@ -326,16 +324,16 @@ def test_guid_tracks_evidence_beyond_representative_links_and_event_revisions(mo
 def test_invalid_briefing_preserves_worker_last_good_snapshot(tmp_path, monkeypatch, result):
     from services import dashboard_snapshots as snapshots
 
-    app, routes = _app()
+    app, _routes = _app()
     app.config["TESTING"] = False
     directory = tmp_path / "snapshots"
     database = tmp_path / "cache.db"
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
     monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:test-reading")
-    monkeypatch.setattr(routes, "_get_briefing_articles", lambda **kw: [])
-    monkeypatch.setattr(routes, "_select_briefing_result", lambda *args, **kw: (result, "local"))
-    monkeypatch.setattr(routes, "attach_quant_market_context", lambda value: value)
+    monkeypatch.setattr(briefing, "get_briefing_articles", lambda **kw: [])
+    monkeypatch.setattr(briefing, "select_briefing_result", lambda *args, **kw: (result, "local"))
+    monkeypatch.setattr(briefing, "attach_quant_market_context", lambda value: value)
     good_html = briefing_reading.render_briefing_reading_html(_result(), 48)
     snapshots.write_dashboard_snapshot(
         "briefing", good_html, generated_at=_fresh_snapshot_generated_at(),
@@ -343,9 +341,10 @@ def test_invalid_briefing_preserves_worker_last_good_snapshot(tmp_path, monkeypa
     )
     saved = (directory / "briefing.json").read_bytes()
 
-    with pytest.raises(snapshots.DashboardSnapshotBuildError, match="HTTP 500"):
+    assert app.test_client().get("/briefing-card?min_score=7&limit=12").status_code == 500
+    with pytest.raises(snapshots.DashboardSnapshotBuildError, match="briefing render failed"):
         snapshots._build_one_dashboard_snapshot(
-            "briefing", app, snapshot_dir=directory, db_path=database,
+            "briefing", snapshot_dir=directory, db_path=database,
         )
 
     assert (directory / "briefing.json").read_bytes() == saved

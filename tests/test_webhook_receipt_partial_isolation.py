@@ -335,23 +335,23 @@ def no_network(*args,**kwargs): raise AssertionError("no network in isolated pro
 socket.socket.connect=no_network
 socket.create_connection=no_network
 import app
-from routes import webhook_routes as w
+from services import webhook_queue as w, webhook_tasks
 cfg={"scoring_strategy_version":"test:durable-delivery-contract",
      "feeds":[{"url":"https://example.invalid/delivery-feed","name":"Synthetic"}]}
-w._cfg=lambda:cfg
-w.resolve_scoring_contract=lambda value,**kwargs:value
-w.Scorer=lambda:object()
-w.resolve_prompt=lambda *args:("default","synthetic")
-w._find_notify_threshold=lambda *args:99.0
-w._queue_committed_dashboard_inputs=lambda:None
-w.DB.set_app_meta=lambda *args:None
-w.DB.update_feed_health=lambda **kwargs:None
+webhook_tasks._cfg=lambda:cfg
+webhook_tasks.resolve_scoring_contract=lambda value,**kwargs:value
+webhook_tasks.Scorer=lambda:object()
+webhook_tasks.resolve_prompt=lambda *args:("default","synthetic")
+webhook_tasks._find_notify_threshold=lambda *args:99.0
+webhook_tasks._queue_committed_dashboard_inputs=lambda:None
+webhook_tasks.DB.set_app_meta=lambda *args:None
+webhook_tasks.DB.update_feed_health=lambda **kwargs:None
 calls=[]
 def fake(entry,**kwargs):
     assert "/2?" in entry.link, "old partial completion was rescored"
     calls.append(entry.link)
     return None,"filtered"
-w.process_entry=fake
+webhook_tasks.process_entry=fake
 bad,good=bytes.fromhex(sys.argv[1]),bytes.fromhex(sys.argv[2])
 def post(body,path="/webhook"):
     headers={"Content-Type":"application/json","X-Miniflux-Signature":

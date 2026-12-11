@@ -50,14 +50,6 @@ scorer = Scorer()
 _refresh_state_lock = threading.Lock()
 _refresh_running = False
 
-# Quotes 短时缓存
-_quotes_cache_lock = threading.Lock()
-_quotes_refresh_lock = threading.Lock()
-_quotes_cache: dict = {"html": None, "ts": 0.0}
-QUOTES_CACHE_TTL_SEC = 300.0
-# 拉取在常驻后台线程执行，不在请求路径上，超时可放宽
-QUOTES_FETCH_TIMEOUT_SEC = 5.0
-
 # Config 并发锁
 cfg_lock = threading.Lock()
 

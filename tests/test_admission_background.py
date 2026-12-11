@@ -13,7 +13,7 @@ from services import admission_fence as admission
 
 @pytest.fixture
 def background(tmp_path, monkeypatch):
-    import routes.webhook_routes as webhook
+    from services import webhook_queue as webhook
 
     webhook.stop_webhook_dispatcher(timeout=2.0)
     root = tmp_path / "admission"
@@ -153,7 +153,7 @@ def test_admission_storage_failure_does_not_leak_queue_capacity(background, monk
 def test_producer_or_derived_writer_refuses_frozen_before_business(background, monkeypatch, target):
     fence, _webhook = background
     if target == "quotes":
-        import routes.dashboard_routes as module
+        import services.market_quotes as module
         monkeypatch.setattr(module, "_refresh_quotes_admitted", lambda: pytest.fail("quote write"))
         assert module._refresh_quotes_cache() is False
     elif target == "quant":
@@ -224,7 +224,8 @@ def test_native_profile_keeps_strict_limits_and_stacked_branch_full_ci():
     assert "test_admission_native.py" in module.CONTAINER_TEST
     assert "test_admission_fence_control.py" in module.CONTAINER_TEST
     assert "memory.events" in module.CONTAINER_TEST
-    assert "services/admission_fence.py" in module.FILES
+    for source in ("services/admission_fence.py", "services/webhook_queue.py", "services/webhook_tasks.py"):
+        assert source in module.FILES
     assert "'codex/**'" in (root / ".github/workflows/ci.yml").read_text()
     workflow = (root / ".github/workflows/admission-fence.yml").read_text()
     assert "--repo ." in workflow and "if: always()" in workflow

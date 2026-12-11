@@ -22,9 +22,6 @@ from durable_handoff_cutover import durable_write, encoded, private_directory, r
 
 SOURCE_REVISION = "a5ffd64fa987f3a64676478c05a212aa8146418a"
 SOURCE_TREE = "9a9be370acbcf59a82ffbe13075f0529f4faafa1"
-SOURCE_FILES = ("app.py", "docker-compose.yml", "routes/feed_routes.py", "routes/admin_routes.py",
-                "routes/dashboard_routes.py", "routes/webhook_routes.py", "services/refresh.py",
-                "worker_main.py", "scripts/release.sh", "scripts/cron_refresh.sh", "scripts/cron_event_enrichment.sh")
 ENTRANCES = ("miniflux_scheduler", "miniflux_manual", "legacy_async_sender", "webhook", "webhook_bypass",
              "natural_cron", "manual_refresh", "filter", "filter_multi", "briefing_llm", "feedback",
              "internal_queue", "cron_maintenance", "outside_compose")
@@ -97,12 +94,23 @@ def audit_source(root):
         "scripts/release.sh": ('acquire_release_lock()', 'RELEASE_LOCK_FD'),
         "docker-compose.yml": ('location / {', 'expose:', 'AI_FILTER_REFRESH_LOCK:'),
     }
+    # The pinned upstream audit still targets the original, route-owned spool.
+    route_source = (root / "routes/webhook_routes.py").read_text()
+    if "def _locked_spool(" not in route_source:
+        facts["routes/admin_routes.py"] = ('@admin_bp.route("/refresh"', 'submit_background_task')
+        facts["routes/webhook_routes.py"] = ('@webhook_bp.route("/webhook"', '@webhook_bp.route("/webhook/receipt"')
+        facts["services/webhook_queue.py"] = ("def _locked_spool", "def submit_background_task")
+        facts["services/webhook_tasks.py"] = ("def normalize_webhook_delivery", "process_entry(")
+    if (root / "services/briefing.py").is_file():
+        facts["routes/dashboard_routes.py"] = ('@dash_bp.route("/feedback"',)
+        facts["services/briefing.py"] = ("def _queue_briefing_llm_refresh", "def run_briefing_refresh_command")
+        facts["services/market_quotes.py"] = ("def ensure_quotes_refresher", 'admission("quotes_poll"')
     files = {}
-    for relative in SOURCE_FILES:
+    for relative, anchors in facts.items():
         raw = (root / relative).read_bytes()
         lines = raw.decode().splitlines()
         files[relative] = {"sha256": hashlib.sha256(raw).hexdigest(), "anchors": {
-            needle: [n for n, line in enumerate(lines, 1) if needle in line] for needle in facts[relative]}}
+            needle: [n for n, line in enumerate(lines, 1) if needle in line] for needle in anchors}}
     return {"status": "blocked_missing_shared_admission", "scope": "static_source_only",
             "expected_upstream_revision": SOURCE_REVISION, "expected_tree": SOURCE_TREE,
             "files": files, "production_adapter_bound": False,

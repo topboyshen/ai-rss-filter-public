@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from services import webhook_tasks
 from core import processor
 from db import database
 from services import natural_score_continuations as store
@@ -141,15 +142,15 @@ def test_terminal_webhook_archives_unscored_outcome_not_filtered_success(
 ):
     state, webhook = pipeline, isolated_spool
     before = _terminal_record(state.cfg, terminal)
-    monkeypatch.setattr(webhook, "Scorer", lambda: state.scorer)
-    monkeypatch.setattr(webhook, "_cfg", lambda: state.cfg)
-    monkeypatch.setattr(webhook, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
-    monkeypatch.setattr(webhook, "resolve_prompt", lambda *_a: ("p", PROMPT))
-    monkeypatch.setattr(webhook, "_queue_committed_dashboard_inputs", lambda: None)
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: state.scorer)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: state.cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("p", PROMPT))
+    monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
     monkeypatch.setattr(webhook, "_webhook_max_attempts", 5)
     health, metadata = Mock(), Mock()
-    monkeypatch.setattr(webhook, "_record_webhook_feed_health", health)
-    monkeypatch.setattr(webhook.DB, "set_app_meta", metadata)
+    monkeypatch.setattr(webhook_tasks, "_record_webhook_feed_health", health)
+    monkeypatch.setattr(webhook_tasks.DB, "set_app_meta", metadata)
     task = {
         "feed_url": FEED,
         "entries": [
