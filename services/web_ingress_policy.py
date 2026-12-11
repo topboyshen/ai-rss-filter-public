@@ -168,6 +168,8 @@ def evaluate_host_publish_policy(
 def enforce_merged_public_web_ingress(cfg: dict) -> None:
     """Startup gate: public opt-in on the merged config requires dashboard auth."""
     if not public_web_ingress_allowed(cfg):
+        if os.environ.get("AI_FILTER_PUBLIC_BIND_REQUIRED"):
+            raise RuntimeError("external host binding requires security.allow_public_web_ingress")
         return
     from routes.browser_auth import browser_login_ready
 

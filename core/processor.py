@@ -1207,17 +1207,20 @@ def _ledger_verdict_outcome(ctx, verdict):
         return None, "missing_cached_verdict"
     if score < ctx.pass_threshold:
         return None, "filtered"
-    direction = normalize_direction(verdict.get("direction"), text=ctx.raw_title)
+    raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
+    if not raw_title:
+        return None, "missing_cached_verdict"
+    direction = normalize_direction(verdict.get("direction"), text=raw_title)
     event_id = str(verdict.get("event_id") or "").strip()
     event_version = int(verdict.get("event_version") or 0)
-    ctx.entry.title = (
-        f"[⭐{score} {direction_emoji(direction)}] "
-        f"{plain_text_from_markup(ctx.raw_title)}"
+    # RSS readers also use publisher summaries and dates. Never carry fields
+    # from a later delivery over to a historical decision.
+    frozen = feedparser.FeedParserDict(
+        link=ctx.entry.link, title=f"[⭐{score} {direction_emoji(direction)}] {raw_title}",
+        ai_summary="", _raw_title=raw_title,
     )
-    ctx.entry.ai_summary = ""
-    ctx.entry._raw_title = ctx.raw_title
     _set_scoring_meta(
-        ctx.entry,
+        frozen,
         score_path=path,
         score_confidence=float(verdict.get("score_confidence") or 0.0),
         strategy_version=ctx.strategy_version,
@@ -1226,8 +1229,8 @@ def _ledger_verdict_outcome(ctx, verdict):
         event_version=event_version,
     )
     if event_id:
-        _assign_event_identity(ctx.entry, event_id, event_version)
-    return ctx.entry, "cache"
+        _assign_event_identity(frozen, event_id, event_version)
+    return frozen, "cache"
 
 
 def _reuse_cached_entry(ctx, cached, meta):

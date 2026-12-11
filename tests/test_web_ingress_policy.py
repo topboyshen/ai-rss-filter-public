@@ -54,6 +54,25 @@ def test_non_loopback_compose_forms_are_treated_as_public(ports, expected_expose
     assert "allow_public_web_ingress" in detail
 
 
+def test_bridge_overlay_requires_explicit_opt_in_and_browser_auth(monkeypatch):
+    overlay = yaml.safe_load((PROJECT_ROOT / "docker-compose.host-gateway.yml").read_text())
+    env = overlay["services"]["ai-filter-api"]["environment"]
+    key = "AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS"
+    assert env[key] == "${AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS:-}"
+    monkeypatch.setenv("AI_FILTER_PUBLIC_BIND_REQUIRED", env["AI_FILTER_PUBLIC_BIND_REQUIRED"])
+    monkeypatch.setenv(key, "")
+    monkeypatch.setattr("routes.browser_auth.browser_login_ready", lambda: True)
+    with pytest.raises(RuntimeError, match="allow_public_web_ingress"):
+        policy.enforce_merged_public_web_ingress({})
+    policy.enforce_merged_public_web_ingress({"security": {"allow_public_web_ingress": True}})
+    monkeypatch.setenv(key, "1")
+    monkeypatch.setattr("routes.browser_auth.browser_login_ready", lambda: False)
+    with pytest.raises(RuntimeError, match="dashboard"):
+        policy.enforce_merged_public_web_ingress({})
+    monkeypatch.setattr("routes.browser_auth.browser_login_ready", lambda: True)
+    policy.enforce_merged_public_web_ingress({})
+
+
 def test_public_opt_in_without_dashboard_auth_fails():
     ok, detail = policy.evaluate_host_publish_policy(
         published_hosts=["172.17.0.1"],

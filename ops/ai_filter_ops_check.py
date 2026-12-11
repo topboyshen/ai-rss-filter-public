@@ -14,6 +14,7 @@ import dataclasses
 import fcntl
 import hashlib
 import hmac
+import importlib.util
 import ipaddress
 import json
 import math
@@ -1773,22 +1774,43 @@ def _load_session_secret(settings: Settings) -> str:
     return from_file or direct
 
 
-def _merged_allow_public_web_ingress(settings: Settings) -> bool:
-    """Inspect the final merged config (env overrides YAML), not the file alone."""
-    from services.web_ingress_policy import public_web_ingress_allowed
+def _ingress_policy():
+    """Resolve the installed helper independently of the cron working directory."""
+    script = Path(__file__).resolve()
+    if script.name != "ai-filter-ops-check":
+        from services import web_ingress_policy
+        return web_ingress_policy
+    path = script.parents[1] / "libexec" / "ai-filter" / "web_ingress_policy.py"
+    if (path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1
+            or not _is_private_file(path.parent) or not _is_private_file(path)):
+        raise ValueError("unsafe installed ingress policy")
+    spec = importlib.util.spec_from_file_location("web_ingress_policy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
+
+def _merged_allow_public_web_ingress(settings: Settings, policy) -> bool:
+    """Inspect the final merged config (env overrides YAML), not the file alone."""
+    key = "AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS"
+    env_file = settings.root / ".env"
+    if key not in os.environ and not env_file.is_symlink() and _is_private_file(env_file):
+        value = _parse_env_file(env_file).get(key, "")
+        if value:
+            return policy.public_web_ingress_allowed({"security": {"allow_public_web_ingress": value}})
     env_path = (os.environ.get("AI_FILTER_CONFIG_PATH") or "").strip()
     candidates = []
     if env_path:
         candidates.append(Path(env_path))
     candidates.append(settings.root / "config.yaml")
     cfg = None
-    try:
-        from core.config import load_config
-
-        cfg = load_config()
-    except Exception:
-        cfg = None
+    if Path(__file__).name != "ai-filter-ops-check":
+        try:
+            from core.config import load_config
+            cfg = load_config()
+        except (ImportError, OSError, ValueError, RuntimeError):
+            pass
+    if cfg is None:
         # Fall back to a shallow YAML read when full load_config cannot run
         # (missing includes in a stripped ops-only tree). Env still wins.
         for candidate in candidates:
@@ -1803,7 +1825,7 @@ def _merged_allow_public_web_ingress(settings: Settings) -> bool:
             if isinstance(loaded, dict):
                 cfg = loaded
                 break
-    return public_web_ingress_allowed(cfg)
+    return policy.public_web_ingress_allowed(cfg)
 
 
 def _live_web_publish_hosts(settings: Settings) -> list[str] | None:
@@ -1846,7 +1868,7 @@ def _live_web_publish_hosts(settings: Settings) -> list[str] | None:
     return hosts
 
 
-def _compose_file_web_publish_hosts(settings: Settings) -> list[str] | None:
+def _compose_file_web_publish_hosts(settings: Settings, policy) -> list[str] | None:
     configured = (os.environ.get("OPS_COMPOSE_FILE") or "").strip()
     path = Path(configured) if configured else settings.root / "docker-compose.yml"
     if not path.is_file():
@@ -1865,34 +1887,28 @@ def _compose_file_web_publish_hosts(settings: Settings) -> list[str] | None:
     web = services.get("ai-filter-web")
     if not isinstance(web, dict):
         return None
-    from services.web_ingress_policy import published_hosts_from_compose_ports
-
-    return published_hosts_from_compose_ports(web.get("ports"))
+    return policy.published_hosts_from_compose_ports(web.get("ports"))
 
 
 def check_web_ingress(settings: Settings, _now: int) -> CheckResult:
     """Host doctor: non-loopback dashboard publish needs opt-in + auth."""
     try:
-        from services.web_ingress_policy import (
-            dashboard_auth_configured,
-            evaluate_host_publish_policy,
-        )
-
+        policy = _ingress_policy()
         hosts = _live_web_publish_hosts(settings)
         source = "live"
         if hosts is None:
-            hosts = _compose_file_web_publish_hosts(settings)
+            hosts = _compose_file_web_publish_hosts(settings, policy)
             source = "compose"
         if hosts is None:
             return CheckResult(
                 "web_ingress", False, "web publish bindings unavailable"
             )
-        allow_public = _merged_allow_public_web_ingress(settings)
-        auth_ready = dashboard_auth_configured(
+        allow_public = _merged_allow_public_web_ingress(settings, policy)
+        auth_ready = policy.dashboard_auth_configured(
             api_key=_load_api_key(settings),
             session_secret=_load_session_secret(settings),
         )
-        ok, detail = evaluate_host_publish_policy(
+        ok, detail = policy.evaluate_host_publish_policy(
             published_hosts=hosts,
             allow_public=allow_public,
             auth_ready=auth_ready,

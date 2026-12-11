@@ -86,11 +86,11 @@ for script in \
     "$SOURCE_ROOT/deploy/health_check.sh"; do
     if bash -n "$script"; then ok "syntax:${script#${SOURCE_ROOT}/}"; else fail "syntax:${script#${SOURCE_ROOT}/}"; fi
 done
-if python3 - "$SOURCE_ROOT/ops/ai_filter_ops_check.py" <<'PY'
+if python3 - "$SOURCE_ROOT/ops/ai_filter_ops_check.py" "$SOURCE_ROOT/services/web_ingress_policy.py" <<'PY'
 import pathlib
 import sys
-source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-compile(source, sys.argv[1], "exec")
+for filename in sys.argv[1:]:
+    compile(pathlib.Path(filename).read_text(encoding="utf-8"), filename, "exec")
 PY
 then
     ok "syntax:ops/ai_filter_ops_check.py"
@@ -211,6 +211,9 @@ compare_asset "$SOURCE_ROOT/deploy/health_check.sh" \
     "$ROOT_SCRIPT_DIR/health_check.sh" "root-script:health"
 compare_asset "$SOURCE_ROOT/ops/ai_filter_ops_check.py" \
     "$LOCAL_SBIN_DIR/ai-filter-ops-check" "local-sbin:ops-check"
+compare_asset "$SOURCE_ROOT/services/web_ingress_policy.py" \
+    "$LIBEXEC_DIR/web_ingress_policy.py" "libexec:web-ingress-policy"
+verify_mode_owner "$LIBEXEC_DIR/web_ingress_policy.py" 600 "mode:web-ingress-policy"
 compare_asset "$SOURCE_ROOT/ops/logrotate/ai-filter" \
     "$LOGROTATE_DIR/ai-filter" "logrotate:ai-filter"
 verify_mode_owner "$SYSTEMD_DIR/ai-filter-market-close.service" 644 "mode:systemd-service"

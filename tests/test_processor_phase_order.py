@@ -279,6 +279,7 @@ def test_expired_cache_with_frozen_ledger_never_reaches_similarity_or_scoring(
 def test_expired_cache_with_passing_ledger_verdict_is_reused(phases):
     phases.verdict = {
         "score": 8.0,
+        "raw_title": "原始政策标题",
         "score_path": "llm",
         "score_confidence": 0.75,
         "direction": "看多",
@@ -288,8 +289,10 @@ def test_expired_cache_with_passing_ledger_verdict_is_reused(phases):
 
     result, reason = run(phases)
 
-    assert result is phases.entry and reason == "cache"
-    assert phases.entry.title == "[⭐8.0 📈] 原始政策标题"
+    assert result is not phases.entry and reason == "cache"
+    assert result.title == "[⭐8.0 📈] 原始政策标题"
+    assert result.link == phases.entry.link and "summary" not in result
+    assert phases.entry.title == "原始政策标题"
     assert phases.calls == ["cache", "ledger", "meta"]
     assert phases.scorer.mock_calls == []
 

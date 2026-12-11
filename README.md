@@ -224,15 +224,16 @@ AI ↔ Quant 的双向边界、游标和恢复语义见 [Quant 集成契约](doc
 - `secrets/`：Dashboard Session、AI → Quant、Quant → AI 三个独立服务凭据；不要复用。
 - [`docker-compose.yml`](docker-compose.yml)：生产服务拓扑、健康检查和资源边界。默认只把 Dashboard/API 网关发布在 `127.0.0.1:5000`。
 
-### Web 入口：默认 loopback，公网必须双条件
+### Web 入口和登录
 
-| 口径 | Compose | 合并配置 | host doctor |
-|---|---|---|---|
-| 默认全新环境 | 仅 `127.0.0.1:5000:5000` | `security.allow_public_web_ingress: false` | `web_ingress` 通过 |
-| 公网 / docker-bridge / NPM 反代到非 loopback | 另加 [`docker-compose.host-gateway.yml`](docker-compose.host-gateway.yml) 或等价 overlay；**禁止**默认写成裸 `5000:5000` / `0.0.0.0:5000` | 必须同时：`allow_public_web_ingress: true`（或 `AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS=1`）**且** Dashboard 认证就绪（`security.api_key` + `secrets/dashboard_session_secret`） | 缺任一条件则 `web_ingress` 失败 |
-| NPM / 宿主 TLS 终结 | 继续反代到 **loopback** `127.0.0.1:5000`；NPM 监听 `80/443` 不等于应用自己公网发布 | 浏览器登录仍要 Session；应用启动校验的是**最终合并配置**（YAML + env + secret 文件），不是只看公开默认 `config.yaml` | 与上表同一套词 |
+默认只在宿主机开放 `127.0.0.1:5000`。宿主机上的反向代理可直接使用该地址。容器内 Gunicorn 的监听地址不决定宿主机的端口范围。
 
-容器内 Gunicorn 监听 `0.0.0.0:5000` 只服务 Docker 网络，**不是**宿主 ingress 证明。旧 Session 在 API Key 轮换或 Session Secret 变更后立即失效，不能靠残留 Cookie 绕过新认证要求。
+需要从 Docker 网桥访问时，叠加 [网桥配置](docker-compose.host-gateway.yml)。它额外开放 `172.17.0.1:5000`，并要求 API 启动时核对以下两项。
+
+1. 显式设置 `security.allow_public_web_ingress: true` 或 `AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS=1`。环境变量优先。若通过项目的 `.env` 传入，请仅允许运行巡检的账户读写该文件。
+2. 为 Dashboard 设置 API Key 和独立的 `secrets/dashboard_session_secret`。更换任一凭据后，旧会话立即失效。
+
+缺少任一条件时，网桥模式下的 API 启动和宿主机的 `web_ingress` 巡检都会失败。用 `ops/install.sh` 更新巡检时会一并安装入口检查模块，可用 `ops/verify.sh` 核对文件和权限。
 
 ## 仓库结构
 

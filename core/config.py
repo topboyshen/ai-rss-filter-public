@@ -347,9 +347,9 @@ def _strategy_code_digest() -> str:
 def _strategy_code_fingerprint() -> str:
     """Keep audited scoring-neutral code changes on the existing strategy."""
     digest = _strategy_code_digest()
-    # Moving extraction of an already rejected score into a helper preserves
-    # the same verdict and the original continuation key. Match all 256 bits.
-    if digest == "1d602987fae22e34e1ea211530de013a31b3be7eea2ca31f161e34bea4f70e7d":
+    # Rejected-score extraction and the display of an already frozen verdict
+    # leave model inputs and scoring unchanged. Match all 256 bits.
+    if digest == "186b75606b5fc2deff542bc07dbde2055a218f02c60cb6004ccf5a2260f00904":
         return "ce4eae8dbd9a"
     # These source-only digests preserve cached verdicts across bookkeeping
     # and display changes. Any other source change gets its own fingerprint.

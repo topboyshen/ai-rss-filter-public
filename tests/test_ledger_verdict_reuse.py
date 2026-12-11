@@ -7,10 +7,13 @@ the ledger row remains. A duplicate delivery must not start a new model call.
 
 import importlib
 import re
+import time
+from xml.etree import ElementTree
 
 import pytest
 
 from core import processor
+from core.source_contract import ARTICLE_CLAIM_PREFIX
 from db import database
 from tests.test_natural_score_continuation import (  # noqa: F401
     FEED,
@@ -71,6 +74,84 @@ def test_expired_cache_tail_does_not_report_missing_cached_verdict(pipeline):  #
     assert len(p.calls) == paid
 
 
+@pytest.mark.parametrize("revised", [False, True])
+def test_changed_headline_cannot_inherit_a_frozen_verdict(pipeline, revised):  # noqa: F811
+    p = pipeline
+    _score_through_continuation(p)
+    _expire_cache_row()
+    paid = len(p.calls)
+    base, = _rows()[1]
+    replacement = "unrelated company denies stronger demand"
+    # A later revision changes the score, but cannot supply a different
+    # publisher title for the original decision.
+    if revised:
+        assert database.store_backtest_signal({
+            **base, "auto_revision": True, "signal_stage": "radar", "score_path": "radar",
+            "available_at": base["available_at"] + 5, "score": 8.5, "raw_title": replacement,
+        })
+    signals = _rows()[1]
+    new_head = _entry(title=replacement, summary="new article body")
+    new_head.published_parsed = time.gmtime(1744000000)
+    new_tail = _entry(title=replacement, summary="new article body")
+    new_tail.updated_parsed = time.gmtime(1744000010)
+    head = processor.process_entry(new_head, [], PROMPT, p.cfg, scorer=p.scorer, feed_url=FEED)
+    tail = processor._feed_overflow_outcome(new_tail, PROMPT, p.cfg, FEED, capture=False)
+    for result, reason in (head, tail):
+        assert reason == "cache"
+        assert result.title.endswith(TITLE) and replacement not in result.title
+        assert str(signals[-1]["score"]) in result.title and result._raw_title == TITLE
+        assert result.scoring_meta["event_id"] == base["event_id"]
+        xml = processor.build_rss_xml([result], "test", FEED, FEED, p.cfg)
+        item = ElementTree.fromstring(xml).find("channel/item")
+        assert item.findtext("title") == result.title and item.findtext("link") == LINK
+        assert item.findtext("description") == "" and item.find("pubDate") is None
+        assert "new article body" not in xml and replacement not in xml
+    assert len(p.calls) == paid and _rows() == ([], signals)
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "ambiguous",
+    {"claim_text": "unverified"},
+    {"snapshot_text": "unverified"},
+    {"snapshot_hash": "0" * 64, "claim_key": ARTICLE_CLAIM_PREFIX + "0" * 64},
+    {"claim_key": ARTICLE_CLAIM_PREFIX + "1" * 64},
+    {"claim_key": "article_snapshot:legacy"},
+    {"source_uri": "https://example.invalid/other"},
+])
+def test_uncertain_title_blocks_display_and_rescoring(pipeline, fault):  # noqa: F811
+    p = pipeline
+    _score_through_continuation(p)
+    _expire_cache_row()
+    paid = len(p.calls)
+    signals = _rows()[1]
+    base, = signals
+    with database.get_connection() as conn:
+        if fault == "ambiguous":
+            database._record_article_evidence(
+                conn, event_id=base["event_id"], link=LINK, raw_title="another headline",
+                feed_url=FEED, summary="", announcement_at=None, observed_at=base["available_at"],
+            )
+        else:
+            # Simulate a legacy or damaged import without disabling the snapshot
+            # immutability trigger used by the actual writer.
+            row = dict(conn.execute(
+                "SELECT * FROM event_evidence WHERE source_uri=? AND source_type='article'", (LINK,),
+            ).fetchone())
+            conn.execute("DELETE FROM event_evidence WHERE evidence_id=?", (row["evidence_id"],))
+            if fault != "missing":
+                row.update(fault)
+                conn.execute(
+                    f"INSERT INTO event_evidence VALUES ({','.join('?' * len(row))})", tuple(row.values()),
+                )
+        conn.commit()
+    with pytest.raises(ValueError, match="committed score lacks a verifiable verdict"):
+        p.run(persist=False)
+    assert processor._feed_overflow_outcome(
+        _entry(), PROMPT, p.cfg, FEED, capture=False,
+    ) == (None, "missing_cached_verdict")
+    assert len(p.calls) == paid and _rows() == ([], signals)
+
+
 def test_expired_cache_keeps_filtered_verdict_filtered(pipeline):  # noqa: F811
     p = pipeline
     _score_through_continuation(p)
@@ -129,9 +210,9 @@ def test_unreadable_ledger_does_not_close_pending_journal(pipeline, monkeypatch)
     assert _record(p.cfg) == previous and len(p.calls) == paid
 
 
-def test_rejection_bookkeeping_preserves_only_the_exact_code_digest(monkeypatch):
+def test_verified_title_display_preserves_only_the_exact_code_digest(monkeypatch):
     config = importlib.import_module("core.config")
-    digest = "1d602987fae22e34e1ea211530de013a31b3be7eea2ca31f161e34bea4f70e7d"
+    digest = "186b75606b5fc2deff542bc07dbde2055a218f02c60cb6004ccf5a2260f00904"
     monkeypatch.setattr(config, "_strategy_code_digest", lambda: digest)
     assert config._strategy_code_fingerprint() == "ce4eae8dbd9a"
     monkeypatch.setattr(config, "_strategy_code_digest", lambda: digest[:-1] + "0")

@@ -15,6 +15,10 @@
 #   docker compose -f docker-compose.yml -f docker-compose.host-gateway.yml up -d
 
 services:
+  ai-filter-api:
+    environment:
+      AI_FILTER_PUBLIC_BIND_REQUIRED: "1"
+      AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS: ${AI_FILTER_ALLOW_PUBLIC_WEB_INGRESS:-}
   ai-filter-web:
     ports:
       - "172.17.0.1:5000:5000"

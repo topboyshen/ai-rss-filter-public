@@ -338,7 +338,11 @@ def seed132(harness):
 
 def cron_command(path):
     """A sealed file command with crontab argv, never an installed system writer."""
-    return ("#!/usr/bin/python3\nimport os,sys\nfrom pathlib import Path\n"
+    # The isolated Python image installs its interpreter under /usr/local.
+    # The transport deliberately does not search that directory on PATH.
+    gate._require(os.path.isabs(sys.executable) and not re.search(r"\s", sys.executable),
+                  "synthetic cron needs an absolute interpreter without whitespace")
+    return (f"#!{sys.executable} -IB\nimport os,sys\nfrom pathlib import Path\n"
             + "p=Path(" + repr(str(path)) + ")\n"
             + "assert sys.argv[1:3]==['-u','root'] and len(sys.argv)==4\n"
             + "if sys.argv[3]=='-l': sys.stdout.buffer.write(p.read_bytes())\n"

@@ -143,12 +143,20 @@ def test_file_cron_command_does_not_touch_system_cron(tmp_path):
     current.write_bytes(original)
     script = root / "crontab-fixture"
     script.write_bytes(native.cron_command(current))
+    assert script.read_bytes().splitlines()[0] == f"#!{sys.executable} -IB".encode()
     after = root / "after"
     after.write_bytes(stopped)
     assert subprocess.check_output([sys.executable, "-I", "-B", str(script), "-u", "root", "-l"], timeout=3) == original
     subprocess.run([sys.executable, "-I", "-B", str(script), "-u", "root", str(after)], check=True, timeout=3)
     assert current.read_bytes() == stopped and after.read_bytes() == stopped
     assert set(path.name for path in root.iterdir()) == {"current", "crontab-fixture", "after"}
+
+
+@pytest.mark.parametrize("executable", ["python", "/tmp/bad argument", "/tmp/bad\nline"])
+def test_file_cron_refuses_ambiguous_interpreter(tmp_path, monkeypatch, executable):
+    monkeypatch.setattr(native.sys, "executable", executable)
+    with pytest.raises(gate.AdmissionError, match="absolute interpreter"):
+        native.cron_command(tmp_path / "unused")
 
 
 def test_seed_uses_only_exact_locked_original_sql(tmp_path):
