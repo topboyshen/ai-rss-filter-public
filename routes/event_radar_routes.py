@@ -36,7 +36,7 @@ from services.event_radar_query import (
     load_event_radar,
 )
 from services.event_daily_report import load_daily_report
-from services.event_home_digest import load_home_event_digest
+from services.event_home_digest import render_home_event_card
 from services.event_possible_same_read import possible_same_peer_events
 from services.event_weekly_report import load_weekly_report
 from services.event_workbench_timeline import build_workbench_timeline
@@ -907,10 +907,8 @@ def _event_radar_card_items(raw_events: list[dict[str, Any]]) -> list[dict[str, 
 
 def _home_event_changes_response() -> Response:
     """Worker/live projection; production Web returns its artifact before here."""
-    from services.ingestion_status import read_refresh_coverage
-
     try:
-        digest = load_home_event_digest()
+        rendered, coverage_state = render_home_event_card()
     except EventRadarUnavailableError:
         logger.warning("Home event changes are unavailable", exc_info=True)
         response = Response(_event_radar_card_placeholder(), status=503, mimetype="text/html")
@@ -920,11 +918,6 @@ def _home_event_changes_response() -> Response:
             "X-Event-Radar-State": "unavailable",
         })
         return response
-    coverage_state, coverage_text = read_refresh_coverage()
-    rendered = render_template(
-        "event_home_digest.html", digest=digest, dashboard_origin=dashboard_origin(),
-        coverage_state=coverage_state, coverage_text=coverage_text,
-    )
     response = Response(rendered, mimetype="text/html")
     response.headers.update({
         "Widget-Title": "Event Changes", "Widget-Content-Type": "html",

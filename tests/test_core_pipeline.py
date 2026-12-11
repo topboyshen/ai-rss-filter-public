@@ -1400,7 +1400,7 @@ class TestDigestEngine:
         assert "美元指数" not in analysis["assets"]
 
     def test_local_briefing_filters_omnibus_theme_contamination(self):
-        from routes.dashboard_routes import _local_briefing_from_articles
+        from services.briefing import local_briefing_from_articles
 
         articles = [
             {
@@ -1424,15 +1424,15 @@ class TestDigestEngine:
             },
         ]
 
-        result = _local_briefing_from_articles(articles)
+        result = local_briefing_from_articles(articles)
         all_titles = [a["title"] for theme in result["themes"] for a in theme["articles"]]
         assert not any("中俄发表联合声明" in title for title in all_titles)
         assert any("AI" in theme["theme"] for theme in result["themes"])
 
     def test_local_briefing_canonicalizes_themes_and_prioritizes_strong_signals(self, monkeypatch):
-        import routes.dashboard_routes as dashboard
+        from services import briefing
 
-        monkeypatch.setattr(dashboard, "_cfg", lambda: {
+        monkeypatch.setattr(briefing, "_cfg", lambda: {
             "briefing_themes": [
                 {"name": "AI 算力链", "keywords": ["AI", "算力", "芯片"]},
                 {"name": "市场情绪与龙虎榜", "keywords": ["龙虎榜", "涨停"]},
@@ -1473,7 +1473,7 @@ class TestDigestEngine:
             },
         ]
 
-        result = dashboard._local_briefing_from_articles(articles)
+        result = briefing.local_briefing_from_articles(articles)
         themes = {theme["theme"]: theme for theme in result["themes"]}
 
         assert list(themes)[:2] == ["扩内需政策", "A股极端行情"]
@@ -1485,15 +1485,15 @@ class TestDigestEngine:
         assert "市场风险" in result["market_impact"]
 
     def test_local_briefing_counts_sources_surviving_exact_event_dedupe(self, monkeypatch):
-        import routes.dashboard_routes as dashboard
+        from services import briefing
 
-        monkeypatch.setattr(dashboard, "_cfg", lambda: {"briefing_themes": []})
+        monkeypatch.setattr(briefing, "_cfg", lambda: {"briefing_themes": []})
         base = {
             "title": "国务院发布扩大消费十五五规划",
             "tag": "国家级政策", "logic": "提振消费政策", "direction": "看多",
             "score": 9.0, "created_at": 100,
         }
-        result = dashboard._local_briefing_from_articles([
+        result = briefing.local_briefing_from_articles([
             dict(base, link="https://www.gelonghui.com/p/1", feed_url="http://rsshub:1200/gelonghui/news"),
             dict(base, score=8.8, created_at=101, link="https://wallstreetcn.com/livenews/1", feed_url="http://127.0.0.1:1200/wallstreetcn/live"),
         ])

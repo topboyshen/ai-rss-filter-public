@@ -36,7 +36,7 @@ def _snapshot_client(monkeypatch):
     app.add_url_rule(
         "/glance-sse",
         "snapshot_test_glance_sse",
-        sse_engine.glance_sse_widget,
+        dashboard_routes.glance_sse_widget,
         methods=["GET"],
     )
     return app.test_client(), dashboard_routes, radar_routes, sse_engine
@@ -50,7 +50,7 @@ def test_homepage_snapshot_routes_never_run_live_builders(monkeypatch):
     def forbidden(*_args, **_kwargs):
         raise AssertionError("production Web homepage must not compute live")
 
-    monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", forbidden)
+    monkeypatch.setattr("services.briefing.get_briefing_articles", forbidden)
     monkeypatch.setattr(model_quality_card, "live_contract", forbidden)
     monkeypatch.setattr(model_quality_card, "run_score_backtest", forbidden)
     monkeypatch.setattr(model_quality_card, "run_mapping_validation", forbidden)
@@ -94,8 +94,7 @@ def test_non_homepage_briefing_profile_keeps_existing_behavior(monkeypatch):
     )
     calls = []
     monkeypatch.setattr(
-        dashboard_routes,
-        "_get_briefing_articles",
+        "services.briefing.get_briefing_articles",
         lambda **kwargs: calls.append(kwargs) or [],
     )
 
@@ -300,21 +299,21 @@ def test_real_stale_snapshot_marks_full_and_compact_view_stale(tmp_path, monkeyp
 def test_snapshot_max_age_rejects_non_finite_and_non_positive(monkeypatch):
     import math
 
-    import routes.dashboard_routes as dashboard_routes
+    from services import dashboard_snapshots
 
     monkeypatch.delenv("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS", raising=False)
-    baseline = dashboard_routes._snapshot_max_age_seconds()
+    baseline = dashboard_snapshots.snapshot_max_age_seconds()
     assert math.isfinite(baseline) and baseline >= 60.0
     for bad in ("inf", "nan", "-5", "0", "abc", "1e400"):
         monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS", bad)
-        assert dashboard_routes._snapshot_max_age_seconds() == baseline
+        assert dashboard_snapshots.snapshot_max_age_seconds() == baseline
 
 
 def test_snapshot_max_age_env_override_respected(monkeypatch):
-    import routes.dashboard_routes as dashboard_routes
+    from services import dashboard_snapshots
 
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS", "3600")
-    assert dashboard_routes._snapshot_max_age_seconds() == 3600.0
+    assert dashboard_snapshots.snapshot_max_age_seconds() == 3600.0
 def _craft_future_snapshot_file(tmp_path: str, monkeypatch) -> None:
     """Write an envelope whose timestamps sit in the future with a valid digest.
 

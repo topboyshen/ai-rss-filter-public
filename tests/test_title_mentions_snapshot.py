@@ -23,16 +23,18 @@ def mention_snapshot_env(tmp_path, monkeypatch):
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(directory))
     monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:title-mentions-test")
     monkeypatch.setattr(database, "DB_PATH", str(database_path))
+    from routes.dashboard_routes import glance_sse_widget
+
     app = Flask(__name__)
     app.config["TESTING"] = True
-    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
     return app, directory, database_path
 
 
 def test_master_read_failure_still_publishes_news_and_unavailable_state(
     mention_snapshot_env, monkeypatch,
 ):
-    app, directory, database_path = mention_snapshot_env
+    _app, directory, database_path = mention_snapshot_env
     title = "圣诺生物：子公司收到检查通知"
     feed_url = "https://feed.example/a"
     monkeypatch.setattr(sse_engine, "load_config", lambda: {
@@ -63,7 +65,7 @@ def test_master_read_failure_still_publishes_news_and_unavailable_state(
     )
 
     published = snapshots._build_one_dashboard_snapshot(
-        "realtime", app, snapshot_dir=directory, db_path=database_path,
+        "realtime", snapshot_dir=directory, db_path=database_path,
     )
 
     assert loader_calls == [

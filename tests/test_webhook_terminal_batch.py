@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from services import webhook_tasks
 from core import processor
 from services import natural_score_continuations as store
 from tests.test_natural_score_continuation import (
@@ -37,11 +38,11 @@ def _terminal(p, link=LINK, state="expired"):
 @pytest.fixture
 def terminal_batch(pipeline, isolated_spool, monkeypatch):  # noqa: F811
     p, webhook = pipeline, isolated_spool
-    monkeypatch.setattr(webhook, "Scorer", lambda: p.scorer)
-    monkeypatch.setattr(webhook, "_cfg", lambda: p.cfg)
-    monkeypatch.setattr(webhook, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
-    monkeypatch.setattr(webhook, "resolve_prompt", lambda *_a: ("p", PROMPT))
-    monkeypatch.setattr(webhook, "_queue_committed_dashboard_inputs", lambda: None)
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: p.scorer)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: p.cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("p", PROMPT))
+    monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
     p.control["mode"] = "recovered"
     task = {
         "feed_url": FEED,
@@ -310,8 +311,7 @@ def test_failed_partial_archive_retains_evidence_and_never_reexecutes_completed_
 def test_terminal_without_durable_context_cannot_be_skipped(terminal_batch):
     p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
     before = _terminal(p)
-    assert not hasattr(webhook._task_execution_context, "progress_callback")
-    assert webhook._score_in_background(task) is False
+    assert webhook_tasks.score_webhook_batch(task) is False
     assert p.calls == [] and _rows() == _rows(LATER) == ([], [])
     assert _record(p.cfg) == before
     assert _pending_files(webhook) == []
@@ -345,13 +345,13 @@ def test_terminal_batch_feed_health_reports_partial_not_success(terminal_batch, 
     if all_terminal:
         _terminal(p, link=LATER, state="exhausted")
     recorded = []
-    real_update = webhook.DB.update_feed_health
+    real_update = webhook_tasks.DB.update_feed_health
 
     def record_health(**kwargs):
         recorded.append(copy.deepcopy(kwargs))
         return real_update(**kwargs)
 
-    monkeypatch.setattr(webhook.DB, "update_feed_health", record_health)
+    monkeypatch.setattr(webhook_tasks.DB, "update_feed_health", record_health)
     assert webhook._persist_webhook_task(task) == "stored"
     path, envelope = _claim(webhook)
     outcome = webhook._execute_claimed_spooled_task(path, envelope)
@@ -450,7 +450,8 @@ def test_terminal_directory_sync_failure_stops_before_later_article(terminal_bat
         webhook._execute_claimed_spooled_task(path, envelope)
     assert strict_calls == [path.parent, path.parent]
     assert p.calls == [] and _rows() == _rows(LATER) == ([], [])
-    assert not hasattr(webhook._task_execution_context, "progress_callback")
+    assert webhook_tasks.score_webhook_batch(task, progress=None) is False
+    assert strict_calls == [path.parent, path.parent]
     _finish(webhook, path, envelope, error.value)
     monkeypatch.setattr(webhook, "_fsync_directory", real_sync)
     _clear_owner_memory(webhook)

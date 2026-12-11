@@ -7,7 +7,6 @@ import time
 from pathlib import Path
 
 import pytest
-from flask import Flask
 
 from services import dashboard_snapshots as snapshots
 
@@ -255,7 +254,7 @@ def test_publisher_cannot_clear_invalidation_created_during_render(
         lambda: ("score:v1", "asset-map:v1"),
     )
 
-    def render_then_invalidate(_app, card):
+    def render_then_invalidate(card):
         assert card == "model_quality"
         with snapshots.model_quality_feedback_invalidation(
             snapshot_dir=directory, db_path=database
@@ -274,7 +273,6 @@ def test_publisher_cannot_clear_invalidation_created_during_render(
     ):
         snapshots._build_one_dashboard_snapshot(
             "model_quality",
-            object(),
             snapshot_dir=directory,
             db_path=database,
         )
@@ -316,7 +314,7 @@ def test_coherent_publisher_clears_the_generation_it_rebuilt(
     monkeypatch.setattr(
         snapshots,
         "_render_card",
-        lambda _app, _card: snapshots._RenderedCard(
+        lambda _card: snapshots._RenderedCard(
             html="<section>quality v2</section>",
             generated_at="2000-01-01T01:01:00Z",
             strategy_version="score:v2",
@@ -326,7 +324,6 @@ def test_coherent_publisher_clears_the_generation_it_rebuilt(
 
     snapshots._build_one_dashboard_snapshot(
         "model_quality",
-        object(),
         snapshot_dir=directory,
         db_path=database,
     )
@@ -373,7 +370,6 @@ def test_realtime_sql_error_preserves_last_good_snapshot(
     snapshot_env, monkeypatch
 ):
     import sqlite3 as sqlite_module
-    import sse_engine
 
     directory, database = snapshot_env
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
@@ -389,18 +385,9 @@ def test_realtime_sql_error_preserves_last_good_snapshot(
         raise sqlite_module.OperationalError("injected read failure")
 
     monkeypatch.setattr(sqlite_module, "connect", fail_connect)
-    app = Flask(__name__)
-    app.add_url_rule(
-        "/glance-sse",
-        "snapshot_realtime_failure",
-        sse_engine.glance_sse_widget,
-        methods=["GET"],
-    )
-
     with pytest.raises(snapshots.DashboardSnapshotBuildError):
         snapshots._build_one_dashboard_snapshot(
             "realtime",
-            app,
             snapshot_dir=directory,
             db_path=database,
         )
@@ -432,7 +419,7 @@ def test_model_quality_data_version_drift_preserves_last_good(
         lambda: ("score:v1", "asset-map:v1"),
     )
 
-    def render_while_database_changes(_app, card):
+    def render_while_database_changes(card):
         assert card == "model_quality"
         with sqlite3.connect(database) as writer:
             writer.execute("INSERT INTO observations (value) VALUES ('changed')")
@@ -450,7 +437,6 @@ def test_model_quality_data_version_drift_preserves_last_good(
     ):
         snapshots._build_one_dashboard_snapshot(
             "model_quality",
-            object(),
             snapshot_dir=directory,
             db_path=database,
         )
@@ -523,7 +509,6 @@ def test_model_quality_incomplete_mapping_preserves_last_good(
     ):
         snapshots._build_one_dashboard_snapshot(
             "model_quality",
-            object(),
             snapshot_dir=directory,
             db_path=database,
         )
@@ -547,7 +532,7 @@ def test_build_all_is_independent_and_keeps_fixed_order(snapshot_env, monkeypatc
     )
     rendered = []
 
-    def fake_render(_app, card):
+    def fake_render(card):
         rendered.append((card, snapshots.CARD_PATHS[card]))
         if card == "briefing":
             raise snapshots.DashboardSnapshotBuildError("briefing unavailable")
@@ -560,7 +545,7 @@ def test_build_all_is_independent_and_keeps_fixed_order(snapshot_env, monkeypatc
 
     monkeypatch.setattr(snapshots, "_render_card", fake_render)
     result = snapshots.build_all_dashboard_snapshots(
-        object(), snapshot_dir=directory, db_path=database
+        snapshot_dir=directory, db_path=database
     )
 
     assert [item[0] for item in rendered] == [

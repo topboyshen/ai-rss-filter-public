@@ -13,6 +13,8 @@ on:
       - 'services/sender_drain_contract.py'
       - 'services/admission_http.py'
       - 'routes/webhook_routes.py'
+      - 'services/webhook_queue.py'
+      - 'services/webhook_tasks.py'
       - 'requirements-ops.txt'
       - 'Dockerfile'
       - 'requirements.txt'

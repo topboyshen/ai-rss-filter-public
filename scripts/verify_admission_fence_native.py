@@ -27,6 +27,8 @@ FILES = (
     "tests/test_admission_fence_control.py", "tests/test_admission_fence_deployment_contract.py",
     "tests/test_admission_http.py", "tests/test_admission_background.py", "tests/test_admission_native.py",
     "app.py", "docker-compose.yml", "worker_main.py", "routes/webhook_routes.py",
+    "services/webhook_queue.py", "services/webhook_tasks.py",
+    "services/briefing.py", "services/market_quotes.py",
     "routes/dashboard_routes.py", "services/refresh.py", "services/quant_market_context.py",
     "services/dashboard_snapshot_updates.py", "services/first_rejection_retention.py",
     "scripts/run_db_maintenance.py", "scripts/run_event_enrichment.py",

@@ -96,9 +96,10 @@ def test_all_docker_copy_inputs_are_present_and_only_build_inputs_are_packaged(d
                for name in sources)
     # Capacity setup installs its synthetic configuration before importing the app.
     probe = (ROOT / "scripts/webhook_capacity_probe.py").read_text()
-    assert probe.index('AI_FILTER_CONFIG_PATH=str(state / "config.yaml")') < probe.index(
-        'importlib.import_module("routes.webhook_routes")')
-    assert 'webhook.process_entry = forbidden' in probe
+    config_line = probe.index('AI_FILTER_CONFIG_PATH=str(state / "config.yaml")')
+    for module in ("services.webhook_queue", "services.webhook_tasks", "routes.webhook_routes"):
+        assert config_line < probe.index(f'importlib.import_module("{module}")')
+    assert 'tasks.process_entry = forbidden' in probe
 
 
 def test_baseline_receiver_build_and_dependency_bytes_remain_original(driver):
@@ -306,8 +307,15 @@ def test_ci_build_index_is_fixed_for_candidate_without_rewriting_baseline(driver
     monkeypatch.setenv("PIP_INDEX_URL", "https://untrusted.invalid/simple")
     monkeypatch.setenv("STARTUP_PIP_INDEX_URL", "https://untrusted.invalid/simple")
 
-    def extract(_repo, _revision, context):
-        return driver.extract_baseline(ROOT, context)["archive_sha256"]
+    def extract(repo, _revision, context):
+        archive = tmp_path / "candidate-inputs.tar"
+        with tarfile.open(archive, "w") as stream:
+            for name in ("Dockerfile", "docker-compose.yml", "config.yaml", *driver.SOURCE_FILES):
+                target = context / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / name, target)
+                stream.add(target, arcname=name)
+        return digest(archive.read_bytes())
 
     def command(argv, _folder, **kwargs):
         calls.append((argv, kwargs))

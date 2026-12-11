@@ -96,7 +96,9 @@ def _add_evidence(path, event_id, link, claim_text, *, observed_at=NOW, claim_ke
 def _app():
     app = Flask(__name__)
     app.config["TESTING"] = True
-    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    from routes.dashboard_routes import glance_sse_widget
+
+    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
     return app
 
 
@@ -108,7 +110,7 @@ def _build_publish_read(app, snapshot_dir, monkeypatch):
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(snapshot_dir))
     monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:test-9478")
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
-    built = snapshots._build_one_dashboard_snapshot("realtime", app, snapshot_dir=snapshot_dir)
+    built = snapshots._build_one_dashboard_snapshot("realtime", snapshot_dir=snapshot_dir)
     assert built["card"] == "realtime"
 
     monkeypatch.setenv("AI_FILTER_ROLE", "web")

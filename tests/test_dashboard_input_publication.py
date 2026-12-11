@@ -8,13 +8,14 @@ from types import SimpleNamespace
 from flask import Flask
 import pytest
 
+from services import webhook_tasks
 from db import database
 from services import dashboard_snapshot_updates as updates
 
 
 @pytest.fixture
 def publication(monkeypatch, tmp_path):
-    import routes.webhook_routes as webhook
+    from services import webhook_queue as webhook
     import routes.security as security
 
     webhook.stop_webhook_dispatcher(timeout=2)
@@ -331,12 +332,12 @@ def test_per_type_successor_is_bounded_without_dropping_full_quality_request(pub
 
 def test_partial_batch_committed_first_entry_still_queues_publication(publication, monkeypatch):
     webhook, _clock = publication
-    monkeypatch.setattr(webhook, "Scorer", lambda: object())
-    monkeypatch.setattr(webhook, "_cfg", lambda: {"feeds": []})
-    monkeypatch.setattr(webhook, "resolve_scoring_contract", lambda cfg, **_: cfg)
-    monkeypatch.setattr(webhook, "resolve_prompt", lambda *_: ("default", "prompt"))
-    monkeypatch.setattr(webhook, "_find_notify_threshold", lambda *_: 7)
-    monkeypatch.setattr(webhook.DB, "get_feed_config", lambda *_: {})
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: object())
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: {"feeds": []})
+    monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda cfg, **_: cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_: ("default", "prompt"))
+    monkeypatch.setattr(webhook_tasks, "_find_notify_threshold", lambda *_: 7)
+    monkeypatch.setattr(webhook_tasks.DB, "get_feed_config", lambda *_: {})
 
     def process(entry, **_kwargs):
         if entry.link.endswith("2"):
@@ -344,8 +345,8 @@ def test_partial_batch_committed_first_entry_still_queues_publication(publicatio
         _cache()
         return entry, "ok"
 
-    monkeypatch.setattr(webhook, "process_entry", process)
-    assert webhook._score_in_background({
+    monkeypatch.setattr(webhook_tasks, "process_entry", process)
+    assert webhook_tasks.score_webhook_batch({
         "feed_url": "https://example.test/rss",
         "entries": [{"title": "first", "url": "https://example.test/1"},
                     {"title": "second", "url": "https://example.test/2"}],
@@ -361,7 +362,6 @@ def test_real_cache_to_three_card_files_to_read_only_web(publication, monkeypatc
 
     webhook, _clock = publication
     _cache()
-    live = Flask("live-publication")
 
     def render_cache():
         with database.get_read_only_connection() as conn:
@@ -371,10 +371,7 @@ def test_real_cache_to_three_card_files_to_read_only_web(publication, monkeypatc
             cards_html, [{"source": "测试来源"} for _row in titles], len(titles), 0, None,
         )
 
-    for card in updates.REALTIME_CARDS:
-        live.add_url_rule(snapshots.CARD_PATHS[card].split("?", 1)[0], card, render_cache)
-    original_build = snapshots.build_realtime_dashboard_snapshots
-    monkeypatch.setattr(snapshots, "build_realtime_dashboard_snapshots", lambda: original_build(live))
+    _install_reading_renderers(monkeypatch, render_cache)
     assert webhook._execute_spooled_task({
         "task_type": "dashboard_realtime_refresh", "snapshot_version": 1,
     }) is True
@@ -415,17 +412,19 @@ def _collection_attempt(status="success"):
             "failures": [] if not failed else [{"source": "异常发布方"}]}
 
 
-def _coverage_publication_app():
-    import services.dashboard_snapshots as snapshots
+def _install_reading_renderers(monkeypatch, render):
+    from services import briefing, event_home_digest
     import sse_engine
 
-    live = Flask("coverage-publication")
-    for card in updates.REALTIME_CARDS:
-        live.add_url_rule(
-            snapshots.CARD_PATHS[card].split("?", 1)[0], card,
-            lambda: sse_engine._render_realtime_widget("<article>新闻保持可读</article>", [], 0, 0, None),
-        )
-    return live
+    monkeypatch.setattr(briefing, "render_default_briefing_card", render)
+    monkeypatch.setattr(sse_engine, "render_realtime_card", lambda *, strict: render())
+    monkeypatch.setattr(event_home_digest, "render_home_event_card", lambda: (render(), "complete"))
+
+
+def _coverage_publication_html():
+    import sse_engine
+
+    return sse_engine._render_realtime_widget("<article>新闻保持可读</article>", [], 0, 0, None)
 
 
 def test_identical_collection_payload_does_not_republish_but_new_attempt_does(publication):
@@ -462,9 +461,7 @@ def test_all_failed_without_news_reaches_existing_worker_queue_and_file_only_web
     import worker_main
 
     webhook, clock = publication
-    live = _coverage_publication_app()
-    build = snapshots.build_realtime_dashboard_snapshots
-    monkeypatch.setattr(snapshots, "build_realtime_dashboard_snapshots", lambda: build(live))
+    _install_reading_renderers(monkeypatch, _coverage_publication_html)
     success = _collection_attempt()
     database.record_refresh_attempt(success, successful_at=success["finished_at"])
     assert webhook._execute_spooled_task({"task_type": "dashboard_realtime_refresh", "snapshot_version": 1})
@@ -514,22 +511,20 @@ def test_new_partial_during_publication_is_not_acknowledged_as_old_complete(publ
     import services.dashboard_snapshots as snapshots
 
     webhook, _clock = publication
-    live = _coverage_publication_app()
-    build = snapshots.build_realtime_dashboard_snapshots
+    _install_reading_renderers(monkeypatch, _coverage_publication_html)
     render = snapshots._render_card
     database.record_refresh_attempt(_collection_attempt())
     changed = []
 
-    def partial_after_realtime(app, card):
+    def partial_after_realtime(card):
         if card == "event_radar" and not changed:
             result = {**_collection_attempt("failed"), "status": "partial",
                       "succeeded_sources": 19, "failed_sources": 1}
             database.record_refresh_attempt(result)
             changed.append(True)
-        return render(app, card)
+        return render(card)
 
     monkeypatch.setattr(snapshots, "_render_card", partial_after_realtime)
-    monkeypatch.setattr(snapshots, "build_realtime_dashboard_snapshots", lambda: build(live))
     task = {"task_type": "dashboard_realtime_refresh", "snapshot_version": 1}
     assert webhook._execute_spooled_task(task)
     assert updates.realtime_revision_status()["input"] == 2

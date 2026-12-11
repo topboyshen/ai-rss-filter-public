@@ -18,7 +18,7 @@ from core.digest_engine import (
     render_themes_markdown,
     render_themes_rss,
 )
-from routes import dashboard_routes as dashboard
+from services import briefing
 from services.quant_market_context import _briefing_bias
 
 
@@ -143,7 +143,7 @@ def test_local_briefing_quota_reaches_candidates_behind_dominant_theme():
         index=20,
     ))
 
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         articles,
         hours=48,
         limit=12,
@@ -504,7 +504,7 @@ def test_assembly_kill_switch_restores_legacy_fallback_and_local_shape():
         for i in range(2)
     ]
 
-    local = dashboard._local_briefing_from_articles(
+    local = briefing.local_briefing_from_articles(
         articles,
         hours=48,
         limit=2,
@@ -531,7 +531,7 @@ def test_assembly_kill_switch_restores_legacy_fallback_and_local_shape():
     assert "direction_validation" not in local["themes"][0]
     assert "briefing_theme" not in local["themes"][0]["articles"][0]
     assert "briefing_article_id" not in local["themes"][0]["articles"][0]
-    assert len(dashboard._local_briefing_from_articles(
+    assert len(briefing.local_briefing_from_articles(
         [
             _article(
                 f"主题{i}标题",
@@ -565,7 +565,7 @@ def test_structural_theme_resolution_ignores_model_only_text():
         "summary": "国务院印发扩大消费规划",
     })
 
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         article,
         cfg=_policy_cfg(),
     ) == "其他高分情报"
@@ -599,7 +599,7 @@ def test_local_and_llm_paths_share_theme_order_and_representative_links():
         )
         articles.append(article)
 
-    local = dashboard._local_briefing_from_articles(
+    local = briefing.local_briefing_from_articles(
         articles,
         hours=48,
         limit=6,
@@ -671,7 +671,7 @@ def test_grounding_fallback_uses_full_theme_not_source_deduped_display_subset():
         article["link"] = f"https://same-source.example/news/{index}"
         article["feed_url"] = "https://same-source.example/rss"
         articles.append(article)
-    local = dashboard._local_briefing_from_articles(
+    local = briefing.local_briefing_from_articles(
         articles,
         hours=48,
         limit=3,
@@ -799,11 +799,11 @@ def test_overfetch_expands_result_pool_without_multiplying_query_scan(monkeypatc
 
     import services.intelligence_query as intelligence_query
 
-    monkeypatch.setattr(dashboard, "_cfg", lambda: cfg)
+    monkeypatch.setattr(briefing, "_cfg", lambda: cfg)
     monkeypatch.setattr(intelligence_query, "query_briefing_tuples", fake_query)
 
-    dashboard._get_briefing_articles(limit=12, hours=48, overfetch=True)
-    dashboard._get_briefing_articles(limit=12, hours=48, overfetch=False)
+    briefing.get_briefing_articles(limit=12, hours=48, overfetch=True)
+    briefing.get_briefing_articles(limit=12, hours=48, overfetch=False)
 
     enlarged, legacy = calls
     assert enlarged["limit"] == 48
@@ -815,19 +815,19 @@ def test_overfetch_expands_result_pool_without_multiplying_query_scan(monkeypatc
 
 def test_llm_cache_uses_stable_ttl_slot_but_rotates_with_policy(monkeypatch):
     baseline = _policy_cfg()
-    monkeypatch.setattr(dashboard, "_cfg", lambda: baseline)
-    first = dashboard._briefing_llm_cache_name(
+    monkeypatch.setattr(briefing, "_cfg", lambda: baseline)
+    first = briefing._briefing_llm_cache_name(
         48, 7, 12, "", [("row-a",)]
     )
-    rolling_update = dashboard._briefing_llm_cache_name(
+    rolling_update = briefing._briefing_llm_cache_name(
         48, 7, 12, "", [("row-b",)]
     )
     assert rolling_update == first
 
     changed = copy.deepcopy(baseline)
     changed["briefing_assembly"]["max_articles_per_theme"] = 2
-    monkeypatch.setattr(dashboard, "_cfg", lambda: changed)
-    assert dashboard._briefing_llm_cache_name(
+    monkeypatch.setattr(briefing, "_cfg", lambda: changed)
+    assert briefing._briefing_llm_cache_name(
         48, 7, 12, "", [("row-b",)]
     ) != first
 

@@ -318,11 +318,9 @@ def test_main_web_keeps_polling_widget_without_stream_route():
 
 def test_glance_widget_rejects_javascript_href(monkeypatch):
     from app import app
-    import routes.dashboard_routes as dashboard_routes
 
     monkeypatch.setattr(
-        dashboard_routes,
-        "_get_briefing_articles",
+        "services.briefing.get_briefing_articles",
         lambda **_kwargs: [(
             "javascript:alert(1)", "safe", "safe", 8.0, "tag", "logic", "summary", int(time.time()), "feed"
         )],

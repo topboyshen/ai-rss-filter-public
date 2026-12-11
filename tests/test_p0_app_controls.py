@@ -19,8 +19,7 @@ def test_briefing_llm_rejects_before_database_query(app_client, monkeypatch):
 
     monkeypatch.setattr(dashboard_routes, "check_api_key", lambda: False)
     monkeypatch.setattr(
-        dashboard_routes,
-        "_get_briefing_articles",
+        "services.briefing.get_briefing_articles",
         lambda **_kwargs: pytest.fail("database query must not run before authentication"),
     )
 
@@ -44,7 +43,7 @@ def test_public_local_briefing_remains_available(app_client, monkeypatch):
     import routes.dashboard_routes as dashboard_routes
 
     monkeypatch.setattr(dashboard_routes, "check_api_key", lambda: False)
-    monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", lambda **_kwargs: [])
+    monkeypatch.setattr("services.briefing.get_briefing_articles", lambda **_kwargs: [])
 
     assert app_client.get("/briefing-card").status_code == 200
     assert app_client.get("/briefing").status_code == 200
@@ -62,9 +61,10 @@ def test_public_briefing_routes_share_default_window_and_allow_override(
         "briefing_assembly": {"enabled": False},
     }
     monkeypatch.setattr(dashboard_routes, "_cfg", lambda: cfg)
+    monkeypatch.setattr("services.briefing._cfg", lambda: cfg)
+    monkeypatch.setattr("services.briefing.attach_quant_market_context", lambda value: value)
     monkeypatch.setattr(
-        dashboard_routes,
-        "_get_briefing_articles",
+        "services.briefing.get_briefing_articles",
         lambda **kwargs: calls.append(kwargs) or [],
     )
     monkeypatch.setattr(
@@ -82,7 +82,6 @@ def test_public_briefing_routes_share_default_window_and_allow_override(
 
 
 def test_briefing_card_parameters_are_bounded(app_client, monkeypatch):
-    import routes.dashboard_routes as dashboard_routes
 
     captured = {}
 
@@ -90,7 +89,7 @@ def test_briefing_card_parameters_are_bounded(app_client, monkeypatch):
         captured.update(kwargs)
         return []
 
-    monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", fake_query)
+    monkeypatch.setattr("services.briefing.get_briefing_articles", fake_query)
     response = app_client.get(
         "/briefing-card?hours=999999&limit=999999&min_score=99&feed_url=" + "x" * 3000
     )
@@ -156,9 +155,9 @@ def _webhook_request(payload):
 
 
 def test_webhook_rejects_oversized_batch(monkeypatch):
-    import routes.webhook_routes as webhook_routes
+    from services import webhook_tasks
 
-    monkeypatch.setattr(webhook_routes, "_webhook_max_entries", 2)
+    monkeypatch.setattr(webhook_tasks, "_webhook_max_entries", 2)
     context, receiver = _webhook_request({"entries": [{}, {}, {}]})
     with context:
         response = receiver()
@@ -166,9 +165,9 @@ def test_webhook_rejects_oversized_batch(monkeypatch):
 
 
 def test_webhook_applies_backpressure(monkeypatch):
-    import routes.webhook_routes as webhook_routes
+    from services import webhook_queue
 
-    monkeypatch.setattr(webhook_routes, "_submit_webhook_delivery", lambda *_a: ("full", None))
+    monkeypatch.setattr(webhook_queue, "submit_webhook_delivery", lambda *_a: ("full", None))
     context, receiver = _webhook_request({"entries": []})
     with context:
         response = receiver()
@@ -177,12 +176,12 @@ def test_webhook_applies_backpressure(monkeypatch):
 
 
 def test_webhook_normalizes_fields_before_bounded_submit(monkeypatch):
-    import routes.webhook_routes as webhook_routes
+    from services import webhook_queue
 
     captured = {}
     monkeypatch.setattr(
-        webhook_routes,
-        "_submit_webhook_delivery",
+        webhook_queue,
+        "submit_webhook_delivery",
         lambda task, _body: captured.update(task=task) or ("stored", {"state": "accepted"}),
     )
     context, receiver = _webhook_request({

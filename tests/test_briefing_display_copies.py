@@ -1,5 +1,5 @@
 from core.briefing_assembly import assemble_briefing_candidates
-from routes.dashboard_routes import _prepare_briefing_candidates
+from services.briefing import _prepare_briefing_candidates
 
 
 POLICY = {"briefing_assembly": {"enabled": True, "max_share_ratio": 1, "max_articles_per_theme": 10}}

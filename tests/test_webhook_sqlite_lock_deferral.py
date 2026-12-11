@@ -13,7 +13,7 @@ from services import dashboard_snapshot_updates as updates
 
 @pytest.fixture
 def lock_env(monkeypatch, tmp_path):
-    import routes.webhook_routes as webhook
+    from services import webhook_queue as webhook
 
     webhook.stop_webhook_dispatcher(timeout=2)
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")

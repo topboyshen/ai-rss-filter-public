@@ -56,6 +56,8 @@ FILES = (
     "routes/admin_routes.py",
     "routes/dashboard_routes.py",
     "routes/webhook_routes.py",
+    "services/webhook_queue.py", "services/webhook_tasks.py",
+    "services/briefing.py", "services/market_quotes.py",
     "services/refresh.py",
     "scripts/release.sh",
     "scripts/cron_refresh.sh",

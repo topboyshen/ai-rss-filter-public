@@ -1,0 +1,15 @@
+{
+  "source_commit": "647779399a5e73ab94d6437dddd4bdb691d34540",
+  "directories": [
+    "dead-letter",
+    "inflight",
+    "receipts",
+    "receipts/tasks"
+  ],
+  "files": {
+    ".lock": "",
+    "inflight/68f9e39e63bd7c5eb9c5d54a6ccdeb13e25affa8ecf46d57b0bcbc838a056c77.json": "{\"attempts\":1,\"claimed_at\":1700000001.0,\"created_at\":1700000000.0,\"digest\":\"68f9e39e63bd7c5eb9c5d54a6ccdeb13e25affa8ecf46d57b0bcbc838a056c77\",\"enqueued_at\":1700000000.0,\"lease_until\":1700000121.0,\"next_attempt_at\":0.0,\"owner\":\"synthetic-old-worker\",\"progress\":{\"filtered\":0,\"passed\":0},\"receipt_context\":{\"accepted_at\":1700000000.0,\"raw_body_b64\":\"eyJlbnRyaWVzIjogW3siY29udGVudCI6ICJTeW50aGV0aWMgYXJ0aWNsZSBib2R5IG9ubHkiLCAiaGFzaCI6ICJlbnRyeS0xIiwgImlkIjogMSwgInRpdGxlIjogIklzb2xhdGVkIGFydGljbGUiLCAidXJsIjogImh0dHBzOi8vZXhhbXBsZS5pbnZhbGlkL2FydGljbGUvMT9lZGl0aW9uPTEifV0sICJldmVudF90eXBlIjogIm5ld19lbnRyaWVzIiwgImZlZWQiOiB7ImZlZWRfdXJsIjogImh0dHBzOi8vZXhhbXBsZS5pbnZhbGlkL2RlbGl2ZXJ5LWZlZWQiLCAiaWQiOiA3LCAidXNlcl9pZCI6IDN9fQ==\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"strategy\":\"test:durable-delivery-contract\"},\"task\":{\"entries\":[{\"content\":\"Synthetic article body only\",\"title\":\"Isolated article\",\"url\":\"https://example.invalid/article/1?edition=1\"}],\"feed_url\":\"https://example.invalid/delivery-feed\"},\"transient_deferrals\":0,\"version\":1}",
+    "receipts/c035d7ea927bca4fc593bef2323141c225f31886dfc95aaf2c70a904cba2c53e.json": "{\"_reserved_bytes\":41196,\"delivery_id\":\"c035d7ea927bca4fc593bef2323141c225f31886dfc95aaf2c70a904cba2c53e\",\"primary_delivery_id\":\"c035d7ea927bca4fc593bef2323141c225f31886dfc95aaf2c70a904cba2c53e\",\"task_digest\":\"68f9e39e63bd7c5eb9c5d54a6ccdeb13e25affa8ecf46d57b0bcbc838a056c77\",\n\"accepted_at\":1700000000.0,\"accepted_revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"accepted_strategy\":\"test:durable-delivery-contract\",\"body_sha256\":\"c035d7ea927bca4fc593bef2323141c225f31886dfc95aaf2c70a904cba2c53e\",\"durable\":true,\"raw_body_b64\":\"eyJlbnRyaWVzIjogW3siY29udGVudCI6ICJTeW50aGV0aWMgYXJ0aWNsZSBib2R5IG9ubHkiLCAiaGFzaCI6ICJlbnRyeS0xIiwgImlkIjogMSwgInRpdGxlIjogIklzb2xhdGVkIGFydGljbGUiLCAidXJsIjogImh0dHBzOi8vZXhhbXBsZS5pbnZhbGlkL2FydGljbGUvMT9lZGl0aW9uPTEifV0sICJldmVudF90eXBlIjogIm5ld19lbnRyaWVzIiwgImZlZWQiOiB7ImZlZWRfdXJsIjogImh0dHBzOi8vZXhhbXBsZS5pbnZhbGlkL2RlbGl2ZXJ5LWZlZWQiLCAiaWQiOiA3LCAidXNlcl9pZCI6IDN9fQ==\",\"schema\":1,\"status\":\"accepted\",\"task\":{\"entries\":[{\"content\":\"Synthetic article body only\",\"title\":\"Isolated article\",\"url\":\"https://example.invalid/article/1?edition=1\"}],\"feed_url\":\"https://example.invalid/delivery-feed\"}}",
+    "receipts/tasks/68f9e39e63bd7c5eb9c5d54a6ccdeb13e25affa8ecf46d57b0bcbc838a056c77.json": "{\"durable\":true,\"primary_delivery_id\":\"c035d7ea927bca4fc593bef2323141c225f31886dfc95aaf2c70a904cba2c53e\",\"schema\":1,\"task_digest\":\"68f9e39e63bd7c5eb9c5d54a6ccdeb13e25affa8ecf46d57b0bcbc838a056c77\"}"
+  }
+}

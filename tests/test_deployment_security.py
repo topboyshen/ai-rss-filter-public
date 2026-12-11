@@ -227,18 +227,17 @@ def test_worker_start_explicitly_initializes_database(monkeypatch):
 
 def test_worker_init_fails_before_threads_without_effective_key(monkeypatch):
     import routes.shared as shared
-    import routes.dashboard_routes as dashboard
-    import routes.webhook_routes as webhook_routes
+    from services import market_quotes, webhook_queue
 
     calls = []
     monkeypatch.setattr(shared, "_security_cfg", lambda: {"api_key": ""})
     monkeypatch.setattr(
-        dashboard,
-        "_ensure_quotes_refresher",
+        market_quotes,
+        "ensure_quotes_refresher",
         lambda: calls.append("quotes"),
     )
     monkeypatch.setattr(
-        webhook_routes,
+        webhook_queue,
         "start_webhook_dispatcher",
         lambda: calls.append("dispatcher"),
     )
@@ -252,8 +251,7 @@ def test_worker_init_fails_before_threads_without_effective_key(monkeypatch):
 
 def test_worker_init_web_role_skips_background_threads(monkeypatch):
     import routes.shared as shared
-    import routes.dashboard_routes as dashboard
-    import routes.webhook_routes as webhook_routes
+    from services import market_quotes, webhook_queue
     import services.shared_cache as shared_cache
 
     calls = []
@@ -261,12 +259,12 @@ def test_worker_init_web_role_skips_background_threads(monkeypatch):
     monkeypatch.setattr(shared, "_security_cfg", lambda: {"api_key": "from-yaml"})
     monkeypatch.setattr(shared_cache, "process_role", lambda: "web")
     monkeypatch.setattr(
-        dashboard,
-        "_ensure_quotes_refresher",
+        market_quotes,
+        "ensure_quotes_refresher",
         lambda: calls.append("quotes"),
     )
     monkeypatch.setattr(
-        webhook_routes,
+        webhook_queue,
         "start_webhook_dispatcher",
         lambda: calls.append("dispatcher"),
     )
@@ -279,20 +277,19 @@ def test_worker_init_web_role_skips_background_threads(monkeypatch):
 
 def test_worker_init_all_role_starts_background_threads(monkeypatch):
     import routes.shared as shared
-    import routes.dashboard_routes as dashboard
-    import routes.webhook_routes as webhook_routes
+    from services import market_quotes, webhook_queue
     import services.shared_cache as shared_cache
 
     calls = []
     monkeypatch.setattr(shared, "_security_cfg", lambda: {"api_key": "from-yaml"})
     monkeypatch.setattr(shared_cache, "process_role", lambda: "all")
     monkeypatch.setattr(
-        dashboard,
-        "_ensure_quotes_refresher",
+        market_quotes,
+        "ensure_quotes_refresher",
         lambda: calls.append("quotes"),
     )
     monkeypatch.setattr(
-        webhook_routes,
+        webhook_queue,
         "start_webhook_dispatcher",
         lambda: calls.append("dispatcher"),
     )

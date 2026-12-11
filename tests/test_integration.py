@@ -20,6 +20,7 @@ os.environ.setdefault("AI_FILTER_CONFIG_PATH", os.path.join(os.path.dirname(__fi
 # 注意：不要在这里弹出 sys.modules 重新导入——那会产生第二个 ConfigHolder/模块实例，
 # 导致 routes.shared 持有的旧单例与测试 patch 的新单例错位，污染整个测试会话。
 import app as app_module
+from services import briefing
 
 
 @pytest.fixture
@@ -205,8 +206,8 @@ class TestDashboardRendering:
 
         captured = []
         monkeypatch.setattr(
-            dashboard_routes,
-            "_get_briefing_articles",
+            briefing,
+            "get_briefing_articles",
             lambda **kwargs: captured.append(kwargs) or [],
         )
         monkeypatch.setattr(
@@ -250,8 +251,8 @@ class TestDashboardRendering:
             lambda **_kwargs: summary_rows,
         )
         monkeypatch.setattr(
-            dashboard_routes,
-            "_get_briefing_articles",
+            briefing,
+            "get_briefing_articles",
             lambda **_kwargs: briefing_rows,
         )
 
@@ -265,7 +266,7 @@ class TestDashboardRendering:
                 "generated_at": "",
             }
 
-        monkeypatch.setattr(dashboard_routes, "_local_briefing_from_articles", fake_local_briefing)
+        monkeypatch.setattr(briefing, "local_briefing_from_articles", fake_local_briefing)
 
         response = client.get("/dashboard")
         body = response.get_data(as_text=True)
@@ -312,12 +313,12 @@ class TestDigestEngine:
 
 class TestRateLimit:
     def test_refresh_rate_limit(self, client, monkeypatch):
-        import routes.webhook_routes as webhook_routes
+        from services import webhook_queue
 
         queued = []
         monkeypatch.setattr(
-            webhook_routes,
-            "_submit_background_task",
+            webhook_queue,
+            "submit_background_task",
             lambda task: queued.append(task) or "stored",
         )
 
@@ -363,41 +364,33 @@ class TestBriefingRoutes:
         ) == "A股超4600只个股飘绿"
 
     def test_briefing_noise_helpers_use_article_dict_shape(self):
-        import routes.dashboard_routes as dashboard_routes
-
         row = (
             "https://example.com/a", "AI 算力链出现订单变化", "【快讯】AI 算力链出现订单变化",
             8.2, "AI 算力链", "多源验证", "摘要内容足够长用于展示", int(time.time()),
             "http://rsshub:1200/jin10",
         )
-        article = dashboard_routes._briefing_article_from_row(row)
+        article = briefing._briefing_article_from_row(row)
         assert article["feed_url"] == "http://rsshub:1200/jin10"
-        article_tuple = dashboard_routes._briefing_tuple_from_article(article)
+        article_tuple = briefing._briefing_tuple_from_article(article)
         assert article_tuple[0] == row[0]
         assert article_tuple[2:8] == row[2:8]
         assert article_tuple[8] == row[8]
-        assert dashboard_routes._is_briefing_noise(row[:8]) is False
+        assert briefing._is_briefing_noise(row[:8]) is False
 
     def test_briefing_theme_uses_configurable_rules(self):
-        import routes.dashboard_routes as dashboard_routes
-
         article = {"title": "低空经济产业链订单落地", "tag": "", "logic": ""}
         cfg = {"briefing_themes": [{"name": "低空经济", "keywords": ["低空经济", "eVTOL"]}]}
-        assert dashboard_routes._briefing_theme_for_article(article, cfg=cfg) == "低空经济"
+        assert briefing._briefing_theme_for_article(article, cfg=cfg) == "低空经济"
 
     def test_briefing_theme_falls_back_to_tag_when_config_has_no_match(self):
-        import routes.dashboard_routes as dashboard_routes
-
         article = {"title": "普通市场新闻", "tag": "市场观察", "logic": ""}
-        assert dashboard_routes._briefing_theme_for_article(article, cfg={"briefing_themes": []}) == "市场观察"
+        assert briefing._briefing_theme_for_article(article, cfg={"briefing_themes": []}) == "市场观察"
 
     def test_briefing_card_llm_switch_queues_worker_and_returns_local_result(self, client, monkeypatch):
-        import routes.dashboard_routes as dashboard_routes
-
         submitted = []
         monkeypatch.setattr(
-            dashboard_routes,
-            "_get_briefing_articles",
+            briefing,
+            "get_briefing_articles",
             lambda **kwargs: [(
                 "https://example.com/a", "央行开展逆回购", "央行开展逆回购", 8.5,
                 "流动性", "政策追踪", "央行开展逆回购操作", int(time.time()),
@@ -409,11 +402,11 @@ class TestBriefingRoutes:
             lambda _name: None,
         )
         monkeypatch.setattr(
-            "routes.webhook_routes._submit_background_task",
+            "services.webhook_queue.submit_background_task",
             lambda task: submitted.append(task) or "stored",
         )
         monkeypatch.setattr(
-            dashboard_routes,
+            briefing,
             "aggregate_themes",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(
                 AssertionError("Gunicorn request must not run LLM aggregation")
@@ -424,21 +417,19 @@ class TestBriefingRoutes:
         assert resp.headers["X-Briefing-Refresh"] == "stored"
         assert len(submitted) == 1
         assert submitted[0]["task_type"] == "briefing_refresh"
-        assert submitted[0]["cache_version"] == dashboard_routes._BRIEFING_CACHE_VERSION
+        assert submitted[0]["cache_version"] == briefing._BRIEFING_CACHE_VERSION
         assert isinstance(submitted[0]["request_window"], int)
 
     def test_briefing_worker_refresh_writes_shared_llm_result(self, monkeypatch):
-        import routes.dashboard_routes as dashboard_routes
-
         row = (
             "https://example.com/a", "央行开展逆回购", "央行开展逆回购", 8.5,
             "流动性", "政策追踪", "央行开展逆回购操作", int(time.time()),
             "http://rsshub:1200/jin10", "中性",
         )
         stored = {}
-        monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", lambda **_kwargs: [row])
+        monkeypatch.setattr(briefing, "get_briefing_articles", lambda **_kwargs: [row])
         monkeypatch.setattr(
-            dashboard_routes,
+            briefing,
             "aggregate_themes",
             lambda articles, scorer, period_hours, **_kwargs: {
                 "themes": [],
@@ -453,8 +444,8 @@ class TestBriefingRoutes:
             lambda name, value, ttl: stored.update(name=name, value=value, ttl=ttl) or True,
         )
 
-        assert dashboard_routes.run_briefing_refresh_command({
-            "cache_version": dashboard_routes._BRIEFING_CACHE_VERSION,
+        assert briefing.run_briefing_refresh_command({
+            "cache_version": briefing._BRIEFING_CACHE_VERSION,
             "hours": 48,
             "min_score": 7,
             "limit": 12,
@@ -462,11 +453,9 @@ class TestBriefingRoutes:
         }) is True
         assert stored["name"].startswith("briefing:")
         assert stored["value"]["result"]["overall_assessment"] == "worker result"
-        assert stored["ttl"] == dashboard_routes._BRIEFING_LLM_CACHE_TTL_SEC
+        assert stored["ttl"] == briefing._BRIEFING_LLM_CACHE_TTL_SEC
 
     def test_briefing_cache_hit_keeps_worker_article_id_snapshot(self, client, monkeypatch):
-        import routes.dashboard_routes as dashboard_routes
-
         cfg = {
             "briefing_assembly": {
                 "enabled": True,
@@ -508,19 +497,22 @@ class TestBriefingRoutes:
             "overall_assessment": "缓存结果",
             "source": "llm",
         }
+        from routes import dashboard_routes
+
         monkeypatch.setattr(dashboard_routes, "_cfg", lambda: cfg)
+        monkeypatch.setattr(briefing, "_cfg", lambda: cfg)
         monkeypatch.setattr(
-            dashboard_routes,
-            "_get_briefing_articles",
+            briefing,
+            "get_briefing_articles",
             lambda **_kwargs: [current_row],
         )
         monkeypatch.setattr(
-            dashboard_routes,
+            briefing,
             "_get_cached_briefing_llm",
             lambda _name: cached,
         )
         monkeypatch.setattr(
-            dashboard_routes,
+            briefing,
             "_queue_briefing_llm_refresh",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(
                 AssertionError("cache hit must not queue")
@@ -542,26 +534,22 @@ class TestBriefingRoutes:
         assert "https://current.example/b" not in response.get_data(as_text=True)
 
     def test_briefing_fingerprint_covers_every_input_field(self):
-        import routes.dashboard_routes as dashboard_routes
-
         base = ["link", "title", "raw", 8.5, "tag", "logic", "summary", 123, "feed", "看多"]
-        fingerprint = dashboard_routes._briefing_rows_fingerprint([tuple(base)])
+        fingerprint = briefing._briefing_rows_fingerprint([tuple(base)])
         for index in range(10):
             changed = list(base)
             changed[index] = f"changed-{index}"
-            assert dashboard_routes._briefing_rows_fingerprint([tuple(changed)]) != fingerprint
+            assert briefing._briefing_rows_fingerprint([tuple(changed)]) != fingerprint
 
     def test_briefing_worker_retries_fallback_without_caching(self, monkeypatch):
-        import routes.dashboard_routes as dashboard_routes
-
         row = (
             "https://example.com/a", "标题", "原标题", 8.5, "主题", "逻辑", "摘要",
             int(time.time()), "http://rsshub:1200/jin10", "中性",
         )
-        monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", lambda **_kwargs: [row])
-        monkeypatch.setattr(dashboard_routes, "_get_cached_briefing_llm", lambda _name: None)
+        monkeypatch.setattr(briefing, "get_briefing_articles", lambda **_kwargs: [row])
+        monkeypatch.setattr(briefing, "_get_cached_briefing_llm", lambda _name: None)
         monkeypatch.setattr(
-            dashboard_routes,
+            briefing,
             "aggregate_themes",
             lambda *_args, **_kwargs: {"themes": [], "source": "fallback"},
         )
@@ -569,25 +557,22 @@ class TestBriefingRoutes:
             "services.shared_cache.set_shared_json",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("fallback must not be cached")),
         )
-        assert dashboard_routes.run_briefing_refresh_command({
-            "cache_version": dashboard_routes._BRIEFING_CACHE_VERSION,
+        assert briefing.run_briefing_refresh_command({
+            "cache_version": briefing._BRIEFING_CACHE_VERSION,
             "hours": 48, "limit": 12, "feed_url": "",
         }) is False
 
     def test_briefing_llm_push_waits_for_cache_hit(self, client, monkeypatch):
-        import routes.dashboard_routes as dashboard_routes
-
         row = (
             "https://example.com/a", "AI订单上修", "AI订单上修", 8.5,
             "AI算力", "景气改善", "摘要内容", int(time.time()),
             "http://rsshub:1200/jin10", "看多",
         )
-        monkeypatch.setattr(dashboard_routes, "_get_briefing_articles", lambda **_kwargs: [row])
+        monkeypatch.setattr(briefing, "get_briefing_articles", lambda **_kwargs: [row])
         monkeypatch.setattr("services.shared_cache.get_shared_json", lambda _name: None)
-        monkeypatch.setattr("routes.webhook_routes._submit_background_task", lambda _task: "stored")
+        monkeypatch.setattr("services.webhook_queue.submit_background_task", lambda _task: "stored")
         monkeypatch.setattr(
-            dashboard_routes,
-            "_push_digest_to_telegram",
+            "routes.dashboard_routes._push_digest_to_telegram",
             lambda *_args: (_ for _ in ()).throw(AssertionError("local fallback must not be pushed")),
         )
         response = client.post("/briefing?llm=true&push=true")
@@ -596,21 +581,19 @@ class TestBriefingRoutes:
         assert response.get_json()["status"] == "queued"
 
     def test_briefing_llm_push_reports_durable_queue_full(self, client, monkeypatch):
-        import routes.dashboard_routes as dashboard_routes
-
         row = (
             "https://example.com/a", "AI订单上修", "AI订单上修", 8.5,
             "AI算力", "景气改善", "摘要内容", int(time.time()),
             "http://rsshub:1200/jin10", "看多",
         )
         monkeypatch.setattr(
-            dashboard_routes, "_get_briefing_articles", lambda **_kwargs: [row]
+            briefing, "get_briefing_articles", lambda **_kwargs: [row]
         )
         monkeypatch.setattr(
             "services.shared_cache.get_shared_json", lambda _name: None
         )
         monkeypatch.setattr(
-            "routes.webhook_routes._submit_background_task", lambda _task: "full"
+            "services.webhook_queue.submit_background_task", lambda _task: "full"
         )
 
         response = client.post("/briefing?llm=true&push=true")
@@ -621,16 +604,15 @@ class TestBriefingRoutes:
         assert response.get_json()["status"] == "queue_full"
 
     def test_durable_dispatcher_routes_briefing_refresh_to_worker_command(self, monkeypatch):
-        import routes.dashboard_routes as dashboard_routes
-        import routes.webhook_routes as webhook_routes
+        from services import webhook_queue
 
         seen = []
         monkeypatch.setattr(
-            dashboard_routes,
+            briefing,
             "run_briefing_refresh_command",
             lambda task: seen.append(task) or True,
         )
         task = {"task_type": "briefing_refresh", "fingerprint": "abc"}
 
-        assert webhook_routes._execute_spooled_task(task) is True
+        assert webhook_queue._execute_spooled_task(task) is True
         assert seen == [task]

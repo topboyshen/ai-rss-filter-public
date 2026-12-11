@@ -428,7 +428,7 @@ def _prepare_dashboard(monkeypatch, tmp_path, *, rows=None):
     monkeypatch.setenv("WEBHOOK_SPOOL_DIR", str(tmp_path / "spool"))
     monkeypatch.setattr(routes, "_staleness_info", lambda _cfg: _freshness())
     monkeypatch.setattr(routes, "_get_feed_health_snapshot", lambda: (rows, details))
-    monkeypatch.setattr(routes, "_get_briefing_articles", lambda **_kwargs: [])
+    monkeypatch.setattr("services.briefing.get_briefing_articles", lambda **_kwargs: [])
     monkeypatch.setattr(routes, "attach_quant_market_context", lambda value: value)
     monkeypatch.setattr(routes, "is_refresh_job_running", lambda: False)
     return routes

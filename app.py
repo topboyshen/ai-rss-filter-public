@@ -5,7 +5,7 @@ from flask import Flask, Response, request, abort
 
 from routes.feed_routes import feed_bp
 from routes.admin_routes import admin_bp
-from routes.dashboard_routes import dash_bp
+from routes.dashboard_routes import dash_bp, glance_sse_widget
 from routes.event_radar_routes import event_radar_bp
 from routes.event_workbench_tracking_routes import event_workbench_tracking_bp
 from routes.security_history_routes import security_history_bp
@@ -22,7 +22,6 @@ from routes.shared import (
     check_api_key,
 )
 from core.config import config as config_holder
-from sse_engine import glance_sse_widget
 from routes.security import verify_miniflux_signature
 from services.admission_http import install_http_admission
 from services.controlled_startup import initialize_runtime_database

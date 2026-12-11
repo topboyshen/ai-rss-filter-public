@@ -17,6 +17,7 @@ import pytest
 from feedparser import FeedParserDict
 from openai import APITimeoutError
 
+from services import webhook_tasks
 from core import processor
 from db import database
 from services import natural_score_continuations as store
@@ -101,12 +102,12 @@ def _configure_refresh(monkeypatch, p, entries):
     monkeypatch.setattr(refresh, "set_cached", lambda *_a, **_kw: None)
 
 
-def _configure_webhook(monkeypatch, p, webhook):
-    monkeypatch.setattr(webhook, "Scorer", lambda: p.scorer)
-    monkeypatch.setattr(webhook, "_cfg", lambda: p.cfg)
-    monkeypatch.setattr(webhook, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
-    monkeypatch.setattr(webhook, "resolve_prompt", lambda *_a: ("test", "prompt"))
-    monkeypatch.setattr(webhook, "_queue_committed_dashboard_inputs", lambda: None)
+def _configure_webhook(monkeypatch, p):
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: p.scorer)
+    monkeypatch.setattr(webhook_tasks, "_cfg", lambda: p.cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda cfg, **_kw: cfg)
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("test", "prompt"))
+    monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
     return {"feed_url": FEED, "entries": [{"title": TITLE, "url": LINK, "content": "Publisher demand context"}]}
 
 
@@ -156,10 +157,10 @@ def test_real_refresh_links_opening_and_feed_to_one_round_and_next_round_is_dist
 def test_concurrent_opening_webhook_and_feed_keep_actual_origins_with_one_score(
     monkeypatch, pipeline, isolated_spool, winner,  # noqa: F811
 ):
-    p, webhook = pipeline, isolated_spool
+    p = pipeline
     _defer(p)
     _make_due(p)
-    task = _configure_webhook(monkeypatch, p, webhook)
+    task = _configure_webhook(monkeypatch, p)
     entered, release = threading.Event(), threading.Event()
 
     def respond(*_args):
@@ -177,8 +178,8 @@ def test_concurrent_opening_webhook_and_feed_keep_actual_origins_with_one_score(
         with tracing.processing_origin("natural_feed", SECOND_ROUND):
             return _run(p, persist=True)
 
-    first, second = (opening, lambda: webhook._score_in_background(task)) if winner == "opening" else (
-        lambda: webhook._score_in_background(task), opening,
+    first, second = (opening, lambda: webhook_tasks.score_webhook_batch(task)) if winner == "opening" else (
+        lambda: webhook_tasks.score_webhook_batch(task), opening,
     )
     with ThreadPoolExecutor(max_workers=3) as pool:
         one = pool.submit(first)
@@ -254,18 +255,18 @@ def test_new_process_recovers_journal_with_new_round_and_preserved_budget(pipeli
 
 
 def test_duplicate_webhook_reuses_completed_score_without_inheriting_refresh(monkeypatch, pipeline, isolated_spool):  # noqa: F811
-    p, webhook = pipeline, isolated_spool
+    p = pipeline
     _defer(p)
     _make_due(p)
     p.control["respond"] = lambda *_a: _response()
     with tracing.processing_origin("natural_feed", SECOND_ROUND):
         assert _resume(p)["completed"] == 1
     before, journal = copy.deepcopy(_table("backtest_signals")), _record(p)
-    task = _configure_webhook(monkeypatch, p, webhook)
+    task = _configure_webhook(monkeypatch, p)
     # The actual webhook entry point must clear even an ambient refresh scope.
     with tracing.processing_origin("natural_feed", SECOND_ROUND):
         for _ in range(2):
-            assert webhook._score_in_background(task) is True
+            assert webhook_tasks.score_webhook_batch(task) is True
     for row in _table("news_processing_logs")[-2:]:
         assert row["trigger_source"] == "webhook" and row["refresh_id"] == ""
         assert row["continuation_key"] == row["article_key"] and row["continuation_attempt"] == 2

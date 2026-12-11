@@ -95,7 +95,7 @@ def test_manual_digest_route_returns_bad_gateway_on_push_failure(monkeypatch):
         "风险", "风险上升", "摘要", 100, "feed", "看空",
     )
     monkeypatch.setattr(dashboard, "check_api_key", lambda: True)
-    monkeypatch.setattr(dashboard, "_get_briefing_articles", lambda **_kwargs: [row])
+    monkeypatch.setattr("services.briefing.get_briefing_articles", lambda **_kwargs: [row])
     monkeypatch.setattr(dashboard, "_push_digest_to_telegram", lambda *_args: False)
 
     with app_module.app.test_client() as client:

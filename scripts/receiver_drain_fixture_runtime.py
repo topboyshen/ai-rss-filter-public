@@ -41,21 +41,21 @@ def prepare_storage(root):
 def synthetic_application(root, token, max_consume):
     from flask import jsonify, request
     from app import app
-    from routes import webhook_routes as webhook
+    from services import webhook_queue as webhook, webhook_tasks
     from services import admission_http
     config = disk.confirm(root / "config.json")
     gate._require(config == {"scoring_strategy_version": "native-joint-synthetic-v1",
                             "feeds": [{"url": "http://fixture:8080/feed", "name": "Synthetic joint feed"}]},
                   "fixed synthetic fixture configuration required")
     webhook.stop_webhook_dispatcher(timeout=2)
-    webhook._cfg = lambda: config
-    webhook.resolve_scoring_contract = lambda value, **_kw: value
-    webhook.Scorer = lambda: object()
-    webhook.resolve_prompt = lambda *_a: ("default", "Synthetic; no model call")
-    webhook._find_notify_threshold = lambda *_a: 99.0
-    webhook._queue_committed_dashboard_inputs = lambda: None
-    webhook.DB.set_app_meta = lambda *_a: None
-    webhook.DB.update_feed_health = lambda **_kw: None
+    webhook_tasks._cfg = lambda: config
+    webhook_tasks.resolve_scoring_contract = lambda value, **_kw: value
+    webhook_tasks.Scorer = lambda: object()
+    webhook_tasks.resolve_prompt = lambda *_a: ("default", "Synthetic; no model call")
+    webhook_tasks._find_notify_threshold = lambda *_a: 99.0
+    webhook_tasks._queue_committed_dashboard_inputs = lambda: None
+    webhook_tasks.DB.set_app_meta = lambda *_a: None
+    webhook_tasks.DB.update_feed_health = lambda **_kw: None
     calls, mutex = [], threading.Lock()
 
     def fake_score(entry, **kwargs):
@@ -63,7 +63,7 @@ def synthetic_application(root, token, max_consume):
         calls.append({"link_sha256": hashlib.sha256(entry.link.encode()).hexdigest(), "strategy": config["scoring_strategy_version"]})
         disk.write(root / "synthetic-scores.json", {"schema": 1, "calls": calls, "real_model_calls": 0})
         return None, "filtered"
-    webhook.process_entry = fake_score
+    webhook_tasks.process_entry = fake_score
     webhook._ensure_spool_dir()
     webhook._receipt_store(webhook._webhook_spool_dir)
 

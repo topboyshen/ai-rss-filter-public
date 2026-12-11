@@ -59,12 +59,12 @@ def test_score_distribution_buckets_by_beijing_day(utc_process, monkeypatch):
 
 
 def test_market_snapshot_trade_date_is_beijing_day(utc_process):
-    from routes import dashboard_routes
+    from services import market_quotes
 
     quotes = {
         symbol: {"symbol": symbol, "name": symbol, "price": 10.0, "last_close": 9.0,
                  "change_amt": 1.0, "change_pct": 11.1}
-        for symbol in dashboard_routes._MARKET_QUOTE_SYMBOLS
+        for symbol in market_quotes._MARKET_QUOTE_SYMBOLS
     }
-    _ordered, rows = dashboard_routes._validated_market_snapshot(quotes, int(TS))
+    _ordered, rows = market_quotes._validated_market_snapshot(quotes, int(TS))
     assert {row["trade_date"] for row in rows} == {"2026-10-17"}

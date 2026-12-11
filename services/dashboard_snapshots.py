@@ -30,6 +30,7 @@ SNAPSHOT_SCHEMA = 1
 SNAPSHOT_CONTENT_TYPE = "text/html; charset=utf-8"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 MAX_HTML_BYTES = 1_900_000
+MODEL_QUALITY_REFRESH_SECONDS = 3600
 
 # Dict insertion order is intentional: cheap cards are built before the model
 # quality calculation so a slow/failing backtest cannot delay their freshness.
@@ -787,21 +788,37 @@ def write_dashboard_snapshot(
     return envelope
 
 
-def _response_html(response: Any, card: str) -> str:
-    if int(getattr(response, "status_code", 0)) != 200:
-        raise DashboardSnapshotBuildError(
-            f"{card} returned HTTP {getattr(response, 'status_code', 0)}"
-        )
-    if str(getattr(response, "mimetype", "")).casefold() != "text/html":
-        raise DashboardSnapshotBuildError(f"{card} returned a non-HTML response")
+_SNAPSHOT_DEFAULT_MAX_AGE_SECONDS = 14400.0
+
+
+def snapshot_max_age_seconds() -> float:
+    """Bound for a missed expected refresh, not a mere age hint.
+
+    Refresh runs leave a ~2h planned gap overnight and on weekends, so the
+    default follows the existing ``staleness_warn_seconds`` convention
+    (14400s) instead of the 300s task coalescing window; a normal wait for
+    the next cycle must not read as stale.  Non-finite values (inf/nan) or
+    non-positive values fall back to the default so the check can never be
+    permanently disabled by configuration.
+    """
+    import math
+    from core.config import load_config
+
+    raw = str(os.environ.get("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS") or "").strip()
+    if raw:
+        try:
+            candidate = float(raw)
+        except ValueError:
+            candidate = 0.0
+        if math.isfinite(candidate) and candidate > 0:
+            return max(60.0, min(candidate, 86400.0))
     try:
-        raw = bytes(response.get_data())
-        html = raw.decode("utf-8", errors="strict")
-    except (AttributeError, UnicodeDecodeError) as exc:
-        raise DashboardSnapshotBuildError(
-            f"{card} returned invalid UTF-8"
-        ) from exc
-    return _validated_html(html)
+        value = float(load_config().get("staleness_warn_seconds") or 0)
+    except Exception:
+        value = 0.0
+    if not math.isfinite(value) or value <= 0:
+        value = _SNAPSHOT_DEFAULT_MAX_AGE_SECONDS
+    return max(60.0, min(value, 86400.0))
 
 
 def _current_model_quality_contract() -> tuple[str, str]:
@@ -850,15 +867,46 @@ def _render_model_quality_card() -> _RenderedCard:
     )
 
 
-def _render_card(app: Any, card: str) -> _RenderedCard:
+def _render_card(card: str) -> _RenderedCard:
     if card == "model_quality":
         return _render_model_quality_card()
-    with app.test_client() as client:
-        response = client.get(CARD_PATHS[card])
-    return _RenderedCard(
-        html=_response_html(response, card),
-        generated_at=_utc_now(),
+    try:
+        if card == "briefing":
+            from services.briefing import render_default_briefing_card
+
+            html = render_default_briefing_card()
+        elif card == "realtime":
+            from sse_engine import render_realtime_card
+
+            html = render_realtime_card(strict=True)
+        elif card == "event_radar":
+            from services.event_home_digest import render_home_event_card
+
+            html, _ = render_home_event_card()
+        else:
+            raise DashboardSnapshotValidationError("unknown dashboard card")
+    except DashboardSnapshotError:
+        raise
+    except Exception as exc:
+        raise DashboardSnapshotBuildError(f"{card} render failed") from exc
+    return _RenderedCard(html=_validated_html(html), generated_at=_utc_now())
+
+
+def _recent_model_quality_snapshot(directory: Path, contract: tuple[str, str]) -> dict | None:
+    """Reuse only a verified publication, keeping its original age across restarts."""
+    snapshot = read_dashboard_snapshot(
+        "model_quality", snapshot_dir=directory, expected_contract=contract,
     )
+    if snapshot is None or "data_version" not in snapshot:
+        return None
+    now = _parse_timestamp(_utc_now(), "now")
+    generated = _parse_timestamp(snapshot["generated_at"], "generated_at")
+    published = _parse_timestamp(snapshot["published_at"], "published_at")
+    # Leave room for the next scheduled sweep when Web has a shorter stale threshold.
+    interval = min(MODEL_QUALITY_REFRESH_SECONDS, snapshot_max_age_seconds() / 2)
+    if published <= now and (now - generated).total_seconds() < interval:
+        return snapshot
+    return None
 
 
 def _open_data_version_connection(db_path: Path) -> sqlite3.Connection:
@@ -881,7 +929,6 @@ def _pragma_data_version(connection: sqlite3.Connection) -> int:
 
 def _build_one_dashboard_snapshot(
     card: str,
-    app: Any,
     *,
     snapshot_dir: str | os.PathLike[str] | None = None,
     db_path: str | os.PathLike[str] | None = None,
@@ -889,12 +936,12 @@ def _build_one_dashboard_snapshot(
     if card not in CARD_NAMES:
         raise DashboardSnapshotValidationError("unknown dashboard card")
     if card != "model_quality":
-        rendered = _render_card(app, card)
+        rendered = _render_card(card)
         html = rendered.html
         if card == "realtime":
-            from routes.dashboard_routes import _prepend_realtime_ingestion_coverage
+            from sse_engine import prepend_realtime_ingestion_coverage
 
-            html, _ = _prepend_realtime_ingestion_coverage(html)
+            html, _ = prepend_realtime_ingestion_coverage(html)
         return write_dashboard_snapshot(
             card,
             html,
@@ -915,7 +962,11 @@ def _build_one_dashboard_snapshot(
     with closing(connection):
         version_before = _pragma_data_version(connection)
         contract_before = _current_model_quality_contract()
-        rendered = _render_card(app, card)
+        if invalidation_before is None:
+            recent = _recent_model_quality_snapshot(snapshot_directory, contract_before)
+            if recent is not None:
+                return recent
+        rendered = _render_card(card)
         contract_after = _current_model_quality_contract()
         version_after = _pragma_data_version(connection)
     computed_contract = (
@@ -957,33 +1008,31 @@ def _build_one_dashboard_snapshot(
 
 
 def build_all_dashboard_snapshots(
-    app: Any | None = None,
     *,
     snapshot_dir: str | os.PathLike[str] | None = None,
     db_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Build all four cards independently, retaining old files on failures."""
+    """Refresh reading cards on every sweep and reuse current model quality when eligible."""
 
     return _build_dashboard_cards(
-        CARD_PATHS, app, snapshot_dir=snapshot_dir, db_path=db_path
+        CARD_PATHS, snapshot_dir=snapshot_dir, db_path=db_path
     )
 
 
 def build_realtime_dashboard_snapshots(
-    app: Any | None = None,
     *,
     snapshot_dir: str | os.PathLike[str] | None = None,
     db_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Publish cheap homepage cards without recalculating model quality."""
     return _build_dashboard_cards(
-        (card for card in CARD_PATHS if card != "model_quality"), app,
+        (card for card in CARD_PATHS if card != "model_quality"),
         snapshot_dir=snapshot_dir, db_path=db_path,
     )
 
 
 def _build_dashboard_cards(
-    cards, app: Any | None,
+    cards,
     *,
     snapshot_dir: str | os.PathLike[str] | None,
     db_path: str | os.PathLike[str] | None,
@@ -993,10 +1042,6 @@ def _build_dashboard_cards(
         raise DashboardSnapshotSecurityError(
             "dashboard snapshots may only be built by the worker role"
         )
-    if app is None:
-        from app import app as flask_app
-
-        app = flask_app
 
     result: dict[str, Any] = {
         "ok": [],
@@ -1008,7 +1053,6 @@ def _build_dashboard_cards(
         try:
             _build_one_dashboard_snapshot(
                 card,
-                app,
                 snapshot_dir=snapshot_dir,
                 db_path=db_path,
             )

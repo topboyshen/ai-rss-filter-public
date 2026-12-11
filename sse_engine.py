@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
-from flask import Response, request
 from core.config import load_config
 from core.briefing_copies import display_copy_key
 from core.digest_engine import dedupe_articles, enrich_article_analysis
@@ -32,6 +31,7 @@ from services.news_reading import (
 )
 from utils.helpers import (
     escape_html,
+    escape_xml,
     normalize_direction,
     plain_text_from_markup,
     safe_http_url,
@@ -285,19 +285,6 @@ def _entry_importance(entry: dict) -> float:
         return float(entry.get("importance_score", entry.get("score", 0)) or 0)
     except (TypeError, ValueError):
         return 0.0
-
-
-def _parse_realtime_min_score(raw_value: Optional[str]) -> Optional[float]:
-    """Parse the optional public score filter and reject non-finite values."""
-    if raw_value is None or not str(raw_value).strip():
-        return None
-    try:
-        value = float(raw_value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("min_score must be a number from 0 through 10") from exc
-    if not math.isfinite(value) or not 0.0 <= value <= 10.0:
-        raise ValueError("min_score must be a finite number from 0 through 10")
-    return value
 
 
 def _strategy_version_matches(cfg: dict, stored_version: object) -> bool:
@@ -1256,35 +1243,62 @@ def _load_from_db(
             conn.close()
 
 
-def glance_sse_widget() -> Response:
-    """Glance extension widget: DB 回退渲染的实时重点情报卡片。
+READING_WINDOW_START = _re.compile(
+    r'\s*<div class="home-news-reading"[^>]*>\s*<div\b[^>]*>\s*<div>'
+    r'\s*<div class="home-news-window"[^>]*>[^<]*(?=</div>|<span\b)'
+)
 
-    Glance 通过 extension cache 定时刷新该 HTML。
 
-    查询参数:
-      feed_url — 仅展示指定 RSS 源的高分条目（与 config feeds.url 一致）
-    """
-    if not request.args:
-        # Import lazily: app.py imports this module alongside the Dashboard
-        # blueprint.  The production homepage reads the worker's last-good
-        # artifact; test/local roles retain the live SQLite renderer below.
-        from routes.dashboard_routes import _dashboard_snapshot_response
+_INGESTION_COVERAGE = _re.compile(
+    r'<span class="dashboard-ingestion-coverage"(?P<attributes>[^>]*)>[^<]*</span>'
+)
+_INGESTION_STATE = _re.compile(r'\bdata-state="([^"]*)"')
 
-        snapshot_response = _dashboard_snapshot_response(
-            "realtime",
-            title="Priority Intelligence",
-            cache_seconds=30,
-        )
-        if snapshot_response is not None:
-            return snapshot_response
+
+def _insert_realtime_ingestion_coverage(html: str, state: str, text: str) -> tuple[str, str]:
+    """Publish coverage inside the edition header, not a new grid sibling."""
+    window = READING_WINDOW_START.match(html)
+    if window is None:
+        return html, "unknown"
+    annotation = (
+        f'<span class="dashboard-ingestion-coverage" data-state="{state}" role="status" '
+        'style="display:block;font-size:12px;line-height:1.7;max-width:100%;'
+        'white-space:normal;overflow-wrap:anywhere;'
+        'color:var(--color-text-subdue,inherit);">'
+        f'{escape_xml(text)}（随页面快照发布）</span>'
+    )
+    return html[:window.end()] + annotation + html[window.end():], state
+
+
+def prepend_realtime_ingestion_coverage(html: str) -> tuple[str, str]:
+    """Worker/live builds read once; production Web uses the published marker."""
+    from services.ingestion_status import read_refresh_coverage
+
+    state, text = read_refresh_coverage()
+    return _insert_realtime_ingestion_coverage(html, state, text)
+
+
+def published_realtime_ingestion_coverage(html: str) -> tuple[str, str]:
+    """Only infer whitelisted state from the digest-validated snapshot HTML."""
+    from services.ingestion_status import describe_refresh_coverage
+
+    markers = list(_INGESTION_COVERAGE.finditer(html))
+    if len(markers) == 1:
+        states = list(_INGESTION_STATE.finditer(markers[0].group("attributes")))
+        if len(states) == 1 and states[0].group(1) in {"complete", "incomplete", "unknown", "noop"}:
+            return html, states[0].group(1)
+    # Old/invalid artifacts have no trustworthy coverage. Never query DB on
+    # the Web path or preserve a contradictory completeness claim.
+    html = _INGESTION_COVERAGE.sub("", html)
+    state, text = describe_refresh_coverage(None)
+    return _insert_realtime_ingestion_coverage(html, state, text)
+
+
+def render_realtime_card(
+    *, feed_url: str | None = None, min_score: float | None = None, strict: bool = False,
+) -> str:
+    """Render the news card, raising on SQLite errors for last-good publication."""
     cfg = load_config()
-    feed_url = (request.args.get("feed_url") or "").strip() or None
-    explicit_min_score = request.args.get("min_score")
-    try:
-        min_score = _parse_realtime_min_score(explicit_min_score)
-    except ValueError as exc:
-        return Response(str(exc), status=400, mimetype="text/plain")
-
     # 按源过滤时仅用 DB；未配置或 disabled 的来源请求直接 fail closed。
     request_feed_cfg = _enabled_feed_config(cfg, feed_url) if feed_url else {}
     loader_kwargs = {
@@ -1293,30 +1307,18 @@ def glance_sse_widget() -> Response:
         "feed_url": feed_url,
         "cfg": cfg,
     }
-    # The worker publisher must distinguish an honestly empty card from a
-    # failed SQLite read, otherwise a transient error would overwrite the
-    # last-good artifact with a misleading empty-state card.  Existing Web,
-    # local, and test callers keep the historical fail-neutral behavior.
-    try:
-        from services.dashboard_snapshots import snapshots_enabled
-        from services.shared_cache import process_role
-
-        strict_snapshot_build = snapshots_enabled() and process_role() == "worker"
-    except Exception:
-        strict_snapshot_build = False
-    if strict_snapshot_build:
+    if strict:
         loader_kwargs["strict"] = True
     db_entries = (
         _load_from_db(**loader_kwargs)
         if not feed_url or request_feed_cfg
         else []
     )
-    merged = db_entries
 
     from db.database import get_feed_thresholds
 
     candidates = []
-    for entry in merged:
+    for entry in db_entries:
         if _is_realtime_card_noise(entry):
             continue
         if not _entry_matches_public_contract(entry, cfg):
@@ -1367,12 +1369,7 @@ def glance_sse_widget() -> Response:
 
     selected = attach_title_mentions(selected)
     cards_html = _render_cards(selected, reading=True)
-    html = _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score)
-    if not strict_snapshot_build:
-        from routes.dashboard_routes import _prepend_realtime_ingestion_coverage
-
-        html, _ = _prepend_realtime_ingestion_coverage(html)
-    return Response(html, mimetype="text/html")
+    return _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score)
 
 
 def _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score):

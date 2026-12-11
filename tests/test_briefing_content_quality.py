@@ -21,7 +21,7 @@ from core.theme_rules import (
     resolve_configured_theme,
     theme_display_name,
 )
-from routes import dashboard_routes as dashboard
+from services import briefing
 
 
 def _cfg():
@@ -89,24 +89,24 @@ def _article(
 
 
 def test_default_window_is_bounded_and_configurable():
-    assert dashboard._briefing_default_hours(_cfg()) == 24
-    assert dashboard._briefing_default_hours({"briefing": {"default_hours": 0}}) == 1
-    assert dashboard._briefing_default_hours({"briefing": {"default_hours": 999}}) == 168
-    assert dashboard._briefing_default_hours({"briefing": {"default_hours": "bad"}}) == 24
-    assert dashboard._briefing_default_hours({"briefing": "bad-section"}) == 24
+    assert briefing.default_hours(_cfg()) == 24
+    assert briefing.default_hours({"briefing": {"default_hours": 0}}) == 1
+    assert briefing.default_hours({"briefing": {"default_hours": 999}}) == 168
+    assert briefing.default_hours({"briefing": {"default_hours": "bad"}}) == 24
+    assert briefing.default_hours({"briefing": "bad-section"}) == 24
 
 
 def test_display_themes_split_monetary_policy_and_gold_but_keep_legacy_rss_union():
     cfg = _cfg()
 
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         _article("中国人民银行开展5000亿元逆回购", tag="央行与黄金"), cfg=cfg
     ) == "国内货币政策与流动性"
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         _article("央行连续第十个月增持黄金储备", tag="央行与黄金"), cfg=cfg
     ) == "黄金与贵金属"
     assert "央行与黄金" not in {
-        name for name, _keywords in dashboard._briefing_theme_rules(cfg)
+        name for name, _keywords in briefing._briefing_theme_rules(cfg)
     }
 
     legacy = resolve_configured_theme(cfg, "央行与黄金")
@@ -151,7 +151,7 @@ def test_supported_macro_tag_variants_collapse_to_one_factual_theme():
         ),
     ]
 
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         articles,
         hours=24,
         cfg=_cfg(),
@@ -169,7 +169,7 @@ def test_broad_macro_tag_without_source_evidence_is_excluded():
         tag="宏观放水",
     )
 
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         [article],
         hours=24,
         cfg=_cfg(),
@@ -181,23 +181,23 @@ def test_broad_macro_tag_without_source_evidence_is_excluded():
 
 def test_broad_macro_tag_keeps_official_macro_and_reclassifies_source_topics():
     cfg = _cfg()
-    assert dashboard._is_briefing_noise(
+    assert briefing._is_briefing_noise(
         _article("国常会部署稳增长政策组合", tag="宏观宽松+制度红利"),
         cfg=cfg,
     ) is False
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         _article("国常会部署稳增长政策组合", tag="宏观宽松+制度红利"),
         cfg=cfg,
     ) == "国内宏观政策"
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         _article("财政部出台新一轮财政政策", tag="宏观政策/流动性"),
         cfg=cfg,
     ) == "国内宏观政策"
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         _article("AI服务器订单显著上修", tag="宏观放水"),
         cfg=cfg,
     ) == "AI 算力链"
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         _article("国际金价创历史新高", tag="宏观放水"),
         cfg=cfg,
     ) == "黄金与贵金属"
@@ -219,7 +219,7 @@ def test_roundups_are_excluded_without_hiding_a_single_event_morning_update():
         _article("盘前必读：今日影响市场的十大消息", index=4),
     ]
     for article in roundup_articles:
-        assert dashboard._is_briefing_noise(
+        assert briefing._is_briefing_noise(
             article,
             cfg=_cfg(),
         ) is True
@@ -231,14 +231,14 @@ def test_roundups_are_excluded_without_hiding_a_single_event_morning_update():
         _article("新闻精选：国务院发布单项稳增长政策", tag="宏观政策"),
     ]
     assert all(
-        dashboard._is_briefing_noise(article, cfg=_cfg()) is False
+        briefing._is_briefing_noise(article, cfg=_cfg()) is False
         for article in single_events
     )
 
 
 def test_local_why_now_is_title_anchored_and_does_not_repeat_score_rationale():
     title = "央行开展5000亿元逆回购维护月末流动性"
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         [_article(title, tag="宏观放水")],
         hours=24,
         cfg=_cfg(),
@@ -268,7 +268,7 @@ def test_theme_source_coverage_does_not_confirm_the_top_canonical_event():
         for index in range(1, 4)
     ]
 
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         articles,
         hours=24,
         cfg=_cfg(),
@@ -325,7 +325,7 @@ def test_only_top_event_source_keys_can_enable_confirmation_wording():
         index=2,
     )
 
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         [top, other],
         hours=24,
         cfg=_cfg(),
@@ -350,7 +350,7 @@ def test_local_market_commentary_rejects_model_free_text_and_precomputed_fields(
         "watch": "立即买入模型推荐股票",
     })
 
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         [article],
         hours=24,
         cfg=_cfg(),
@@ -404,10 +404,10 @@ def test_source_only_foreign_macro_events_never_enter_domestic_themes(title):
     article["direction"] = "看多"
     article["sentiment"] = "国内政策利好"
 
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         article, cfg=_cfg()
     ) == "海外宏观政策"
-    assert dashboard._is_briefing_noise(article, cfg=_cfg()) is True
+    assert briefing._is_briefing_noise(article, cfg=_cfg()) is True
     mapping = map_article_to_assets(article, trusted_only=True)
     assert mapping["mapped_theme"] != "国内宽信用"
     article["briefing_theme"] = "国内货币政策与流动性"
@@ -420,11 +420,11 @@ def test_source_only_foreign_macro_events_never_enter_domestic_themes(title):
 def test_mixed_foreign_macro_and_a_share_title_keeps_explicit_global_identity():
     article = _article("美联储降息可能影响A股估值", tag="宏观政策")
 
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._briefing_theme_for_article(
         article, cfg=_cfg()
     ) == "海外宏观与市场联动"
-    assert dashboard._is_foreign_macro_briefing_noise(article) is False
-    assert dashboard._briefing_theme_for_article(
+    assert briefing._is_foreign_macro_briefing_noise(article) is False
+    assert briefing._briefing_theme_for_article(
         _article("中国人民银行宣布降准", tag="宏观政策"), cfg=_cfg()
     ) == "国内货币政策与流动性"
 
@@ -456,7 +456,7 @@ def test_full_theme_identity_is_separate_from_the_16_character_display_label():
     with pytest.raises(KeyError):
         resolve_configured_theme(cfg, f"{prefix}丙")
 
-    result = dashboard._local_briefing_from_articles(
+    result = briefing.local_briefing_from_articles(
         [
             _article("事件甲落地", tag=first_name, index=1),
             _article("事件乙落地", tag=second_name, index=2),

@@ -29,6 +29,8 @@ def _entry(title=LONG_TITLE, **fields):
 
 
 def _client(monkeypatch, entries):
+    from routes.dashboard_routes import glance_sse_widget
+
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
     monkeypatch.setattr(sse_engine.time, "time", lambda: NOW)
     monkeypatch.setattr(sse_engine, "load_config", lambda: {
@@ -40,7 +42,7 @@ def _client(monkeypatch, entries):
     })
     monkeypatch.setattr(sse_engine, "_load_from_db", lambda **_kwargs: deepcopy(entries))
     app = Flask(__name__)
-    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
     return app.test_client()
 
 
@@ -221,38 +223,38 @@ def test_reading_keeps_trusted_mapping_and_hides_polluted_model_fields():
 
 
 def test_briefing_article_row_maps_first_seen_and_uses_it_for_display():
-    from routes import dashboard_routes
+    from services import briefing
 
     row = (
         "https://example.test/a", "Title", "Title", 8.0, "政策", "logic",
         "summary", 1795838400 - 4 * 3600, "https://example.test/feed",
         "中性", "", 0, 1795838400,
     )
-    article = dashboard_routes._briefing_article_from_row(row)
+    article = briefing._briefing_article_from_row(row)
     assert article["created_at"] == 1795838400 - 4 * 3600
     assert article["first_seen_at"] == 1795838400
-    assert dashboard_routes._article_ingest_timestamp(article) == 1795838400
+    assert briefing._article_ingest_timestamp(article) == 1795838400
 
 
 def test_article_time_label_handles_missing_and_invalid_stamps():
-    from routes import dashboard_routes
+    from services import briefing
 
-    assert dashboard_routes._article_time_label({}) == ""
-    assert dashboard_routes._article_time_label({"first_seen_at": "bad"}) == ""
-    assert dashboard_routes._article_time_label({"created_at": 1795838400}) == "11-28 12:00"
+    assert briefing._article_time_label({}) == ""
+    assert briefing._article_time_label({"first_seen_at": "bad"}) == ""
+    assert briefing._article_time_label({"created_at": 1795838400}) == "11-28 12:00"
     legacy = (
         "l", "t", "t", 8, "tag", "logic", "summary", 1795838400,
         "feed", "中性", "", 0,
     )
-    assert dashboard_routes._briefing_article_from_row(legacy)["first_seen_at"] == 0
+    assert briefing._briefing_article_from_row(legacy)["first_seen_at"] == 0
 
 
 def test_briefing_articles_from_rows_uses_first_seen_for_display():
-    from routes import dashboard_routes
+    from services import briefing
 
     row = (
         "l", "t", "t", 8, "tag", "logic", "summary", 1795838400 - 4 * 3600,
         "feed", "中性", "", 0, 1795838400,
     )
-    [article] = dashboard_routes._briefing_articles_from_rows([row])
+    [article] = briefing.articles_from_rows([row])
     assert article["time"] == "11-28 12:00"

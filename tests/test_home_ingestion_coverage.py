@@ -102,10 +102,10 @@ def test_invalid_partial_counters_are_unknown(changes):
 
 def _publish_coverage(tmp_path, monkeypatch, original, *, stale=False, legacy=False):
     from services import dashboard_snapshots as snapshots
-    from routes.dashboard_routes import _prepend_realtime_ingestion_coverage
+    from sse_engine import prepend_realtime_ingestion_coverage
 
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
-    html = original if legacy else _prepend_realtime_ingestion_coverage(original)[0]
+    html = original if legacy else prepend_realtime_ingestion_coverage(original)[0]
     generated = (datetime.now(timezone.utc) - timedelta(hours=8 if stale else 0, minutes=1)).isoformat()
     snapshots.write_dashboard_snapshot(
         "realtime", html, generated_at=generated, strategy_version="score:test",
@@ -118,7 +118,7 @@ def _publish_coverage(tmp_path, monkeypatch, original, *, stale=False, legacy=Fa
 
 def _client_with_snapshot(tmp_path, monkeypatch, *, stale=False, cards=1, legacy=False):
     from db import database
-    import sse_engine
+    from routes.dashboard_routes import glance_sse_widget
 
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
@@ -131,7 +131,7 @@ def _client_with_snapshot(tmp_path, monkeypatch, *, stale=False, cards=1, legacy
     ])
     stored = _publish_coverage(tmp_path, monkeypatch, original, stale=stale, legacy=legacy)
     app = Flask(__name__)
-    app.add_url_rule("/glance-sse", view_func=sse_engine.glance_sse_widget)
+    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
     return app.test_client(), original, stored
 
 
@@ -259,9 +259,9 @@ def test_legacy_or_invalid_published_marker_is_unknown_without_web_database(tmp_
     client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch, legacy=True)
     html = original
     if marker:
-        from routes.dashboard_routes import _READING_WINDOW_START
+        from sse_engine import READING_WINDOW_START
 
-        end = _READING_WINDOW_START.match(html).end()
+        end = READING_WINDOW_START.match(html).end()
         html = html[:end] + marker + html[end:]
     stored = _publish_coverage(tmp_path, monkeypatch, html, legacy=True)
     monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))

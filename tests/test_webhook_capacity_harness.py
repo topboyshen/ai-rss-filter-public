@@ -110,7 +110,7 @@ def test_probe_cases_and_identity_guards_are_structural():
                               "alias", "alias-restart", "alias-sync", "alias-capacity", "alias-intent", "alias-intent-restart",
                               "alias-inventory"}
     assert "socket.socket.connect = forbidden" in source
-    assert "webhook.process_entry = forbidden" in source
+    assert "tasks.process_entry = forbidden" in source
     assert "image source hash mismatch" in source
     assert "tracemalloc.get_traced_memory()" in source
     assert "module.MAX_BYTES * .99" in source

@@ -28,6 +28,7 @@ SOURCE_FILES = ("services/receiver_drain_transfer.py", "services/receiver_drain_
                 "services/receiver_drain_control.py",
                 "services/sender_drain_contract.py", "services/admission_fence.py",
                 "services/admission_http.py", "services/webhook_receipts.py", "routes/webhook_routes.py",
+                "services/webhook_queue.py", "services/webhook_tasks.py",
                 "routes/security.py", "utils/helpers.py", "core/user_feedback.py", "db/database.py", "app.py")
 REQUEST_KEYS = {"schema", "operation_id", "stop_operation_id", "generation", "receiver_binding",
                 "receiver_manifest_sha256", "source_sha256", "spool", "spool_identity",
@@ -44,13 +45,14 @@ def sources():
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in SOURCE_FILES}
 
 
-def _webhook():
-    from routes import webhook_routes
-    return webhook_routes
+def _queue():
+    from services import webhook_queue
+    return webhook_queue
 
 
 def config_sha256():
-    return gate._hash(_webhook()._cfg())
+    from services.webhook_tasks import _cfg
+    return gate._hash(_cfg())
 
 
 def body_limit():
@@ -76,6 +78,8 @@ def _signature(raw, supplied):
 
 
 def _request(value, fence):
+    from services.webhook_tasks import delivery_strategy
+
     gate._require(isinstance(value, dict) and set(value) == REQUEST_KEYS
                   and type(value["schema"]) is int and value["schema"] == 1, "exact transfer request required")
     for key in ("operation_id", "stop_operation_id", "receiver_manifest_sha256", "sender_manifest_sha256", "config_sha256"):
@@ -91,7 +95,7 @@ def _request(value, fence):
                   and type(value["max_batches"]) is int and 1 <= value["max_batches"] <= MAX_BATCHES
                   and type(value["max_replays"]) is int and 1 <= value["max_replays"] <= MAX_REPLAYS,
                   "finite transfer operation bounds required")
-    gate._require(value["spool"] == str(_webhook()._webhook_spool_dir)
+    gate._require(value["spool"] == str(_queue()._webhook_spool_dir)
                   and disk.identity(value["spool"]) == value["spool_identity"], "actual transfer spool differs")
     disk.directory(value["sender_bundle"])
     originals.validate_binding(value["sender_binding"])
@@ -99,7 +103,7 @@ def _request(value, fence):
     _endpoint(value["endpoint"])
     gate._require(isinstance(value["contract"], str) and 0 < len(value["contract"]) <= 256,
                   "exact sender delivery contract required")
-    gate._require(_webhook()._delivery_strategy() == fence.binding["strategy"]
+    gate._require(delivery_strategy() == fence.binding["strategy"]
                   and os.environ.get("AI_FILTER_REVISION") == fence.binding["revision"], "receiver acceptance identity differs")
 
 
@@ -139,8 +143,9 @@ def _original_item(bundle, row, request):
                   and payload["feed"].get("id") == row["feed_id"]
                   and payload["feed"].get("user_id") == row["user_id"]
                   and payload["entries"][0].get("id") == row["entry_id"], "sender original business identity differs")
-    task = _webhook().normalize_webhook_delivery(raw)
-    return {"schema": 1, "original": row, "task": task, "task_sha256": _webhook()._task_digest(task)}
+    from services.webhook_tasks import normalize_webhook_delivery
+    task = normalize_webhook_delivery(raw)
+    return {"schema": 1, "original": row, "task": task, "task_sha256": _queue()._task_digest(task)}
 
 
 class DrainTransfer:
@@ -237,11 +242,11 @@ class DrainTransfer:
         item = disk.confirm(self.root / "items" / (delivery + ".json"))
         gate._require(gate._hash(item) == plan["items"][delivery]
                       and item["original"]["delivery_id"] == delivery
-                      and _webhook()._task_digest(item["task"]) == item["task_sha256"], "frozen original/task changed")
+                      and _queue()._task_digest(item["task"]) == item["task_sha256"], "frozen original/task changed")
         return item
 
     def _receipt(self, item, directory):
-        webhook = _webhook()
+        webhook = _queue()
         store = webhook._receipt_store(directory)
         record = store.load(item["original"]["delivery_id"])
         if record is None:
@@ -285,7 +290,7 @@ class DrainTransfer:
 
     def _transfer_one(self, intent, plan, delivery):
         item = self._item(plan, delivery)
-        request, webhook = intent["request"], _webhook()
+        request, webhook = intent["request"], _queue()
         raw = originals.read_original(Path(request["sender_bundle"]), item["original"])
         _signature(raw, item["original"]["signature"])
         # No normalization here: recovery uses the exact task sealed BEFORE
@@ -347,7 +352,7 @@ class DrainTransfer:
     def _confirm_existing(self, intent, plan):
         lease = self.fence.reserve_lease("confirm_original_transfer", kind="drain")
         try:
-            with lease.activate(), _webhook().locked_transfer_spool() as directory:
+            with lease.activate(), _queue().locked_transfer_spool() as directory:
                 for delivery in sorted(plan["items"]):
                     item = self._item(plan, delivery)
                     receipt = self._receipt(item, directory)
@@ -440,5 +445,5 @@ def confirm_admitted_webhook(raw):
     transfer = DrainTransfer(fence)
     plan = disk.confirm(transfer.root / "plan.json")
     item = transfer._item(plan, hashlib.sha256(raw).hexdigest())
-    with _webhook().locked_transfer_spool() as directory:
+    with _queue().locked_transfer_spool() as directory:
         gate._require(transfer._receipt(item, directory) is not None, "transferred original receipt missing")

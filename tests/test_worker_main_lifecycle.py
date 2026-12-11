@@ -29,9 +29,9 @@ class _Harness:
     """Records calls and lets a test decide when the supervision loop stops."""
 
     def __init__(self, monkeypatch, *, ticks: int = 2, quant_enabled: bool = False):
-        import routes.dashboard_routes as dashboard
+        import services.market_quotes as quotes
         import routes.shared as shared
-        import routes.webhook_routes as webhook
+        import services.webhook_queue as webhook
         import services.quant_market_context as quant
         import services.score_continuation_worker as continuation
         import services.shared_cache as cache
@@ -84,9 +84,9 @@ class _Harness:
             lambda timeout: record(("stop_dispatcher", timeout)) or self.drained,
         )
         monkeypatch.setattr(webhook, "webhook_dispatcher_alive", lambda: True)
-        monkeypatch.setattr(dashboard, "_ensure_quotes_refresher", ensure_quotes)
+        monkeypatch.setattr(quotes, "ensure_quotes_refresher", ensure_quotes)
         monkeypatch.setattr(
-            dashboard, "stop_quotes_refresher",
+            quotes, "stop_quotes_refresher",
             lambda timeout: record(("stop_quotes", timeout)),
         )
         monkeypatch.setattr(quant, "quant_context_enabled", lambda: self.quant_enabled)
@@ -273,14 +273,14 @@ def test_sigint_also_stops_the_loop(harness, monkeypatch):
 
 
 def test_bootstrap_submits_one_snapshot_refresh_task(monkeypatch):
-    import routes.webhook_routes as webhook
+    import services.webhook_queue as webhook
     import services.dashboard_snapshots as snapshots
     import services.release_info as release_info
 
     submitted, retried = [], []
     monkeypatch.setattr(snapshots, "snapshots_enabled", lambda: True)
     monkeypatch.setattr(release_info, "release_version", lambda: "my-ai-filter:test")
-    monkeypatch.setattr(webhook, "_submit_background_task", lambda task: submitted.append(task) or "queued")
+    monkeypatch.setattr(webhook, "submit_background_task", lambda task: submitted.append(task) or "queued")
     monkeypatch.setattr(worker_main.time, "time", lambda: 1_700_000_123.0)
     monkeypatch.setattr(worker_main, "_retry_pending_dashboard_publication", lambda: retried.append(1))
     worker_main._bootstrap_dashboard_publication()
@@ -294,12 +294,12 @@ def test_bootstrap_submits_one_snapshot_refresh_task(monkeypatch):
 
 
 def test_bootstrap_skips_disabled_snapshots_but_still_retries_publication(monkeypatch):
-    import routes.webhook_routes as webhook
+    import services.webhook_queue as webhook
     import services.dashboard_snapshots as snapshots
 
     submitted, retried = [], []
     monkeypatch.setattr(snapshots, "snapshots_enabled", lambda: False)
-    monkeypatch.setattr(webhook, "_submit_background_task", lambda task: submitted.append(task))
+    monkeypatch.setattr(webhook, "submit_background_task", lambda task: submitted.append(task))
     monkeypatch.setattr(worker_main, "_retry_pending_dashboard_publication", lambda: retried.append(1))
     worker_main._bootstrap_dashboard_publication()
     assert submitted == [] and retried == [1]
