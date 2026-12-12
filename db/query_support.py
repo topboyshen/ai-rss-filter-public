@@ -4,6 +4,8 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.relevance import is_explicitly_irrelevant
+
 
 @contextmanager
 def locked_read_connection():
@@ -23,6 +25,12 @@ def database_file_missing(exc: sqlite3.OperationalError) -> bool:
 
     path = Path(DB_PATH)
     return not path.exists() and path.parent.is_dir()
+
+
+def relevant_article_clause(conn: sqlite3.Connection) -> str:
+    """Apply the shared exclusion before ranking and limiting candidate rows."""
+    conn.create_function("is_explicitly_irrelevant", 2, is_explicitly_irrelevant, deterministic=True)
+    return "NOT is_explicitly_irrelevant(tag, logic)"
 
 
 def article_source_clause(feed_urls: list[str], params: list) -> str:

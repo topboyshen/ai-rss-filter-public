@@ -202,11 +202,17 @@
         <div class="card">
             <div class="card-label">滚动近24小时 LLM 估算费用</div>
             <div class="card-value">{% if llm_cost_stats.cost_status|default('') == 'unknown' or llm_cost_stats.estimated_cost is none %}未测量{% else %}{{ '%.4f'|format(llm_cost_stats.estimated_cost) }}{% if llm_cost_stats.cost_status|default('') == 'partial' %}+{% endif %}{% endif %}</div>
+            {% if llm_cost_stats.unknown_cost_calls is defined %}
+            <div class="card-sub">费率与用量均已确认 {{ llm_cost_stats.known_cost_calls }} 次，费用合计 {{ '%.4f'|format(llm_cost_stats.known_estimated_cost) if llm_cost_stats.known_cost_calls else '未测量' }}。缺少定价或完整用量 {{ llm_cost_stats.unknown_cost_calls }} 次</div>
+            {% endif %}
             <div class="card-sub">{{ llm_cost_stats.calls }} 次 / 已记录 {{ llm_cost_stats.total_tokens }} tokens（跨评分契约）</div>
             <div class="card-sub">已记录用量，估算非账单{% if llm_cost_stats.unknown_usage_calls|default(0) or llm_cost_stats.partial_usage_calls|default(0) %}；用量未知/未标记 {{ llm_cost_stats.unknown_usage_calls|default(0) }} 次，部分用量 {{ llm_cost_stats.partial_usage_calls|default(0) }} 次{% endif %}</div>
             {% if llm_cost_stats.window_start_utc|default('') %}<div class="card-sub">统计窗口（UTC）：{{ llm_cost_stats.window_start_utc }} — {{ llm_cost_stats.window_end_utc }}</div>{% endif %}
             <div class="card-sub">失败 {{ llm_cost_stats.failures|default(0) }} 次{% if llm_cost_stats.failed_unknown_usage_calls|default(0) %}，其中 {{ llm_cost_stats.failed_unknown_usage_calls }} 次用量不完整或未知{% endif %}；未知用量不按零消耗认定。</div>
-            <div class="card-sub">按已测量的配置单价估算；单价未配置或为0视为未测量，不按0计，也不代表免费{% if llm_cost_stats.unpriced_calls|default(0) %}；{{ llm_cost_stats.unpriced_calls }} 次调用单价未测量，未计入{% endif %}。UTC 日调用限额{% if llm_cost_stats.budget_status == "invalid" %}配置无效，已暂停派发{% elif llm_cost_stats.budget_enforced %}已启用{% else %}未启用{% endif %}。</div>
+            {% if llm_cost_stats.calls_per_100_selected is defined %}
+            <div class="card-sub">{% if llm_cost_stats.calls_per_100_selected is not none %}每百条独立入选记录 {{ llm_cost_stats.calls_per_100_selected }} 次调用（同窗入选 {{ llm_cost_stats.selected_window_identities }} 条，按策略及冻结身份去重）{% else %}缺少独立入选样本，无法计算每百条调用量{% endif %}</div>
+            {% endif %}
+            <div class="card-sub">历史估算沿用配置单价。零价不代表免费，核实费用要求用量完整且双向费率有效，或显式声明免费{% if llm_cost_stats.unpriced_calls|default(0) %}；{{ llm_cost_stats.unpriced_calls }} 次调用单价未测量，未计入{% endif %}。UTC 日调用限额{% if llm_cost_stats.budget_status == "invalid" %}配置无效，已暂停派发{% elif llm_cost_stats.budget_enforced %}已启用{% else %}未启用{% endif %}。</div>
         </div>
         <div class="card">
             <div class="card-label">静默模式</div>

@@ -31,6 +31,12 @@ def _summary(records, scope="database"):
 def _database(tmp_path):
     path = tmp_path / "cache.db"
     with sqlite3.connect(path) as connection:
+        connection.executescript("""
+            CREATE TABLE app_meta (k TEXT PRIMARY KEY, v TEXT);
+            INSERT INTO app_meta VALUES ('schema_version', '7');
+            CREATE TABLE news_cache (link, score, created_at, strategy_version);
+            CREATE TABLE backtest_signals (signal_key, available_at, selected, mapping_version);
+        """)
         connection.execute("CREATE TABLE items (id INTEGER CHECK (id > 0))")
         connection.execute("INSERT INTO items VALUES (1)")
     return path
@@ -249,7 +255,7 @@ def test_real_corrupt_file_reports_integrity_exception_and_close(tmp_path, capsy
     ],
 )
 def test_phase_exception_or_exit_still_closes_and_reports_failure(
-    monkeypatch, capsys, error, rc
+    tmp_path, monkeypatch, capsys, error, rc
 ):
     class FailingConnection:
         closed = False
@@ -261,9 +267,10 @@ def test_phase_exception_or_exit_still_closes_and_reports_failure(
             self.closed = True
 
     connection = FailingConnection()
-    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda _: connection)
+    path = _database(tmp_path)
+    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda *a, **kw: connection)
 
-    assert maintenance.database_maintenance("unused", RUN_ID) == rc
+    assert maintenance.database_maintenance(str(path), RUN_ID) == rc
 
     result = _summary(_records(capsys.readouterr().out))
     assert connection.closed
@@ -274,7 +281,8 @@ def test_phase_exception_or_exit_still_closes_and_reports_failure(
 
 
 def test_close_exception_cannot_report_success(tmp_path, monkeypatch, capsys):
-    real_connection = sqlite3.connect(_database(tmp_path))
+    path = _database(tmp_path)
+    real_connection = sqlite3.connect(path)
 
     class CloseFailure:
         def execute(self, statement):
@@ -284,9 +292,9 @@ def test_close_exception_cannot_report_success(tmp_path, monkeypatch, capsys):
             real_connection.close()
             raise sqlite3.OperationalError("close failed")
 
-    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda _: CloseFailure())
+    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda *a, **kw: CloseFailure())
 
-    assert maintenance.database_maintenance("unused", RUN_ID) == 1
+    assert maintenance.database_maintenance(str(path), RUN_ID) == 1
 
     result = _summary(_records(capsys.readouterr().out))
     assert result["integrity_check"] == result["vacuum"] == "success"
@@ -520,3 +528,58 @@ def test_cron_preserves_schedule_log_path_and_no_backup_policy():
     assert lines[0].endswith(">> /var/log/ai-filter-db-maintenance.log 2>&1")
     assert "# NO_BACKUP 2026-09-10 | 30 3 * * *" in cron
     assert "# NO_BACKUP 2026-09-10 | 30 4 * * 0" in cron
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "other", "view", "version", "symlink"])
+def test_maintenance_refuses_unidentified_database(kind, tmp_path, capsys):
+    path = tmp_path / "cache.db"
+    if kind == "empty":
+        path.touch()
+    if kind == "other":
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE items(id INTEGER)")
+    if kind in {"view", "version", "symlink"}:
+        path = _database(tmp_path)
+        with sqlite3.connect(path) as db:
+            if kind == "view":
+                db.execute("DROP TABLE news_cache")
+                db.execute("CREATE VIEW news_cache AS SELECT 1 link, 2 score, 3 created_at, 4 strategy_version")
+            elif kind == "version":
+                db.execute("UPDATE app_meta SET v='8'")
+        if kind == "symlink":
+            target = tmp_path / "other.db"
+            target.symlink_to(path)
+            path = target
+    before = path.read_bytes() if path.exists() else None
+    assert maintenance.database_maintenance(str(path), RUN_ID) == 1
+    summary = _summary(_records(capsys.readouterr().out))
+    assert summary["vacuum"] == "skipped"
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+@pytest.mark.parametrize("low", ["database", "temp", "neither"])
+def test_maintenance_checks_db_and_sqlite_tmpdir_space(low, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    path = _database(tmp_path)
+    temp = tmp_path / "sqlite #temp"
+    temp.mkdir()
+    monkeypatch.setenv("SQLITE_TMPDIR", str(temp))
+    required = 2 * path.stat().st_size + 2 * 1024**3
+    calls = []
+
+    def disk_usage(directory):
+        calls.append(directory)
+        label = "temp" if directory == temp else "database"
+        return SimpleNamespace(free=required - int(low == label))
+
+    monkeypatch.setattr(maintenance.shutil, "disk_usage", disk_usage)
+    assert maintenance.database_maintenance(str(path), RUN_ID) == int(low != "neither")
+    assert calls == [tmp_path, temp]
+    records = _records(capsys.readouterr().out)
+    result = _summary(records)
+    assert result["integrity_check"] == result["close"] == "success"
+    assert result["vacuum"] == ("success" if low == "neither" else "skipped")
+    if low != "neither":
+        assert any(r.get("reason") == "preflight_failed" for r in records)
+        assert not any(r.get("phase") == "vacuum" and r["event"] == "phase_start" for r in records)

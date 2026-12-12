@@ -307,7 +307,8 @@ def test_operation_vocabulary_is_fixed(args, expected):
 def test_unknown_operation_or_site_is_explicit_missing_evidence(monkeypatch):
     install(monkeypatch)
     with diag.scope() as observation:
-        assert at_site(["secret-binary"], filename="unknown/private.py", function="secret_function") == b"result"
+        # Keep this invented callsite under the test tree for source reporting.
+        assert at_site(["secret-binary"], filename="tests/unknown/private.py", function="secret_function") == b"result"
     value = observation.summary()
     row = value["recent"][0]
     assert value["status"] == "evidence_insufficient" and row["operation"] == row["callsite"] == "unknown"

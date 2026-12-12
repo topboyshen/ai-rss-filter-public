@@ -125,6 +125,17 @@ with argument-error status 2 before starting Docker or opening SQLite, even when
 or `--db <path>` without `--host` for a directly selected database. With neither
 option, the database path remains `/app/data/cache.db`.
 
+The runner opens an existing regular database in SQLite read/write mode without
+creation. It checks the application's schema version (7) and columns in
+`app_meta`, `news_cache` and `backtest_signals`. Update this contract alongside
+database migrations. After a successful integrity check, the runner requires
+free bytes of at least twice the larger of logical and on-disk size plus 2 GiB
+on both the database and SQLite temporary filesystems. It emits `space_check`
+with both free-space values. A failed preflight leaves the database uncompressed,
+reports `vacuum=skipped`, exits nonzero and is visible to the hourly monitor.
+Investigate capacity and competing writers before trying again. Retain the
+active and rollback files and never remove SQLite sidecars to reclaim space.
+
 Each JSON log line includes a UTC timestamp and a unique `run_id`. Host and
 database start/finish records distinguish the Docker client's exit code from the
 database result. Connection, `integrity_check`, `vacuum`, and close have separate

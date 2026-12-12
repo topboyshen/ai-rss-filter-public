@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Callable
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -115,11 +115,6 @@ def _select_distinct_items(
         if len(selected) >= limit:
             break
     return selected
-
-
-def _check_deadline(deadline: float) -> None:
-    if time.monotonic() >= deadline:
-        raise sqlite3.OperationalError("home event digest read deadline exceeded")
 
 
 def _sensitive_query_key(key: str) -> bool:
@@ -241,10 +236,11 @@ def _home_group_key(group):
     return tuple(periods)
 
 
-def _build_home_event_digest(conn: sqlite3.Connection, now: int, deadline: float) -> dict[str, Any]:
+def _build_home_event_digest(conn: sqlite3.Connection, now: int, checkpoint: Callable) -> dict[str, Any]:
     day = datetime.fromtimestamp(now, daily.REPORT_TZ).date()
-    metadata, items, candidates, members = daily.prepare_daily_report(conn, day, now, group_key=_home_group_key)
-    _check_deadline(deadline)
+    checkpoint("coverage")
+    metadata, items, candidates, members = daily.prepare_daily_report(conn, day, now, group_key=_home_group_key, checkpoint=checkpoint)
+    checkpoint("select", candidates=len(items))
     completed_plans = {}
     for item in items:
         state = candidates[item["event_id"]][1]
@@ -279,6 +275,7 @@ def _build_home_event_digest(conn: sqlite3.Connection, now: int, deadline: float
                 **state,
                 "fresh": [primary] + [row for row in state["fresh"] if row is not primary],
             })
+    checkpoint("materialize", selected=len(primary_source_ids))
     daily._materialize_daily_blocks(
         conn, selected, candidates, members, metadata["cutoff"], primary_source_ids=primary_source_ids,
     )
@@ -288,7 +285,7 @@ def _build_home_event_digest(conn: sqlite3.Connection, now: int, deadline: float
                 item["change"] = f"此前报道为计划，随后原文更新为：{completed_plans[item['event_id']]}"
             if candidates[item["event_id"]][1]["background_corrections"]:
                 item["background_note"] = "此前已有否认／更正，新增报道不代表推翻"
-    _check_deadline(deadline)
+    checkpoint("project")
     week = (day - timedelta(days=day.weekday())).isoformat()
     return {
         **{key: metadata[key] for key in (
@@ -311,7 +308,21 @@ def load_home_event_digest(*, now: int | None = None) -> dict[str, Any]:
     A failed build raises so the publisher retains its last successful card.
     """
     current = int(time.time()) if now is None else int(now)
-    deadline = time.monotonic() + MAX_HOME_READ_SECONDS
+    started = phase_started = time.monotonic()
+    deadline = started + MAX_HOME_READ_SECONDS
+    phase = "connect"
+    timings: dict[str, int] = {}
+    counts: dict[str, int] = {}
+
+    def checkpoint(next_phase: str, **sizes: int) -> None:
+        nonlocal phase, phase_started
+        observed = time.monotonic()
+        counts.update(sizes)
+        timings[phase] = round((observed - phase_started) * 1000)
+        if observed >= deadline:
+            raise sqlite3.OperationalError("home event digest read deadline exceeded")
+        phase, phase_started = next_phase, observed
+
     try:
         with get_read_only_connection() as conn:
             conn.execute("PRAGMA busy_timeout=100")
@@ -319,16 +330,29 @@ def load_home_event_digest(*, now: int | None = None) -> dict[str, Any]:
             try:
                 conn.execute("BEGIN")
                 with daily._report_text_cache():
-                    result = _build_home_event_digest(conn, current, deadline)
-                _check_deadline(deadline)
-                return result
+                    result = _build_home_event_digest(conn, current, checkpoint)
+                checkpoint("cleanup")
             finally:
                 conn.set_progress_handler(None, 0)
                 if conn.in_transaction:
                     conn.rollback()
     except (sqlite3.Error, OSError, RuntimeError) as exc:
-        logger.warning("Home event digest read failed: %s", type(exc).__name__)
+        observed = time.monotonic()
+        timings[phase] = round((observed - phase_started) * 1000)
+        logger.warning(
+            "Home event digest read failed: %s phase=%s elapsed_ms=%d deadline_exceeded=%s "
+            "timings_ms=%s counts=%s",
+            type(exc).__name__, phase, round((observed - started) * 1000),
+            observed >= deadline, timings, counts,
+        )
         raise EventRadarUnavailableError("home event digest is unavailable") from exc
+    elapsed = time.monotonic() - started
+    logger.log(
+        logging.INFO if elapsed >= 0.8 * MAX_HOME_READ_SECONDS else logging.DEBUG,
+        "Home event digest read elapsed_ms=%d timings_ms=%s counts=%s",
+        round(elapsed * 1000), timings, counts,
+    )
+    return result
 
 
 def render_home_event_card() -> tuple[str, str]:

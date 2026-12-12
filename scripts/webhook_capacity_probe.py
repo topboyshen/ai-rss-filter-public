@@ -232,15 +232,20 @@ def known_paths(app, raw, prefix):
     return [duplicate, query]
 
 
-def rejected_capacity(app, raw, before, spool, module):
+def rejected_capacity(app, raw, before, spool, module, webhook):
     after = census(spool, module)
     for key in ("records", "reserved_bytes", "actual_receipt_bytes"):
         require(after[key] == before[key], "capacity failure mutated accepted receipts")
-    require(after["queued_files"] == before["queued_files"] + 1,
-            "failed admission must preserve exactly one unconfirmed queue item")
+    # setup() binds this module to the verified image source manifest.
+    # Only the frozen combined routes publish before checking receipt capacity.
+    require(webhook.__name__ in {"routes.webhook_routes", "services.webhook_queue"},
+            "unknown admission implementation")
+    legacy = webhook.__name__ == "routes.webhook_routes"
+    delta = after["queued_files"] - before["queued_files"]
+    require(delta == (1 if legacy else 0), "unexpected queue growth after capacity rejection")
     query = request(app, raw, "/webhook/receipt")
     require(query["status"] in (404, 503) and not query["durable"], "failed admission got a durable query")
-    return {"query": query, "queue_preserved_unconfirmed": True}
+    return {"query": query, "queue_preserved_unconfirmed": legacy, "queued_files_delta": delta}
 
 
 def gradient(args, spool, webhook, app, module):
@@ -262,7 +267,7 @@ def gradient(args, spool, webhook, app, module):
     before = census(spool, module)
     result = timed("4096_new", lambda: request(app, raw_body(4)))
     require(result["result"]["status"] == 503, "record cap falsely acknowledged")
-    unconfirmed = rejected_capacity(app, raw_body(4), before, spool, module)
+    unconfirmed = rejected_capacity(app, raw_body(4), before, spool, module, webhook)
     return {"measurements": results + [result] + known_paths(app, sentinel, "4096_after_rejection"),
             "final": census(spool, module), "unconfirmed": unconfirmed}
 
@@ -276,7 +281,7 @@ def near_bytes(args, spool, webhook, app, module):
             "byte cap must be independent of record cap and above99percent")
     result = timed("near_byte_cap_new", lambda: request(app, raw_body(11, 65536)))
     require(result["result"]["status"] == 503, "byte cap falsely acknowledged")
-    unconfirmed = rejected_capacity(app, raw_body(11, 65536), before, spool, module)
+    unconfirmed = rejected_capacity(app, raw_body(11, 65536), before, spool, module, webhook)
     return {"measurements": [result] + known_paths(app, raw, "near_byte_cap"), "final": before,
             "unconfirmed": unconfirmed}
 

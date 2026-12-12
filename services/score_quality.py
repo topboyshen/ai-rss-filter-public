@@ -10,8 +10,8 @@ from db.score_quality import (
     read_score_quality_history,
 )
 from scoring_provenance import (
+    FIXED_SAFE_NEUTRAL_SCORE_PATHS,
     INSUFFICIENT_INPUT_SCORE_PATHS,
-    NON_SUBSTANTIVE_SCORE_PATHS,
     SAFE_NEUTRAL_CONTRACT_SCORE_PATHS,
     SAFE_NEUTRAL_GROUNDING_SCORE_PATHS,
     SAFE_NEUTRAL_INITIAL_SCORE_PATHS,
@@ -69,7 +69,7 @@ def score_quality_snapshot(
     usable = sum(paths.get(path, 0) for path in ('llm', 'stage2'))
     insufficient_paths = INSUFFICIENT_INPUT_SCORE_PATHS.values()
     insufficient = sum(paths.get(path, 0) for path in insufficient_paths)
-    neutral = sum(paths.get(path, 0) for path in NON_SUBSTANTIVE_SCORE_PATHS.difference(insufficient_paths))
+    neutral = sum(paths.get(path, 0) for path in FIXED_SAFE_NEUTRAL_SCORE_PATHS)
     neutral_denominator = usable + neutral + paths.get('fallback_local', 0) + paths.get('parse_error', 0)
     processed = neutral_denominator + insufficient
     result['final'] = {

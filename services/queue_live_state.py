@@ -30,7 +30,7 @@ def live_summary(strategy, *, now=None) -> dict:
     if not isinstance(strategy, str) or not strategy.strip():
         raise store.ContinuationInvalid("current strategy is required")
     strategy, now = strategy.strip(), store._now(now)
-    result = {"total": 0, "active": 0, "due": 0, "terminal": 0, "unscored_terminal": 0,
+    result = {"total": 0, "active": 0, "due": 0, "terminal": 0, "unscored_terminal": 0, "manual_review": 0,
               "last_unscored_at": None, "oldest_active_age_seconds": None}
     result.update({state: 0 for state in sorted(store.TERMINAL_STATES)})
     directory = store.journal_directory()
@@ -54,6 +54,9 @@ def live_summary(strategy, *, now=None) -> dict:
             result["active"] += 1
             created = float(data["created_at"])
             oldest = created if oldest is None else min(oldest, created)
+            if data.get("manual_review"):
+                result["manual_review"] += 1
+                continue
             if (data["strategy_version"] == strategy and now - created < store.TTL_SECONDS
                     and data["next_attempt_at"] <= now):
                 result["due"] += 1

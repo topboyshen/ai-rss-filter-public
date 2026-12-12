@@ -1529,6 +1529,7 @@ class LLMCallResult:
     finish_reason: str = "missing"
     usage_status: str = "unavailable"
     call_metadata: Dict[str, Any] = field(default_factory=dict)
+    cost_known: bool = False
 
     @property
     def incomplete(self) -> bool:
@@ -2258,18 +2259,46 @@ class Scorer:
             raise TypeError("structured LLM call did not return call metadata")
         return result
 
+    @staticmethod
+    def _model_rates(model_name: str, cfg: Optional[dict]) -> tuple[float, float, bool]:
+        """Keep partial rates separate from the validity of the entire price."""
+        pricing = (cfg or {}).get("llm_pricing") or {}
+        if not isinstance(pricing, dict):
+            return 0.0, 0.0, False
+        price = pricing.get(model_name) or pricing.get(model_name.split("/")[-1])
+        if not isinstance(price, dict):
+            return 0.0, 0.0, False
+        # The example config has two zero placeholders. Free service requires
+        # an explicit declaration; absent rates cannot be inferred as zero.
+        rates = []
+        known = True
+        for key in ("input_per_million", "output_per_million"):
+            try:
+                rate = float(price[key])
+                if not math.isfinite(rate) or rate < 0 or isinstance(price[key], bool):
+                    raise ValueError
+            except (KeyError, ValueError, TypeError, OverflowError):
+                known, rate = False, 0.0
+            rates.append(rate)
+        return rates[0], rates[1], known and (any(rates) or price.get("free") is True)
+
     def _estimate_cost(
         self, model_name: str, usage: Dict[str, int], cfg: Optional[dict] = None
     ) -> float:
-        cfg = cfg or {}
-        pricing = cfg.get("llm_pricing", {}) or {}
-        price = pricing.get(model_name) or pricing.get(model_name.split("/")[-1]) or {}
-        input_per_m = float(price.get("input_per_million", 0) or 0)
-        output_per_m = float(price.get("output_per_million", 0) or 0)
-        return (
-            usage.get("prompt_tokens", 0) * input_per_m
-            + usage.get("completion_tokens", 0) * output_per_m
-        ) / 1_000_000
+        """Retain the numeric interface used by backend cost estimators."""
+        input_rate, output_rate, _ = self._model_rates(model_name, cfg)
+        return (usage.get("prompt_tokens", 0) * input_rate
+                + usage.get("completion_tokens", 0) * output_rate) / 1_000_000
+
+    def _record_cost(self, result: LLMCallResult, cfg: Optional[dict]) -> None:
+        # An estimator can return zero for an unpriced call. Establish whether
+        # both sides of the model price are available independently.
+        estimate = self._estimate_cost(result.model, result.usage, cfg)
+        valid = math.isfinite(estimate) and estimate >= 0
+        result.estimated_cost = estimate if valid else 0.0
+        result.cost_known = (
+            valid and result.usage_status == "complete" and self._model_rates(result.model, cfg)[2]
+        )
 
     def _log_llm_call(
         self,
@@ -2309,6 +2338,7 @@ class Scorer:
                 completion_tokens=usage.get("completion_tokens", 0),
                 total_tokens=usage.get("total_tokens", 0),
                 estimated_cost=(result.estimated_cost if result else 0.0),
+                cost_known=result.cost_known if result else False,
                 latency_ms=(result.latency_ms if result else latency_ms),
                 success=success,
                 error_type=error_type,
@@ -2352,6 +2382,10 @@ class Scorer:
         reservation = None
         try:
             cap = request.get("max_completion_tokens", request.get("max_tokens"))
+            call_limit, token_limit, cost_limit = llm_budget.limits(cfg)
+            if cost_limit and not (call_limit and token_limit):
+                if not self._model_rates(request["model"], cfg)[2]:
+                    raise llm_budget.BudgetUnavailable("incomplete model price")
             reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost)
             reserve_admitted_round()
             return reservation
@@ -2435,7 +2469,7 @@ class Scorer:
             result.usage_status = usage_status
             result.model = model_name
             result.latency_ms = latency_ms
-            result.estimated_cost = self._estimate_cost(model_name, usage, cfg)
+            self._record_cost(result, cfg)
             result.read_choice(resp.choices[0])
         except Exception as exc:
             latency_ms = int((time.time() - start) * 1000)

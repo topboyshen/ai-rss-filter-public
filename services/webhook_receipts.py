@@ -760,24 +760,37 @@ class ReceiptStore:
             self._write(path, payload)
 
     def find_task(self, task_digest):
+        primary, _ = self.find_task_with_usage(task_digest)
+        return primary
+
+    @staticmethod
+    def _usage(headers):
+        return len(headers), sum(item["_reserved_bytes"] for item in headers.values())
+
+    def find_task_with_usage(self, task_digest):
+        """Return the primary or capacity used by the scan that proved its absence.
+
+        The usage snapshot is valid only until the next receipt mutation or unlock.
+        """
         _identifier(task_digest)
         if not self._directories():
-            return None
+            return None, None
         path = self.tasks / (task_digest + ".json")
         try:
             index = _decode(_read(path))
         except FileNotFoundError:
-            matches = [head["delivery_id"] for head in self._header_index().values()
+            headers = self._header_index()
+            matches = [head["delivery_id"] for head in headers.values()
                        if head["task_digest"] == task_digest and head["primary_delivery_id"] == head["delivery_id"]]
             if len(matches) > 1:
                 raise ReceiptConflict("multiple primary receipts")
             if not matches:
-                return None
+                return None, self._usage(headers)
             primary = self._record(matches[0])
             if primary is None:
                 raise ReceiptConflict("unconfirmed primary write requires recovery")
             self._index(primary)
-            return primary
+            return primary, None
         if (not isinstance(index, dict) or type(index.get("schema")) is not int
                 or index["schema"] != 1 or index.get("durable") is not True or index.get("task_digest") != task_digest):
             raise ReceiptCorrupt("invalid task index")
@@ -785,14 +798,28 @@ class ReceiptStore:
         if primary is None or primary["delivery_id"] != primary["primary_delivery_id"] or primary["task_digest"] != task_digest:
             raise ReceiptConflict("task index has no matching primary receipt")
         self._index(primary)
-        return primary
+        return primary, None
 
-    def _reserve(self, record, *, reserve_bytes=None):
+    def _reserve(self, record, *, reserve_bytes=None, usage=None):
         record["_reserved_bytes"] = _reservation(record)
-        headers = self._header_index()
+        count, used = self._usage(self._header_index()) if usage is None else usage
         requested = record["_reserved_bytes"] if reserve_bytes is None else reserve_bytes
-        if len(headers) >= min(self.max_records, MAX_RECORDS) or sum(item["_reserved_bytes"] for item in headers.values()) + requested > min(self.max_bytes, MAX_BYTES):
+        if count >= min(self.max_records, MAX_RECORDS) or used + requested > min(self.max_bytes, MAX_BYTES):
             raise ReceiptCapacityError("receipt capacity exhausted; existing evidence retained")
+
+    def check_primary_capacity(self, raw_body, task, *, strategy, revision, accepted_at, usage):
+        """Preflight a new queue entry. Only accept() writes the actual receipt."""
+        self._directories(create=True)
+        record = accepted_record(
+            raw_body, task, strategy=strategy, revision=revision, accepted_at=accepted_at,
+        )
+        # A feed alias or shared-section rule can change the normalized digest
+        # of an already accepted body. Check its original identity under the
+        # same spool lock, before publishing a task that accept() would reject.
+        previous = self.load(record["delivery_id"])
+        if previous is not None and previous["task_digest"] != record["task_digest"]:
+            raise ReceiptConflict("duplicate delivery identity mismatch")
+        self._reserve(record, usage=usage)
 
     def accept(self, raw_body, task, *, strategy, revision, accepted_at=None):
         if not isinstance(raw_body, bytes) or not raw_body or not isinstance(task, dict):
@@ -820,7 +847,7 @@ class ReceiptStore:
             if primary is None or primary["delivery_id"] != previous["primary_delivery_id"]:
                 raise ReceiptConflict("duplicate primary identity mismatch")
             return previous, False
-        primary = self.find_task(task_digest)
+        primary, usage = self.find_task_with_usage(task_digest)
         record = self._alias_intent(delivery_id)
         if record is not None:
             if (record["raw_body_b64"] != base64.b64encode(raw_body).decode() or record["task"] != task
@@ -833,7 +860,7 @@ class ReceiptStore:
             if primary:
                 record = self._prepare_alias(record)
             else:
-                self._reserve(record)
+                self._reserve(record, usage=usage)
         self._write(self.directory / (delivery_id + ".json"), _encode_record(record))
         self._index(primary or record)
         return record, True

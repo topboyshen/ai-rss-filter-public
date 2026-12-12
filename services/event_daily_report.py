@@ -168,6 +168,7 @@ _CORRECTION_CUE_WORDS = (
     "证监会", "证监局", "否认", "辟谣", "不实", "失实", "不属实", "更正", "勘误",
     "没有此事", "纯属谣言", "子虚乌有", "并非事实",
 )
+_CORRECTION_CUE_RE = re.compile("|".join(map(re.escape, _CORRECTION_CUE_WORDS)))
 _PENDING_RE = re.compile(
     r"传闻|据传|网传|传言|据悉|知情人士|消息人士|有望|预计|或将|可能|考虑|"
     r"酝酿|筹划|计划|将于|(?<![模虚])拟"
@@ -208,10 +209,23 @@ def _normalize_headline(text: object) -> str:
 
 def _headline_key_text(text: object) -> str:
     """The exact common input to full and membership-only tokenization."""
-    return _fold_headline(plain_text_from_markup(text or ""))
+    return _fold_headline(_report_plain_text(text or ""))
+
+
+def _report_plain_text(value: object) -> str:
+    """Keep markup/entity decoding, avoiding HTML regexes on plain headlines."""
+    if isinstance(value, str) and "<" not in value and "&" not in value:
+        # Same Unicode whitespace, including NBSP, as plain_text_from_markup.
+        return " ".join(value.split())
+    return plain_text_from_markup(value)
 
 
 def _fold_headline(text: str) -> str:
+    # These are exact NFKC decompositions. Expand common full-width punctuation
+    # first so a single comma needn't force recomposition of a long CJK title.
+    # Always normalize the result too, including any remaining width variants.
+    text = (text.replace("，", ",").replace("：", ":").replace("（", "(")
+            .replace("）", ")").replace("％", "%"))
     value = unicodedata.normalize("NFKC", text)
     # Sparse Unicode translation otherwise performs a Python table lookup for
     # every character, even when a long headline contains no mapped signs.
@@ -251,7 +265,7 @@ def _chunks(values: Iterable[str]) -> Iterable[list[str]]:
         yield items[index:index + _CHUNK]
 
 
-def _evidence_dict(row: sqlite3.Row, *, clean=plain_text_from_markup) -> dict[str, Any]:
+def _evidence_dict(row: sqlite3.Row, *, clean=_report_plain_text) -> dict[str, Any]:
     announcement = row["announcement_at"]
     return {
         "evidence_id": str(row["evidence_id"]),
@@ -272,18 +286,31 @@ _EVIDENCE_COLUMNS = (
 
 
 def _load_window_evidence(
-    conn: sqlite3.Connection, lower: int, upper: int, limit: int
+    conn: sqlite3.Connection, lower: int, upper: int, limit: int, *, truncation_only=False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Article evidence first observed in ``[lower, upper]`` (index-bounded)."""
+    # On an empty day no candidate can consume history. Retain the same
+    # public-evidence predicate and check row limit+1 for coverage reporting.
+    columns = "1" if truncation_only else _EVIDENCE_COLUMNS
     rows = conn.execute(
-        f"SELECT {_EVIDENCE_COLUMNS} FROM event_evidence AS ev "
+        f"SELECT {columns} FROM event_evidence AS ev "
         "INDEXED BY idx_event_evidence_unbound_observed "
         "WHERE ev.mapping_id IS NULL AND ev.observed_at >= ? AND ev.observed_at <= ? "
         f"AND {_public_cache_evidence_predicate('ev')} "
-        "ORDER BY ev.observed_at, ev.evidence_id LIMIT ?",
-        (lower, upper, *_PUBLIC_SCORE_PATH_VALUES, limit + 1),
-    ).fetchall()
-    return [_evidence_dict(row) for row in rows[:limit]], len(rows) > limit
+        "ORDER BY ev.observed_at, ev.evidence_id LIMIT ? OFFSET ?",
+        (lower, upper, *_PUBLIC_SCORE_PATH_VALUES,
+         1 if truncation_only else limit + 1, limit if truncation_only else 0),
+    )
+    if truncation_only:
+        return [], rows.fetchone() is not None
+    # Keep the raw limit+1 sentinel, without retaining both the entire cursor
+    # result and the projected evidence dictionaries for long lookbacks.
+    evidence = []
+    for row in rows:
+        if len(evidence) == limit:
+            return evidence, True
+        evidence.append(_evidence_dict(row))
+    return evidence, False
 
 
 def _resolve_roots(
@@ -372,7 +399,7 @@ def _load_event_rows(
             tuple(chunk),
         ):
             result[str(row["event_id"])] = {
-                "title": plain_text_from_markup(row["title"])[:1000],
+                "title": _report_plain_text(row["title"])[:1000],
                 "event_type": str(row["event_type"] or ""),
                 "priority": float(row["priority"]),
             }
@@ -512,7 +539,7 @@ def _semantic_key(item: dict[str, Any]) -> tuple[str, str]:
 def _headline_correction_kind(claim_text: str, stance: str) -> str:
     if stance == "contradicts":
         return "denial"
-    if not any(cue in claim_text for cue in _CORRECTION_CUE_WORDS):
+    if not _CORRECTION_CUE_RE.search(claim_text):
         return ""
     # Keep an actual company denial in an adjacent clause even when the
     # headline also mentions the regulator's preceding request.
@@ -793,9 +820,14 @@ def _lookback_index(
     """
     if headline_keys is not None and not headline_keys:
         return {}
+    # A large, mostly unrelated history would evict today's keys immediately
+    # before classification. Keep adjacent repeats local to this scan.
+    normalize = _normalized_key
+    if len(rows) > _TEXT_CACHE_SIZE:
+        normalize = lru_cache(maxsize=512)(_normalize_headline)
     endpoints: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
     for row in rows:
-        headline = _normalized_key(row["claim_text"])
+        headline = normalize(row["claim_text"])
         if headline_keys is not None and headline not in headline_keys:
             continue
         key = (headline, _correction_kind(row))
@@ -1574,7 +1606,9 @@ def _cheap_daily_items(
     return items, candidates, repeats
 
 
-def _report_candidates(conn, rows, roots, members, history, lookback_rows, *, classify, workbench, group_key=None):
+def _report_candidates(
+    conn, rows, roots, members, history, lookback_rows, *, classify, workbench, group_key=None, checkpoint=None,
+):
     """Group all rows before the display gate, including low-score and repeated events."""
     groups = _build_groups(
         rows, roots, members, history, _load_event_rows(conn, set(roots.values())), {},
@@ -1583,7 +1617,11 @@ def _report_candidates(conn, rows, roots, members, history, lookback_rows, *, cl
     # Share normalized keys between the bounded lookback and classification.
     group_keys = [_matching_headline_keys(group) for group in groups]
     headline_keys = {key for keys in group_keys for key in keys}
+    if checkpoint:
+        checkpoint("match_history", groups=len(groups))
     lookback = _lookback_index(lookback_rows, headline_keys=headline_keys)
+    if checkpoint:
+        checkpoint("classify", matched_keys=len(lookback))
     items, candidates, repeats = _cheap_daily_items(
         groups, lookback, group_keys=group_keys, classify=classify,
     )
@@ -1693,6 +1731,7 @@ def _report_header(day: date, window: dict[str, Any], now: int) -> dict[str, Any
 def prepare_daily_report(
     conn: sqlite3.Connection, day: date, now: int, *, group_key=None, workbench: bool = False,
     shown: int | None = None, page: int = 1,
+    checkpoint: Callable | None = None,
 ) -> tuple:
     """Classify bounded daily evidence without materializing display cards.
 
@@ -1701,20 +1740,30 @@ def prepare_daily_report(
     """
     window = report_window(day, now)
     coverage = _coverage(conn, window["cutoff"])
+    if checkpoint:
+        checkpoint("today")
     today, truncated = _load_window_evidence(
         conn, window["start"], window["cutoff"], MAX_DAY_EVIDENCE_ROWS
     )
+    if checkpoint:
+        checkpoint("lookback", today_rows=len(today), today_truncated=truncated)
     lookback_rows, lookback_truncated = _load_window_evidence(
         conn, window["start"] - REPEAT_LOOKBACK_SECONDS, window["start"] - 1,
-        MAX_LOOKBACK_EVIDENCE_ROWS,
+        MAX_LOOKBACK_EVIDENCE_ROWS, truncation_only=not today,
     )
+    if checkpoint:
+        checkpoint("members", lookback_loaded=len(lookback_rows), lookback_truncated=lookback_truncated)
     roots = _resolve_roots(conn, {item["event_id"] for item in today}, window["cutoff"])
     members = _load_members(conn, set(roots.values()), window["cutoff"])
     all_members = {member for group in members.values() for member in group}
+    if checkpoint:
+        checkpoint("prior", members=len(all_members))
     history = _load_prior_evidence(conn, all_members, window["start"])
+    if checkpoint:
+        checkpoint("group", prior_rows=sum(map(len, history.values())))
     items, candidates, groups, lookback, counts = _report_candidates(
         conn, today, roots, members, history, lookback_rows,
-        classify=_classify, workbench=workbench, group_key=group_key,
+        classify=_classify, workbench=workbench, group_key=group_key, checkpoint=checkpoint,
     )
     data_state, state_label = _data_state(
         coverage, window, len(today), truncated, lookback_truncated

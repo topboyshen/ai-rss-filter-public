@@ -1,0 +1,52 @@
+{
+  "schema": "scoring-quality-unlabeled-frame-v0",
+  "note": "Synthetic example only. Not production export. labels must stay null.",
+  "strategy_version": "example-contract-not-production",
+  "exported_at_beijing": null,
+  "unlabeled": true,
+  "ready_for_metrics": false,
+  "strata_plan": {
+    "routine": {"target": 135},
+    "boundary": {"target": 90},
+    "human_reject": {"target": 75}
+  },
+  "candidates": [
+    {
+      "frame_id": "example-routine-001",
+      "stratum": "routine",
+      "provenance": {
+        "source": "score_evidence_v1",
+        "evidence_id": "synthetic",
+        "evaluation_unit": "validated_model_response"
+      },
+      "source": {"raw_title": "示例公司发布季度业绩", "summary": ""},
+      "prediction_redacted": true,
+      "labels": null
+    },
+    {
+      "frame_id": "example-boundary-001",
+      "stratum": "boundary",
+      "provenance": {
+        "source": "score_evidence_v1",
+        "evidence_id": "synthetic",
+        "evaluation_unit": "validated_model_response",
+        "boundary_tag": "safe_neutral_grounding"
+      },
+      "source": {"raw_title": "示例来源数字与理由可能不一致", "summary": ""},
+      "prediction_redacted": true,
+      "labels": null
+    },
+    {
+      "frame_id": "example-reject-001",
+      "stratum": "human_reject",
+      "provenance": {
+        "source": "pre_model_upstream_snapshot",
+        "replay_path": "local_reject",
+        "pair_id": "reduction-pair-example"
+      },
+      "source": {"raw_title": "证监会发布股东减持管理办法", "summary": ""},
+      "prediction_redacted": true,
+      "labels": null
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 """Score retries belong to the current durable batch cursor, not older entries."""
 from collections import Counter
+from contextlib import closing
 from types import SimpleNamespace
 import sqlite3
 
@@ -23,6 +24,54 @@ def batch_env(isolated_spool, monkeypatch):
     monkeypatch.setattr(webhook_tasks.DB, "update_feed_health", lambda **_kw: None)
     monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
     return webhook
+
+
+def test_table_locked_during_scoring_defers_and_resumes_at_same_entry(batch_env, monkeypatch):
+    webhook = batch_env
+    task = _task(41)
+    task["entries"].extend(_task(42)["entries"])
+    assert webhook._persist_webhook_task(task) == "stored"
+    calls = []
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript("CREATE TABLE items(id INTEGER); INSERT INTO items VALUES (1),(2);")
+        cursor = conn.execute("SELECT * FROM items")
+
+        def process(entry, **kwargs):
+            calls.append(entry.link)
+            if entry.link.endswith("/42"):
+                try:
+                    conn.execute("DROP TABLE items")
+                except sqlite3.OperationalError as error:
+                    raise RuntimeError("write unavailable") from error
+            return None, "filtered"
+
+        monkeypatch.setattr(webhook_tasks, "process_entry", process)
+        path, envelope = _claim(webhook)
+        with pytest.raises(RuntimeError) as caught:
+            webhook._execute_claimed_spooled_task(path, envelope)
+        assert caught.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_LOCKED
+        _finish(webhook, path, envelope, caught.value)
+        _clear_owner_memory(webhook)
+        held = webhook._load_spooled_task(_pending_files(webhook)[0])
+        assert held["attempts"] == 0 and held["lock_deferrals"] == 1
+        assert held["next_entry_index"] == 1
+        cursor.close()
+        path, envelope = _claim(webhook)
+        result = webhook._execute_claimed_spooled_task(path, envelope)
+        assert result is True
+        _finish(webhook, path, envelope, result)
+    assert calls == ["https://example.com/41", "https://example.com/42", "https://example.com/42"]
+    assert _pending_files(webhook) == []
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_LOCKED_SHAREDCACHE])
+def test_sqlite_extended_lock_codes_override_error_text(code):
+    error = sqlite3.OperationalError("contention")
+    error.sqlite_errorcode = code
+    assert webhook_tasks._is_sqlite_locked(error)
+    other = sqlite3.OperationalError("database is locked")
+    other.sqlite_errorcode = sqlite3.SQLITE_IOERR
+    assert not webhook_tasks._is_sqlite_locked(other)
 
 
 def test_six_entries_each_defer_twice_then_all_finish_through_durable_spool(

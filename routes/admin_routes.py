@@ -103,6 +103,8 @@ def _score_fallback_metrics() -> dict:
             "safe_neutral_denominator": 0,
             "safe_neutral_ratio": 0.0,
         }
+    metrics["insufficient_input_2h"] = int(recent.get("insufficient_input") or 0)
+    metrics["insufficient_input_ratio_2h"] = recent.get("insufficient_input_ratio")
     metrics["safe_neutral_2h"] = int(recent.get("safe_neutral") or 0)
     metrics["safe_neutral_denominator_2h"] = int(
         recent.get("safe_neutral_denominator") or 0

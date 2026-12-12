@@ -464,3 +464,64 @@ def test_cached_quarantine_remains_blocked_and_has_no_stale_explanation(pipeline
         assert {key: row[key] for key in EXPLANATION_FIELDS} == _expected(
             threshold=None
         )
+
+
+@pytest.mark.parametrize("threshold", [6.2, 0.0])
+@pytest.mark.parametrize("tag,logic", [
+    ("无 关", "固定新闻政策影响传导"),
+    ("宏观政策", "普通生活新闻，与 A股 无关"),
+])
+def test_explicit_irrelevance_vetoes_selection_cache_upgrade_and_alerts(
+    pipeline, threshold, tag, logic,
+):
+    feed = pipeline.cfg["feeds"][0]
+    feed.update(
+        pass_threshold=6.5, aggregation_threshold=threshold,
+        notify_threshold=6.5, irrelevance_floor=6.5,
+    )
+    pipeline.cfg["time_weight"] = {"enabled": True, "rules": [{"bonus": 1.0}]}
+    verdict = _outcome(9.0, tag=tag)
+    verdict.values = (9.0, tag, logic, "📈")
+    pipeline.scorer = FixedScorer(verdict)
+
+    entry, result, reason = _process(pipeline)
+    assert result is None and reason == "filtered"
+    cache, signal = _persisted_rows(entry.link)
+    assert cache["score"] == signal["score"] == max(0.0, round(threshold - 0.1, 1))
+    assert cache["raw_score"] == signal["raw_score"] == 9.0
+    assert cache["score_path"] == signal["score_path"] == "llm"
+    assert not signal["selected"]
+
+    # Even with much lower thresholds a later source cannot promote this row.
+    feed.update(pass_threshold=0.0, aggregation_threshold=0.0, notify_threshold=0.0)
+    repeated = _entry()
+    repeated.published_parsed = entry.published_parsed
+    _, result, reason = _process(pipeline, repeated)
+    assert result is None and reason == "filtered"
+    assert _persisted_rows(entry.link) == (cache, signal)
+    assert pipeline.scorer.calls == ["stage1"]
+
+
+def test_all_configured_sources_exclude_explicit_irrelevance_despite_high_raw_score(pipeline):
+    from pathlib import Path
+
+    from core.config import load_config_file
+
+    rules = load_config_file(Path(__file__).resolve().parents[1] / "config.yaml")
+    sources = [source for source in rules["feeds"] if source.get("enabled", True)]
+    assert sources
+    pipeline.cfg.update({key: rules[key] for key in ("feeds", "irrelevance_policy", "threshold", "time_weight")})
+    verdict = _outcome(9.0, tag="无关")
+    verdict.values = (9.0, "无关", "该消息与A股无关", "中性")
+    pipeline.scorer = FixedScorer(verdict, verdict)
+    for index, source in enumerate(sources):
+        entry = FeedEntry(f"样例新闻第{index}条", f"https://example.invalid/veto/{index}", "合成来源摘要")
+        entry.published_parsed = time.gmtime(time.time() - 60)
+        result, reason = processor.process_entry(
+            entry, [], "fixed prompt", pipeline.cfg, scorer=pipeline.scorer, feed_url=source["url"],
+        )
+        assert result is None and reason == "filtered"
+        cache, signal = _persisted_rows(entry.link)
+        assert cache["raw_score"] == signal["raw_score"] == 9.0
+        assert not signal["selected"]
+    assert len(pipeline.scorer.calls) >= len(sources)

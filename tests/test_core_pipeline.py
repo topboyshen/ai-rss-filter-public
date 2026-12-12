@@ -654,6 +654,11 @@ class TestRealtimeCards:
                     "llm", "current:previous",
                 ),
                 (
+                    f"https://logic.test/{index}", "生活资讯", "生活资讯", 9.7,
+                    "宏观", "与 A 股无关", now - index, "http://feed.test/live", "中性",
+                    "llm", "current:previous",
+                ),
+                (
                     f"https://old-strategy.test/{index}", "旧策略行", "旧策略行", 9.7,
                     "宏观", "", now - index, "http://feed.test/live", "中性",
                     "llm", "legacy:old",

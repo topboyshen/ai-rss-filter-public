@@ -517,6 +517,19 @@ def _backtest_percentage(value: Any, digits: int = 1) -> str:
     return f"{float(value):.{digits}f}%" if isinstance(value, (int, float)) else "—"
 
 
+def _direction_detail(row: dict[str, Any], prefix: str) -> str:
+    samples = int(row.get(f"{prefix}_samples") or 0)
+    days = int(row.get(f"{prefix}_unique_days") or 0)
+    effective = row.get(f"{prefix}_effective_days")
+    detail = f"n={samples} · {days}个结果日"
+    if isinstance(effective, (int, float)):
+        detail += f" · 有效日数 {effective:.2f}"
+    ci = row.get(f"{prefix}_win_rate_ci95") or {}
+    if row.get(f"{prefix}_sample_sufficient") and isinstance(ci, dict) and isinstance(ci.get("lower"), (int, float)):
+        detail += f" · 近似95%CI {ci['lower']:.1f}–{ci['upper']:.1f}%"
+    return detail
+
+
 def _render_direction_metric(row: dict[str, Any], label: str, prefix: str) -> str:
     prefix = _effective_metric_prefix(row, prefix)
     samples = int(row.get(f"{prefix}_samples") or 0)
@@ -524,11 +537,7 @@ def _render_direction_metric(row: dict[str, Any], label: str, prefix: str) -> st
         return ""
     sufficient = bool(row.get(f"{prefix}_sample_sufficient"))
     display_value = _backtest_percentage(row.get(f"{prefix}_win_rate")) if sufficient else "待积累"
-    unique_days = int(row.get(f"{prefix}_unique_days") or 0)
-    ci = row.get(f"{prefix}_win_rate_ci95") or {}
-    detail = f"n={samples} · {unique_days}个独立交易日"
-    if sufficient and isinstance(ci, dict) and isinstance(ci.get("lower"), (int, float)):
-        detail += f" · 95%CI {ci['lower']:.1f}–{ci['upper']:.1f}%"
+    detail = _direction_detail(row, prefix)
     return (
         f'<div class="score-validity-metric{"" if sufficient else " is-pending"}">'
         f'<span>{escape_html(label)}</span>'
@@ -569,6 +578,8 @@ def _render_return_metric(
 
 def _render_backtest_bucket(row: dict[str, Any], min_samples: int, min_result_days: int) -> str:
     themes = "、".join(f"{x['theme']}({x['count']})" for x in row.get("top_themes", [])[:3]) or "-"
+    unknown = row.get("theme_unknown_samples")
+    unknown_label = f" · 主题未知 {int(unknown)}条" if unknown is not None else ""
     # Old cached results without a maturity denominator cannot publish a
     # recurrence rate under the corrected observation contract.
     sample_count = int(row.get("theme_follow_samples") or 0)
@@ -610,7 +621,7 @@ def _render_backtest_bucket(row: dict[str, Any], min_samples: int, min_result_da
         '<div class="score-validity-metrics">'
         f'<div class="score-validity-metric"><span>均分</span><b>{escape_html(row["avg_score"])}</b></div>'
         f'<div class="score-validity-metric"><span>行情代理覆盖</span><b>{escape_html(row["mapping_coverage"])}%</b></div>'
-        f'<div class="score-validity-metric{"" if recurrence_sufficient else " is-pending"}"><span>72小时主题复现</span><b>{escape_html(recurrence_value)}</b><small>已观察满72小时 n={escape_html(sample_count)} · {escape_html(signal_days)}个成熟信号自然日 · 待观察 {escape_html(pending_label)}条（不计成功或失败）</small></div>'
+        f'<div class="score-validity-metric{"" if recurrence_sufficient else " is-pending"}"><span>72小时主题复现</span><b>{escape_html(recurrence_value)}</b><small>已观察满72小时 n={escape_html(sample_count)} · {escape_html(signal_days)}个成熟信号自然日 · 待观察 {escape_html(pending_label)}条（不计成功或失败）{escape_html(unknown_label)}</small></div>'
         '</div>'
         f'{direction_html}{return_html}'
         '<div class="score-validity-themes">'
@@ -637,13 +648,7 @@ def _theme_horizon(theme: dict[str, Any], horizon: str) -> tuple[str, str]:
     prefix = _effective_metric_prefix(theme, horizon)
     sufficient = bool(theme.get(f"{prefix}_sample_sufficient"))
     rate = _backtest_percentage(theme.get(f"{prefix}_win_rate")) if sufficient else "待积累"
-    ci = theme.get(f"{prefix}_win_rate_ci95") or {}
-    samples = int(theme.get(f"{prefix}_samples") or 0)
-    days = int(theme.get(f"{prefix}_unique_days") or 0)
-    detail = f"n={samples}/{days}日"
-    if sufficient and isinstance(ci, dict) and isinstance(ci.get("lower"), (int, float)):
-        detail += f" CI {ci['lower']:.1f}–{ci['upper']:.1f}%"
-    return rate, detail
+    return rate, _direction_detail(theme, prefix)
 
 
 def _render_backtest_themes(result: dict[str, Any]) -> str:
@@ -670,7 +675,7 @@ def _render_backtest_themes(result: dict[str, Any]) -> str:
             f'<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'
             f'<span style="font-weight:700;color:var(--color-text-base,inherit);">{escape_html(theme)}</span>'
             f'<span style="color:var(--color-text-subdue,inherit);font-size:11px;margin-left:5px;">信号n={escape_html(t.get("count"))} · 后验n={escape_html(posterior_samples)} · {escape_html(symbols)} · 均分{escape_html(t.get("avg_score"))}</span></div>'
-            f'<div style="flex-shrink:0;color:var(--color-text-subdue,inherit);font-size:11px;text-align:right;line-height:1.45;">'
+            f'<div style="max-width:62%;overflow-wrap:anywhere;color:var(--color-text-subdue,inherit);font-size:11px;text-align:right;line-height:1.45;">'
             f'<div>T+1 {escape_html(t1)} · {escape_html(t1_detail)}</div>'
             f'<div>T+2 {escape_html(t2)} · {escape_html(t2_detail)}</div></div></div>'
         )
@@ -698,6 +703,8 @@ def render_backtest_html(
         _render_backtest_bucket(row, min_samples, min_result_days) for row in active_rows
     ) or '<div style="color:var(--color-text-subdue,inherit);padding:18px;text-align:center;">暂无足够样本</div>'
     theme_html = _render_backtest_themes(result)
+    unknown = result.get("theme_unknown_samples")
+    unknown_label = f" · 主题未知 {int(unknown)}条" if unknown is not None else ""
     maturity_message = (
         "已有指标达到展示门槛；不代表调参研究样本条件满足。"
         if has_publishable_metric
@@ -745,7 +752,7 @@ def render_backtest_html(
         f'<div class="score-validity-summary">请求窗口 {escape_html(result.get("requested_days", result.get("days")))}天 · '
         f'实际 {escape_html(result.get("actual_start_date") or "尚无快照")} 至 {escape_html(result.get("actual_end_date") or "—")} '
         f'({escape_html(result.get("actual_window_days", 0))}天) · {escape_html(_score_sample_label(result))} {escape_html(result.get("deduped_samples"))} · '
-        f'信号自然日 {escape_html(result.get("unique_signal_days", 0))}</div>'
+        f'信号自然日 {escape_html(result.get("unique_signal_days", 0))}{escape_html(unknown_label)}</div>'
         f'<div class="score-validity-badge">{escape_html(badge)}</div>'
         '</div>'
         f'{_render_score_evidence(result, compact=False)}'

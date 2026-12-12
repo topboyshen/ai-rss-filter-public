@@ -14,6 +14,7 @@ import math
 import os
 import stat
 import threading
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html import escape as html_escape
 from pathlib import Path
@@ -680,30 +681,77 @@ def _sanitize_effectiveness(value: Any) -> dict[str, Any] | None:
     }
 
 
-def validate_market_context(
-    payload: Any,
-    *,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    """Validate and project the v1 wire payload into a bounded cache value."""
-    if not isinstance(payload, dict):
-        raise QuantContextError("Quant response root must be an object")
-    if payload.get("schema_version") != SCHEMA_VERSION:
-        raise QuantContextError("Quant market-context schema version mismatch")
-    generated_at = _parse_timestamp(payload.get("generated_at"))
-    if generated_at is None:
-        raise QuantContextError("Quant generated_at must be timezone-aware ISO-8601")
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    generated_age = (current - generated_at).total_seconds()
-    if generated_age < -_MAX_CLOCK_SKEW_SECONDS:
-        raise QuantContextError("Quant generated_at is in the future")
-    if generated_age > _context_max_age_seconds():
-        raise QuantContextError("Quant market-context response is stale")
-    status_value = payload.get("status")
-    if status_value not in {"ok", "degraded"}:
-        raise QuantContextError("Quant market-context status is invalid")
+@dataclass(frozen=True)
+class _MarketState:
+    raw: dict[str, Any]
+    as_of: str
+    expected_as_of: str
+    as_of_valid: bool
+    expected_as_of_valid: bool
+    expected_slice_missing: bool
+    hard_stale: bool
+    stale_flag: Any
+    stale_flag_valid: bool
+    fresh: bool
+    factors: list[dict[str, Any]]
+    breadth: dict[str, Any]
+    available: bool
 
-    market_raw = payload.get("market")
+    def degraded_reasons(self) -> list[str]:
+        reasons = []
+        if _safe_bool(self.raw.get("available")) and not self.fresh:
+            if not self.stale_flag_valid:
+                reasons.append("consumer_market_staleness_invalid")
+            elif self.stale_flag:
+                reasons.append("consumer_market_reported_stale")
+            if not self.as_of_valid:
+                reasons.append("consumer_market_as_of_invalid")
+            if not self.expected_as_of_valid:
+                reasons.append("consumer_market_expected_as_of_invalid")
+            if self.expected_slice_missing:
+                reasons.append("consumer_market_expected_slice_missing")
+            if self.hard_stale:
+                reasons.append("consumer_market_hard_age_exceeded")
+            if (
+                not self.as_of_valid
+                or not self.expected_as_of_valid
+                or self.expected_slice_missing
+                or self.hard_stale
+            ):
+                reasons.append("consumer_market_snapshot_stale")
+        if any(
+            item["is_stale"] or not item["history_ready"] or not item["collect_available"]
+            for item in self.factors
+        ):
+            reasons.append("consumer_market_factor_degraded")
+        return reasons
+
+    def to_cache(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "as_of": self.as_of,
+            "expected_as_of": self.expected_as_of,
+            "age_days": _finite_number(self.raw.get("age_days")),
+            "is_stale": not self.fresh,
+            "source": _short_text(self.raw.get("source"), 64),
+            "breadth": {
+                "limit_up": _finite_number(self.breadth.get("limit_up")),
+                "limit_down": _finite_number(self.breadth.get("limit_down")),
+            },
+            "margin_balance": _finite_number(self.raw.get("margin_balance")),
+            "factors": self.factors,
+            "strategy": {
+                "role": _short_text(
+                    (self.raw.get("strategy") or {}).get("role"), 64
+                ) if isinstance(self.raw.get("strategy"), dict) else "",
+                "decision_time": _short_text(
+                    (self.raw.get("strategy") or {}).get("decision_time"), 64
+                ) if isinstance(self.raw.get("strategy"), dict) else "",
+            },
+        }
+
+
+def _assess_market(market_raw: Any, *, current: datetime) -> _MarketState:
     market_raw = market_raw if isinstance(market_raw, dict) else {}
     market_as_of_date = _strict_iso_date(market_raw.get("as_of"))
     market_as_of = market_as_of_date.isoformat() if market_as_of_date else ""
@@ -759,50 +807,72 @@ def validate_market_context(
     breadth_raw = market_raw.get("breadth")
     breadth_raw = breadth_raw if isinstance(breadth_raw, dict) else {}
     market_available = _safe_bool(market_raw.get("available")) and market_fresh
+    return _MarketState(
+        raw=market_raw, as_of=market_as_of, expected_as_of=expected_as_of,
+        as_of_valid=market_as_of_valid, expected_as_of_valid=expected_as_of_valid,
+        expected_slice_missing=expected_slice_missing, hard_stale=market_hard_stale,
+        stale_flag=market_stale_flag, stale_flag_valid=market_stale_flag_valid,
+        fresh=market_fresh, factors=factors, breadth=breadth_raw, available=market_available,
+    )
 
-    signals_raw = payload.get("signals")
-    signals_raw = signals_raw if isinstance(signals_raw, dict) else {}
-    current_raw = signals_raw.get("current")
-    current_raw = current_raw if isinstance(current_raw, list) else []
-    recent_raw = signals_raw.get("recent")
-    recent_raw = recent_raw if isinstance(recent_raw, list) else []
-    latest_allowed_decision_date = current.astimezone(_SHANGHAI_TZ).date()
-    current_candidates = [
-        _sanitize_signal(
-            value,
-            latest_allowed_decision_date=latest_allowed_decision_date,
-        )
-        for value in current_raw[:20]
-    ]
-    recent_candidates = [
-        _sanitize_signal(
-            value,
-            latest_allowed_decision_date=latest_allowed_decision_date,
-        )
-        for value in recent_raw[:20]
-    ]
-    invalid_signal_contract = any(
-        item is None for item in current_candidates + recent_candidates
-    )
-    current_signals = [item for item in current_candidates if item is not None]
-    recent_signals = [item for item in recent_candidates if item is not None]
-    mismatched_current_signal = any(
-        item["decision_date"] != market_as_of for item in current_signals
-    )
-    current_signals = [
-        item for item in current_signals if item["decision_date"] == market_as_of
-    ]
-    raw_latest_signal_date = signals_raw.get(
-        "latest_signal_date", signals_raw.get("latest_decision_date")
-    )
-    parsed_latest_signal_date = _strict_iso_date(raw_latest_signal_date)
-    latest_signal_date = (
-        parsed_latest_signal_date.isoformat()
-        if parsed_latest_signal_date is not None
-        and parsed_latest_signal_date <= latest_allowed_decision_date
-        else ""
-    )
-    invalid_latest_signal_date = bool(raw_latest_signal_date) and not latest_signal_date
+
+@dataclass(frozen=True)
+class _SignalState:
+    current: list[dict[str, Any]]
+    recent: list[dict[str, Any]]
+    latest_date: str
+    daily_audit: dict[str, Any]
+    effectiveness: dict[str, Any]
+    invalid_contract: bool
+    invalid_latest_date: bool
+    mismatched_current: bool
+    audit_inconsistent: bool
+
+    def degraded_reasons(self, *, expected_as_of: str) -> list[str]:
+        reasons = []
+        if self.invalid_contract or self.invalid_latest_date:
+            reasons.append("consumer_signal_contract_invalid")
+        if self.mismatched_current:
+            reasons.append("consumer_signal_decision_date_mismatch")
+        if self.daily_audit.get("state") == "invalid":
+            reasons.append("consumer_signal_audit_invalid")
+        elif self.daily_audit.get("state") == "valid":
+            run_status = self.daily_audit.get("run_status")
+            audit_date = self.daily_audit.get("decision_date")
+            if self.daily_audit.get("decision_eligible") is not True:
+                reasons.append("consumer_signal_run_outside_window")
+            else:
+                if run_status == "partial":
+                    reasons.append("consumer_signal_run_partial")
+                elif run_status == "failed":
+                    reasons.append("consumer_signal_run_failed")
+                elif self.daily_audit.get("is_stuck"):
+                    reasons.append("consumer_signal_run_stuck")
+                if expected_as_of and audit_date and audit_date < expected_as_of:
+                    reasons.append("consumer_signal_audit_stale")
+        if self.audit_inconsistent:
+            reasons.append("consumer_signal_audit_inconsistent")
+        if self.effectiveness.get("state") == "invalid":
+            reasons.append("consumer_signal_effectiveness_invalid")
+        return reasons
+
+    def to_cache(self, *, market_available: bool) -> dict[str, Any]:
+        return {
+            "available": market_available,
+            "current": self.current,
+            "latest_decision_date": self.latest_date,
+            "latest_signal_date": self.latest_date,
+            "recent": self.recent,
+            "daily_audit": self.daily_audit,
+            "effectiveness": self.effectiveness,
+        }
+
+
+def _signal_audit(
+    signals_raw: dict[str, Any], *, current: datetime, latest_allowed_decision_date: date,
+    market_as_of: str, current_signals: list[dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    """Check consistency against matched signals before stale evidence is hidden."""
     audit_present = "daily_audit" in signals_raw
     if audit_present:
         daily_audit = _sanitize_daily_audit(
@@ -831,6 +901,10 @@ def validate_market_context(
         ):
             audit_inconsistent = True
     daily_audit["consistent"] = not audit_inconsistent
+    return daily_audit, audit_inconsistent
+
+
+def _signal_effectiveness(signals_raw: dict[str, Any]) -> dict[str, Any]:
     effectiveness_present = "effectiveness" in signals_raw
     effectiveness = (
         _sanitize_effectiveness(signals_raw.get("effectiveness"))
@@ -850,11 +924,119 @@ def validate_market_context(
             },
             "blocked_counterfactual_sample_size": 0,
         }
-    if not market_available:
+    return effectiveness
+
+
+def _assess_signals(
+    signals_raw: Any, *, current: datetime, market: _MarketState,
+) -> _SignalState:
+    signals_raw = signals_raw if isinstance(signals_raw, dict) else {}
+    current_raw = signals_raw.get("current")
+    current_raw = current_raw if isinstance(current_raw, list) else []
+    recent_raw = signals_raw.get("recent")
+    recent_raw = recent_raw if isinstance(recent_raw, list) else []
+    latest_allowed_decision_date = current.astimezone(_SHANGHAI_TZ).date()
+    current_candidates = [
+        _sanitize_signal(
+            value,
+            latest_allowed_decision_date=latest_allowed_decision_date,
+        )
+        for value in current_raw[:20]
+    ]
+    recent_candidates = [
+        _sanitize_signal(
+            value,
+            latest_allowed_decision_date=latest_allowed_decision_date,
+        )
+        for value in recent_raw[:20]
+    ]
+    invalid_signal_contract = any(
+        item is None for item in current_candidates + recent_candidates
+    )
+    current_signals = [item for item in current_candidates if item is not None]
+    recent_signals = [item for item in recent_candidates if item is not None]
+    mismatched_current_signal = any(
+        item["decision_date"] != market.as_of for item in current_signals
+    )
+    current_signals = [
+        item for item in current_signals if item["decision_date"] == market.as_of
+    ]
+    raw_latest_signal_date = signals_raw.get(
+        "latest_signal_date", signals_raw.get("latest_decision_date")
+    )
+    parsed_latest_signal_date = _strict_iso_date(raw_latest_signal_date)
+    latest_signal_date = (
+        parsed_latest_signal_date.isoformat()
+        if parsed_latest_signal_date is not None
+        and parsed_latest_signal_date <= latest_allowed_decision_date
+        else ""
+    )
+    invalid_latest_signal_date = bool(raw_latest_signal_date) and not latest_signal_date
+    daily_audit, audit_inconsistent = _signal_audit(
+        signals_raw, current=current, latest_allowed_decision_date=latest_allowed_decision_date,
+        market_as_of=market.as_of, current_signals=current_signals,
+    )
+    effectiveness = _signal_effectiveness(signals_raw)
+    if not market.available:
         # Old signals must never masquerade as current corroboration.
         current_signals = []
+    return _SignalState(
+        current=current_signals, recent=recent_signals, latest_date=latest_signal_date,
+        daily_audit=daily_audit, effectiveness=effectiveness,
+        invalid_contract=invalid_signal_contract, invalid_latest_date=invalid_latest_signal_date,
+        mismatched_current=mismatched_current_signal, audit_inconsistent=audit_inconsistent,
+    )
 
-    risk_raw = payload.get("risk")
+
+@dataclass(frozen=True)
+class _RiskState:
+    raw: dict[str, Any]
+    observed_at: str
+    age: float
+    reported_age: int | float | None
+    max_age: int
+    stale_flag: Any
+    future_flag: Any
+    flags_valid: bool
+    fresh: bool
+    available: bool
+    missing: list[Any]
+    cached: list[Any]
+
+    def degraded_reasons(self) -> list[str]:
+        reasons = []
+        if _safe_bool(self.raw.get("available")) and not self.fresh:
+            if not self.flags_valid:
+                reasons.append("consumer_risk_staleness_invalid")
+            elif self.future_flag:
+                reasons.append("consumer_risk_snapshot_from_future")
+            if self.stale_flag or not (-_MAX_CLOCK_SKEW_SECONDS <= self.age <= self.max_age):
+                reasons.append("consumer_risk_snapshot_stale")
+        return reasons
+
+    def to_cache(self) -> dict[str, Any]:
+        allowed_risk_fields = {"vix", "us_10y", "crude_oil"}
+        return {
+            "available": self.available,
+            "level": _short_text(self.raw.get("level"), 32) if self.available else "",
+            "observed_at": self.observed_at,
+            "age_seconds": self.reported_age,
+            "is_stale": not self.fresh,
+            "is_future": self.future_flag is not False,
+            "data_complete": _safe_bool(self.raw.get("data_complete")),
+            "missing_fields": sorted(
+                allowed_risk_fields.intersection(str(item) for item in self.missing)
+            ),
+            "cached_fields": sorted(
+                allowed_risk_fields.intersection(str(item) for item in self.cached)
+            ),
+            "vix": _finite_number(self.raw.get("vix")) if self.available else None,
+            "us_10y": _finite_number(self.raw.get("us_10y")) if self.available else None,
+            "crude_oil": _finite_number(self.raw.get("crude_oil")) if self.available else None,
+        }
+
+
+def _assess_risk(risk_raw: Any, *, current: datetime) -> _RiskState:
     risk_raw = risk_raw if isinstance(risk_raw, dict) else {}
     risk_observed_at = _short_text(risk_raw.get("observed_at"), 40)
     risk_timestamp = _parse_timestamp(risk_observed_at)
@@ -883,127 +1065,63 @@ def validate_market_context(
         and risk_future_flag is False
     )
     risk_available = _safe_bool(risk_raw.get("available")) and risk_fresh
-    allowed_risk_fields = {"vix", "us_10y", "crude_oil"}
     missing_raw = risk_raw.get("missing_fields")
     cached_raw = risk_raw.get("cached_fields")
     missing_raw = missing_raw if isinstance(missing_raw, list) else []
     cached_raw = cached_raw if isinstance(cached_raw, list) else []
+    return _RiskState(
+        raw=risk_raw, observed_at=risk_observed_at, age=risk_age,
+        reported_age=risk_reported_age, max_age=risk_max_age,
+        stale_flag=risk_stale_flag, future_flag=risk_future_flag,
+        flags_valid=risk_flags_valid, fresh=risk_fresh, available=risk_available,
+        missing=missing_raw, cached=cached_raw,
+    )
+
+
+def validate_market_context(
+    payload: Any,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate and project the v1 wire payload into a bounded cache value."""
+    if not isinstance(payload, dict):
+        raise QuantContextError("Quant response root must be an object")
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        raise QuantContextError("Quant market-context schema version mismatch")
+    generated_at = _parse_timestamp(payload.get("generated_at"))
+    if generated_at is None:
+        raise QuantContextError("Quant generated_at must be timezone-aware ISO-8601")
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    generated_age = (current - generated_at).total_seconds()
+    if generated_age < -_MAX_CLOCK_SKEW_SECONDS:
+        raise QuantContextError("Quant generated_at is in the future")
+    if generated_age > _context_max_age_seconds():
+        raise QuantContextError("Quant market-context response is stale")
+    status_value = payload.get("status")
+    if status_value not in {"ok", "degraded"}:
+        raise QuantContextError("Quant market-context status is invalid")
+
+    # Keep validation, quality checks and final field projection in wire order.
+    market = _assess_market(payload.get("market"), current=current)
+    signals = _assess_signals(payload.get("signals"), current=current, market=market)
+    risk = _assess_risk(payload.get("risk"), current=current)
 
     quality_raw = payload.get("quality")
     quality_raw = quality_raw if isinstance(quality_raw, dict) else {}
     reasons_raw = quality_raw.get("degraded_reasons")
     reasons_raw = reasons_raw if isinstance(reasons_raw, list) else []
     reasons = [_short_text(reason, 80) for reason in reasons_raw[:16]]
-    if _safe_bool(market_raw.get("available")) and not market_fresh:
-        if not market_stale_flag_valid:
-            reasons.append("consumer_market_staleness_invalid")
-        elif market_stale_flag:
-            reasons.append("consumer_market_reported_stale")
-        if not market_as_of_valid:
-            reasons.append("consumer_market_as_of_invalid")
-        if not expected_as_of_valid:
-            reasons.append("consumer_market_expected_as_of_invalid")
-        if expected_slice_missing:
-            reasons.append("consumer_market_expected_slice_missing")
-        if market_hard_stale:
-            reasons.append("consumer_market_hard_age_exceeded")
-        if (
-            not market_as_of_valid
-            or not expected_as_of_valid
-            or expected_slice_missing
-            or market_hard_stale
-        ):
-            reasons.append("consumer_market_snapshot_stale")
-    if any(
-        item["is_stale"] or not item["history_ready"] or not item["collect_available"]
-        for item in factors
-    ):
-        reasons.append("consumer_market_factor_degraded")
-    if invalid_signal_contract or invalid_latest_signal_date:
-        reasons.append("consumer_signal_contract_invalid")
-    if mismatched_current_signal:
-        reasons.append("consumer_signal_decision_date_mismatch")
-    if daily_audit.get("state") == "invalid":
-        reasons.append("consumer_signal_audit_invalid")
-    elif daily_audit.get("state") == "valid":
-        run_status = daily_audit.get("run_status")
-        audit_date = daily_audit.get("decision_date")
-        if daily_audit.get("decision_eligible") is not True:
-            reasons.append("consumer_signal_run_outside_window")
-        else:
-            if run_status == "partial":
-                reasons.append("consumer_signal_run_partial")
-            elif run_status == "failed":
-                reasons.append("consumer_signal_run_failed")
-            elif daily_audit.get("is_stuck"):
-                reasons.append("consumer_signal_run_stuck")
-            if expected_as_of and audit_date and audit_date < expected_as_of:
-                reasons.append("consumer_signal_audit_stale")
-    if audit_inconsistent:
-        reasons.append("consumer_signal_audit_inconsistent")
-    if effectiveness.get("state") == "invalid":
-        reasons.append("consumer_signal_effectiveness_invalid")
-    if _safe_bool(risk_raw.get("available")) and not risk_fresh:
-        if not risk_flags_valid:
-            reasons.append("consumer_risk_staleness_invalid")
-        elif risk_future_flag:
-            reasons.append("consumer_risk_snapshot_from_future")
-        if risk_stale_flag or not (-_MAX_CLOCK_SKEW_SECONDS <= risk_age <= risk_max_age):
-            reasons.append("consumer_risk_snapshot_stale")
+    reasons.extend(market.degraded_reasons())
+    reasons.extend(signals.degraded_reasons(expected_as_of=market.expected_as_of))
+    reasons.extend(risk.degraded_reasons())
 
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": generated_at.isoformat().replace("+00:00", "Z"),
         "status": "degraded" if status_value == "degraded" or reasons else "ok",
-        "market": {
-            "available": market_available,
-            "as_of": market_as_of,
-            "expected_as_of": expected_as_of,
-            "age_days": _finite_number(market_raw.get("age_days")),
-            "is_stale": not market_fresh,
-            "source": _short_text(market_raw.get("source"), 64),
-            "breadth": {
-                "limit_up": _finite_number(breadth_raw.get("limit_up")),
-                "limit_down": _finite_number(breadth_raw.get("limit_down")),
-            },
-            "margin_balance": _finite_number(market_raw.get("margin_balance")),
-            "factors": factors,
-            "strategy": {
-                "role": _short_text(
-                    (market_raw.get("strategy") or {}).get("role"), 64
-                ) if isinstance(market_raw.get("strategy"), dict) else "",
-                "decision_time": _short_text(
-                    (market_raw.get("strategy") or {}).get("decision_time"), 64
-                ) if isinstance(market_raw.get("strategy"), dict) else "",
-            },
-        },
-        "signals": {
-            "available": market_available,
-            "current": current_signals,
-            "latest_decision_date": latest_signal_date,
-            "latest_signal_date": latest_signal_date,
-            "recent": recent_signals,
-            "daily_audit": daily_audit,
-            "effectiveness": effectiveness,
-        },
-        "risk": {
-            "available": risk_available,
-            "level": _short_text(risk_raw.get("level"), 32) if risk_available else "",
-            "observed_at": risk_observed_at,
-            "age_seconds": risk_reported_age,
-            "is_stale": not risk_fresh,
-            "is_future": risk_future_flag is not False,
-            "data_complete": _safe_bool(risk_raw.get("data_complete")),
-            "missing_fields": sorted(
-                allowed_risk_fields.intersection(str(item) for item in missing_raw)
-            ),
-            "cached_fields": sorted(
-                allowed_risk_fields.intersection(str(item) for item in cached_raw)
-            ),
-            "vix": _finite_number(risk_raw.get("vix")) if risk_available else None,
-            "us_10y": _finite_number(risk_raw.get("us_10y")) if risk_available else None,
-            "crude_oil": _finite_number(risk_raw.get("crude_oil")) if risk_available else None,
-        },
+        "market": market.to_cache(),
+        "signals": signals.to_cache(market_available=market.available),
+        "risk": risk.to_cache(),
         "quality": {
             "degraded_reasons": sorted(set(reason for reason in reasons if reason))[:24]
         },

@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from core.source_contract import ARTICLE_CLAIM_PREFIX
 from db.event_core import normalize_evidence_text, snapshot_digest
 from db.feed_config import _exact_strategy_where_clause, equivalent_feed_urls
-from db.query_support import article_source_clause, locked_read_connection
+from db.query_support import article_source_clause, locked_read_connection, relevant_article_clause
 from db.score_explanation import EXPLANATION_COLUMNS
 from scoring_provenance import (
     NON_EXPORTABLE_SCORE_PATHS,
@@ -219,7 +219,8 @@ def get_recent_entries(
         rows = conn.execute(
             "SELECT link, title, raw_title, score, tag, logic, direction "
             "FROM news_cache WHERE created_at > ?"
-            f"{source_clause}{candidate_clause}{strategy_clause} ORDER BY created_at DESC LIMIT 200",
+            f"{source_clause}{candidate_clause}{strategy_clause} "
+            f"AND {relevant_article_clause(conn)} ORDER BY created_at DESC LIMIT 200",
             tuple(params),
         ).fetchall()
         return [

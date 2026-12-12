@@ -168,6 +168,8 @@ def test_score_control_settlement_clusters_globally_before_assigning_arms(monkey
     # The shared event belongs only to the earlier rejected observation.
     assert result["selected"]["t1_settled_event_results"] == 1
     assert result["unselected"]["t1_settled_event_results"] == 2
+    assert result["unselected"]["direction_effective_days"] == 1.0
+    assert result["unselected"]["direction_hit_rate_ci95"] == {"lower": 20.7, "upper": 100.0}
     assert result["selected"]["candidate_ready"] is True
     assert result["unselected"]["candidate_ready"] is True
     assert result["ready_for_tuning"] is True
@@ -527,6 +529,47 @@ def test_mapping_optimization_accepts_any_fully_eligible_horizon():
 
     assert state["stage"] == "candidate"
     assert state["basis_horizon"] == "T+1"
+
+
+def test_same_day_observations_do_not_increase_interval_precision():
+    for per_day in (1, 100):
+        entries = [
+            ((f"event-{day}-{idx}", f"day-{day}"), day < 15)
+            for day in range(30)
+            for idx in range(per_day)
+        ]
+        fields = backtest._clustered_direction_fields("asset", entries)
+        assert fields["asset_samples"] == 30 * per_day
+        assert fields["asset_unique_days"] == fields["asset_effective_days"] == 30
+        assert fields["asset_win_rate"] == 50.0
+        assert fields["asset_win_rate_ci95"] == {"lower": 33.2, "upper": 66.8}
+
+
+def test_concentrated_days_reduce_precision_without_reweighting_the_rate():
+    entries = [
+        (("event-1", "day-1"), True),
+        (("event-2", "day-1"), True),
+        (("event-3", "day-1"), True),
+        (("event-4", "day-2"), False),
+    ]
+    fields = backtest._clustered_direction_fields("asset", entries)
+    assert fields["asset_unique_days"] == 2
+    assert fields["asset_effective_days"] == 1.6
+    assert fields["asset_win_rate"] == 75.0
+
+
+def test_unmapped_representative_does_not_promote_later_named_theme(monkeypatch):
+    day = _ts("2026-07-10 10:00")
+    event_id = str(uuid.uuid4())
+    rows = [
+        _article(link="unknown", event_id=event_id, available_at=day, score=9.0, theme="主题"),
+        _article(link="named", event_id=event_id, available_at=day + 7 * 3600, score=9.0, theme="主题A"),
+    ]
+    result = _run_with_rows(monkeypatch, rows)
+    assert set(result["theme_win_rates"]) == {"主题A"}
+    assert result["theme_win_rates"]["主题A"]["clustered_t1_samples"] == 0
+    assert result["buckets"][0]["clustered_asset_t1_direction_samples"] == 1
+    assert "有效日数 1.00" in backtest.render_backtest_html(result)
 
 
 def test_event_result_day_cluster_is_global_before_score_buckets(monkeypatch):

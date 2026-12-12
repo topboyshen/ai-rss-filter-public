@@ -143,6 +143,9 @@ def _load_calendar_file() -> dict[int, set[str]]:
 
 
 _CHINA_HOLIDAYS_BY_YEAR.update(_load_calendar_file())
+
+# The 2027 dates follow the published holiday blocks pending exchange confirmation.
+_PROVISIONAL_YEARS = frozenset({2027})
 # 提前量：官方次年休市安排通常在年前公布，留一个月处理窗口。
 _CALENDAR_HORIZON_DAYS = 30
 
@@ -1353,15 +1356,25 @@ def check_trading_calendar(_settings: Settings, now: int) -> CheckResult:
         datetime.fromtimestamp(now, _MARKET_TZ).date()
         + timedelta(days=_CALENDAR_HORIZON_DAYS)
     )
-    if horizon.year in _CHINA_HOLIDAYS_BY_YEAR:
+    current = datetime.fromtimestamp(now, _MARKET_TZ).year
+    needed = {current, horizon.year}
+    missing = sorted(needed.difference(_CHINA_HOLIDAYS_BY_YEAR))
+    if not missing:
+        provisional = sorted(needed.intersection(_PROVISIONAL_YEARS))
+        if provisional:
+            return CheckResult(
+                "trading_calendar", True,
+                f"provisional calendar for {provisional[0]}, verify exchange closures",
+                warning=True,
+            )
         return CheckResult(
             "trading_calendar", True, f"covers through {horizon.isoformat()}"
         )
     return CheckResult(
         "trading_calendar",
         False,
-        f"calendar missing for {horizon.year}; "
-        f"trading-day decisions fail from {horizon.year}-01-01",
+        f"calendar missing for {missing[0]}; "
+        f"trading-day decisions fail from {missing[0]}-01-01",
     )
 
 

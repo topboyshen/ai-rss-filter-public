@@ -452,7 +452,8 @@ def test_repeated_cold_arrivals_preserve_terminal_without_scheduling(pipeline):
     assert p.run(persist=False)[1] == p.run(persist=True)[1] == processor.SCORE_TERMINAL_UNSCORED_REASON
     assert p.resume()["attempted"] == 0 and _rows() == ([], []) and len(p.calls) == 6
     store.pending(p.cfg, now=record["updated_at"] + store.TOMBSTONE_RETENTION_SECONDS + 1)
-    assert p.run(persist=False)[1] == "scored" and len(p.calls) == 7
+    assert p.run(persist=False)[1] == processor.SCORE_TERMINAL_UNSCORED_REASON
+    assert _record(p.cfg) == record and _rows() == ([], []) and len(p.calls) == 6
 
 
 def test_terminal_marker_retries_failed_write_without_more_model_calls(pipeline, monkeypatch):

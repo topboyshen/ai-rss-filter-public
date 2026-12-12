@@ -196,7 +196,9 @@ def test_partial_receipt_counts_toward_hard_record_capacity(delivery, monkeypatc
     assert signed_post(delivery, broken_body).status_code == 503
     second = raw_body(502)
     assert signed_post(delivery, second).status_code == 202
+    held = {path: path.read_bytes() for path in pending(delivery)}
     assert signed_post(delivery, raw_body(503)).status_code == 503
+    assert {path: path.read_bytes() for path in pending(delivery)} == held
     assert signed_post(delivery, second, "/webhook/receipt").status_code == 200
     assert damaged["path"].read_bytes() == damaged["bytes"]
     assert delivery.calls == []
@@ -209,11 +211,34 @@ def test_existing_reservations_reject_new_delivery_at_exact_byte_limit(delivery,
     held = json.loads(path.read_bytes())["_reserved_bytes"]
     real_store = receipts.ReceiptStore
     monkeypatch.setattr(delivery.webhook, "ReceiptStore", lambda spool: real_store(spool, max_bytes=held))
+    before = pending(delivery)
     assert signed_post(delivery, raw_body(602)).status_code == 503
+    assert pending(delivery) == before
     duplicate = signed_post(delivery, body)
     assert duplicate.status_code == 202 and duplicate.get_json()["status"] == "duplicate"
     receipt(signed_post(delivery, body, "/webhook/receipt"), body)
     assert delivery.calls == []
+
+
+def test_full_receipt_store_cannot_fill_spool_with_unaccepted_tasks(delivery, monkeypatch):
+    webhook = delivery.webhook
+    monkeypatch.setattr(webhook, "_webhook_spool_max_tasks", 2)
+    monkeypatch.setattr(webhook, "ReceiptStore", lambda spool: receipts.ReceiptStore(spool, max_records=1))
+    first = raw_body(611)
+    assert signed_post(delivery, first).status_code == 202
+    path, envelope = claim(delivery)
+    for number in range(612, 616):
+        body = raw_body(number)
+        assert signed_post(delivery, body).status_code == 503
+        assert signed_post(delivery, body, "/webhook/receipt").status_code == 404
+    assert pending(delivery) == []
+    assert webhook._persist_webhook_task({"task_type": "refresh"}) == "stored"
+    assert signed_post(delivery, first).get_json()["status"] == "duplicate"
+    assert webhook._execute_claimed_spooled_task(path, envelope) is True
+    assert webhook._complete_spooled_task(path, envelope["digest"], envelope["owner"])
+    receipt(signed_post(delivery, first, "/webhook/receipt"), first, "completed")
+    assert claim(delivery)[1]["task"] == {"task_type": "refresh"}
+    assert len(delivery.calls) == 1
 
 
 def test_oversized_sparse_receipt_is_rejected_before_any_buffered_read(tmp_path, monkeypatch):

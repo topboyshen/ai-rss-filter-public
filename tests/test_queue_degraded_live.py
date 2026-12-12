@@ -244,6 +244,19 @@ def test_live_summary_counts_and_never_writes():
     assert sorted(p.name for p in journal.journal_directory().iterdir()) == before
 
 
+def test_frozen_manual_review_occupies_capacity_but_is_not_due_after_rollback():
+    link = "https://news.example/held"
+    assert journal.enqueue(STRATEGY, link, _payload()) == "stored"
+    with journal.locked_record(STRATEGY, link) as record:
+        record.save(record.data | {"state": "commit_pending", "frozen_result": {"score": 8}})
+        due = record.data["next_attempt_at"]
+    assert journal.pending("replacement", now=due) == []
+    assert journal.pending(STRATEGY, now=due) == []
+    for summary in (live_state.live_summary(STRATEGY, now=due), journal.overview(STRATEGY, now=due)):
+        assert summary["manual_review"] == summary["active"] == summary["total"] == 1
+        assert summary["due"] == summary["terminal"] == 0
+
+
 def test_unadmitted_stays_unadmitted_after_drain_until_a_refresh_readmits_it():
     for n in range(128):
         assert journal.enqueue(STRATEGY, f"https://news.example/{n}", _payload()) == "stored"
