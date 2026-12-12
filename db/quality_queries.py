@@ -9,7 +9,7 @@ from db.llm_budget import status as llm_budget_status
 from db.query_support import locked_read_connection
 from scoring_provenance import (
     FORMAL_SIGNAL_SCORE_PATHS, INSUFFICIENT_INPUT_SCORE_PATHS,
-    NON_SUBSTANTIVE_SCORE_PATHS, normalize_score_path,
+    FIXED_SAFE_NEUTRAL_SCORE_PATHS, normalize_score_path,
 )
 from utils.beijing_time import utc_naive_fromtimestamp
 
@@ -70,7 +70,7 @@ def get_score_fallback_stats(hours: int = 24) -> Dict[str, Any]:
     bounded_hours = max(1, min(168, int(hours or 24)))
     cutoff = int(time.time()) - bounded_hours * 3600
     insufficient_paths = tuple(INSUFFICIENT_INPUT_SCORE_PATHS.values())
-    safe_neutral_paths = tuple(sorted(NON_SUBSTANTIVE_SCORE_PATHS.difference(insufficient_paths)))
+    safe_neutral_paths = tuple(sorted(FIXED_SAFE_NEUTRAL_SCORE_PATHS))
     safe_neutral_placeholders = ",".join("?" for _ in safe_neutral_paths)
     insufficient_placeholders = ",".join("?" for _ in insufficient_paths)
     with locked_read_connection() as conn:
@@ -116,9 +116,31 @@ def get_score_fallback_stats(hours: int = 24) -> Dict[str, Any]:
 # a legacy 0 that consumed tokens is a placeholder price, not a zero cost.
 _COST_KNOWN_SQL = (
     "(estimated_cost IS NOT NULL AND "
-    "(estimated_cost > 0 OR cost_known = 1 "
-    "OR (cost_known IS NULL AND COALESCE(total_tokens, 0) = 0)))"
+    "(estimated_cost > 0 OR {flag} = 1 "
+    "OR ({flag} IS NULL AND COALESCE(total_tokens, 0) = 0)))"
 )
+
+
+def _selected_window_identities(conn, params, strategy_clause):
+    """Count frozen identities once per strategy, after selecting each link's last revision."""
+    required = {"id", "available_at", "link", "strategy_version", "selected",
+                "is_similarity_copy", "independence_key"}
+    if not required.issubset(row[1] for row in conn.execute("PRAGMA table_info(backtest_signals)")):
+        return None
+    # Match the call window, including its open lower and closed upper bounds.
+    # No join to mutable news_cache or to later event merges.
+    row = conn.execute(
+        "WITH revisions AS (SELECT selected, is_similarity_copy, strategy_version, "
+        "COALESCE(NULLIF(independence_key, ''), link) AS identity, "
+        "ROW_NUMBER() OVER (PARTITION BY strategy_version, link "
+        "ORDER BY available_at DESC, id DESC) AS position "
+        "FROM backtest_signals WHERE available_at > ? AND available_at <= ?" + strategy_clause +
+        ") SELECT COUNT(*) FROM (SELECT strategy_version, identity FROM revisions "
+        "WHERE position=1 AND selected=1 AND is_similarity_copy=0 AND identity != '' "
+        "GROUP BY strategy_version, identity)",
+        tuple(params),
+    ).fetchone()
+    return int(row[0])
 
 
 def get_llm_cost_stats(
@@ -131,24 +153,36 @@ def get_llm_cost_stats(
     with locked_read_connection() as conn:
         params: List[Any] = [cutoff, window_end]
         strategy_clause = "" if all_strategies else _strategy_where_clause(cfg, params)
+        # Read-only replicas may predate attribution or rate verification.
+        # Keep legacy estimates without assuming they had two valid rates.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(llm_call_logs)")}
+        usage = "usage_status" if "usage_status" in columns else "'legacy'"
+        estimated = _COST_KNOWN_SQL.format(flag="cost_known" if "cost_known" in columns else "NULL")
+        verified = (
+            "cost_verified=1 AND usage_status='complete' AND estimated_cost IS NOT NULL"
+            if {"cost_verified", "usage_status"}.issubset(columns) else "0"
+        )
+        selected = _selected_window_identities(conn, params, strategy_clause)
         summary = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), "
-            "COALESCE(SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN estimated_cost END), 0), "
+            "COALESCE(SUM(CASE WHEN " + estimated + " THEN estimated_cost END), 0), "
             "COALESCE(AVG(latency_ms), 0), COALESCE(SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(CASE WHEN COALESCE(usage_status, 'legacy') "
+            f"COALESCE(SUM(CASE WHEN COALESCE({usage}, 'legacy') "
             "NOT IN ('complete', 'partial') THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(CASE WHEN usage_status='partial' THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(CASE WHEN success=0 AND COALESCE(usage_status, 'legacy') "
+            f"COALESCE(SUM(CASE WHEN {usage}='partial' THEN 1 ELSE 0 END), 0), "
+            f"COALESCE(SUM(CASE WHEN success=0 AND COALESCE({usage}, 'legacy') "
             "!='complete' THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), "
-            "COALESCE(SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN 1 ELSE 0 END), 0) "
+            "COALESCE(SUM(CASE WHEN " + estimated + " THEN 1 ELSE 0 END), 0), "
+            f"COUNT(CASE WHEN {verified} THEN 1 END), "
+            f"COALESCE(SUM(CASE WHEN {verified} THEN estimated_cost END), 0) "
             "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause,
             tuple(params),
         ).fetchone()
         by_model = conn.execute(
             "SELECT COALESCE(NULLIF(model_name, ''), backend_name) AS model, COUNT(*), "
             "COALESCE(SUM(total_tokens), 0), "
-            "SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN estimated_cost END) "
+            "SUM(CASE WHEN " + estimated + " THEN estimated_cost END) "
             "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause +
             " GROUP BY model ORDER BY COUNT(*) DESC LIMIT 10",
             tuple(params),
@@ -156,7 +190,7 @@ def get_llm_cost_stats(
         by_purpose = conn.execute(
             "SELECT COALESCE(NULLIF(purpose, ''), 'unknown'), COUNT(*), "
             "COALESCE(SUM(total_tokens), 0), "
-            "SUM(CASE WHEN " + _COST_KNOWN_SQL + " THEN estimated_cost END) "
+            "SUM(CASE WHEN " + estimated + " THEN estimated_cost END) "
             "FROM llm_call_logs WHERE timestamp > ? AND timestamp <= ?" + strategy_clause +
             " GROUP BY purpose ORDER BY COUNT(*) DESC LIMIT 10",
             tuple(params),
@@ -191,6 +225,11 @@ def get_llm_cost_stats(
         "window_start_utc": utc_naive_fromtimestamp(cutoff).isoformat() + "Z",
         "window_end_utc": utc_naive_fromtimestamp(window_end).isoformat() + "Z",
         "all_strategies": all_strategies,
+        "selected_window_identities": selected,
+        "calls_per_100_selected": round(100 * total_calls / selected, 2) if selected else None,
+        "known_cost_calls": int(summary[11]),
+        "unknown_cost_calls": total_calls - int(summary[11]),
+        "known_estimated_cost": round(float(summary[12]), 6),
         "budget_enforced": budget_status == "enabled",
         "budget_status": budget_status,
         "by_model": [

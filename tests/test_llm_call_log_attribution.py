@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -31,7 +32,7 @@ def test_llm_call_log_migration_preserves_historical_usage(tmp_path, monkeypatch
         1234, "stage1", "legacy-backend", "legacy-model", 101, 23, 124,
         0.0124, 987, 0, "TimeoutError", "legacy-strategy",
     )
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             "CREATE TABLE llm_call_logs ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, "
@@ -232,3 +233,119 @@ def test_cost_window_is_rolling_bounded_and_can_include_all_contracts(monkeypatc
     )
     assert filtered["calls"] == 1
     assert filtered["total_tokens"] == 30
+
+
+@pytest.mark.parametrize("with_usage_status", [False, True])
+def test_read_only_cost_query_handles_unmigrated_database(tmp_path, monkeypatch, with_usage_status):
+    path = tmp_path / "unmigrated.db"
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    usage = ", usage_status TEXT DEFAULT 'complete'" if with_usage_status else ""
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE llm_call_logs (timestamp INTEGER, purpose TEXT, backend_name TEXT, "
+            "model_name TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER, "
+            f"estimated_cost REAL, latency_ms INTEGER, success INTEGER, strategy_version TEXT{usage})"
+        )
+        conn.execute(
+            "INSERT INTO llm_call_logs (timestamp, purpose, model_name, prompt_tokens, completion_tokens, "
+            "total_tokens, estimated_cost, latency_ms, success, strategy_version) VALUES "
+            "(strftime('%s','now'), 'score', 'legacy', 2, 3, 5, 0.25, 20, 1, 'old')"
+        )
+    before = path.read_bytes()
+    stats = database.get_llm_cost_stats(hours=24, all_strategies=True)
+    assert stats["calls"] == stats["unknown_cost_calls"] == 1
+    assert stats["total_tokens"] == 5 and stats["estimated_cost"] == 0.25
+    assert stats["known_cost_calls"] == stats["known_estimated_cost"] == 0
+    assert stats["unknown_usage_calls"] == int(not with_usage_status)
+    assert path.read_bytes() == before
+
+
+def test_call_efficiency_uses_latest_revision_and_frozen_independent_identity(monkeypatch):
+    from db import quality_queries
+
+    with closing(sqlite3.connect(":memory:")) as conn, conn:
+        conn.execute("CREATE TABLE backtest_signals (id INTEGER PRIMARY KEY, available_at INTEGER, "
+                     "link TEXT, strategy_version TEXT, selected INTEGER, is_similarity_copy INTEGER, "
+                     "independence_key TEXT)")
+        conn.executemany("INSERT INTO backtest_signals VALUES (NULL, ?, ?, ?, ?, ?, ?)", [
+            (100, "a", "s1", 1, 0, "e0"),  # open lower boundary
+            (101, "b", "s1", 1, 0, "e1"),
+            (103, "c", "s1", 1, 0, "e1"),
+            (103, "d", "s1", 1, 0, "e2"),
+            (103, "d", "s1", 0, 0, "e2"),  # superseded within the window
+            (105, "f", "s1", 1, 1, "e3"),
+            (110, "g", "s1", 1, 0, ""),
+            (111, "g", "s1", 0, 0, ""),  # later change cannot rewrite this window
+            (110, "c", "s2", 1, 0, "e1"),
+        ])
+        count = quality_queries._selected_window_identities
+        assert count(conn, [100, 110], "") == 3
+        assert count(conn, [100, 110, "s1"], " AND strategy_version = ?") == 2
+        assert count(conn, [120, 130], "") == 0
+
+    database.init_db()
+    database.log_llm_call("score", "test", "model")
+    assert database.get_llm_cost_stats()["calls_per_100_selected"] is None
+    monkeypatch.setattr(quality_queries, "_selected_window_identities", lambda *_: 4)
+    assert database.get_llm_cost_stats()["calls_per_100_selected"] == 25.0
+
+
+def test_legacy_costs_stay_estimates_across_upgrade_and_rollback():
+    """Old inserts can coexist with verified estimates without recertifying old rates."""
+    database.init_db()
+    with database.get_connection() as conn:
+        conn.execute("ALTER TABLE llm_call_logs DROP COLUMN cost_verified")
+        legacy = (
+            "INSERT INTO llm_call_logs (timestamp, total_tokens, estimated_cost, usage_status, "
+            "cost_known, budget_day) VALUES (strftime('%s','now'), 10, 0.75, 'complete', 1, NULL)"
+        )
+        conn.execute(legacy)
+        conn.commit()
+    before = database.get_llm_cost_stats(all_strategies=True)
+    assert before["estimated_cost"] == 0.75 and before["known_cost_calls"] == 0
+    database.init_db()
+    database.log_llm_call("score", "fixture", "priced", estimated_cost=0.5,
+                          usage_status="complete", cost_known=True)
+    with database.get_connection() as conn:
+        conn.execute(legacy)  # Old named-column writer after a rollback.
+        conn.commit()
+        assert [row[0] for row in conn.execute(
+            "SELECT cost_verified FROM llm_call_logs ORDER BY id"
+        )] == [None, 1, None]
+    stats = database.get_llm_cost_stats(all_strategies=True)
+    assert stats["estimated_cost"] == 2.0 and stats["priced_calls"] == 3
+    assert stats["known_estimated_cost"] == 0.5 and stats["known_cost_calls"] == 1
+    assert stats["unknown_cost_calls"] == 2
+
+
+def test_partial_price_cannot_bypass_a_money_only_budget():
+    from types import SimpleNamespace
+
+    from core.scorer import DailyBudgetBlocked, LLMBackend, Scorer
+
+    database.init_db()
+    backend = LLMBackend(name="test", api_key="", base_url="", model="unit", rate_limit=0)
+    attempts = []
+
+    def create(**kwargs):
+        attempts.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")],
+            model="unit", usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+    backend.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    scorer = object.__new__(Scorer)
+    price = {"input_per_million": 2}
+    cfg = {"cost_control": {"daily_budget": 1.0}, "llm_pricing": {"unit": price}}
+    with pytest.raises(DailyBudgetBlocked):
+        scorer._call_llm_result(backend, [], 100, cfg=cfg)
+    assert not attempts and not _rows()
+    price["output_per_million"] = 4
+    scorer._call_llm_result(backend, [], 100, cfg=cfg)
+    assert len(attempts) == 1
+    row, = _rows()
+    assert row["budget_day"] is not None and row["cost_verified"] == 1
+    with database.get_connection() as conn:
+        budget = conn.execute("SELECT calls, tokens, cost FROM llm_daily_budget").fetchone()
+        assert tuple(budget) == pytest.approx((1, 15, 0.00004))

@@ -134,7 +134,7 @@ def _encoded(value) -> bytes:
     _safe_value(value)
     try:
         raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    except (ValueError, TypeError, UnicodeError, RecursionError) as error:
+    except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError) as error:
         raise ContinuationInvalid("record serialization failed") from error
     if len(raw) > MAX_RECORD_BYTES:
         raise ContinuationInvalid("record byte limit exceeded; input was not truncated")
@@ -161,7 +161,7 @@ def _payload(value) -> None:
     _encoded(value)
 
 
-def _validate(data, *, key=None) -> dict:
+def _validated_link(data, key) -> str:
     if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != SCHEMA:
         raise ContinuationInvalid("unknown journal schema")
     strategy, link, actual_key = identity(data.get("strategy_version"), data.get("link"))
@@ -169,6 +169,11 @@ def _validate(data, *, key=None) -> dict:
         raise ContinuationInvalid("journal identity mismatch")
     if strategy != data["strategy_version"] or link != data["link"]:
         raise ContinuationInvalid("noncanonical journal identity")
+    return link
+
+
+def _validate(data, *, key=None) -> dict:
+    link = _validated_link(data, key)
     if data.get("state") not in ACTIVE_STATES | TERMINAL_STATES:
         raise ContinuationInvalid("unknown journal state")
     if type(data.get("attempts")) is not int or not 0 <= data["attempts"] <= MAX_ATTEMPTS:
@@ -181,6 +186,11 @@ def _validate(data, *, key=None) -> dict:
         raise ContinuationInvalid("invalid journal time ordering")
     if "budget_retry_at" in data:
         _now(data["budget_retry_at"])
+    if "manual_review" in data and (
+        data["state"] != "commit_pending" or "frozen_result" not in data
+        or data["manual_review"] not in ("contract_changed", "expired")
+    ):
+        raise ContinuationInvalid("invalid manual review marker")
     if data["state"] in ACTIVE_STATES:
         _payload(data.get("payload"))
         if "link" in data["payload"] and data["payload"]["link"] != link:
@@ -213,7 +223,7 @@ def _read(path: Path) -> dict:
             raise ContinuationInvalid("stored record byte limit exceeded")
         data = json.loads(raw, object_pairs_hook=_unique_object)
         return _validate(data, key=path.stem)
-    except (ValueError, TypeError, UnicodeError, RecursionError) as error:
+    except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError) as error:
         raise ContinuationInvalid("invalid stored journal record") from error
 
 
@@ -285,6 +295,12 @@ class Record:
     def data(self) -> dict:
         return copy.deepcopy(self._data)
 
+    def confirm(self) -> None:
+        """A visible rename may still need its directory sync after an I/O failure."""
+        if not self._open:
+            raise ContinuationInvalid("record lock has been released")
+        _sync_directory(self.path.parent)
+
     def save(self, data: dict) -> None:
         if not self._open:
             raise ContinuationInvalid("record lock has been released")
@@ -294,7 +310,7 @@ class Record:
                 raise ContinuationInvalid("immutable journal identity changed")
         if type(updated.get("attempts")) is not int or updated["attempts"] < self._data["attempts"]:
             raise ContinuationInvalid("attempt budget cannot be reset")
-        if self._data["state"] in TERMINAL_STATES:
+        if self._data["state"] in TERMINAL_STATES or self._data.get("manual_review"):
             if updated != self._data:
                 raise ContinuationInvalid("terminal journal record cannot be changed or revived")
             return
@@ -332,23 +348,106 @@ def locked_record(strategy: str, link: str):
             record._open = False
 
 
+def _pending_record(strategy, link, payload, initial_attempts, *, retry_at=None):
+    strategy, link, key = identity(strategy, link)
+    if type(initial_attempts) is not int or not 0 <= initial_attempts <= MAX_ATTEMPTS:
+        raise ContinuationInvalid("invalid initial attempt counter")
+    _payload(payload)
+    now = _now()
+    data = {
+        "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
+        "created_at": now, "updated_at": now,
+        "next_attempt_at": now + 60 * max(1, initial_attempts),
+        "attempts": initial_attempts, "state": "pending", "payload": copy.deepcopy(payload),
+    }
+    if retry_at is not None:
+        data["budget_retry_at"] = data["next_attempt_at"] = max(data["next_attempt_at"], _now(retry_at))
+    return _validate(data, key=key)
+
+
+def _available_records(directory, *, terminal=False):
+    paths = _paths(directory)
+    remaining = MAX_RECORDS - len(paths) - len(_paths(directory / ".quarantine"))
+    if terminal:
+        return max(0, remaining)  # An exhaustion tombstone never queues work.
+    if remaining <= 0 or MAX_ACTIVE_RECORDS <= 0:
+        return 0
+    active = 0
+    for path in paths:
+        try:
+            active += _read(path)["state"] in ACTIVE_STATES
+            if active >= MAX_ACTIVE_RECORDS:
+                return 0
+        except ContinuationInvalid:
+            # The timer quarantines this identity; other admissions continue.
+            continue
+    return min(remaining, MAX_ACTIVE_RECORDS - active)
+
+
+class _Admissions:
+    """One capacity snapshot, valid only under the journal directory lock.
+
+    Concurrent workers may finish jobs, but only this lock holder can add
+    files. The snapshot may therefore underestimate free slots, never overbook.
+    """
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.remaining = None
+        self.lock_slots = 0
+
+    def insert(self, data):
+        key = data["article_key"]
+        target = self.directory / f"{key}.json"
+        _check_quarantine(target)
+        if os.path.lexists(target):
+            existing = _read(target)
+            if data["state"] == "exhausted" and existing["state"] in ACTIVE_STATES:
+                return "active"
+            return "duplicate"
+        locks = self.directory / ".locks"
+        if self.remaining is None:
+            # A failed inventory must not trigger another full scan per item.
+            self.remaining = 0
+            if data["state"] == "exhausted":
+                available = _available_records(self.directory, terminal=True)
+            else:
+                available = _available_records(self.directory)
+            if available:
+                _private_directory(locks)
+                self.lock_slots = MAX_RECORDS - sum(1 for _ in locks.iterdir())
+                self.remaining = available
+        if not self.remaining:
+            return "full"
+        lock_path = locks / f"{key}.lock"
+        if not os.path.lexists(lock_path):
+            if self.lock_slots <= 0:
+                return "full"
+            self.lock_slots -= 1  # A failed initial write can leave the lock file.
+        with _lock(lock_path):
+            try:
+                _write(target, data)
+            finally:
+                # Even an fsync error after replace consumes a physical slot.
+                if os.path.lexists(target):
+                    self.remaining -= 1
+        return "stored"
+
+
+@contextmanager
+def _admissions():
+    directory = journal_directory()
+    _private_directory(directory)
+    with _lock(directory / ".lock"):
+        yield _Admissions(directory)
+
+
 def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retry_at=None) -> str:
     """Freeze new input once; full/invalid never truncate or overwrite work."""
     try:
-        strategy, link, key = identity(strategy, link)
-        if type(initial_attempts) is not int or not 0 <= initial_attempts <= MAX_ATTEMPTS:
-            raise ContinuationInvalid("invalid initial attempt counter")
-        _payload(payload)
-        now = _now()
-        data = {
-            "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
-            "created_at": now, "updated_at": now,
-            "next_attempt_at": max(now + 60 * max(1, initial_attempts), _now(retry_at) if retry_at else now),
-            "attempts": initial_attempts, "state": "pending", "payload": copy.deepcopy(payload),
-        }
-        if retry_at is not None:
-            data["budget_retry_at"] = data["next_attempt_at"]
-        return _insert_record(key, data)
+        data = _pending_record(strategy, link, payload, initial_attempts, retry_at=retry_at)
+        with _admissions() as batch:
+            return batch.insert(data)
     except ContinuationInvalid:
         return "invalid"
 
@@ -357,58 +456,62 @@ def record_exhaustion(strategy: str, link: str) -> str:
     """Record an exhausted arrival without admitting work for the timer."""
     strategy, link, key = identity(strategy, link)
     now = _now()
-    return _insert_record(key, {
+    data = _validate({
         "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
         "created_at": now, "updated_at": now, "next_attempt_at": now,
         "attempts": MAX_ATTEMPTS, "state": "exhausted",
-    })
+    }, key=key)
+    with _admissions() as batch:
+        return batch.insert(data)
 
 
-def _insert_record(key, data):
-    _validate(data, key=key)
-    directory = journal_directory()
-    _private_directory(directory)
-    with _lock(directory / ".lock"):
-        target = directory / f"{key}.json"
-        _check_quarantine(target)
-        if target.exists() or target.is_symlink():
-            existing = _read(target)
-            if data["state"] == "exhausted" and existing["state"] in ACTIVE_STATES:
-                return "active"
-            return "duplicate"
-        paths = _paths(directory)
-        if len(paths) + len(_paths(directory / ".quarantine")) >= MAX_RECORDS:
-            return "full"
-        active = 0
-        for path in paths:
-            try:
-                active += _read(path)["state"] in ACTIVE_STATES
-            except ContinuationInvalid:
-                # The timer quarantines this identity; other admissions continue.
-                continue
-        if data["state"] in ACTIVE_STATES and active >= MAX_ACTIVE_RECORDS:
-            return "full"
-        _private_directory(directory / ".locks")
-        lock_path = directory / ".locks" / f"{key}.lock"
-        if not lock_path.exists() and sum(1 for _ in (directory / ".locks").iterdir()) >= MAX_RECORDS:
-            return "full"  # Failed initial writes must not leak unbounded lock files.
-        with _lock(lock_path):
-            _write(target, data)
-    return "stored"
+def enqueue_overflow(strategy: str, payloads: dict[str, dict], *, initial_attempts=None) -> dict[str, str]:
+    """Admit one feed's unseen inputs. Each identity commits independently."""
+    records, outcomes = {}, {}
+    for link, payload in payloads.items():
+        try:
+            records[link] = _pending_record(strategy, link, payload, (initial_attempts or {}).get(link, 0))
+        except ContinuationInvalid:
+            outcomes[link] = "invalid"
+    if not records:
+        return outcomes
+    try:
+        with _admissions() as batch:
+            for link, data in records.items():
+                try:
+                    outcomes[link] = batch.insert(data)
+                except ContinuationInvalid:
+                    outcomes[link] = "invalid"
+                except OSError:
+                    outcomes[link] = "unadmitted"
+    except OSError:
+        for link in records:
+            outcomes.setdefault(link, "unadmitted")
+    return outcomes
+
+
+def stop_record(record: Record, state: str, now: float) -> bool:
+    """Stop automatic work without discarding a decision awaiting a database commit."""
+    data = record.data
+    if data["state"] in TERMINAL_STATES or data.get("manual_review"):
+        return False
+    if data["state"] == "commit_pending" and "frozen_result" in data:
+        data["manual_review"] = state
+        logger.warning("[NaturalContinuation] frozen write requires manual review (%s)", state)
+    else:
+        data["state"] = state
+    data["updated_at"] = max(now, data["updated_at"])
+    record.save(data)
+    return True
 
 
 def _terminalize(strategy: str, link: str, state: str, now: float) -> bool:
     with locked_record(strategy, link) as record:
-        if record is None or record.data["state"] in TERMINAL_STATES:
-            return False
-        data = record.data
-        data.update(state=state, updated_at=max(now, data["updated_at"]))
-        record.save(data)
-        return True
+        return record is not None and stop_record(record, state, now)
 
 
-def _retire(path: Path, now: float) -> str | None:
-    """Re-read under both locks before moving malformed or deleting expired evidence."""
+def _retire(path: Path, now: float, *, confirmed=None) -> str | None:
+    """Recheck the exact ledger-backed completion under both locks before removal."""
     directory = path.parent
     with _lock(directory / ".lock"):
         lock = nullcontext()
@@ -427,7 +530,8 @@ def _retire(path: Path, now: float) -> str | None:
                 _sync_directory(directory)
                 logger.warning("[NaturalContinuation] quarantined a malformed journal record")
                 return "quarantined"
-            if (data["state"] in TERMINAL_STATES
+            if (data["state"] == "completed"
+                    and confirmed == (data["strategy_version"], data["link"])
                     and now - data["updated_at"] >= TOMBSTONE_RETENTION_SECONDS):
                 path.unlink()
                 _sync_directory(directory)
@@ -460,7 +564,30 @@ def _prune_orphan_locks(directory: Path, now: float) -> None:
             continue
 
 
-def pending(strategy, *, limit=20, now=None, terminal_counts=None) -> list[dict]:
+def _retire_committed(candidates, confirm_committed, now):
+    # Resolve database identities before taking any journal or article lock.
+    if not candidates or confirm_committed is None:
+        return
+    confirmed = confirm_committed(list(candidates))
+    for identity, path in candidates.items():
+        if identity in confirmed:
+            try:
+                _retire(path, now, confirmed=identity)
+            except (FileNotFoundError, ContinuationBusy):
+                continue
+
+
+def _read_for_pending(path, now, terminal_counts) -> dict | None:
+    """A broken identity must not block other ready work in this sweep."""
+    try:
+        return _read(path)
+    except ContinuationInvalid:
+        if _retire(path, now) == "quarantined" and terminal_counts is not None:
+            terminal_counts["invalid"] = terminal_counts.get("invalid", 0) + 1
+        return None
+
+
+def pending(strategy, *, limit=20, now=None, terminal_counts=None, confirm_committed=None) -> list[dict]:
     """Return at most 20 due, same-contract records; expiry never renews a budget."""
     if isinstance(strategy, dict):
         strategy = strategy.get("scoring_strategy_version")
@@ -469,21 +596,19 @@ def pending(strategy, *, limit=20, now=None, terminal_counts=None) -> list[dict]
     if type(limit) is not int or not 0 <= limit <= 20:
         raise ContinuationInvalid("pending limit must be between 0 and 20")
     strategy, now = strategy.strip(), _now(now)
-    due = []
+    due, candidates = [], {}
     directory = journal_directory()
     for path in _paths(directory):
         try:
-            try:
-                data = _read(path)
-            except ContinuationInvalid:
-                if _retire(path, now) == "quarantined" and terminal_counts is not None:
-                    terminal_counts["invalid"] = terminal_counts.get("invalid", 0) + 1
-                continue
-            if data["state"] in TERMINAL_STATES:
-                if now - data["updated_at"] >= TOMBSTONE_RETENTION_SECONDS:
-                    _retire(path, now)
-                continue
+            data = _read_for_pending(path, now, terminal_counts)
         except (FileNotFoundError, ContinuationBusy):
+            continue
+        if data is None:
+            continue
+        if data["state"] in TERMINAL_STATES or data.get("manual_review"):
+            if (data["state"] == "completed"
+                    and now - data["updated_at"] >= TOMBSTONE_RETENTION_SECONDS):
+                candidates[(data["strategy_version"], data["link"])] = path
             continue
         terminal = "contract_changed" if data["strategy_version"] != strategy else (
             "expired" if now - data["created_at"] >= TTL_SECONDS else ""
@@ -498,6 +623,7 @@ def pending(strategy, *, limit=20, now=None, terminal_counts=None) -> list[dict]
             continue
         if data["next_attempt_at"] <= now:
             due.append(data)
+    _retire_committed(candidates, confirm_committed, now)
     _prune_orphan_locks(directory, now)
     return sorted(due, key=lambda data: (data["created_at"], data["article_key"]))[:limit]
 
@@ -513,7 +639,7 @@ def overview(strategy, *, now=None) -> dict:
     if not isinstance(strategy, str) or not strategy.strip():
         raise ContinuationInvalid("current strategy is required")
     strategy, now = strategy.strip(), _now(now)
-    result = {"total": 0, "active": 0, "due": 0, "terminal": 0}
+    result = {"total": 0, "active": 0, "due": 0, "terminal": 0, "manual_review": 0}
     result.update({state: 0 for state in sorted(TERMINAL_STATES)})
     directory = journal_directory()
     for path in _paths(directory):
@@ -527,6 +653,9 @@ def overview(strategy, *, now=None) -> dict:
             result[data["state"]] += 1
         else:
             result["active"] += 1
+            if data.get("manual_review"):
+                result["manual_review"] += 1
+                continue
             if (data["strategy_version"] == strategy and now - data["created_at"] < TTL_SECONDS
                     and data["next_attempt_at"] <= now):
                 result["due"] += 1

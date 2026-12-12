@@ -202,8 +202,11 @@ def _execute_feed_refresh():
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
     succeeded_sources = partial_sources = source_unrecognized = source_invalid = 0
-    source_entries = usable_entries = score_deferred = 0
-    score_terminal_unscored = entry_errors = rss_overflow = rss_overflow_unadmitted = deferred_unadmitted = 0
+    source_entries = usable_entries = score_deferred = score_terminal_unscored = 0
+    totals = dict.fromkeys((
+        "entry_errors", "score_deferred_unadmitted", "rss_overflow_seen",
+        "rss_overflow_pending", "rss_overflow_unadmitted",
+    ), 0)
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
     logger.info("[Refresh] refresh_id=%s", refresh_id)
@@ -219,11 +222,9 @@ def _execute_feed_refresh():
                 source_entries += int(stats.get("source_entries", 0))
                 usable_entries += int(stats.get("usable_entries", 0))
                 score_deferred += int(stats.get("score_deferred", 0))
-                deferred_unadmitted += int(stats.get("score_deferred_unadmitted", 0))
                 score_terminal_unscored += int(stats.get("score_terminal_unscored", 0))
-                entry_errors += int(stats.get("entry_errors", 0))
-                rss_overflow += int(stats.get("rss_overflow_pending", 0))
-                rss_overflow_unadmitted += int(stats.get("rss_overflow_unadmitted", 0))
+                for key in totals:
+                    totals[key] += int(stats.get(key, 0))
                 if incomplete and not error:
                     partial_sources += 1
                 if error or incomplete:
@@ -264,13 +265,10 @@ def _execute_feed_refresh():
             "source_invalid_entries": source_invalid,
             "source_entries": source_entries, "usable_entries": usable_entries,
             "score_deferred_entries": score_deferred,
-            "score_deferred_unadmitted": deferred_unadmitted,
-            "entry_errors": entry_errors,
-            "rss_overflow_pending": rss_overflow,
-            "rss_overflow_unadmitted": rss_overflow_unadmitted,
             "score_terminal_unscored_entries": score_terminal_unscored,
             "failures": failures,
             "score_continuations": continuations,
+            **totals,
         }
         # The source pull can be complete while scoring is still queued.  Keep
         # the partial status for scoring, but advance the full-refresh clock

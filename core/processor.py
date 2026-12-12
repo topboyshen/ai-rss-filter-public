@@ -7,7 +7,7 @@ import threading
 import uuid
 from copy import copy, deepcopy
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -27,6 +27,7 @@ from utils.helpers import (
     clean_title_for_compare, max_entries_for_feed_url,
     normalize_direction, direction_emoji, plain_text_from_markup,
 )
+from core.relevance import is_explicitly_irrelevant
 from core.scorer import (
     ScoreFlightRetryable,
     Scorer,
@@ -663,41 +664,9 @@ def _signal_selected(score, aggregation_threshold, non_substantive, content_capp
     return float(score) >= float(aggregation_threshold)
 
 
-def _build_backtest_signal_snapshot(
-    *,
-    entry,
-    raw_title: str,
-    score: float,
-    tag: str,
-    logic: str,
-    summary: str,
-    direction: str,
-    score_path: str,
-    score_confidence: float,
-    strategy_version: str,
-    feed_url: str,
-    scored_at: int,
-    cfg: dict,
-    is_similarity_copy: bool = False,
-    content_capped: bool = False,
-    revision_key: str = "base",
-    signal_stage: str = "base",
-    auto_revision: bool = False,
-    require_insert: bool = False,
-    frozen_signal: Optional[dict] = None,
-    independence_key: str = "",
-) -> dict:
-    """Build a point-in-time signal snapshot without I/O or model calls."""
-    article = {
-        "title": raw_title,
-        "raw_title": raw_title,
-        "tag": tag,
-        "logic": logic,
-        "summary": summary,
-        "direction": direction,
-    }
-    frozen_signal = frozen_signal or {}
-    event_id, event_version = _entry_event_identity(entry, frozen_signal)
+def _signal_mapping_snapshot(article: dict, frozen_signal: dict) -> tuple[dict, str, str]:
+    """Reuse a frozen mapping verbatim or map only the publisher title."""
+    raw_title, tag = article["raw_title"], article["tag"]
     if frozen_signal:
         mapping = {
             "mapped_theme": str(frozen_signal.get("mapped_theme") or ""),
@@ -733,6 +702,45 @@ def _build_backtest_signal_snapshot(
         except Exception:
             event_key = ""
         mapping_version = get_mapping_version()
+    return mapping, event_key, mapping_version
+
+
+def _build_backtest_signal_snapshot(
+    *,
+    entry,
+    raw_title: str,
+    score: float,
+    tag: str,
+    logic: str,
+    summary: str,
+    direction: str,
+    score_path: str,
+    score_confidence: float,
+    strategy_version: str,
+    feed_url: str,
+    scored_at: int,
+    cfg: dict,
+    is_similarity_copy: bool = False,
+    content_capped: bool = False,
+    revision_key: str = "base",
+    signal_stage: str = "base",
+    auto_revision: bool = False,
+    require_insert: bool = False,
+    frozen_signal: Optional[dict] = None,
+    independence_key: str = "",
+) -> dict:
+    """Build a point-in-time signal snapshot without I/O or model calls."""
+    article = {
+        "title": raw_title,
+        "raw_title": raw_title,
+        "tag": tag,
+        "logic": logic,
+        "summary": summary,
+        "direction": direction,
+    }
+    frozen_signal = frozen_signal or {}
+    event_id, event_version = _entry_event_identity(entry, frozen_signal)
+    mapping, event_key, mapping_version = _signal_mapping_snapshot(article, frozen_signal)
     aggregation_threshold = _aggregation_threshold_for_feed(cfg, feed_url)
     non_substantive = score_path in NON_SUBSTANTIVE_SCORE_PATHS
     published_at = _parsed_entry_timestamp(entry)
@@ -792,7 +800,10 @@ def _build_backtest_signal_snapshot(
             or ""
         ),
         "aggregation_threshold": float(aggregation_threshold),
-        "selected": _signal_selected(score, aggregation_threshold, non_substantive, content_capped),
+        "selected": _signal_selected(
+            score, aggregation_threshold, non_substantive,
+            content_capped or is_explicitly_irrelevant(tag, logic),
+        ),
         "is_similarity_copy": bool(is_similarity_copy),
     }
     if auto_revision:
@@ -809,35 +820,23 @@ def _irrelevance_floor_for_feed(cfg: dict, feed_url: str = "") -> float:
 
 
 def _cap_irrelevant_high_score(score: float, tag: str, logic: str, cfg: Optional[dict] = None, feed_url: str = "") -> Tuple[float, str, str]:
-    """防止 LLM 将明确无关内容打成异常高分；宏观源只降到底线，不一刀切打死。"""
+    """Apply the configured feed floor before time weighting."""
     cfg = cfg or {}
     tag_text = (tag or "").strip()
     logic_text = (logic or "").strip()
-    normalized_tag = re.sub(r"\s+", "", tag_text)
-    normalized_logic = re.sub(r"\s+", "", logic_text)
-
-    explicit_irrelevant_tags = {
-        "无关",
-        "不相关",
-        "无相关",
-        "无相关标签",
-        "无A股相关",
-        "非A股相关",
-        "无市场相关性",
-    }
-    explicit_irrelevant_logic = (
-        "无相关" in normalized_logic
-        or "无相关性" in normalized_logic
-        or "与A股无关" in normalized_logic
-        or "与市场无关" in normalized_logic
-        or "不具备A股相关性" in normalized_logic
-    )
-    irrelevant = normalized_tag in explicit_irrelevant_tags or explicit_irrelevant_logic
+    irrelevant = is_explicitly_irrelevant(tag_text, logic_text)
     floor = _irrelevance_floor_for_feed(cfg, feed_url)
     trigger_score = max(6.0, floor)
     if irrelevant and score > trigger_score:
         return floor, tag_text or "无相关", logic_text or f"明确无相关内容，按源策略降至{floor:.1f}"
     return score, tag, logic
+
+
+def _irrelevance_ceiling(cfg, feed_url):
+    # Keep one displayed score step below every decision threshold. A zero
+    # threshold still requires an explicit veto at each action boundary.
+    thresholds = DB.get_feed_thresholds(cfg, feed_url)
+    return max(0.0, round(min(thresholds.values()) - 0.1, 4))
 
 
 _LOW_VALUE_ANNOUNCEMENT_TITLE = re.compile(
@@ -906,6 +905,8 @@ def _apply_score_adjustments(score, tag, logic, cfg, feed_url, raw_title, non_su
     if score >= 0 and time_bonus != 0:
         score = min(10.0, max(0.0, score + time_bonus))
         logger.info("[TimeWeight] '%s' %s bonus %+.1f -> %.1f", raw_title[:40], time_label, time_bonus, score)
+    if is_explicitly_irrelevant(tag, logic):
+        score = min(score, _irrelevance_ceiling(cfg, feed_url))
     before_low_value_cap = score
     score, tag, logic = _cap_low_value_announcement(score, tag, logic, raw_title, raw_summary)
     # The low-value cap only lowers a score to _LOW_VALUE_CAP.  Report that it
@@ -1234,7 +1235,7 @@ def _ledger_verdict_outcome(ctx, verdict):
 
 
 def _reuse_cached_entry(ctx, cached, meta):
-    title, raw_title_cached, score, _tag, _logic, _created_at, summary = cached[:7]
+    title, raw_title_cached, score, tag, logic, _created_at, summary = cached[:7]
     path = meta["score_path"]
     if path not in RECOGNIZED_SCORE_PATHS or (
         path != "similarity" and path not in NON_SUBSTANTIVE_SCORE_PATHS
@@ -1244,11 +1245,12 @@ def _reuse_cached_entry(ctx, cached, meta):
         if reason:
             return None, reason
         raise ValueError("cached score lacks a verifiable verdict")
+    irrelevant = is_explicitly_irrelevant(tag, logic)
     _refresh_cached_entry_origin(
         ctx.entry,
         ctx.cfg,
         ctx.feed_url,
-        score=score,
+        score=None if irrelevant else score,
         score_path=path,
         strategy_version=meta["strategy_version"],
     )
@@ -1256,7 +1258,7 @@ def _reuse_cached_entry(ctx, cached, meta):
     # independent article or a fresh backtest sample.
     if path == "similarity":
         return None, "similarity"
-    if path in NON_SUBSTANTIVE_SCORE_PATHS:
+    if irrelevant or path in NON_SUBSTANTIVE_SCORE_PATHS:
         return None, "filtered"
     if score is not None and score >= ctx.pass_threshold:
         ctx.entry.title = plain_text_from_markup(title)
@@ -1322,6 +1324,9 @@ def _persist_similar_entry(ctx, similar_info, notify_threshold):
     entry, cfg, raw_title, feed_url = ctx.entry, ctx.cfg, ctx.raw_title, ctx.feed_url
     score, tag, logic = (similar_info[key] for key in ("score", "tag", "logic"))
     direction = similar_info["direction"]
+    irrelevant = is_explicitly_irrelevant(tag, logic)
+    if irrelevant:
+        score = min(score, _irrelevance_ceiling(cfg, feed_url))
     if ctx.quality_repair and not _is_usable_quality_repair_result(
         score=score,
         tag=tag,
@@ -1370,7 +1375,9 @@ def _persist_similar_entry(ctx, similar_info, notify_threshold):
         logic,
         summary,
         feed_url=feed_url,
-        telegram_notice=prepare_telegram_notice(raw_title, entry.link, score, tag, logic, cfg, effective_notify),
+        telegram_notice=None if irrelevant else prepare_telegram_notice(
+            raw_title, entry.link, score, tag, logic, cfg, effective_notify,
+        ),
         score_path="similarity",
         prompt_key=ctx.prompt_name,
         model_name="",
@@ -1391,7 +1398,7 @@ def _persist_similar_entry(ctx, similar_info, notify_threshold):
                 "independence_key": event_id,
             }
         )
-    if score >= effective_notify:
+    if not irrelevant and score >= effective_notify:
         send_telegram_notification(
             raw_title, entry.link, score, tag, logic, cfg, effective_notify, True
         )
@@ -1958,7 +1965,7 @@ _entry_link_slots_guard = threading.Lock()
 
 
 @contextmanager
-def _entry_link_single_flight(link: str, coordination_deadline: Optional[float] = None):
+def _entry_link_single_flight(link: str, coordination_deadline: Optional[float] = None, *, wait=True):
     key = str(link or "").strip()
     if not key:
         yield
@@ -1973,19 +1980,16 @@ def _entry_link_single_flight(link: str, coordination_deadline: Optional[float] 
         wait_seconds = min(
             wait_seconds, max(0.0, coordination_deadline - time.monotonic())
         )
-    acquired = slot[0].acquire(timeout=wait_seconds)
-    if not acquired:
-        with _entry_link_slots_guard:
-            slot[1] -= 1
-            if slot[1] <= 0 and _entry_link_slots.get(key) is slot:
-                del _entry_link_slots[key]
-        raise ScoringTransportRetryable(
-            key, 0, "score deferred: same-link wait timed out"
-        )
+    acquired = slot[0].acquire(timeout=wait_seconds if wait else 0)
     try:
-        yield
+        if wait and not acquired:
+            raise ScoringTransportRetryable(
+                key, 0, "score deferred: same-link wait timed out"
+            )
+        yield acquired
     finally:
-        slot[0].release()
+        if acquired:
+            slot[0].release()
         with _entry_link_slots_guard:
             slot[1] -= 1
             if slot[1] <= 0 and _entry_link_slots.get(key) is slot:
@@ -2310,7 +2314,7 @@ def _process_entry_phases(
         cfg, feed_url, notify_threshold, ctx.raw_title
     )
     meta, scored_at = _entry_score_metadata(ctx, result)
-    if non_substantive or result.score < ctx.pass_threshold:
+    if non_substantive or result.score < ctx.pass_threshold or is_explicitly_irrelevant(result.tag, result.logic):
         return _persist_filtered_entry(ctx, result, meta, scored_at)
     return _persist_scored_entry(
         ctx,
@@ -2332,7 +2336,11 @@ def _resume_natural_write(ctx):
     meta, snapshot = deepcopy(pending["meta"]), deepcopy(pending["snapshot"])
     scored_at = pending["scored_at"]
     snapshot["available_at"] = max(scored_at, int(time.time()))
-    if pending["kind"] == "filtered":
+    # A pending write may have been frozen before irrelevance became a veto.
+    irrelevant = is_explicitly_irrelevant(result.tag, result.logic)
+    if irrelevant:
+        snapshot["selected"] = False
+    if pending["kind"] == "filtered" or irrelevant:
         outcome = _commit_filtered_entry(ctx, result, meta, scored_at, snapshot)
     else:
         outcome = _commit_scored_entry(
@@ -2473,35 +2481,78 @@ def _plan_feed_batch(valid_entries, target_url, cfg, stats):
 
 
 def _feed_overflow_outcome(item, prompt, cfg, source, capture):
-    result, reason = _reuse_feed_tail_entry(item, cfg, source)
-    if reason == "rss_overflow":
-        _, _, rejected = _normalize_entry_source(copy(item), cfg)
-        state = natural_scoring.overflow_state(
-            item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""),
-            capture=capture, source_rejection=rejected,
-        )
-        # An independent scorer can commit without touching the journal. Read
-        # the actual decision after admission, even for newly queued inputs.
-        result, reason = _reuse_feed_tail_entry(item, cfg, source)
-        if reason == "rss_overflow":
-            if state != "completed":
-                return None, state
-            return None, rejected or "missing_cached_verdict"
-    if capture and reason in ("cache", "filtered", "similarity", "quality_quarantine"):
-        natural_scoring.finish_unattempted_overflow(cfg, item["link"])
-    return result, reason
+    """Apply the same admission and final reread to a single overflow item."""
+    return _resolve_feed_overflow([item], prompt, cfg, source, capture)[item["link"]]
+
+
+def _admit_feed_overflow(cfg, submissions):
+    """Share the scorer's link guard and transfer spent rounds before journal admission."""
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    ready = {}
+    with ExitStack() as guards:
+        for link, payload in submissions.items():
+            # Never wait on an executing scorer or hold a journal lock here.
+            # A busy identity stays unadmitted until the post-admission reread.
+            if guards.enter_context(_entry_link_single_flight(link, wait=False)):
+                ready[link] = payload
+        if not ready:
+            return {}
+        with _transport_retry_lock:
+            attempts = {
+                link: _transport_retry_counts.get((strategy, link), _TransportRetry()).attempts
+                for link in ready
+            }
+        return natural_scoring.admit_overflow(cfg, ready, initial_attempts=attempts)
+
+
+def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
+    """Keep database reads outside the journal's batched admission lock."""
+    outcomes, submissions, unresolved = {}, {}, []
+    for item in tail:
+        try:
+            result, reason = _reuse_feed_tail_entry(item, cfg, source)
+            if reason != "rss_overflow":
+                outcomes[item["link"]] = (result, reason)
+                continue
+            _, _, rejected = _normalize_entry_source(copy(item), cfg)
+            state = natural_scoring.overflow_state(
+                item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""),
+                capture=capture, source_rejection=rejected, submissions=submissions,
+            )
+            unresolved.append((item, state, rejected))
+        except Exception:
+            logger.exception("Overflow entry read failed")
+            outcomes[item["link"]] = (None, "missing_cached_verdict")
+
+    admitted = _admit_feed_overflow(cfg, submissions) if submissions else {}
+    # A scorer can commit independently between the first read and admission.
+    for item, state, rejected in unresolved:
+        try:
+            result, reason = _reuse_feed_tail_entry(item, cfg, source)
+            if reason == "rss_overflow":
+                reason = admitted.get(item["link"], state)
+                if reason == "completed":
+                    reason = rejected or "missing_cached_verdict"
+            outcomes[item["link"]] = (result, reason)
+        except Exception:
+            logger.exception("Overflow verdict recheck failed")
+            outcomes[item["link"]] = (None, "missing_cached_verdict")
+    if capture:
+        for link, (_, reason) in outcomes.items():
+            if reason in ("cache", "filtered", "similarity", "quality_quarantine"):
+                natural_scoring.finish_unattempted_overflow(cfg, link)
+    return outcomes
 
 
 def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, scores, *, capture):
     """Resolve every tail item after the capped batch, without model calls."""
-    source = DB.canonical_feed_url(cfg, target_url)
     stats.update(rss_overflow_pending=0, rss_overflow_unadmitted=0)
+    if not tail:
+        return
+    source = DB.canonical_feed_url(cfg, target_url)
+    outcomes = _resolve_feed_overflow(tail, prompt, cfg, source, capture)
     for item in tail:
-        try:
-            result, reason = _feed_overflow_outcome(item, prompt, cfg, source, capture)
-        except Exception:
-            logger.exception("Overflow entry read failed")
-            result, reason = None, "missing_cached_verdict"
+        result, reason = outcomes[item["link"]]
         if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
             stats["rss_overflow_pending"] += 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
@@ -2516,7 +2567,7 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
 def _reuse_feed_tail_entry(entry, cfg, feed_url):
     """Read the committed verdict after the head finishes, without scoring."""
     cached = DB.get_cached_entry(entry["link"])
-    strategy = cfg["scoring_strategy_version"]
+    strategy = str(cfg.get("scoring_strategy_version") or "")
     if cached is None or len(cached) <= 7 or cached[7] != strategy:
         verdict = DB.get_latest_signal_verdict(entry["link"], strategy)
         if verdict is None:
@@ -2655,11 +2706,9 @@ def process_feed(
                     notify_threshold=notify_threshold, similarity_identity=similarity_identity,
                 )
             except EventCoreConflictError as exc:
-                logger.info(
-                    "Frozen score-path conflict for %s: %s",
-                    str(getattr(e, "link", "") or "")[:160],
-                    type(exc).__name__,
-                )
+                stats["entry_errors"] += 1
+                error_msg = type(exc).__name__
+                logger.warning("Frozen score-path conflict (%s)", error_msg)
                 continue
             except Exception as exc:
                 stats["entry_errors"] += 1
@@ -2672,9 +2721,10 @@ def process_feed(
                     and not natural_scoring.deferral_is_durable(cfg, e["link"])):
                 stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
     stats["api_calls"] = llm_calls.total
-    _record_feed_overflow(tail, prompt_text, cfg, target_url, stats, passed_entries, scores, capture=persist_deferred)
+    _record_feed_overflow(
+        tail, prompt_text, cfg, target_url, stats, passed_entries, scores, capture=persist_deferred,
+    )
 
-    # \u6700\u7ec8\u53bb\u91cd\uff1a\u6309\u539f\u59cb\u6807\u9898\u53bb\u91cd\uff0c\u4fdd\u7559 score \u6700\u9ad8\u7684\uff08\u9632\u6b62\u591a\u6e90\u5e76\u53d1\u5904\u7406\u65f6\u7684\u8fb9\u754c\u6761\u4ef6\u7ade\u6001\uff09
     if stats["total"] and stats["entry_errors"] == stats["total"]:
         duration_ms = int((time.time() - start_time) * 1000)
         stats["duration_ms"] = duration_ms
@@ -2701,7 +2751,6 @@ def process_feed(
         return [], stats, error_msg, feed_title
 
     passed_entries = _distinct_feed_results(passed_entries)
-
     stats["passed"] = len(passed_entries)
     duration_ms = int((time.time() - start_time) * 1000)
     stats["duration_ms"] = duration_ms

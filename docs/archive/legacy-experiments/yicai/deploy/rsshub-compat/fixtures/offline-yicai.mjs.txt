@@ -1,0 +1,52 @@
+// Execute the exact frozen latest handler with only fetch/route-limit isolated.
+// This harness does not emulate RSSHub cache, middleware, HTTP or retries.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { SourceTextModule, SyntheticModule } from 'node:vm';
+import { patchModule } from '../patch.mjs';
+
+const input = JSON.parse(readFileSync(0, 'utf8'));
+const fixtures = JSON.parse(readFileSync(new URL('./candidate-modules.json', import.meta.url)));
+const name = 'yicai-latest-CkhpqUUe.mjs';
+const compiled = Buffer.from(fixtures[name]);
+const source = input.unpatched ? compiled : patchModule(name, compiled);
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const calls = [];
+const requests = input.requests ?? [{ items: [] }];
+let nextRequest = 0;
+const dependencies = {
+  './route-limit-BCAfTOfE.mjs': { t: (context, fallback) => context.limit ?? fallback },
+  './yicai-utils-CJpOKEQb.mjs': { a: 'https://www.yicai.com', i: async url => {
+    const index = nextRequest++;
+    const request = requests[index];
+    if (!request) throw Error('unexpected repeated upstream call');
+    calls.push({ request_index: index, url });
+    if (request.delay_ms) await new Promise(resolve => setTimeout(resolve, request.delay_ms));
+    if (request.error) {
+      const error = new Error(request.error.message);
+      error.name = request.error.name;
+      throw error;
+    }
+    return structuredClone(request.items);
+  } },
+};
+const module = new SourceTextModule(source.toString('utf8'));
+await module.link(async specifier => {
+  const exports = dependencies[specifier];
+  if (!exports) throw Error('unexpected isolated dependency: ' + specifier);
+  return new SyntheticModule(Object.keys(exports), function () {
+    for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
+  });
+});
+await module.evaluate();
+const outcomes = await Promise.all(requests.map(async request => {
+  try {
+    return { ok: true, result: await module.namespace.route.handler({ limit: request.limit }) };
+  } catch (error) {
+    return { ok: false, error_name: error.name, error_message: error.message };
+  }
+}));
+const { handler: _handler, ...metadata } = module.namespace.route;
+console.log(JSON.stringify({ outcomes, calls, metadata,
+  source_sha256: sha(compiled), executed_sha256: sha(source),
+  proof_scope: 'compiled handler only; no HTTP/cache behavior asserted' }));

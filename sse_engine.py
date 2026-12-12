@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from core.config import load_config
 from core.briefing_copies import display_copy_key
+from core.relevance import is_explicitly_irrelevant
 from core.digest_engine import dedupe_articles, enrich_article_analysis
 from scoring_provenance import (
     NON_SUBSTANTIVE_SCORE_PATHS,
@@ -266,6 +267,7 @@ def _card_ingest_time_label(time_ts, *, now_ts: Optional[int] = None) -> str:
 
 
 NEUTRAL_EVIDENCE_HINTS = {
+    "insufficient": "来源信息不足，未形成有效评分",
     "theme": "保守处理说明：主题关联未通过现有来源校验",
     "facts": "保守处理说明：事实表述未通过现有来源校验",
     "contract": "保守处理说明：输出格式或字段未通过校验",
@@ -315,7 +317,8 @@ def _entry_matches_public_contract(entry: dict, cfg: dict) -> bool:
         "quality_quarantine",
     }:
         return False
-    if str(entry.get("raw_tag", entry.get("tag")) or "") in IRRELEVANT_TAGS:
+    tag = str(entry.get("raw_tag", entry.get("tag")) or "")
+    if tag in IRRELEVANT_TAGS or is_explicitly_irrelevant(tag, entry.get("logic")):
         return False
     return _strategy_version_matches(cfg, entry.get("strategy_version"))
 
@@ -1005,14 +1008,15 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
         for url in feed_urls
     }
 
-    def eligible(raw_title, title, logic, score, feed_url):
+    def eligible(raw_title, title, tag, logic, score, feed_url):
         try:
             score = float(score)
         except (TypeError, ValueError, OverflowError):
             return False
         threshold = thresholds.get(feed_url)
         if (threshold is None or not math.isfinite(score)
-                or not 0 <= score <= 10 or score < threshold):
+                or not 0 <= score <= 10 or score < threshold
+                or is_explicitly_irrelevant(tag, logic)):
             return False
         raw_title = plain_text_from_markup(raw_title or "")
         title = _preferred_card_title(raw_title, title or "")
@@ -1020,13 +1024,13 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
             "raw_title": raw_title, "title": title, "logic": logic or "",
         })
 
-    conn.create_function("realtime_eligible", 5, eligible)
+    conn.create_function("realtime_eligible", 6, eligible)
     conn.create_function("realtime_copy_key", 6, _display_copy_partition)
     return conn.execute(f"""
         WITH RECURSIVE candidates AS ({query}), eligible AS (
             SELECT *, created_at >= ? AS fresh_window
             FROM candidates
-            WHERE realtime_eligible(raw_title, title, logic, score, feed_url)
+            WHERE realtime_eligible(raw_title, title, tag, logic, score, feed_url)
         ), {_realtime_identity_ctes(has_event_graph)}, owners AS (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY selection_identity

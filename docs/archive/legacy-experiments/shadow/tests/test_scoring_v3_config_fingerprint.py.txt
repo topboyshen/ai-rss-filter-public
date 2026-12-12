@@ -1,0 +1,652 @@
+import importlib
+import re
+from pathlib import Path
+
+import pytest
+
+
+config_module = importlib.import_module("core.config")
+
+_FROZEN_PRE_V3_EFFECTIVE_VERSION = "example-v2:000000000000"
+
+
+_V2_CODE = {
+    "processor.py": "PROCESSOR = 'v2'\n",
+    "scorer.py": "SCORER = 'v2'\n",
+    "prompts.py": "PROMPTS = 'v2'\n",
+    "radar.py": "RADAR = 'v2'\n",
+    "user_feedback.py": "FEEDBACK = 'v2'\n",
+}
+
+
+def _project_tree(
+    root: Path,
+    *,
+    v3_files: list[tuple[str, str]] | None = None,
+) -> Path:
+    core = root / "core"
+    core.mkdir(parents=True)
+    (core / "config.py").write_text("# test anchor\n", encoding="utf-8")
+    for name, contents in _V2_CODE.items():
+        (core / name).write_text(contents, encoding="utf-8")
+    if v3_files is not None:
+        v3 = core / "scoring_v3"
+        v3.mkdir()
+        for name, contents in v3_files:
+            (v3 / name).write_text(contents, encoding="utf-8")
+    services = root / "services"
+    services.mkdir()
+    return core / "config.py"
+
+
+@pytest.mark.parametrize(
+    ("key", "before", "after"),
+    [
+        (
+            "two_stage_scoring",
+            {"enabled": False, "stage2_min_score": 6.5},
+            {"enabled": True, "stage2_min_score": 6.5},
+        ),
+        (
+            "irrelevance_policy",
+            {"default_floor": 4.0},
+            {"default_floor": 5.0},
+        ),
+    ],
+)
+def test_v2_fingerprint_covers_scoring_behavior_config(key, before, after):
+    assert config_module._strategy_fingerprint(
+        {"scoring_strategy_fingerprint_schema": 2, key: before}
+    ) != config_module._strategy_fingerprint(
+        {"scoring_strategy_fingerprint_schema": 2, key: after}
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "before", "after"),
+    [
+        ("two_stage_scoring", {"enabled": False}, {"enabled": True}),
+        ("irrelevance_policy", {"default_floor": 4.0}, {"default_floor": 5.0}),
+    ],
+)
+def test_v2_schema_one_preserves_the_frozen_production_identity(key, before, after):
+    assert config_module._strategy_fingerprint(
+        {key: before}
+    ) == config_module._strategy_fingerprint({key: after})
+
+
+@pytest.mark.parametrize("value", [True, 0, 3, "2", None])
+def test_v2_fingerprint_schema_rejects_ambiguous_values(value):
+    with pytest.raises(ValueError, match="must be 1 or 2"):
+        config_module._strategy_fingerprint(
+            {"scoring_strategy_fingerprint_schema": value}
+        )
+
+
+def test_v2_schema_one_compatibility_projects_only_an_exact_known_code_state(
+    monkeypatch,
+):
+    legacy = "1" * 12
+    current = "2" * 64
+    monkeypatch.setattr(config_module, "_strategy_code_digest", lambda: legacy * 5 + "1" * 4)
+    expected = config_module._strategy_fingerprint({"threshold": {"pass": 7}})
+
+    monkeypatch.setattr(config_module, "_strategy_code_digest", lambda: current)
+    projected = config_module._strategy_fingerprint(
+        {
+            "threshold": {"pass": 7},
+            "scoring_strategy_fingerprint_schema": 1,
+            "scoring_strategy_code_compatibility": {
+                "expected_current": current,
+                "projected_legacy": legacy,
+            },
+        }
+    )
+
+    assert projected == expected
+
+
+def test_v2_schema_one_compatibility_fails_closed_on_any_code_drift(monkeypatch):
+    monkeypatch.setattr(
+        config_module, "_strategy_code_digest", lambda: "3" * 64
+    )
+
+    with pytest.raises(ValueError, match="code changed"):
+        config_module._strategy_fingerprint(
+            {
+                "scoring_strategy_code_compatibility": {
+                    "expected_current": "2" * 64,
+                    "projected_legacy": "1" * 12,
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize("filename", sorted(_V2_CODE))
+def test_v2_schema_one_compatibility_rejects_one_byte_drift_in_every_source(
+    tmp_path, monkeypatch, filename
+):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    expected_current = config_module._strategy_code_digest()
+    cfg = {
+        "scoring_strategy_code_compatibility": {
+            "expected_current": expected_current,
+            "projected_legacy": "1" * 12,
+        }
+    }
+    config_module._strategy_fingerprint(cfg)
+
+    target = tmp_path / "core" / filename
+    target.write_text(target.read_text(encoding="utf-8") + "#", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="code changed"):
+        config_module._strategy_fingerprint(cfg)
+
+
+@pytest.mark.parametrize("filename", sorted(_V2_CODE))
+def test_v2_schema_two_tracks_one_byte_drift_in_every_source(
+    tmp_path, monkeypatch, filename
+):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    cfg = {"scoring_strategy_fingerprint_schema": 2}
+    first = config_module._strategy_fingerprint(cfg)
+
+    target = tmp_path / "core" / filename
+    target.write_text(target.read_text(encoding="utf-8") + "#", encoding="utf-8")
+
+    assert config_module._strategy_fingerprint(cfg) != first
+
+
+def test_v2_compatibility_digest_canonicalizes_lf_and_crlf(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    for filename, contents in _V2_CODE.items():
+        (tmp_path / "core" / filename).write_bytes(contents.encode("utf-8"))
+    expected_current = config_module._strategy_code_digest()
+    cfg = {
+        "scoring_strategy_code_compatibility": {
+            "expected_current": expected_current,
+            "projected_legacy": "1" * 12,
+        }
+    }
+    projected = config_module._strategy_fingerprint(cfg)
+
+    for filename in _V2_CODE:
+        target = tmp_path / "core" / filename
+        target.write_bytes(target.read_bytes().replace(b"\n", b"\r\n"))
+
+    assert config_module._strategy_code_digest() == expected_current
+    assert config_module._strategy_fingerprint(cfg) == projected
+
+
+@pytest.mark.parametrize(
+    "compatibility",
+    [
+        {},
+        {"expected_current": "2" * 64},
+        {"expected_current": "2" * 64, "projected_legacy": "not-a-hash"},
+        {
+            "expected_current": "2" * 64,
+            "projected_legacy": "1" * 12,
+            "extra": "3" * 12,
+        },
+    ],
+)
+def test_v2_schema_one_compatibility_rejects_ambiguous_contracts(
+    monkeypatch, compatibility
+):
+    monkeypatch.setattr(
+        config_module, "_strategy_code_digest", lambda: "2" * 64
+    )
+
+    with pytest.raises(ValueError, match="scoring_strategy_code_compatibility"):
+        config_module._strategy_fingerprint(
+            {"scoring_strategy_code_compatibility": compatibility}
+        )
+
+
+def test_v2_schema_two_rejects_a_stale_compatibility_projection(monkeypatch):
+    monkeypatch.setattr(
+        config_module, "_strategy_code_digest", lambda: "2" * 64
+    )
+
+    with pytest.raises(ValueError, match="only valid with fingerprint schema 1"):
+        config_module._strategy_fingerprint(
+            {
+                "scoring_strategy_fingerprint_schema": 2,
+                "scoring_strategy_code_compatibility": {
+                    "expected_current": "2" * 64,
+                    "projected_legacy": "1" * 12,
+                },
+            }
+        )
+
+
+def test_repository_shadow_release_preserves_the_pre_v3_v2_identity():
+    project_root = Path(config_module.__file__).resolve().parents[1]
+    cfg = config_module.yaml.safe_load(
+        (project_root / "config.yaml").read_text(encoding="utf-8")
+    )
+
+    assert config_module._strategy_code_digest() == cfg[
+        "scoring_strategy_code_compatibility"
+    ]["expected_current"]
+    assert (
+        f"{cfg['scoring_strategy_version']}:"
+        f"{config_module._strategy_fingerprint(cfg)}"
+        == _FROZEN_PRE_V3_EFFECTIVE_VERSION
+    )
+
+
+def test_shadow_operations_change_neither_v2_nor_v3_contract_fingerprint(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path / "project", v3_files=[])
+    config_file = tmp_path / "config.yaml"
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    monkeypatch.setattr(config_module, "CONFIG_PATH", str(config_file))
+    config_file.write_text(
+        "scoring_strategy_version: manual-v2\n"
+        "threshold:\n  pass: 7\n"
+        "scoring_v3:\n"
+        "  contract:\n    contract_version: v3\n"
+        "  shadow:\n    enabled: false\n    sample_rate: 0\n",
+        encoding="utf-8",
+    )
+    first = config_module.load_config()
+
+    config_file.write_text(
+        "scoring_strategy_version: manual-v2\n"
+        "threshold:\n  pass: 7\n"
+        "scoring_v3:\n"
+        "  contract:\n    contract_version: v3\n"
+        "  shadow:\n    enabled: true\n    sample_rate: 0.25\n",
+        encoding="utf-8",
+    )
+    second = config_module.load_config()
+
+    assert first["scoring_strategy_fingerprint"] == second[
+        "scoring_strategy_fingerprint"
+    ]
+    assert first["scoring_strategy_version"] == second["scoring_strategy_version"]
+    assert first["scoring_strategy_version"].startswith("manual-v2:")
+    assert first["scoring_v3_fingerprint"] == second["scoring_v3_fingerprint"]
+
+
+def test_v3_contract_change_changes_only_v3_fingerprint(tmp_path, monkeypatch):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    first = {
+        "threshold": {"pass": 7},
+        "scoring_v3": {"contract": {"policy_version": "v1"}},
+    }
+    second = {
+        "threshold": {"pass": 7},
+        "scoring_v3": {"contract": {"policy_version": "v2"}},
+    }
+
+    assert config_module._strategy_fingerprint(first) == config_module._strategy_fingerprint(second)
+    assert config_module._scoring_v3_fingerprint(first) != config_module._scoring_v3_fingerprint(second)
+
+
+def test_selected_v3_model_semantics_change_v3_fingerprint(tmp_path, monkeypatch):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    contract = {
+        "routes": {
+            "primary": {"backend": "candidate"},
+            "reviewer": {"backend": "reviewer"},
+        }
+    }
+    first = {
+        "scoring_v3": {"contract": contract},
+        "llm": [
+            {"name": "candidate", "model": "model-v1", "timeout": 10},
+            {"name": "reviewer", "model": "review-v1"},
+        ],
+    }
+    second = {
+        "scoring_v3": {"contract": contract},
+        "llm": [
+            {"name": "candidate", "model": "model-v2", "timeout": 60},
+            {"name": "reviewer", "model": "review-v1"},
+        ],
+    }
+
+    assert config_module._scoring_v3_fingerprint(first) != config_module._scoring_v3_fingerprint(second)
+
+
+def test_v3_fingerprint_normalizes_selected_backend_names_like_runtime(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    contract = {
+        "routes": {
+            "primary": {"backend": " candidate "},
+            "reviewer": {"backend": "reviewer"},
+        }
+    }
+    first = {
+        "scoring_v3": {"contract": contract},
+        "llm": [
+            {"name": " candidate ", "model": "model-v1"},
+            {"name": "reviewer", "model": "review-v1"},
+        ],
+    }
+    second = {
+        "scoring_v3": {"contract": contract},
+        "llm": [
+            {"name": "candidate", "model": "model-v2"},
+            {"name": "reviewer", "model": "review-v1"},
+        ],
+    }
+
+    assert config_module._scoring_v3_fingerprint(
+        first
+    ) != config_module._scoring_v3_fingerprint(second)
+
+
+def test_v3_provider_operational_tuning_does_not_change_contract_fingerprint(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    contract = {"routes": {"primary": {"backend": "candidate"}}}
+    first = {
+        "scoring_v3": {"contract": contract},
+        "llm": [{"name": "candidate", "model": "model-v1", "timeout": 10}],
+    }
+    second = {
+        "scoring_v3": {"contract": contract},
+        "llm": [{
+            "name": "candidate",
+            "model": "model-v1",
+            "timeout": 60,
+            "rate_limit": 9,
+            "api_key": "different-secret-placeholder",
+        }],
+    }
+
+    assert config_module._scoring_v3_fingerprint(first) == config_module._scoring_v3_fingerprint(second)
+
+
+def test_disabled_reviewer_configuration_does_not_change_v3_fingerprint(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    first = {
+        "scoring_v3": {
+            "contract": {
+                "routes": {
+                    "primary": {"backend": "candidate"},
+                    "reviewer": {"backend": "reviewer-a"},
+                },
+                "review": {
+                    "enabled": False,
+                    "boundary_min": 1.0,
+                    "boundary_max": 2.0,
+                    "max_delta": 0.1,
+                },
+            }
+        },
+        "llm": [
+            {"name": "candidate", "model": "primary-v1"},
+            {"name": "reviewer-a", "model": "unused-a"},
+        ],
+    }
+    second = {
+        "scoring_v3": {
+            "contract": {
+                "routes": {
+                    "primary": {"backend": "candidate"},
+                    "reviewer": {"backend": "reviewer-b"},
+                },
+                "review": {
+                    "enabled": False,
+                    "boundary_min": 7.0,
+                    "boundary_max": 9.0,
+                    "max_delta": 2.0,
+                },
+            }
+        },
+        "llm": [
+            {"name": "candidate", "model": "primary-v1"},
+            {"name": "reviewer-b", "model": "unused-b"},
+        ],
+    }
+
+    assert config_module._scoring_v3_fingerprint(
+        first
+    ) == config_module._scoring_v3_fingerprint(second)
+
+
+def test_v2_config_changes_do_not_change_v3_fingerprint(tmp_path, monkeypatch):
+    anchor = _project_tree(
+        tmp_path,
+        v3_files=[("engine.py", "VERSION = 3\n")],
+    )
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    v3 = {
+        "contract": {"policy_version": "v1"},
+        "shadow": {"enabled": True, "sample_rate": 0.25},
+    }
+
+    first = config_module._scoring_v3_fingerprint(
+        {
+            "scoring_v3": v3,
+            "two_stage_scoring": {"enabled": False},
+            "irrelevance_policy": {"default_floor": 4.0},
+        }
+    )
+    second = config_module._scoring_v3_fingerprint(
+        {
+            "scoring_v3": v3,
+            "two_stage_scoring": {"enabled": True},
+            "irrelevance_policy": {"default_floor": 8.0},
+        }
+    )
+
+    assert first == second
+
+
+def test_v2_python_change_changes_only_v2_fingerprint(tmp_path, monkeypatch):
+    anchor = _project_tree(
+        tmp_path,
+        v3_files=[("engine.py", "VERSION = 3\n")],
+    )
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    cfg = {"scoring_v3": {"contract": {"policy_version": "v1"}}, "threshold": {"pass": 7}}
+    v2_before = config_module._strategy_fingerprint(cfg)
+    v3_before = config_module._scoring_v3_fingerprint(cfg)
+
+    (tmp_path / "core" / "processor.py").write_text(
+        "PROCESSOR = 'changed-v2'\n", encoding="utf-8"
+    )
+
+    assert config_module._strategy_fingerprint(cfg) != v2_before
+    assert config_module._scoring_v3_fingerprint(cfg) == v3_before
+
+
+def test_shared_scorer_dependency_changes_both_v2_and_v3_fingerprints(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(
+        tmp_path,
+        v3_files=[("engine.py", "VERSION = 3\n")],
+    )
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    cfg = {"scoring_v3": {"contract": {"policy_version": "v1"}}, "threshold": {"pass": 7}}
+    v2_before = config_module._strategy_fingerprint(cfg)
+    v3_before = config_module._scoring_v3_fingerprint(cfg)
+
+    (tmp_path / "core" / "scorer.py").write_text(
+        "SCORER = 'shared-dependency-changed'\n", encoding="utf-8"
+    )
+
+    assert config_module._strategy_fingerprint(cfg) != v2_before
+    assert config_module._scoring_v3_fingerprint(cfg) != v3_before
+
+
+def test_v3_python_change_changes_only_v3_fingerprint(tmp_path, monkeypatch):
+    anchor = _project_tree(
+        tmp_path,
+        v3_files=[("engine.py", "VERSION = 1\n")],
+    )
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    cfg = {"scoring_v3": {"contract": {"policy_version": "v1"}}, "threshold": {"pass": 7}}
+    v2_before = config_module._strategy_fingerprint(cfg)
+    v3_before = config_module._scoring_v3_fingerprint(cfg)
+
+    (tmp_path / "core" / "scoring_v3" / "engine.py").write_text(
+        "VERSION = 2\n", encoding="utf-8"
+    )
+
+    assert config_module._strategy_fingerprint(cfg) == v2_before
+    assert config_module._scoring_v3_fingerprint(cfg) != v3_before
+
+
+def test_v3_code_discovery_is_sorted_and_only_direct_python_counts(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(
+        tmp_path,
+        v3_files=[
+            ("z_router.py", "ROUTER = True\n"),
+            ("a_engine.py", "ENGINE = True\n"),
+        ],
+    )
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    source_dir = tmp_path / "core" / "scoring_v3"
+    first = config_module._scoring_v3_code_fingerprint()
+
+    real_scandir = config_module.os.scandir
+
+    def reversed_scandir(path):
+        with real_scandir(path) as entries:
+            return iter(reversed(list(entries)))
+
+    monkeypatch.setattr(config_module.os, "scandir", reversed_scandir)
+    assert config_module._scoring_v3_code_fingerprint() == first
+
+    (source_dir / "README.md").write_text("changed docs\n", encoding="utf-8")
+    nested = source_dir / "nested"
+    nested.mkdir()
+    (nested / "ignored.py").write_text("IGNORED = True\n", encoding="utf-8")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "scoring-v3.md").write_text("outside docs\n", encoding="utf-8")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_scoring_v3.py").write_text(
+        "outside test\n", encoding="utf-8"
+    )
+
+    assert config_module._scoring_v3_code_fingerprint() == first
+
+
+def test_v3_provider_adapter_change_changes_v3_code_fingerprint(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path, v3_files=[("engine.py", "VERSION = 3\n")])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    provider = tmp_path / "services" / "scoring_v3_provider.py"
+    provider.write_text("PROMPT = 'v1'\n", encoding="utf-8")
+    first = config_module._scoring_v3_code_fingerprint()
+
+    provider.write_text("PROMPT = 'v2'\n", encoding="utf-8")
+
+    assert config_module._scoring_v3_code_fingerprint() != first
+
+
+def test_v3_shadow_input_bridge_change_changes_only_v3_code_fingerprint(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path, v3_files=[("engine.py", "VERSION = 3\n")])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    shadow = tmp_path / "services" / "scoring_v3_shadow.py"
+    shadow.write_text("INPUT_CODEC = 'v1'\n", encoding="utf-8")
+    v2_before = config_module._strategy_fingerprint({})
+    v3_before = config_module._scoring_v3_code_fingerprint()
+
+    shadow.write_text("INPUT_CODEC = 'v2'\n", encoding="utf-8")
+
+    assert config_module._strategy_fingerprint({}) == v2_before
+    assert config_module._scoring_v3_code_fingerprint() != v3_before
+
+
+def test_v3_code_fingerprint_binds_repository_relative_path(tmp_path, monkeypatch):
+    anchor = _project_tree(
+        tmp_path,
+        v3_files=[("engine.py", "SAME_BYTES = True\n")],
+    )
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    source_dir = tmp_path / "core" / "scoring_v3"
+    first = config_module._scoring_v3_code_fingerprint()
+
+    (source_dir / "engine.py").rename(source_dir / "router.py")
+
+    assert config_module._scoring_v3_code_fingerprint() != first
+
+
+def test_v3_config_mapping_order_is_stable(tmp_path, monkeypatch):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+    first = {
+        "scoring_v3": {
+            "contract": {
+                "routes": {"primary": "candidate"},
+                "threshold": 7.0,
+            },
+        }
+    }
+    second = {
+        "scoring_v3": {
+            "contract": {
+                "threshold": 7.0,
+                "routes": {"primary": "candidate"},
+            },
+        }
+    }
+
+    assert config_module._scoring_v3_fingerprint(
+        first
+    ) == config_module._scoring_v3_fingerprint(second)
+
+
+def test_v3_missing_directory_keeps_fail_safe_fingerprint_semantics(
+    tmp_path, monkeypatch
+):
+    anchor = _project_tree(tmp_path, v3_files=None)
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+
+    fingerprint = config_module._scoring_v3_code_fingerprint()
+
+    assert re.fullmatch(r"[0-9a-f]{12}", fingerprint)
+
+
+def test_v3_file_disappearing_after_discovery_is_skipped(tmp_path, monkeypatch):
+    anchor = _project_tree(tmp_path, v3_files=[])
+    monkeypatch.setattr(config_module, "__file__", str(anchor))
+
+    monkeypatch.setattr(config_module.os, "scandir", lambda _path: iter([]))
+    expected = config_module._scoring_v3_code_fingerprint()
+
+    class MissingEntry:
+        name = "gone.py"
+
+        @staticmethod
+        def is_file(*, follow_symlinks):
+            assert follow_symlinks is False
+            return True
+
+    monkeypatch.setattr(
+        config_module.os, "scandir", lambda _path: iter([MissingEntry()])
+    )
+
+    assert config_module._scoring_v3_code_fingerprint() == expected

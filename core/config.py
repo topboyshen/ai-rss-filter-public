@@ -323,6 +323,7 @@ def _strategy_code_digest() -> str:
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     rel_paths = [
         "core/processor.py",
+        "core/relevance.py",
         "services/natural_scoring.py",
         "services/natural_score_continuations.py",
         "services/publisher_feeds.py",

@@ -280,3 +280,24 @@ def test_history_without_a_contract_identity_stays_empty():
     history = score_quality.score_quality_snapshot('')['history']
     assert history['contract_version'] == ''
     assert history['versions'] == []
+
+
+def test_insufficient_input_does_not_create_a_fixed_neutral_alert(monkeypatch):
+    paths = {"llm": 48, "llm_safe_neutral_contract": 1,
+             "insufficient_input": 20, "stage2_insufficient_input": 31}
+    monkeypatch.setattr(score_quality, "read_score_quality", lambda *a: {
+        "available": True, "transport": [], "validation": [], "final_paths": paths,
+    })
+    data = score_quality.score_quality_snapshot("legacy")
+    assert not data["safe_neutral_warning"]
+    final = data["final"]
+    assert final["model_processed"] == 100 and final["usable_ratio"] == .48
+    assert final["insufficient_input"] == 51 and final["insufficient_input_ratio"] == .51
+    assert final["safe_neutral"] == 1 and final["safe_neutral_denominator"] == 49
+    assert final["safe_neutral_ratio"] == 1 / 49
+    paths.clear()
+    paths["insufficient_input"] = 50
+    data = score_quality.score_quality_snapshot("legacy")
+    assert not data["safe_neutral_warning"]
+    assert data["final"]["safe_neutral_ratio"] is None
+    assert "信息不足 0 分 50" in data["final"]["zero_output_reason"]

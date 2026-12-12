@@ -42,8 +42,27 @@ _MAX_CONTENT_BYTES = 20 * 1024
 _SQLITE_LOCKED = "sqlite_database_locked"
 _SCORE_BUDGET_RETRY = "score_budget_retry"
 _SCORE_TRANSPORT_RETRY = "score_transport_retry"
+_BATCH_DEADLINE_PROGRESS = "batch_deadline_progress"
 _WEBHOOK_PARTIAL = "webhook_terminal_unscored"
 _DELIVERY_CONTRACT_CHANGED = "delivery_contract_changed"
+
+
+def _is_sqlite_locked(exc: BaseException | None) -> bool:
+    """Recognize primary and extended contention codes, including wrapped errors."""
+    for _ in range(8):
+        if exc is None:
+            break
+        if isinstance(exc, sqlite3.OperationalError):
+            code = getattr(exc, "sqlite_errorcode", None)
+            if isinstance(code, int):
+                if (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return True
+            elif str(exc).lower().split(":", 1)[0] in (
+                "database is locked", "database table is locked", "database schema is locked",
+            ):
+                return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 @dataclass(frozen=True)
@@ -132,31 +151,6 @@ def _finish_webhook_batch(feed_url, feed_name, passed, filtered, terminal) -> bo
     return _WEBHOOK_PARTIAL if terminal else True
 
 
-def _is_sqlite_locked(exc: BaseException | None) -> bool:
-    """True for SQLite ``database is locked`` anywhere in the cause chain."""
-    seen = 0
-    while exc is not None and seen < 8:
-        if isinstance(exc, sqlite3.OperationalError) and "database is locked" in str(exc):
-            return True
-        exc = exc.__cause__ or exc.__context__
-        seen += 1
-    return False
-
-
-def _defer_on_sqlite_lock(exc: BaseException, entry_title: str | None = None) -> bool:
-    """True when a busy writer must defer instead of spending an attempt."""
-    if not _is_sqlite_locked(exc):
-        return False
-    if entry_title is None:
-        logger.warning("[Webhook] SQLite busy outside an entry; deferring")
-    else:
-        logger.warning(
-            "[Webhook] SQLite busy while scoring '%s...'; deferring",
-            entry_title[:40],
-        )
-    return True
-
-
 @dataclass(frozen=True)
 class _ScoreBudgetRetry:
     retry_at: float
@@ -200,6 +194,10 @@ def score_webhook_batch(
                 logger.warning(
                     "[Webhook] task deadline reached before entry %d", entry_index
                 )
+                # Only a successful checkpoint in this claim earns a yield.
+                # A repeatedly stalled entry still exhausts ordinary attempts.
+                if progress.checkpoint is not None and entry_index > progress.next_entry_index:
+                    return _BATCH_DEADLINE_PROGRESS
                 return False
             title = plain_text_from_markup(entry_data.get("title", ""))
             link = entry_data.get("url", "") or entry_data.get("link", "")
@@ -218,28 +216,19 @@ def score_webhook_batch(
                 title, link, content, published_at=entry_data.get("published_at"),
                 received_at=progress.received_at,
             )
-            try:
-                with processing_origin("webhook"):
-                    process_kwargs = {
-                        "recent_entries": [],
-                        "prompt_text": prompt_text,
-                        "cfg": cfg,
-                        "scorer": scorer,
-                        "feed_url": feed_url,
-                        "notify_threshold": notify_threshold,
-                        "few_shot_context": few_shot_context,
-                    }
-                    if accepts_coordination_deadline:
-                        process_kwargs["coordination_deadline"] = deadline
-                    scored_entry, reason = process_entry(wrapper, **process_kwargs)
-            except Exception as e:
-                if _defer_on_sqlite_lock(e, title):
-                    return _SQLITE_LOCKED
-                logger.warning("[Webhook] process_entry failed for '%s...': %s", title[:40], e)
-                # The durable task is the retry boundary.  A partial batch must
-                # remain in the spool when any entry fails, otherwise a 202
-                # acknowledgement could silently lose that entry.
-                return False
+            with processing_origin("webhook"):
+                process_kwargs = {
+                    "recent_entries": [],
+                    "prompt_text": prompt_text,
+                    "cfg": cfg,
+                    "scorer": scorer,
+                    "feed_url": feed_url,
+                    "notify_threshold": notify_threshold,
+                    "few_shot_context": few_shot_context,
+                }
+                if accepts_coordination_deadline:
+                    process_kwargs["coordination_deadline"] = deadline
+                scored_entry, reason = process_entry(wrapper, **process_kwargs)
 
             if reason == SCORE_DEFERRED_REASON:
                 retry_at = getattr(wrapper, "score_budget_retry_at", None)
@@ -270,7 +259,12 @@ def score_webhook_batch(
             progress_callback(entry_index + 1, passed_count, filtered_count)
         return _finish_webhook_batch(feed_url, feed_name, passed_count, filtered_count, terminal_count)
     except Exception as e:
-        if _defer_on_sqlite_lock(e):
+        if _is_sqlite_locked(e):
+            # Keep wrapped exceptions (including pending acknowledgements)
+            # intact for the dispatcher's capped backoff.
+            if progress is not None and progress.checkpoint is not None and not isinstance(e, sqlite3.OperationalError):
+                raise
+            logger.warning("[Webhook] SQLite busy during scoring; deferring")
             return _SQLITE_LOCKED
         logger.exception("[Webhook] background scorer crashed: %s", e)
         return False

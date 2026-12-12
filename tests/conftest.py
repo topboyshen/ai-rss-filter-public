@@ -1,3 +1,4 @@
+import gc
 import os
 import shutil
 import tempfile
@@ -12,6 +13,17 @@ import pytest
 _TEST_SESSION_DB_DIR = Path(tempfile.mkdtemp(prefix="ai-filter-pytest-"))
 _TEST_SESSION_DB_PATH = _TEST_SESSION_DB_DIR / "collection-cache.db"
 os.environ["AI_FILTER_DB_PATH"] = str(_TEST_SESSION_DB_PATH)
+
+
+@pytest.fixture(scope="module")
+def collect_before_release_locks():
+    """Reclaim unreachable resources from previous modules in this xdist worker.
+
+    The shell only accepts a release FD in 10..199. A transaction context
+    manager alone leaves SQLite connections open until cyclic GC runs.
+    Do not close live descriptors or change the production range.
+    """
+    gc.collect()
 
 
 @pytest.fixture(autouse=True)

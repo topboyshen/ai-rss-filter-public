@@ -5,6 +5,7 @@ required before replaying the original input. Cache/ledger checks remain ahead
 of the durable model-attempt checkpoint, including for webhook arrivals.
 """
 import logging
+import sqlite3
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import feedparser
 
 from db import llm_budget
 from services import natural_score_continuations as store
+from scoring_provenance import RECOGNIZED_SCORE_PATHS, normalize_score_path
 
 logger = logging.getLogger(__name__)
 DEFERRED = "score_deferred"
@@ -51,34 +53,51 @@ def _payload(entry, prompt, feed_url, few_shot_context):
     return payload
 
 
-def overflow_state(entry, prompt, cfg, feed_url, few_shot_context, *, capture, source_rejection=""):
-    """Queue an unseen article at zero model attempts on a natural refresh."""
+def overflow_state(
+    entry, prompt, cfg, feed_url, few_shot_context, *, capture, source_rejection="", submissions=None,
+):
+    """Stage unseen articles for one admission pass after resolving the feed."""
     strategy = str(cfg.get("scoring_strategy_version") or "")
     link = entry["link"]
     try:
         with store.locked_record(strategy, link) as record:
             if record is not None:
                 return record.data["state"]
-        if source_rejection:
-            return source_rejection
-        if not capture:
-            return "pending"
-        payload = _payload(entry, prompt, feed_url, few_shot_context)
-        outcome = store.enqueue(strategy, link, payload, initial_attempts=0)
-        if outcome == "stored":
-            return "pending"
-        if outcome == "duplicate":
-            with store.locked_record(strategy, link) as record:
-                if record is not None:
-                    return record.data["state"]
     except OSError:
         logger.warning("[NaturalContinuation] overflow journal unavailable")
-    return "unadmitted"
+        return "unadmitted"
+    if source_rejection:
+        return source_rejection
+    if not capture:
+        return "pending"
+    payload = _payload(entry, prompt, feed_url, few_shot_context)
+    if submissions is None:
+        return admit_overflow(cfg, {link: payload}).get(link, "unadmitted")
+    submissions[link] = payload
+    return "unadmitted"  # Only the committed batch can change this to pending.
 
 
-def _entry(payload):
+def admit_overflow(cfg, submissions, *, initial_attempts=None):
+    """Handle a racing writer only after releasing the admission lock."""
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    outcomes = store.enqueue_overflow(strategy, submissions, initial_attempts=initial_attempts)
+    states = {}
+    for link, outcome in outcomes.items():
+        if outcome == "stored":
+            states[link] = "pending"
+        elif outcome == "duplicate":
+            try:
+                with store.locked_record(strategy, link) as record:
+                    if record is not None:
+                        states[link] = record.data["state"]
+            except OSError:
+                logger.warning("[NaturalContinuation] overflow duplicate unavailable")
+    return states
+
+
+def _entry(payload, link):
     entry = feedparser.FeedParserDict(
-        title=payload["title"], link=payload["link"], summary=payload["summary"],
+        title=payload["title"], link=payload.get("link", link), summary=payload["summary"],
     )
     for key in ("published_parsed", "updated_parsed"):
         if payload.get(key):
@@ -110,14 +129,17 @@ def deferral_is_durable(cfg, link):
     """Require a stored input or a completed decision before advancing collection."""
     try:
         with store.locked_record(str(cfg.get("scoring_strategy_version") or ""), link) as record:
-            return record is not None and record.data["state"] in store.ACTIVE_STATES | {"completed"}
+            if record is None or record.data["state"] not in store.ACTIVE_STATES | {"completed"}:
+                return False
+            record.confirm()
+            return True
     except OSError:
         return False
 
 
 def _finish_record(record, outcome, session):
     data = record.data
-    if data["state"] in store.TERMINAL_STATES:
+    if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         return
     if outcome[1] == TERMINAL_UNSCORED:
         return
@@ -155,7 +177,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
             session.record = record
             if record is not None and record.data.get("payload"):
                 saved = record.data["payload"]
-                entry, prompt = _entry(saved), saved["prompt"]
+                entry, prompt = _entry(saved, link), saved["prompt"]
                 feed_url, few_shot_context = saved["feed_url"], saved.get("few_shot_context", "")
             elif capture:
                 initial = _payload(entry, prompt, feed_url, few_shot_context)
@@ -199,12 +221,10 @@ def before_score(cfg=None):
         session.scored = True
         return
     data = session.record.data
-    if data["state"] in store.TERMINAL_STATES:
+    if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
     if time.time() - data["created_at"] >= store.TTL_SECONDS:
-        data["state"] = "expired"
-        data["updated_at"] = time.time()
-        session.record.save(data)
+        store.stop_record(session.record, "expired", time.time())
         raise ContinuationTerminalUnscored("expired")
     if data["attempts"] >= store.MAX_ATTEMPTS:
         data["state"] = "exhausted"
@@ -246,11 +266,10 @@ def before_uncommitted_work():
     if session is None or session.record is None:
         return
     data = session.record.data
-    if data["state"] in store.TERMINAL_STATES:
+    if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
     if time.time() - data["created_at"] >= store.TTL_SECONDS:
-        data.update(state="expired", updated_at=time.time())
-        session.record.save(data)
+        store.stop_record(session.record, "expired", time.time())
         raise ContinuationTerminalUnscored("expired")
     if data["next_attempt_at"] > time.time():
         raise ContinuationDeferred("not due")
@@ -261,9 +280,9 @@ def before_source_rejection():
     session = _active.get()
     if session is None or session.record is None:
         return
-    state = session.record.data["state"]
-    if state in store.TERMINAL_STATES - {"completed"}:
-        raise ContinuationTerminalUnscored(state)
+    data = session.record.data
+    if data["state"] in store.TERMINAL_STATES - {"completed"} or data.get("manual_review"):
+        raise ContinuationTerminalUnscored(data["state"])
 
 
 def durable_attempt():
@@ -330,6 +349,35 @@ def bound_feed():
     return None
 
 
+def _committed_identities(identities):
+    """Only a reusable ledger decision can take over from a completion tombstone."""
+    from db.query_support import locked_read_connection
+
+    confirmed = set()
+    try:
+        with locked_read_connection() as conn:
+            size = max(1, min(400, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 2))
+            for offset in range(0, len(identities), size):
+                batch = identities[offset:offset + size]
+                values = ",".join("(?,?)" for _ in batch)
+                rows = conn.execute(
+                    "WITH requested(strategy, link) AS (VALUES " + values + ") "
+                    "SELECT requested.strategy, requested.link, ("
+                    "SELECT signal.score_path FROM backtest_signals AS signal "
+                    "WHERE signal.link = requested.link AND signal.strategy_version = requested.strategy "
+                    "ORDER BY signal.available_at DESC, signal.id DESC LIMIT 1"
+                    ") FROM requested",
+                    [value for identity in batch for value in identity],
+                )
+                for strategy, link, path in rows:
+                    if normalize_score_path(path) in RECOGNIZED_SCORE_PATHS:
+                        confirmed.add((strategy, link))
+    except (OSError, sqlite3.Error):
+        logger.warning("[NaturalContinuation] ledger unavailable, retaining completion records")
+        return set()
+    return confirmed
+
+
 def resume_continuations(cfg, *, run_entry):
     """One bounded batch; never fetch sources, create tasks or run extra rounds."""
     from db.database import DB
@@ -341,7 +389,7 @@ def resume_continuations(cfg, *, run_entry):
         return result
     terminal_counts = {}
     try:
-        jobs = store.pending(strategy, terminal_counts=terminal_counts)
+        jobs = store.pending(strategy, terminal_counts=terminal_counts, confirm_committed=_committed_identities)
     except (OSError, ValueError):
         logger.warning("[NaturalContinuation] pending journal unavailable")
         result["terminal_unscored"] = sum(terminal_counts.values())
@@ -357,16 +405,13 @@ def resume_continuations(cfg, *, run_entry):
         try:
             if saved["feed_url"] not in enabled:
                 with store.locked_record(strategy, job["link"]) as record:
-                    if record and record.data["state"] not in store.TERMINAL_STATES:
-                        data = record.data
-                        data.update(state="contract_changed", updated_at=time.time())
-                        record.save(data)
+                    if record and store.stop_record(record, "contract_changed", time.time()):
                         result["terminal_unscored"] += 1
                 continue
             result["attempted"] += 1
             with processing_origin("natural_continuation", current_refresh_id()):
                 outcome = run_entry(
-                    _entry(saved), DB.get_recent_entries(cfg=cfg), saved["prompt"], cfg,
+                    _entry(saved, job["link"]), DB.get_recent_entries(cfg=cfg), saved["prompt"], cfg,
                     feed_url=saved["feed_url"], few_shot_context=saved.get("few_shot_context", ""),
                 )
             outcome_key = {

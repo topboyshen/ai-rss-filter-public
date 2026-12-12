@@ -33,7 +33,9 @@ MARKER = "AI_FILTER_RELEASE_GATE_NODE_GUARD"
 def _actual_guard():
     source = RUNNER_SOURCE.read_text().split("<<'" + MARKER + "'\n", 1)[1].split("\n" + MARKER, 1)[0]
     namespace = {"__name__": "actual_gate_guard_unit"}
-    exec(compile(source, "actual_gate_node_guard.py", "exec"), namespace)
+    # The guard is a shell heredoc. A synthetic .py filename makes coverage
+    # look for a source file that cannot exist during report generation.
+    exec(compile(source, f"<{MARKER}>", "exec"), namespace)
     return SimpleNamespace(**namespace), source
 
 

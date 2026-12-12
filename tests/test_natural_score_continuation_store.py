@@ -339,6 +339,25 @@ def test_full_or_invalid_enqueues_do_not_create_new_identity_locks(monkeypatch):
     assert len(list((directory / ".locks").iterdir())) == 1
 
 
+def test_budget_deferral_survives_batch_and_exhaustion_does_not_need_an_active_slot(monkeypatch):
+    monkeypatch.setattr(journal.time, "time", lambda: 1000)
+    monkeypatch.setattr(journal, "MAX_ACTIVE_RECORDS", 1)
+    monkeypatch.setattr(journal, "MAX_RECORDS", 2)
+    assert journal.enqueue(STRATEGY, LINK, payload(), initial_attempts=0, retry_at=3000) == "stored"
+    original = read_record()
+    assert original["next_attempt_at"] == original["budget_retry_at"] == 3000
+    assert not journal.pending(STRATEGY, now=2999)
+    assert journal.enqueue_overflow(STRATEGY, {LINK: payload(), LINK + "/new": payload()}) == {
+        LINK: "duplicate", LINK + "/new": "full",
+    }
+    assert journal.record_exhaustion(STRATEGY, LINK) == "active"
+    assert read_record() == original and journal.pending(STRATEGY, now=3000) == [original]
+    assert journal.record_exhaustion(STRATEGY, LINK + "/done") == "stored"
+    assert journal.record_exhaustion(STRATEGY, LINK + "/done") == "duplicate"
+    assert journal.record_exhaustion(STRATEGY, LINK + "/other") == "full"
+    assert read_record(link=LINK + "/done")["state"] == "exhausted"
+
+
 def test_failed_initial_writes_cannot_grow_lock_files_without_bound(monkeypatch):
     monkeypatch.setattr(journal, "MAX_RECORDS", 2)
     monkeypatch.setattr(journal, "_write", lambda *_args: (_ for _ in ()).throw(OSError("failed initial write")))
@@ -369,11 +388,21 @@ def test_corrupt_record_does_not_block_healthy_jobs_or_admission():
     assert journal.enqueue(STRATEGY, LINK + "/new", payload()) == "stored"
 
 
-def test_retention_reclaims_only_unlocked_old_tombstones_and_orphan_locks(monkeypatch):
+@pytest.mark.parametrize("state", sorted(journal.TERMINAL_STATES - {"completed"}))
+def test_negative_tombstones_never_grant_a_new_budget_after_retention(state):
+    assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
+    original = save_state(state, attempts=3)
+    after = original["updated_at"] + 2 * journal.TOMBSTONE_RETENTION_SECONDS
+    assert journal.pending(STRATEGY, now=after, confirm_committed=lambda _keys: {(STRATEGY, LINK)}) == []
+    assert journal.enqueue(STRATEGY, LINK, payload(), initial_attempts=0) == "duplicate"
+    assert read_record() == original
+
+
+def test_retention_reclaims_only_unlocked_confirmed_completions_and_orphan_locks(monkeypatch):
     monkeypatch.setattr(journal.time, "time", lambda: 1000)
     monkeypatch.setattr(journal, "MAX_RECORDS", 3)
     assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
-    save_state("exhausted")
+    save_state("completed")
     frozen_link = LINK + "/commit"
     clock = 1000 + 7 * 86400
     monkeypatch.setattr(journal.time, "time", lambda: clock)
@@ -384,11 +413,117 @@ def test_retention_reclaims_only_unlocked_old_tombstones_and_orphan_locks(monkey
     orphan = directory / ".locks" / ("a" * 64 + ".lock")
     orphan.touch()
     os.utime(orphan, (900, 900))
+    def confirm(identities):
+        assert identities == [(STRATEGY, LINK)]
+        # The ledger query must run outside the journal admission lock.
+        with journal._lock(directory / ".lock"):
+            return set(identities)
+
+    journal.pending(STRATEGY, now=clock)
+    assert read_record()["state"] == "completed"
     with journal.locked_record(STRATEGY, LINK):
-        journal.pending(STRATEGY, now=clock)
+        journal.pending(STRATEGY, now=clock, confirm_committed=confirm)
         assert read_record(link=frozen_link)["state"] == "commit_pending"
         assert len(list(directory.glob("*.json"))) == 2
-    journal.pending(STRATEGY, now=clock)
+    journal.pending(STRATEGY, now=clock, confirm_committed=confirm)
     assert read_record() is None
     assert read_record(link=frozen_link)["frozen_result"] == {"score": 8}
     assert len(list((directory / ".locks").iterdir())) == 1
+
+
+def test_overflow_batch_keeps_independent_outcomes_and_both_capacity_limits(monkeypatch):
+    monkeypatch.setattr(journal, "MAX_ACTIVE_RECORDS", 2)
+    monkeypatch.setattr(journal, "MAX_RECORDS", 4)
+    assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
+    broken = LINK + "/broken"
+    assert journal.enqueue(STRATEGY, broken, payload()) == "stored"
+    key = journal.identity(STRATEGY, broken)[2]
+    (journal.journal_directory() / f"{key}.json").write_bytes(b"truncated")
+    journal.pending(STRATEGY)
+    first, second, third = (LINK + suffix for suffix in ("/one", "/two", "/three"))
+    outcomes = journal.enqueue_overflow(STRATEGY, {
+        broken: payload(), LINK: payload(title="cannot replace"), LINK + "/bad": {},
+        first: payload(link=first), second: payload(link=second),
+    })
+    assert outcomes == {
+        broken: "invalid", LINK: "duplicate", LINK + "/bad": "invalid",
+        first: "stored", second: "full",
+    }
+    assert read_record()["payload"] == payload() and read_record(link=first)["attempts"] == 0
+    save_state("completed")
+    assert journal.enqueue_overflow(STRATEGY, {second: payload(), third: payload()}) == {
+        second: "stored", third: "full",
+    }
+    assert journal.overview(STRATEGY)["total"] == 4
+
+
+@pytest.mark.parametrize("after_replace", [False, True])
+def test_overflow_io_failure_never_overbooks_and_single_retry_stays_idempotent(monkeypatch, after_replace):
+    monkeypatch.setattr(journal, "MAX_ACTIVE_RECORDS", 1)
+    original = journal._write
+
+    def fail_one(target, data):
+        if data["link"] == LINK:
+            if after_replace:
+                original(target, data)
+            raise OSError("simulated write failure")
+        return original(target, data)
+
+    other = LINK + "/other"
+    monkeypatch.setattr(journal, "_write", fail_one)
+    outcomes = journal.enqueue_overflow(STRATEGY, {LINK: payload(), other: payload()})
+    assert outcomes[LINK] == "unadmitted"
+    assert outcomes[other] == ("full" if after_replace else "stored")
+    assert journal.overview(STRATEGY)["active"] == 1
+    monkeypatch.setattr(journal, "_write", original)
+    if not after_replace:
+        with journal.locked_record(STRATEGY, other) as record:
+            record.save(record.data | {"state": "completed"})
+    assert journal.enqueue(STRATEGY, LINK, payload()) == ("duplicate" if after_replace else "stored")
+
+
+def test_overflow_batch_skips_busy_identities_and_respects_directory_lock():
+    directory = journal.journal_directory()
+    (directory / ".locks").mkdir(parents=True, exist_ok=True)
+    other = LINK + "/other"
+    batch = {LINK: payload(), other: payload()}
+    with journal._lock(directory / ".lock"):
+        assert journal.enqueue_overflow(STRATEGY, batch) == {LINK: "unadmitted", other: "unadmitted"}
+    key = journal.identity(STRATEGY, LINK)[2]
+    with journal._lock(directory / ".locks" / f"{key}.lock"):
+        assert journal.enqueue_overflow(STRATEGY, batch) == {LINK: "unadmitted", other: "stored"}
+    assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
+    assert journal.overview(STRATEGY)["active"] == 2
+
+def test_real_capacity_accepts_legacy_overflow_and_rejects_excess_without_loss(tmp_path, monkeypatch):
+    """Exercise the on-disk boundary with the actual production-size constants."""
+    monkeypatch.setenv("AI_FILTER_DB_PATH", str(tmp_path / "fixture.db"))
+    directory = journal.journal_directory()
+    directory.mkdir(mode=0o700)
+    now = journal._now()
+    count = 0
+    for target in (4095, 4096, 4097, 4139, 8191, 8192, 8193):
+        while count < target:
+            strategy, link, key = journal.identity(STRATEGY, f"https://example.invalid/{count}")
+            data = {
+                "schema": 1, "article_key": key, "strategy_version": strategy, "link": link,
+                "created_at": now, "updated_at": now, "next_attempt_at": now,
+                "attempts": 1, "state": "completed",
+            }
+            (directory / f"{key}.json").write_bytes(journal._encoded(data))
+            count += 1
+        if target > journal.MAX_RECORDS:
+            with pytest.raises(journal.ContinuationInvalid, match="capacity"):
+                journal.overview(STRATEGY)
+            assert journal.enqueue(STRATEGY, LINK, payload()) == "invalid"
+        else:
+            assert journal.overview(STRATEGY)["terminal"] == target
+            if target in (4095, 4096, 4097, 4139, 8191):
+                assert journal.enqueue(STRATEGY, LINK, payload()) == "stored"
+                due_at = read_record()["next_attempt_at"]
+                assert [item["link"] for item in journal.pending(STRATEGY, now=due_at)] == [LINK]
+                (directory / f"{journal.identity(STRATEGY, LINK)[2]}.json").unlink()
+            if target == journal.MAX_RECORDS:
+                assert journal.enqueue(STRATEGY, LINK, payload()) == "full"
+                assert journal.enqueue(STRATEGY, link, payload()) == "duplicate"
+        assert len(list(directory.glob("*.json"))) == target

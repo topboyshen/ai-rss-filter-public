@@ -90,6 +90,7 @@ def test_mixed_paths_are_exclusive_and_keep_existing_formal_eligibility(
         "similarity": 1,
         "safe_contract": 2,
         "safe_grounding": 2,
+        "insufficient_input": 0,
         "model_failure": 1,
         "processing_error": 2,
     }
@@ -202,6 +203,8 @@ def test_only_controlled_aliases_and_recent_enabled_primary_sources_count(
         (" Stage2_Safe_Neutral_Contract ", "safe_contract"),
         (" LLM_SAFE_NEUTRAL_GROUNDING ", "safe_grounding"),
         (" Stage2_Safe_Neutral_Grounding ", "safe_grounding"),
+        (" insufficient_input ", "insufficient_input"),
+        (" STAGE2_INSUFFICIENT_INPUT ", "insufficient_input"),
         ("custom_llm_path", "other_excluded"),
         ("llm_safe_neutral_contract_unknown", "other_excluded"),
         ("", "other_excluded"),
@@ -527,3 +530,23 @@ def test_market_flash_path_has_its_own_category():
         dashboard_routes._feed_score_category("stage2_market_flash_rule", 3.0, 6)
         == "market_flash"
     )
+
+
+def test_high_score_dashboard_and_source_counts_exclude_only_explicit_irrelevance(feed_metrics_db):
+    database, dashboard, cfg = feed_metrics_db
+    url = _add_feed(cfg)
+    _insert_news(database, [(url, 9, "llm", 60)] * 3)
+    with database.get_connection() as conn:
+        conn.executemany(
+            "UPDATE news_cache SET tag=?, logic=? WHERE link=?",
+            [
+                ("无 关", "无关稿", "https://example.com/news/0"),
+                ("宏观政策", "本条消息与 A 股无关", "https://example.com/news/1"),
+                ("公司订单", "未提及A股，暂无相关金额披露", "https://example.com/news/2"),
+            ],
+        )
+        conn.commit()
+    assert dashboard._get_recent_high_score_count() == 1
+    rows, details = dashboard._get_feed_health_snapshot()
+    assert rows[0][6:8] == (3, 1)
+    assert details[url]["counts"]["other_excluded"] == 2

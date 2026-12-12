@@ -1,0 +1,1354 @@
+diff --git a/core/processor.py b/core/processor.py
+--- a/core/processor.py
++++ b/core/processor.py
+@@ -1502 +1502,8 @@ def build_json_feed(
+-def build_html_feed(passed_entries: list, channel_title: str, target_url: str, cfg: dict) -> str:
++def build_html_feed(
++    passed_entries: list,
++    channel_title: str,
++    target_url: str,
++    cfg: dict,
++    *,
++    channel_description: str | None = None,
++) -> str:
+@@ -1517,0 +1525,7 @@ def build_html_feed(passed_entries: list, channel_title: str, target_url: str, c
++        + (
++            '<div style="color:#cbd5e1;background:#151525;border:1px solid #293247;border-radius:10px;padding:10px 12px;margin-bottom:18px;font-size:12px;line-height:1.6;">'
++            + escape_html(channel_description)
++            + '</div>'
++            if channel_description is not None
++            else ''
++        )
+diff --git a/ops/ai_filter_ops_check.py b/ops/ai_filter_ops_check.py
+--- a/ops/ai_filter_ops_check.py
++++ b/ops/ai_filter_ops_check.py
+@@ -74,0 +75,3 @@ class CheckResult:
++    observations: dict[str, object] = dataclasses.field(
++        default_factory=dict, repr=False, compare=False
++    )
+@@ -77 +80,6 @@ class CheckResult:
+-        return dataclasses.asdict(self)
++        return {
++            "name": self.name,
++            "ok": self.ok,
++            "detail": self.detail,
++            "warning": self.warning,
++        }
+@@ -114,0 +123,2 @@ class Settings:
++    event_replay_backlog_grace_seconds: int = 5400
++    monitor_state: dict[str, object] | None = None
+@@ -282,0 +293,6 @@ def settings_from_env(args: argparse.Namespace) -> Settings:
++    event_replay_backlog_grace = _bounded_int(
++        os.environ.get("OPS_EVENT_REPLAY_BACKLOG_GRACE_SECONDS", "5400"),
++        "OPS_EVENT_REPLAY_BACKLOG_GRACE_SECONDS",
++        minimum=1800,
++        maximum=86400,
++    )
+@@ -369,0 +386 @@ def settings_from_env(args: argparse.Namespace) -> Settings:
++        event_replay_backlog_grace_seconds=event_replay_backlog_grace,
+@@ -481 +498,113 @@ def _parse_prometheus_scalars(text: str) -> dict[str, float]:
+-def check_metrics(settings: Settings, _now: int) -> CheckResult:
++def _event_replay_episode(
++    settings: Settings,
++    *,
++    now: int,
++    mapping_depth: int,
++    mapping_oldest_age: int,
++    mapping_membership_token: int,
++    mapping_settled_evidence: int,
++    graph_depth: int,
++    graph_oldest_age: int,
++    graph_membership_token: int,
++) -> tuple[dict[str, object], dict[str, int]]:
++    previous_state = settings.monitor_state or {}
++    previous = previous_state.get("event_replay_backlog")
++    if not isinstance(previous, dict):
++        previous = {}
++
++    ages: dict[str, int] = {}
++    current: dict[str, object] = {"version": 2, "observed_at": now}
++    for lane, depth, oldest_age, membership_token, settled_evidence in (
++        (
++            "mapping",
++            mapping_depth,
++            mapping_oldest_age,
++            mapping_membership_token,
++            mapping_settled_evidence,
++        ),
++        (
++            "graph",
++            graph_depth,
++            graph_oldest_age,
++            graph_membership_token,
++            0,
++        ),
++    ):
++        raw_lane = previous.get(lane)
++        if not isinstance(raw_lane, dict):
++            raw_lane = {}
++        has_prior_settled = "last_settled_evidence" in raw_lane
++        try:
++            prior_first = int(raw_lane.get("first_seen_at") or 0)
++            prior_stalled = int(
++                raw_lane.get("stalled_since_at") or prior_first or 0
++            )
++            prior_runs = int(raw_lane.get("runs") or 0)
++            prior_depth = int(raw_lane.get("last_depth") or 0)
++            prior_token = int(raw_lane.get("last_membership_token") or 0)
++            prior_settled = int(raw_lane.get("last_settled_evidence") or 0)
++        except (TypeError, ValueError, OverflowError):
++            prior_first = prior_stalled = prior_runs = prior_depth = 0
++            prior_token = prior_settled = 0
++            has_prior_settled = False
++        if depth <= 0:
++            lane_state = {
++                "first_seen_at": 0,
++                "stalled_since_at": 0,
++                "runs": 0,
++                "last_depth": 0,
++                "oldest_marker_at": 0,
++                "last_membership_token": 0,
++                "last_settled_evidence": 0,
++            }
++            ages[lane] = 0
++        else:
++            oldest_marker_at = max(0, now - oldest_age)
++            continuing = (
++                prior_depth > 0
++                and 0 < prior_first <= now
++                and 0 < prior_stalled <= now
++            )
++            if continuing:
++                first_seen = prior_first
++                runs = max(0, prior_runs) + 1
++                progressed = (
++                    depth < prior_depth
++                    or (
++                        depth == prior_depth
++                        and prior_token > 0
++                        and membership_token != prior_token
++                    )
++                    or (
++                        lane == "mapping"
++                        and has_prior_settled
++                        and settled_evidence > prior_settled
++                    )
++                )
++                stalled_since = now if progressed else prior_stalled
++            else:
++                first_seen = now
++                stalled_since = now
++                runs = 1
++            lane_state = {
++                "first_seen_at": first_seen,
++                "stalled_since_at": stalled_since,
++                "runs": runs,
++                "last_depth": depth,
++                "oldest_marker_at": oldest_marker_at,
++                "last_membership_token": membership_token,
++                "last_settled_evidence": settled_evidence,
++            }
++            ages[lane] = max(0, now - stalled_since)
++        current[lane] = lane_state
++    return current, ages
++
++
++def _whole_nonnegative_metric(values: dict[str, float], name: str) -> int:
++    value = values[name]
++    if value < 0 or not value.is_integer():
++        raise ValueError(f"invalid metric: {name}")
++    return int(value)
++
++
++def check_metrics(settings: Settings, now: int) -> CheckResult:
+@@ -512,0 +642,15 @@ def check_metrics(settings: Settings, _now: int) -> CheckResult:
++            "ai_filter_event_replay_observability_ok",
++            "ai_filter_event_replay_snapshot_age_seconds",
++            "ai_filter_event_mapping_dirty_roots",
++            "ai_filter_event_mapping_dirty_oldest_marker_age_seconds",
++            "ai_filter_event_mapping_queue_membership_token",
++            "ai_filter_event_graph_dirty_roots",
++            "ai_filter_event_graph_dirty_oldest_marker_age_seconds",
++            "ai_filter_event_graph_queue_membership_token",
++            "ai_filter_event_mapping_current_contract_eligible_evidence",
++            "ai_filter_event_mapping_current_contract_terminal_evidence",
++            "ai_filter_event_mapping_current_contract_settled_evidence",
++            "ai_filter_event_mapping_current_contract_unsettled_evidence",
++            "ai_filter_event_mapping_current_contract_failed_evidence",
++            "ai_filter_event_mapping_current_contract_exhausted_groups",
++            "ai_filter_event_mapping_current_contract_coverage_ratio",
+@@ -519,0 +664,88 @@ def check_metrics(settings: Settings, _now: int) -> CheckResult:
++        if values["ai_filter_event_replay_observability_ok"] != 1:
++            return CheckResult(
++                "metrics", False, "red gauges=event_replay_unobservable"
++            )
++        event_metric_names = {
++            "mapping_depth": "ai_filter_event_mapping_dirty_roots",
++            "mapping_age": "ai_filter_event_mapping_dirty_oldest_marker_age_seconds",
++            "mapping_token": "ai_filter_event_mapping_queue_membership_token",
++            "graph_depth": "ai_filter_event_graph_dirty_roots",
++            "graph_age": "ai_filter_event_graph_dirty_oldest_marker_age_seconds",
++            "graph_token": "ai_filter_event_graph_queue_membership_token",
++            "eligible": "ai_filter_event_mapping_current_contract_eligible_evidence",
++            "terminal": "ai_filter_event_mapping_current_contract_terminal_evidence",
++            "settled": "ai_filter_event_mapping_current_contract_settled_evidence",
++            "unsettled": "ai_filter_event_mapping_current_contract_unsettled_evidence",
++            "failed": "ai_filter_event_mapping_current_contract_failed_evidence",
++            "exhausted": "ai_filter_event_mapping_current_contract_exhausted_groups",
++        }
++        try:
++            event_values = {
++                key: _whole_nonnegative_metric(values, metric)
++                for key, metric in event_metric_names.items()
++            }
++        except ValueError:
++            return CheckResult(
++                "metrics", False, "red gauges=event_replay_metrics_invalid"
++            )
++        snapshot_age = values["ai_filter_event_replay_snapshot_age_seconds"]
++        coverage_ratio = values[
++            "ai_filter_event_mapping_current_contract_coverage_ratio"
++        ]
++        expected_ratio = (
++            1.0
++            if event_values["eligible"] == 0
++            else event_values["settled"] / event_values["eligible"]
++        )
++        event_invariants_ok = (
++            0 <= snapshot_age <= 300
++            and 0 <= coverage_ratio <= 1
++            and event_values["terminal"] <= event_values["eligible"]
++            and event_values["settled"] <= event_values["terminal"]
++            and event_values["terminal"] + event_values["failed"]
++            <= event_values["eligible"]
++            and event_values["unsettled"]
++            == event_values["eligible"] - event_values["settled"]
++            and event_values["failed"] <= event_values["eligible"]
++            and event_values["exhausted"] <= event_values["failed"]
++            and abs(coverage_ratio - expected_ratio) <= 1e-9
++            and (
++                event_values["mapping_depth"] != 0
++                or (
++                    event_values["mapping_age"] == 0
++                    and event_values["mapping_token"] == 0
++                )
++            )
++            and (
++                event_values["mapping_depth"] == 0
++                or event_values["mapping_token"] > 0
++            )
++            and (
++                event_values["graph_depth"] != 0
++                or (
++                    event_values["graph_age"] == 0
++                    and event_values["graph_token"] == 0
++                )
++            )
++            and (
++                event_values["graph_depth"] == 0
++                or event_values["graph_token"] > 0
++            )
++        )
++        if not event_invariants_ok:
++            return CheckResult(
++                "metrics", False, "red gauges=event_replay_metrics_inconsistent"
++            )
++        episode, episode_ages = _event_replay_episode(
++            settings,
++            now=now,
++            mapping_depth=event_values["mapping_depth"],
++            mapping_oldest_age=event_values["mapping_age"],
++            mapping_membership_token=event_values["mapping_token"],
++            mapping_settled_evidence=event_values["settled"],
++            graph_depth=event_values["graph_depth"],
++            graph_oldest_age=event_values["graph_age"],
++            graph_membership_token=event_values["graph_token"],
++        )
++        observations = {"event_replay_backlog": episode}
++
+@@ -547,0 +780,11 @@ def check_metrics(settings: Settings, _now: int) -> CheckResult:
++        if event_values["exhausted"] > 0:
++            failures.append("event_mapping_replay_exhausted")
++        grace = settings.event_replay_backlog_grace_seconds
++        if event_values["mapping_depth"] > 0 and max(
++            event_values["mapping_age"], episode_ages["mapping"]
++        ) >= grace:
++            failures.append("event_mapping_backlog_persistent")
++        if event_values["graph_depth"] > 0 and max(
++            event_values["graph_age"], episode_ages["graph"]
++        ) >= grace:
++            failures.append("event_graph_backlog_persistent")
+@@ -549 +792,6 @@ def check_metrics(settings: Settings, _now: int) -> CheckResult:
+-            return CheckResult("metrics", False, "red gauges=" + ",".join(failures))
++            return CheckResult(
++                "metrics",
++                False,
++                "red gauges=" + ",".join(failures),
++                observations=observations,
++            )
+@@ -555,0 +804,6 @@ def check_metrics(settings: Settings, _now: int) -> CheckResult:
++        if event_values["mapping_depth"] > 0:
++            warnings.append("event_mapping_backlog_within_grace")
++        if event_values["graph_depth"] > 0:
++            warnings.append("event_graph_backlog_within_grace")
++        if event_values["failed"] > 0:
++            warnings.append("event_mapping_failures_retrying")
+@@ -569 +823,7 @@ def check_metrics(settings: Settings, _now: int) -> CheckResult:
+-        return CheckResult("metrics", True, detail, warning=bool(warnings))
++        return CheckResult(
++            "metrics",
++            True,
++            detail,
++            warning=bool(warnings),
++            observations=observations,
++        )
+@@ -1265,0 +1526 @@ def evaluate(settings: Settings, now: int) -> list[CheckResult]:
++                observations=dict(result.observations),
+@@ -1462 +1723,5 @@ def main(argv: list[str] | None = None) -> int:
+-        settings = dataclasses.replace(settings, persist_verification_state=True)
++        settings = dataclasses.replace(
++            settings,
++            persist_verification_state=True,
++            monitor_state=previous,
++        )
+@@ -1478,0 +1744,9 @@ def main(argv: list[str] | None = None) -> int:
++        observations: dict[str, object] = {}
++        for item in results:
++            observations.update(item.observations)
++        event_replay_backlog = observations.get("event_replay_backlog")
++        if not isinstance(event_replay_backlog, dict):
++            previous_backlog = previous.get("event_replay_backlog")
++            event_replay_backlog = (
++                previous_backlog if isinstance(previous_backlog, dict) else {}
++            )
+@@ -1480 +1754 @@ def main(argv: list[str] | None = None) -> int:
+-            "version": 1,
++            "version": 2,
+@@ -1491,0 +1766 @@ def main(argv: list[str] | None = None) -> int:
++            "event_replay_backlog": event_replay_backlog,
+diff --git a/routes/admin_routes.py b/routes/admin_routes.py
+--- a/routes/admin_routes.py
++++ b/routes/admin_routes.py
+@@ -93,0 +94,32 @@ def _cold_filter_metrics() -> dict:
++def _event_replay_metrics() -> dict[str, float]:
++    """Read global replay queues and the current-contract ledger snapshot."""
++    try:
++        from services.event_replay_observability import (
++            load_event_replay_observability,
++            prometheus_event_replay_metrics,
++        )
++
++        return prometheus_event_replay_metrics(
++            load_event_replay_observability()
++        )
++    except Exception:
++        logger.exception("Could not inspect event replay observability")
++        return {
++            "observability_ok": 0.0,
++            "snapshot_age_seconds": -1.0,
++            "mapping_dirty_roots": -1.0,
++            "mapping_dirty_oldest_marker_age_seconds": -1.0,
++            "mapping_queue_membership_token": -1.0,
++            "graph_dirty_roots": -1.0,
++            "graph_dirty_oldest_marker_age_seconds": -1.0,
++            "graph_queue_membership_token": -1.0,
++            "eligible_evidence": -1.0,
++            "terminal_evidence": -1.0,
++            "settled_evidence": -1.0,
++            "unsettled_evidence": -1.0,
++            "failed_evidence": -1.0,
++            "exhausted_groups": -1.0,
++            "coverage_ratio": -1.0,
++        }
++
++
+@@ -411,0 +444 @@ def metrics():
++    event_replay = _event_replay_metrics()
+@@ -550,0 +584,45 @@ def metrics():
++        "# HELP ai_filter_event_replay_observability_ok Event replay queues and ledger were readable",
++        "# TYPE ai_filter_event_replay_observability_ok gauge",
++        f"ai_filter_event_replay_observability_ok {event_replay['observability_ok']}",
++        "# HELP ai_filter_event_replay_snapshot_age_seconds Age of the event replay quality snapshot (-1=unavailable)",
++        "# TYPE ai_filter_event_replay_snapshot_age_seconds gauge",
++        f"ai_filter_event_replay_snapshot_age_seconds {event_replay['snapshot_age_seconds']}",
++        "# HELP ai_filter_event_mapping_dirty_roots Canonical event groups waiting for mapping replay",
++        "# TYPE ai_filter_event_mapping_dirty_roots gauge",
++        f"ai_filter_event_mapping_dirty_roots {event_replay['mapping_dirty_roots']}",
++        "# HELP ai_filter_event_mapping_dirty_oldest_marker_age_seconds Age of the oldest current mapping marker (-1=unavailable)",
++        "# TYPE ai_filter_event_mapping_dirty_oldest_marker_age_seconds gauge",
++        f"ai_filter_event_mapping_dirty_oldest_marker_age_seconds {event_replay['mapping_dirty_oldest_marker_age_seconds']}",
++        "# HELP ai_filter_event_mapping_queue_membership_token Stable token for the current canonical mapping queue membership",
++        "# TYPE ai_filter_event_mapping_queue_membership_token gauge",
++        f"ai_filter_event_mapping_queue_membership_token {event_replay['mapping_queue_membership_token']}",
++        "# HELP ai_filter_event_graph_dirty_roots Canonical event groups waiting for similarity reconciliation",
++        "# TYPE ai_filter_event_graph_dirty_roots gauge",
++        f"ai_filter_event_graph_dirty_roots {event_replay['graph_dirty_roots']}",
++        "# HELP ai_filter_event_graph_dirty_oldest_marker_age_seconds Age of the oldest current graph marker (-1=unavailable)",
++        "# TYPE ai_filter_event_graph_dirty_oldest_marker_age_seconds gauge",
++        f"ai_filter_event_graph_dirty_oldest_marker_age_seconds {event_replay['graph_dirty_oldest_marker_age_seconds']}",
++        "# HELP ai_filter_event_graph_queue_membership_token Stable token for the current canonical graph queue membership",
++        "# TYPE ai_filter_event_graph_queue_membership_token gauge",
++        f"ai_filter_event_graph_queue_membership_token {event_replay['graph_queue_membership_token']}",
++        "# HELP ai_filter_event_mapping_current_contract_eligible_evidence Live base evidence eligible for mapping ledger audit",
++        "# TYPE ai_filter_event_mapping_current_contract_eligible_evidence gauge",
++        f"ai_filter_event_mapping_current_contract_eligible_evidence {event_replay['eligible_evidence']}",
++        "# HELP ai_filter_event_mapping_current_contract_terminal_evidence Live evidence with a current-contract terminal ledger row",
++        "# TYPE ai_filter_event_mapping_current_contract_terminal_evidence gauge",
++        f"ai_filter_event_mapping_current_contract_terminal_evidence {event_replay['terminal_evidence']}",
++        "# HELP ai_filter_event_mapping_current_contract_settled_evidence Terminal live evidence whose canonical group is not mapping-dirty",
++        "# TYPE ai_filter_event_mapping_current_contract_settled_evidence gauge",
++        f"ai_filter_event_mapping_current_contract_settled_evidence {event_replay['settled_evidence']}",
++        "# HELP ai_filter_event_mapping_current_contract_unsettled_evidence Eligible evidence not settled under the current contract",
++        "# TYPE ai_filter_event_mapping_current_contract_unsettled_evidence gauge",
++        f"ai_filter_event_mapping_current_contract_unsettled_evidence {event_replay['unsettled_evidence']}",
++        "# HELP ai_filter_event_mapping_current_contract_failed_evidence Live evidence whose latest current-contract generation failed",
++        "# TYPE ai_filter_event_mapping_current_contract_failed_evidence gauge",
++        f"ai_filter_event_mapping_current_contract_failed_evidence {event_replay['failed_evidence']}",
++        "# HELP ai_filter_event_mapping_current_contract_exhausted_groups Canonical groups whose live current-contract failure exhausted retries",
++        "# TYPE ai_filter_event_mapping_current_contract_exhausted_groups gauge",
++        f"ai_filter_event_mapping_current_contract_exhausted_groups {event_replay['exhausted_groups']}",
++        "# HELP ai_filter_event_mapping_current_contract_coverage_ratio Settled live evidence divided by eligible live evidence; audit coverage, not validity",
++        "# TYPE ai_filter_event_mapping_current_contract_coverage_ratio gauge",
++        f"ai_filter_event_mapping_current_contract_coverage_ratio {event_replay['coverage_ratio']}",
+diff --git a/routes/event_radar_routes.py b/routes/event_radar_routes.py
+--- a/routes/event_radar_routes.py
++++ b/routes/event_radar_routes.py
+@@ -31,0 +32,3 @@ from services.event_radar_query import (
++from services.event_replay_observability import (
++    unavailable_event_replay_snapshot,
++)
+@@ -477,0 +481,35 @@ def _public_background_view(raw: object) -> dict[str, Any] | None:
++def _quality_view(raw: object) -> dict[str, Any]:
++    snapshot = (
++        dict(raw)
++        if isinstance(raw, dict)
++        else unavailable_event_replay_snapshot()
++    )
++    if not snapshot.get("available"):
++        snapshot = unavailable_event_replay_snapshot(
++            sampled_at=snapshot.get("sampled_at")
++        )
++    sampled = _time_view(snapshot.get("sampled_at"))
++    latest = _time_view(snapshot.get("latest_event_available_at"))
++    snapshot["sampled_at_label"] = sampled["label"]
++    snapshot["sampled_at_iso"] = sampled["iso"]
++    snapshot["latest_event_available_at_label"] = latest["label"]
++    snapshot["latest_event_available_at_iso"] = latest["iso"]
++    if snapshot.get("available"):
++        try:
++            settled = int(snapshot.get("settled_evidence") or 0)
++            terminal = int(snapshot.get("terminal_evidence") or 0)
++            eligible = int(snapshot.get("eligible_evidence") or 0)
++        except (TypeError, ValueError, OverflowError):
++            return _quality_view(
++                unavailable_event_replay_snapshot(
++                    sampled_at=snapshot.get("sampled_at")
++                )
++            )
++        snapshot["coverage_label"] = f"{settled}/{eligible}"
++        snapshot["terminal_coverage_label"] = f"{terminal}/{eligible}"
++    else:
++        snapshot["coverage_label"] = "暂不可核验"
++        snapshot["terminal_coverage_label"] = "暂不可核验"
++    return snapshot
++
++
+@@ -507,0 +546 @@ def _render_model(model: dict[str, Any], auth: Any) -> Response:
++    quality = _quality_view(model.get("quality"))
+@@ -526,0 +566 @@ def _render_model(model: dict[str, Any], auth: Any) -> Response:
++        quality=quality,
+@@ -528 +567,0 @@ def _render_model(model: dict[str, Any], auth: Any) -> Response:
+-        now=datetime.now(_MARKET_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+@@ -531 +570,7 @@ def _render_model(model: dict[str, Any], auth: Any) -> Response:
+-    return apply_browser_security_headers(Response(rendered, mimetype="text/html"))
++    response = apply_browser_security_headers(
++        Response(rendered, mimetype="text/html")
++    )
++    response.headers["X-Event-Radar-State"] = str(
++        quality.get("state") or "unknown"
++    )
++    return response
+@@ -539 +584 @@ def _event_radar_card_placeholder() -> str:
+-        '事件摘要暂不可用；完整事件核心与管理页面不受影响。</div>'
++        '事件摘要暂不可用，请稍后重试。</div>'
+@@ -583 +628,5 @@ def event_radar_card() -> Response:
+-        response = Response(_event_radar_card_placeholder(), mimetype="text/html")
++        response = Response(
++            _event_radar_card_placeholder(),
++            status=503,
++            mimetype="text/html",
++        )
+@@ -586,0 +636 @@ def event_radar_card() -> Response:
++        response.headers["Retry-After"] = "30"
+@@ -591,0 +642 @@ def event_radar_card() -> Response:
++    quality = _quality_view(model.get("quality"))
+@@ -601,0 +653 @@ def event_radar_card() -> Response:
++        quality=quality,
+@@ -610 +662,6 @@ def event_radar_card() -> Response:
+-    response.headers["Cache-Control"] = "public, max-age=10"
++    response.headers["X-Event-Radar-State"] = str(
++        quality.get("state") or "unknown"
++    )
++    response.headers["Cache-Control"] = (
++        "public, max-age=10" if quality.get("available") else "no-store"
++    )
+diff --git a/routes/feed_routes.py b/routes/feed_routes.py
+--- a/routes/feed_routes.py
++++ b/routes/feed_routes.py
+@@ -38,0 +39 @@ from core.user_feedback import resolve_scoring_contract
++from services.event_replay_observability import load_event_replay_observability
+@@ -235,0 +237,38 @@ def _safe_public_event_tag(value: object) -> str:
++def _event_feed_unavailable_response(format_type: str, cfg: dict) -> Response:
++    """Return an explicit retryable failure instead of a plausible empty feed."""
++    message = "事件缓存暂不可用，请稍后重试"
++    if format_type == "json":
++        body = json.dumps(
++            {
++                "error": "event_feed_temporarily_unavailable",
++                "events": None,
++            },
++            ensure_ascii=False,
++        )
++        mimetype = "application/json"
++    elif format_type == "rss":
++        body = build_rss_xml(
++            [],
++            "A 股事件雷达 · 暂不可用",
++            "events",
++            request.url,
++            cfg,
++            channel_description=message,
++        )
++        mimetype = "application/rss+xml"
++    else:
++        body = build_html_feed(
++            [],
++            "A 股事件雷达 · 暂不可用",
++            "events",
++            cfg,
++            channel_description=message,
++        )
++        mimetype = "text/html"
++    response = Response(body, status=503, mimetype=mimetype)
++    response.headers["Retry-After"] = "30"
++    response.headers["Cache-Control"] = "no-store"
++    response.headers["X-Event-Radar-State"] = "unknown"
++    return response
++
++
+@@ -326 +365,10 @@ def _render_feed_entries(
+-        return Response(build_html_feed(entries, channel_title, target_url, cfg), mimetype="text/html")
++        return Response(
++            build_html_feed(
++                entries,
++                channel_title,
++                target_url,
++                cfg,
++                channel_description=channel_description,
++            ),
++            mimetype="text/html",
++        )
+@@ -482 +530,10 @@ def events_feed():
+-    events = _safe_public_rows(DB.get_events(**event_query), context="/events")
++    try:
++        raw_events = DB.get_events(**event_query)
++    except Exception as exc:
++        logger.warning(
++            "[Public events] event cache read unavailable: %s",
++            type(exc).__name__,
++        )
++        return _event_feed_unavailable_response(format_type, cfg)
++    events = _safe_public_rows(raw_events, context="/events")
++    quality = load_event_replay_observability()
+@@ -491,0 +549,15 @@ def events_feed():
++    if quality.get("available"):
++        description_parts.extend(
++            [
++                f"映射队列={quality['mapping_dirty_roots']}",
++                f"相似图队列={quality['graph_dirty_roots']}",
++                "当前契约结清证据="
++                f"{quality['settled_evidence']}/{quality['eligible_evidence']}",
++                f"终态记录={quality['terminal_evidence']}",
++            ]
++        )
++    else:
++        description_parts.append("回放处理状态暂不可核验")
++    description_parts.append(
++        "队列与账本仅表示处理审计状态，不是有效性、收益率或交易信号"
++    )
+@@ -492,0 +565,24 @@ def events_feed():
++    public_quality = {
++        "version": int(quality.get("version") or 1),
++        "state": str(quality.get("state") or "unknown"),
++        "snapshot_at": quality.get("sampled_at"),
++        "mapping_pending_roots": quality.get("mapping_dirty_roots"),
++        "similarity_pending_roots": quality.get("graph_dirty_roots"),
++        "current_contract": {
++            "id": str(quality.get("mapping_contract_hash") or ""),
++            "eligible_evidence": quality.get("eligible_evidence"),
++            "terminal_evidence": quality.get("terminal_evidence"),
++            "settled_evidence": quality.get("settled_evidence"),
++            "failed_evidence": quality.get("failed_evidence"),
++            "exhausted_groups": quality.get("exhausted_groups"),
++        },
++        "meaning": "处理审计状态；不是模型或个股映射有效性、收益率或交易信号",
++    }
++
++    def event_response(body: str, mimetype: str) -> Response:
++        response = Response(body, mimetype=mimetype)
++        response.headers["X-Event-Radar-State"] = public_quality["state"]
++        if not quality.get("available"):
++            response.headers["Cache-Control"] = "no-store"
++        return response
++
+@@ -512,3 +608,7 @@ def events_feed():
+-        return Response(
+-            json.dumps({"events": records}, ensure_ascii=False, indent=2),
+-            mimetype="application/json",
++        return event_response(
++            json.dumps(
++                {"quality": public_quality, "events": records},
++                ensure_ascii=False,
++                indent=2,
++            ),
++            "application/json",
+@@ -529,3 +629,9 @@ def events_feed():
+-        return Response(
+-            build_html_feed(entries, filtered_title, "events", cfg),
+-            mimetype="text/html",
++        return event_response(
++            build_html_feed(
++                entries,
++                filtered_title,
++                "events",
++                cfg,
++                channel_description=filtered_description,
++            ),
++            "text/html",
+@@ -533 +639 @@ def events_feed():
+-    return Response(
++    return event_response(
+@@ -544,3 +650 @@ def events_feed():
+-            channel_description=(
+-                filtered_description if direction or min_score is not None else None
+-            ),
++            channel_description=filtered_description,
+@@ -548 +652 @@ def events_feed():
+-        mimetype="application/rss+xml",
++        "application/rss+xml",
+diff --git a/services/event_radar_query.py b/services/event_radar_query.py
+--- a/services/event_radar_query.py
++++ b/services/event_radar_query.py
+@@ -47,0 +48,3 @@ from services.event_background_enrichment import (
++from services.event_replay_observability import (
++    safe_collect_event_replay_observability,
++)
+@@ -2127,0 +2131,3 @@ def load_event_radar(
++                        "quality": safe_collect_event_replay_observability(
++                            conn, sampled_at=read_at
++                        ),
+@@ -2216,0 +2223,3 @@ def load_event_stream(
++                        "quality": safe_collect_event_replay_observability(
++                            conn, sampled_at=read_at
++                        ),
+diff --git a/templates/event_radar.html b/templates/event_radar.html
+--- a/templates/event_radar.html
++++ b/templates/event_radar.html
+@@ -113,0 +114,28 @@
++    .quality-bar {
++      display: flex;
++      align-items: flex-start;
++      justify-content: space-between;
++      gap: 14px;
++      margin: -4px 0 16px;
++      padding: 11px 13px;
++      border: 1px solid var(--border);
++      border-radius: 13px;
++      background: rgba(15, 23, 38, .68);
++    }
++    .quality-copy { min-width: 0; }
++    .quality-state { color: var(--green); font-size: 12px; font-weight: 780; }
++    .quality-bar[data-state="pending"] .quality-state,
++    .quality-bar[data-state="partial"] .quality-state { color: var(--amber); }
++    .quality-bar[data-state="attention"] .quality-state,
++    .quality-bar[data-state="blocked"] .quality-state,
++    .quality-bar[data-state="unknown"] .quality-state { color: var(--danger); }
++    .quality-note { margin-top: 3px; color: var(--muted); font-size: 10px; }
++    .quality-stats { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
++    .quality-chip {
++      padding: 3px 8px;
++      border: 1px solid var(--border);
++      border-radius: 999px;
++      color: var(--muted-strong);
++      font: 700 10px/1.5 var(--mono);
++      white-space: nowrap;
++    }
+@@ -822,0 +851,2 @@
++      .quality-bar { flex-direction: column; }
++      .quality-stats { justify-content: flex-start; }
+@@ -879 +909 @@
+-        <div class="top-meta">数据截至 {{ now or '未知' }}{% if release_version %} · AI-Filter {{ release_version }}{% endif %}</div>
++        <div class="top-meta">读取快照 {{ quality.sampled_at_label }}{% if quality.latest_event_available_at_iso %} · 最近事件实际可用 {{ quality.latest_event_available_at_label }}{% endif %}{% if release_version %} · AI-Filter {{ release_version }}{% endif %}</div>
+@@ -892,0 +923,16 @@
++    <section class="quality-bar" data-state="{{ quality.state or 'unknown' }}" aria-label="事件核心处理审计">
++      <div class="quality-copy">
++        <div class="quality-state">Stable event core · {{ quality.state_label }}</div>
++        <div class="quality-note">{% if quality.available %}队列清零只代表当前持久化唤醒任务已处理；当前契约结清 {{ quality.coverage_label }}、终态 {{ quality.terminal_coverage_label }}，日常仅治理近窗。{% else %}处理状态暂不可核验；页面继续展示同一只读事件快照。{% endif %}这些数据不是 AI 或个股映射有效性、收益率，也不是交易结论。</div>
++      </div>
++      {% if quality.available %}
++      <div class="quality-stats" aria-label="回放队列与账本状态">
++        <span class="quality-chip">映射队列 {{ quality.mapping_dirty_roots }} · 最老 {{ quality.mapping_dirty_oldest_age_label }}</span>
++        <span class="quality-chip">相似图队列 {{ quality.graph_dirty_roots }} · 最老 {{ quality.graph_dirty_oldest_age_label }}</span>
++        <span class="quality-chip">契约 {{ quality.mapping_contract_hash }}</span>
++        {% if quality.failed_evidence %}<span class="quality-chip">失败输入 {{ quality.failed_evidence }}</span>{% endif %}
++        {% if quality.exhausted_groups %}<span class="quality-chip">耗尽组 {{ quality.exhausted_groups }}</span>{% endif %}
++      </div>
++      {% endif %}
++    </section>
++
+diff --git a/templates/event_radar_card.html b/templates/event_radar_card.html
+--- a/templates/event_radar_card.html
++++ b/templates/event_radar_card.html
+@@ -11,0 +12,11 @@
++    .event-radar-quality { margin-bottom:10px;padding:9px 10px;border:1px solid rgba(148,163,184,.18);border-radius:11px;background:rgba(15,23,38,.32); }
++    .event-radar-quality-head { display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap; }
++    .event-radar-quality-state { color:#62dfa7;font-size:10px;font-weight:800; }
++    .event-radar-quality[data-state="pending"] .event-radar-quality-state,
++    .event-radar-quality[data-state="partial"] .event-radar-quality-state { color:#f2c66d; }
++    .event-radar-quality[data-state="attention"] .event-radar-quality-state,
++    .event-radar-quality[data-state="blocked"] .event-radar-quality-state,
++    .event-radar-quality[data-state="unknown"] .event-radar-quality-state { color:#ff9a9f; }
++    .event-radar-quality-stats { display:flex;gap:5px;flex-wrap:wrap; }
++    .event-radar-quality-chip { padding:2px 6px;border:1px solid rgba(148,163,184,.18);border-radius:999px;color:var(--color-text-subdue,inherit);font-size:9px;white-space:nowrap; }
++    .event-radar-quality-note { margin-top:5px;color:var(--color-text-subdue,inherit);font-size:9px;line-height:1.45; }
+@@ -50,0 +62,18 @@
++  <div class="event-radar-quality" data-state="{{ quality.state or 'unknown' }}">
++    <div class="event-radar-quality-head">
++      <span class="event-radar-quality-state">处理审计 · {{ quality.state_label }}</span>
++      {% if quality.available %}
++      <span class="event-radar-quality-stats">
++        <span class="event-radar-quality-chip">映射队列 {{ quality.mapping_dirty_roots }}</span>
++        <span class="event-radar-quality-chip">相似图队列 {{ quality.graph_dirty_roots }}</span>
++        <span class="event-radar-quality-chip">契约结清 {{ quality.coverage_label }} · 终态 {{ quality.terminal_coverage_label }}</span>
++        {% if quality.failed_evidence %}<span class="event-radar-quality-chip">失败输入 {{ quality.failed_evidence }}</span>{% endif %}
++        {% if quality.exhausted_groups %}<span class="event-radar-quality-chip">耗尽组 {{ quality.exhausted_groups }}</span>{% endif %}
++      </span>
++      {% endif %}
++    </div>
++    <div class="event-radar-quality-note">
++      {% if quality.available %}队列清零只表示当前持久化唤醒任务已处理；结清/终态账本都是输入审计覆盖，日常仅治理近窗。{% else %}当前事件内容仍按只读快照展示。{% endif %}这不是 AI 或个股映射有效性、收益率，也不是交易信号。
++    </div>
++  </div>
++
+@@ -85 +114 @@
+-  <div class="event-radar-summary-empty">当前没有 6 分以上且具备原文个股映射证据的事件。</div>
++  <div class="event-radar-summary-empty">{% if quality.state == 'clear' %}当前没有 6 分以上且具备原文个股映射证据的事件。{% else %}当前未显示符合条件的事件；处理状态尚未收敛或暂不可核验，结果可能更新。{% endif %}</div>
+diff --git a/tests/test_event_radar.py b/tests/test_event_radar.py
+--- a/tests/test_event_radar.py
++++ b/tests/test_event_radar.py
+@@ -567 +567 @@ def test_public_event_radar_card_is_summary_only_bounded_and_escaped(
+-    assert set(stream) == {"events", "pagination", "filters"}
++    assert set(stream) == {"events", "pagination", "filters", "quality"}
+@@ -568,0 +569 @@ def test_public_event_radar_card_is_summary_only_bounded_and_escaped(
++    assert stream["quality"]["available"] is True
+@@ -580,0 +582,5 @@ def test_public_event_radar_card_is_summary_only_bounded_and_escaped(
++    assert response.headers["X-Event-Radar-State"] in {
++        "pending",
++        "partial",
++        "clear",
++    }
+@@ -587,0 +594,3 @@ def test_public_event_radar_card_is_summary_only_bounded_and_escaped(
++    assert "处理审计" in body
++    assert "契约结清" in body
++    assert "不是 AI 或个股映射有效性、收益率" in body
+@@ -599,0 +609,3 @@ def test_public_event_radar_card_is_summary_only_bounded_and_escaped(
++    assert "Stable event core" in radar_body
++    assert "读取快照" in radar_body
++    assert "这些数据不是 AI 或个股映射有效性、收益率" in radar_body
+@@ -686 +698 @@ def test_public_event_radar_card_degrades_without_leaking_errors(
+-    assert response.status_code == 200
++    assert response.status_code == 503
+@@ -688,0 +701 @@ def test_public_event_radar_card_degrades_without_leaking_errors(
++    assert response.headers["Retry-After"] == "30"
+@@ -689,0 +703 @@ def test_public_event_radar_card_degrades_without_leaking_errors(
++    assert "完整事件核心与管理页面不受影响" not in body
+@@ -692,0 +707,51 @@ def test_public_event_radar_card_degrades_without_leaking_errors(
++def test_quality_read_failure_does_not_hide_a_readable_event(
++    database, radar_client, monkeypatch
++):
++    import services.event_radar_query as radar_query
++    from services.event_replay_observability import (
++        unavailable_event_replay_snapshot,
++    )
++
++    event_id = _event(
++        database,
++        "quality-unavailable-card",
++        title="质量状态失败时仍可读的事件",
++        occurred_at=920,
++    )
++    security_id, mapping_id = _security(
++        database,
++        event_id,
++        "600036",
++        name="招商银行",
++        now=921,
++    )
++    _evidence(
++        database,
++        event_id,
++        "https://feed.example/quality-unavailable",
++        "招商银行披露经营信息",
++        security_id=security_id,
++        mapping_id=mapping_id,
++        observed_at=923,
++    )
++    monkeypatch.setattr(
++        radar_query,
++        "safe_collect_event_replay_observability",
++        lambda _conn, **_kwargs: unavailable_event_replay_snapshot(
++            sampled_at=1_000
++        ),
++    )
++
++    card = radar_client.get("/event-radar-card", base_url=BASE_URL)
++    page = radar_client.get("/dashboard/events", base_url=BASE_URL)
++
++    assert card.status_code == 200
++    assert card.headers["X-Event-Radar-State"] == "unknown"
++    assert card.headers["Cache-Control"] == "no-store"
++    assert "质量状态失败时仍可读的事件" in card.get_data(as_text=True)
++    assert "处理状态暂不可核验" in card.get_data(as_text=True)
++    assert page.status_code == 200
++    assert page.headers["X-Event-Radar-State"] == "unknown"
++    assert "质量状态失败时仍可读的事件" in page.get_data(as_text=True)
++
++
+diff --git a/tests/test_filtered_topic_feed.py b/tests/test_filtered_topic_feed.py
+--- a/tests/test_filtered_topic_feed.py
++++ b/tests/test_filtered_topic_feed.py
+@@ -1199 +1199 @@ def test_channel_description_is_escaped_without_changing_legacy_default():
+-    from core.processor import build_json_feed, build_rss_xml
++    from core.processor import build_html_feed, build_json_feed, build_rss_xml
+@@ -1218,0 +1219,7 @@ def test_channel_description_is_escaped_without_changing_legacy_default():
++    html = build_html_feed(
++        [],
++        "主题",
++        "https://example.com",
++        {},
++        channel_description="主题=<芯片>&只读",
++    )
+@@ -1220,0 +1228 @@ def test_channel_description_is_escaped_without_changing_legacy_default():
++    assert "主题=&lt;芯片&gt;&amp;只读" in html
+diff --git a/tests/test_ops_health.py b/tests/test_ops_health.py
+--- a/tests/test_ops_health.py
++++ b/tests/test_ops_health.py
+@@ -367,0 +368,21 @@ def test_status_and_metrics_are_read_only_but_health_stays_public(monkeypatch):
++    monkeypatch.setattr(
++        admin_routes,
++        "_event_replay_metrics",
++        lambda: {
++            "observability_ok": 1.0,
++            "snapshot_age_seconds": 0.0,
++            "mapping_dirty_roots": 2.0,
++            "mapping_dirty_oldest_marker_age_seconds": 120.0,
++            "mapping_queue_membership_token": 123.0,
++            "graph_dirty_roots": 1.0,
++            "graph_dirty_oldest_marker_age_seconds": 60.0,
++            "graph_queue_membership_token": 456.0,
++            "eligible_evidence": 10.0,
++            "terminal_evidence": 9.0,
++            "settled_evidence": 8.0,
++            "unsettled_evidence": 2.0,
++            "failed_evidence": 1.0,
++            "exhausted_groups": 0.0,
++            "coverage_ratio": 0.8,
++        },
++    )
+@@ -383,0 +405,14 @@ def test_status_and_metrics_are_read_only_but_health_stays_public(monkeypatch):
++    metrics_body = metrics_response.get_data(as_text=True)
++    assert "ai_filter_event_replay_observability_ok 1.0" in metrics_body
++    assert "ai_filter_event_mapping_dirty_roots 2.0" in metrics_body
++    assert "ai_filter_event_mapping_queue_membership_token 123.0" in metrics_body
++    assert "ai_filter_event_graph_dirty_roots 1.0" in metrics_body
++    assert "ai_filter_event_graph_queue_membership_token 456.0" in metrics_body
++    assert (
++        "ai_filter_event_mapping_current_contract_settled_evidence 8.0"
++        in metrics_body
++    )
++    assert (
++        "ai_filter_event_mapping_current_contract_coverage_ratio 0.8"
++        in metrics_body
++    )
+diff --git a/tests/test_ops_monitor.py b/tests/test_ops_monitor.py
+--- a/tests/test_ops_monitor.py
++++ b/tests/test_ops_monitor.py
+@@ -37,0 +38,15 @@ def _healthy_metrics(**updates: float) -> bytes:
++        "ai_filter_event_replay_observability_ok": 1,
++        "ai_filter_event_replay_snapshot_age_seconds": 0,
++        "ai_filter_event_mapping_dirty_roots": 0,
++        "ai_filter_event_mapping_dirty_oldest_marker_age_seconds": 0,
++        "ai_filter_event_mapping_queue_membership_token": 0,
++        "ai_filter_event_graph_dirty_roots": 0,
++        "ai_filter_event_graph_dirty_oldest_marker_age_seconds": 0,
++        "ai_filter_event_graph_queue_membership_token": 0,
++        "ai_filter_event_mapping_current_contract_eligible_evidence": 10,
++        "ai_filter_event_mapping_current_contract_terminal_evidence": 10,
++        "ai_filter_event_mapping_current_contract_settled_evidence": 10,
++        "ai_filter_event_mapping_current_contract_unsettled_evidence": 0,
++        "ai_filter_event_mapping_current_contract_failed_evidence": 0,
++        "ai_filter_event_mapping_current_contract_exhausted_groups": 0,
++        "ai_filter_event_mapping_current_contract_coverage_ratio": 1,
+@@ -623,0 +639,277 @@ def test_metrics_probe_warns_on_capacity_and_historical_counters(monkeypatch, tm
++def test_event_replay_backlog_warns_once_then_fails_after_persistent_episode(
++    monkeypatch, tmp_path
++):
++    now = 10_000
++    monkeypatch.setenv("AI_FILTER_API_KEY", "safe-test-key")
++    monkeypatch.setattr(
++        monitor,
++        "_http_get",
++        lambda *_args, **_kwargs: (
++            200,
++            _healthy_metrics(
++                ai_filter_event_mapping_dirty_roots=2,
++                ai_filter_event_mapping_dirty_oldest_marker_age_seconds=0,
++                ai_filter_event_mapping_queue_membership_token=101,
++            ),
++        ),
++    )
++
++    first = monitor.check_metrics(_settings(tmp_path), now)
++    assert first.ok is True
++    assert first.warning is True
++    assert "event_mapping_backlog_within_grace" in first.detail
++    episode = first.observations["event_replay_backlog"]
++    assert episode["mapping"]["first_seen_at"] == now
++    assert episode["mapping"]["stalled_since_at"] == now
++
++    # A trigger may refresh dirty_at to zero age.  The private monitor episode
++    # must still retain the original non-empty observation across runs.
++    persistent = dict(episode)
++    persistent["mapping"] = dict(episode["mapping"])
++    persistent["mapping"]["first_seen_at"] = now - 5_400
++    persistent["mapping"]["stalled_since_at"] = now - 5_400
++    settings = _settings(
++        tmp_path,
++        monitor_state={"event_replay_backlog": persistent},
++    )
++    second = monitor.check_metrics(settings, now)
++
++    assert second.ok is False
++    assert second.detail == "red gauges=event_mapping_backlog_persistent"
++    assert second.observations["event_replay_backlog"]["mapping"]["runs"] == 2
++
++
++def test_event_replay_backlog_clear_resets_the_persistent_episode(
++    monkeypatch, tmp_path
++):
++    now = 10_000
++    monkeypatch.setenv("AI_FILTER_API_KEY", "safe-test-key")
++    monkeypatch.setattr(
++        monitor,
++        "_http_get",
++        lambda *_args, **_kwargs: (200, _healthy_metrics()),
++    )
++    settings = _settings(
++        tmp_path,
++        monitor_state={
++            "event_replay_backlog": {
++                "version": 1,
++                "observed_at": now - 300,
++                "mapping": {
++                    "first_seen_at": now - 300,
++                    "runs": 3,
++                    "last_depth": 2,
++                },
++                "graph": {
++                    "first_seen_at": now - 300,
++                    "runs": 3,
++                    "last_depth": 1,
++                },
++            }
++        },
++    )
++
++    result = monitor.check_metrics(settings, now)
++
++    assert result.ok is True
++    episode = result.observations["event_replay_backlog"]
++    assert episode["mapping"] == {
++        "first_seen_at": 0,
++        "stalled_since_at": 0,
++        "runs": 0,
++        "last_depth": 0,
++        "oldest_marker_at": 0,
++        "last_membership_token": 0,
++        "last_settled_evidence": 0,
++    }
++    assert episode["graph"] == {
++        "first_seen_at": 0,
++        "stalled_since_at": 0,
++        "runs": 0,
++        "last_depth": 0,
++        "oldest_marker_at": 0,
++        "last_membership_token": 0,
++        "last_settled_evidence": 0,
++    }
++
++
++def test_event_replay_backlog_progress_resets_stall_clock(
++    monkeypatch, tmp_path
++):
++    now = 10_000
++    monkeypatch.setenv("AI_FILTER_API_KEY", "safe-test-key")
++    monkeypatch.setattr(
++        monitor,
++        "_http_get",
++        lambda *_args, **_kwargs: (
++            200,
++            _healthy_metrics(
++                ai_filter_event_graph_dirty_roots=4,
++                ai_filter_event_graph_dirty_oldest_marker_age_seconds=300,
++                ai_filter_event_graph_queue_membership_token=202,
++            ),
++        ),
++    )
++    settings = _settings(
++        tmp_path,
++        monitor_state={
++            "event_replay_backlog": {
++                "version": 2,
++                "observed_at": now - 60,
++                "mapping": {},
++                "graph": {
++                    "first_seen_at": now - 7_200,
++                    "stalled_since_at": now - 5_400,
++                    "runs": 10,
++                    "last_depth": 5,
++                    "oldest_marker_at": now - 600,
++                    "last_membership_token": 202,
++                    "last_settled_evidence": 0,
++                },
++            }
++        },
++    )
++
++    result = monitor.check_metrics(settings, now)
++
++    assert result.ok is True
++    assert result.warning is True
++    graph = result.observations["event_replay_backlog"]["graph"]
++    assert graph["first_seen_at"] == now - 7_200
++    assert graph["stalled_since_at"] == now
++    assert graph["last_depth"] == 4
++
++
++def test_event_replay_backlog_retriggered_marker_does_not_fake_progress(
++    monkeypatch, tmp_path
++):
++    now = 10_000
++    monkeypatch.setenv("AI_FILTER_API_KEY", "safe-test-key")
++    monkeypatch.setattr(
++        monitor,
++        "_http_get",
++        lambda *_args, **_kwargs: (
++            200,
++            _healthy_metrics(
++                ai_filter_event_mapping_dirty_roots=5,
++                ai_filter_event_mapping_dirty_oldest_marker_age_seconds=300,
++                ai_filter_event_mapping_queue_membership_token=303,
++            ),
++        ),
++    )
++    settings = _settings(
++        tmp_path,
++        monitor_state={
++            "event_replay_backlog": {
++                "version": 2,
++                "observed_at": now - 60,
++                "mapping": {
++                    "first_seen_at": now - 7_200,
++                    "stalled_since_at": now - 5_400,
++                    "runs": 10,
++                    "last_depth": 5,
++                    "oldest_marker_at": now - 900,
++                    "last_membership_token": 303,
++                    "last_settled_evidence": 10,
++                },
++                "graph": {},
++            }
++        },
++    )
++
++    result = monitor.check_metrics(settings, now)
++
++    assert result.ok is False
++    assert result.detail == "red gauges=event_mapping_backlog_persistent"
++    mapping = result.observations["event_replay_backlog"]["mapping"]
++    assert mapping["stalled_since_at"] == now - 5_400
++    assert mapping["oldest_marker_at"] == now - 300
++
++
++def test_event_replay_backlog_same_depth_membership_change_proves_progress(
++    monkeypatch, tmp_path
++):
++    now = 10_000
++    monkeypatch.setenv("AI_FILTER_API_KEY", "safe-test-key")
++    monkeypatch.setattr(
++        monitor,
++        "_http_get",
++        lambda *_args, **_kwargs: (
++            200,
++            _healthy_metrics(
++                ai_filter_event_graph_dirty_roots=5,
++                ai_filter_event_graph_dirty_oldest_marker_age_seconds=300,
++                ai_filter_event_graph_queue_membership_token=405,
++            ),
++        ),
++    )
++    settings = _settings(
++        tmp_path,
++        monitor_state={
++            "event_replay_backlog": {
++                "version": 2,
++                "observed_at": now - 60,
++                "mapping": {},
++                "graph": {
++                    "first_seen_at": now - 7_200,
++                    "stalled_since_at": now - 5_400,
++                    "runs": 10,
++                    "last_depth": 5,
++                    "oldest_marker_at": now - 900,
++                    "last_membership_token": 404,
++                    "last_settled_evidence": 0,
++                },
++            }
++        },
++    )
++
++    result = monitor.check_metrics(settings, now)
++
++    assert result.ok is True
++    assert result.warning is True
++    graph = result.observations["event_replay_backlog"]["graph"]
++    assert graph["stalled_since_at"] == now
++    assert graph["last_membership_token"] == 405
++
++
++@pytest.mark.parametrize(
++    ("updates", "reason"),
++    [
++        (
++            {"ai_filter_event_replay_observability_ok": 0},
++            "event_replay_unobservable",
++        ),
++        (
++            {
++                "ai_filter_event_mapping_current_contract_exhausted_groups": 1,
++                "ai_filter_event_mapping_current_contract_failed_evidence": 1,
++                "ai_filter_event_mapping_current_contract_terminal_evidence": 9,
++                "ai_filter_event_mapping_current_contract_settled_evidence": 9,
++                "ai_filter_event_mapping_current_contract_unsettled_evidence": 1,
++                "ai_filter_event_mapping_current_contract_coverage_ratio": 0.9,
++            },
++            "event_mapping_replay_exhausted",
++        ),
++        (
++            {
++                "ai_filter_event_mapping_current_contract_settled_evidence": 11,
++                "ai_filter_event_mapping_current_contract_unsettled_evidence": 0,
++            },
++            "event_replay_metrics_inconsistent",
++        ),
++    ],
++)
++def test_event_replay_metrics_fail_closed(monkeypatch, tmp_path, updates, reason):
++    monkeypatch.setenv("AI_FILTER_API_KEY", "safe-test-key")
++    monkeypatch.setattr(
++        monitor,
++        "_http_get",
++        lambda *_args, **_kwargs: (200, _healthy_metrics(**updates)),
++    )
++
++    result = monitor.check_metrics(_settings(tmp_path), 10_000)
++
++    assert result.ok is False
++    assert reason in result.detail
++
++
+@@ -814,0 +1107,45 @@ def test_dry_run_writes_no_state(monkeypatch, tmp_path, capsys):
++def test_monitor_persists_event_replay_episode_state(monkeypatch, tmp_path):
++    episode = {
++        "version": 1,
++        "observed_at": 10_000,
++        "mapping": {"first_seen_at": 10_000, "runs": 1, "last_depth": 2},
++        "graph": {"first_seen_at": 0, "runs": 0, "last_depth": 0},
++    }
++    monkeypatch.setattr(
++        monitor,
++        "CHECKS",
++        (
++            lambda _settings, _now: monitor.CheckResult(
++                "metrics",
++                True,
++                "event mapping backlog within grace",
++                warning=True,
++                observations={"event_replay_backlog": episode},
++            ),
++        ),
++    )
++    state = tmp_path / "state" / "state.json"
++
++    rc = monitor.main(
++        [
++            "--config",
++            str(tmp_path / "missing-monitor.env"),
++            "--backup-config",
++            str(tmp_path / "missing-backup.env"),
++            "--root",
++            str(tmp_path / "app"),
++            "--backup-dir",
++            str(tmp_path / "backups"),
++            "--state-file",
++            str(state),
++            "--now",
++            "10000",
++        ]
++    )
++
++    payload = json.loads(state.read_text(encoding="utf-8"))
++    assert rc == 0
++    assert payload["version"] == 2
++    assert payload["event_replay_backlog"] == episode
++
++
+diff --git a/tests/test_public_event_feeds.py b/tests/test_public_event_feeds.py
+--- a/tests/test_public_event_feeds.py
++++ b/tests/test_public_event_feeds.py
+@@ -388 +388,7 @@ def test_public_events_limit_is_clamped_to_50(public_events_client, monkeypatch)
+-    assert response.get_json() == {"events": []}
++    payload = response.get_json()
++    assert payload["events"] == []
++    assert payload["quality"]["state"] in {
++        "clear",
++        "pending",
++        "partial",
++    }
+@@ -391,0 +398,116 @@ def test_public_events_limit_is_clamped_to_50(public_events_client, monkeypatch)
++@pytest.mark.parametrize("format_type", ["json", "rss", "html"])
++def test_public_event_formats_expose_the_same_processing_audit_state(
++    public_events_client, monkeypatch, format_type
++):
++    client, feed_routes = public_events_client
++    monkeypatch.setattr(feed_routes.DB, "get_events", lambda **_kwargs: [])
++    monkeypatch.setattr(
++        feed_routes,
++        "load_event_replay_observability",
++        lambda: {
++            "version": 1,
++            "available": True,
++            "state": "pending",
++            "sampled_at": 1_000,
++            "mapping_contract_hash": "contract1234",
++            "mapping_dirty_roots": 2,
++            "graph_dirty_roots": 3,
++            "eligible_evidence": 10,
++            "terminal_evidence": 8,
++            "settled_evidence": 7,
++            "failed_evidence": 1,
++            "exhausted_groups": 0,
++        },
++    )
++
++    response = client.get(f"/events/{format_type}")
++    body = response.get_data(as_text=True)
++
++    assert response.status_code == 200
++    assert response.headers["X-Event-Radar-State"] == "pending"
++    assert "收益率或交易信号" in body
++    if format_type == "json":
++        quality = response.get_json()["quality"]
++        assert quality["mapping_pending_roots"] == 2
++        assert quality["similarity_pending_roots"] == 3
++        assert quality["current_contract"]["settled_evidence"] == 7
++    else:
++        assert "映射队列=2" in body
++        assert "相似图队列=3" in body
++
++
++def test_event_feed_quality_failure_is_unknown_without_hiding_events(
++    public_events_client, monkeypatch
++):
++    client, feed_routes = public_events_client
++    from services.event_replay_observability import (
++        unavailable_event_replay_snapshot,
++    )
++
++    now = int(time.time())
++    monkeypatch.setattr(
++        feed_routes.DB,
++        "get_events",
++        lambda **_kwargs: [
++            (
++                "event-readable",
++                "仍可读取的事件",
++                "https://example.com/readable",
++                "摘要",
++                8.0,
++                "政策",
++                1,
++                now,
++                now,
++                "中性",
++            )
++        ],
++    )
++    monkeypatch.setattr(
++        feed_routes,
++        "load_event_replay_observability",
++        lambda: unavailable_event_replay_snapshot(sampled_at=now),
++    )
++
++    response = client.get("/events/json")
++
++    assert response.status_code == 200
++    assert response.headers["X-Event-Radar-State"] == "unknown"
++    assert response.headers["Cache-Control"] == "no-store"
++    assert response.get_json()["events"][0]["canonical_title"] == "仍可读取的事件"
++    assert response.get_json()["quality"]["state"] == "unknown"
++
++
++@pytest.mark.parametrize("format_type", ["json", "rss", "html"])
++def test_event_feed_cache_failure_is_retryable_not_a_valid_empty_feed(
++    public_events_client, monkeypatch, format_type
++):
++    client, feed_routes = public_events_client
++
++    def fail_event_read(**_kwargs):
++        raise sqlite3.OperationalError("database is unavailable")
++
++    monkeypatch.setattr(feed_routes.DB, "get_events", fail_event_read)
++    monkeypatch.setattr(
++        feed_routes,
++        "load_event_replay_observability",
++        lambda: pytest.fail("quality must not disguise a failed event read"),
++    )
++
++    response = client.get(f"/events/{format_type}")
++    body = response.get_data(as_text=True)
++
++    assert response.status_code == 503
++    assert response.headers["Retry-After"] == "30"
++    assert response.headers["Cache-Control"] == "no-store"
++    assert response.headers["X-Event-Radar-State"] == "unknown"
++    if format_type == "json":
++        assert response.get_json() == {
++            "error": "event_feed_temporarily_unavailable",
++            "events": None,
++        }
++    else:
++        assert "暂不可用" in body
++        assert "事件缓存暂不可用，请稍后重试" in body
++
++

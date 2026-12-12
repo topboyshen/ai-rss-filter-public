@@ -62,6 +62,29 @@ def _pin_score_backtest_mapping_contract(monkeypatch):
     monkeypatch.setattr(backtest, "get_mapping_version", lambda: "asset-map:test")
 
 
+def test_ledger_mapping_confidence_excludes_unmatched_tags_without_losing_named_rules(monkeypatch):
+    database.init_db()
+    now = int(datetime.now(TZ).timestamp())
+    for index, (theme, confidence, symbol) in enumerate([
+        ("本地活动", 0.0, None), ("本地活动", 0.0, None),
+        ("海外宏观政策", 0.0, None), ("海外宏观与市场联动", 0.0, None),
+        ("规则主题", 0.8, None), ("AI算力", 0.0, "sz399006"),
+    ]):
+        signal = _signal(f"https://example.com/tag-{index}", available_at=now + index)
+        signal.update(mapped_theme=theme, mapping_confidence=confidence, backtest_symbol=symbol)
+        assert database.store_backtest_signal(signal)
+    monkeypatch.setattr(backtest, "load_config", lambda: {"scoring_strategy_version": "strategy-v1"})
+    monkeypatch.setattr(backtest.time, "time", lambda: now + 4 * 86400)
+    result = backtest.run_score_backtest(days=10)
+    bucket = next(row for row in result["buckets"] if row["samples"])
+    for data in (result, bucket):
+        assert data["theme_mapped_samples"] == 2
+        assert data["theme_unknown_samples"] == 4
+    assert bucket["theme_follow_samples"] == 2
+    assert bucket["theme_follow_rate"] == 0.0
+    assert {item["theme"] for item in bucket["top_themes"]} == {"规则主题", "AI算力"}
+
+
 def test_score_backtest_isolates_the_exact_mapping_contract(monkeypatch):
     database.init_db()
     now = int(datetime.now(TZ).timestamp())
@@ -909,7 +932,14 @@ def test_result_day_counts_actual_price_dates_and_blocks_same_day_pseudoreplicat
     assert bucket["asset_t1_direction_samples"] == 30
     assert bucket["asset_t1_direction_unique_days"] == 1
     assert bucket["asset_t1_direction_sample_sufficient"] is False
-    assert result["ci_method"] == "article_level_wilson_unadjusted_for_intraday_clustering"
+    assert result["ci_method"] == "article_weighted_wilson_kish_result_days"
+    assert bucket["asset_t1_direction_effective_days"] == 1
+    assert bucket["clustered_asset_t1_direction_effective_days"] == 1
+    assert bucket["asset_t1_direction_win_rate_ci95"] == {"lower": 20.7, "upper": 100.0}
+    assert bucket["clustered_asset_t1_direction_win_rate_ci95"] == bucket["asset_t1_direction_win_rate_ci95"]
+    theme = result["theme_win_rates"]["AI算力"]
+    assert theme["t1_effective_days"] == theme["clustered_t1_effective_days"] == 1
+    assert theme["t1_win_rate_ci95"] == theme["clustered_t1_win_rate_ci95"] == bucket["asset_t1_direction_win_rate_ci95"]
 
 
 def test_write_time_lifts_available_at_after_lock_wait(monkeypatch):

@@ -79,6 +79,19 @@ def test_reject_then_transport_failure_is_retryable_and_not_cached(monkeypatch, 
     assert calls == ["first", "second"]
 
 
+def test_semantic_rejection_does_not_cache_while_backup_is_cooling(monkeypatch, scorer):
+    calls = _route(monkeypatch, scorer, POLLUTED_TECH_EXAMPLE, _valid_quality_circuit_response())
+    healthy = False
+    monkeypatch.setattr(scorer.backends[1], "is_healthy", lambda: healthy)
+    args = ("company demand update", "reported demand", "prompt", CFG)
+    blocked = scorer.score_stage1_with_identity(*args)
+    assert calls == ["first"]
+    assert blocked.transport_unverdicted and not scorer.cache_writes
+    healthy = True
+    assert scorer.score_stage1_with_identity(*args).model_name == "second-model"
+    assert calls == ["first", "first", "second"]
+
+
 def test_pure_semantic_rejection_stays_final_safe_neutral_and_cached(monkeypatch, scorer):
     calls = _route(monkeypatch, scorer, POLLUTED_TECH_EXAMPLE, POLLUTED_TECH_EXAMPLE)
     result = scorer.score_stage1_with_identity("company demand update", "reported demand", "prompt", CFG)

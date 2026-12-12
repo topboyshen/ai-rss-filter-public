@@ -1,0 +1,1275 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+
+from core.scoring_v3 import ContractStatus, ScoreStatus, ScoringInput, TransportStatus
+from db import scoring_v3 as v3_storage
+from services.scoring_v3_provider import (
+    ProviderRouteError,
+    SCORING_V3_SYSTEM_PROMPT,
+    build_scoring_v3_engine,
+    canonical_contract_payload,
+)
+from services.scoring_v3_shadow import (
+    build_shadow_observation,
+    canonical_json,
+    deterministically_sampled,
+    enqueue_shadow_observation,
+    process_shadow_jobs,
+)
+
+
+def _config(*, sample_rate: float = 1.0, enabled: bool = True) -> dict:
+    return {
+        "threshold": {"pass": 7.0},
+        "scoring_v3_fingerprint": "0123456789ab",
+        "llm": [
+            {
+                "name": "siliconflow-qwen",
+                "base_url": "https://primary.example.test/v1",
+                "model": "Qwen/Qwen2.5-7B-Instruct",
+                "structured_output_mode": "json_object",
+            },
+            {
+                "name": "kimi-code",
+                "base_url": "https://secondary.example.test/coding/v1",
+                "model": "kimi-for-coding",
+                "max_output_tokens": 128,
+                "thinking": "disabled",
+            },
+        ],
+        "scoring_v3": {
+            "contract": {
+                "strategy_version": "2026-08-09-v3",
+                "contract_version": "scoring-v3-components-v1",
+                "input_schema_version": "scoring-v3-shadow-input-v1",
+                "prompt_version": "scoring-v3-components-prompt-v1",
+                "policy_version": "scoring-v3-shadow-policy-v1",
+                "score_threshold": 7.0,
+                "max_output_tokens": 256,
+                "max_outbound_calls_per_run": 2,
+                "routes": {
+                    "primary": {
+                        "backend": "siliconflow-qwen",
+                        "structured_output_mode": "json_object",
+                    },
+                    "reviewer": {
+                        "backend": "kimi-code",
+                        "structured_output_mode": "prompt_only",
+                    },
+                },
+                "review": {
+                    "enabled": True,
+                    "boundary_min": 6.5,
+                    "boundary_max": 8.5,
+                    "max_delta": 1.0,
+                },
+            },
+            "shadow": {
+                "enabled": enabled,
+                "mode": "shadow",
+                "sample_rate": sample_rate,
+                "sample_salt": "test-cohort-v1",
+                "max_jobs_per_refresh": 2,
+                "lease_seconds": 60,
+                "retry_delay_seconds": 30,
+                "max_job_attempts": 3,
+            },
+        },
+    }
+
+
+def _response(
+    relevance: float,
+    materiality: float,
+    timeliness: float,
+    reliability: float,
+    *,
+    tag: str = "宏观",
+    logic: str = "流动性政策影响市场风险偏好",
+    sentiment: str = "看多",
+) -> str:
+    return json.dumps(
+        {
+            "relevance": relevance,
+            "materiality": materiality,
+            "timeliness": timeliness,
+            "reliability": reliability,
+            "tag": tag,
+            "logic": logic,
+            "sentiment": sentiment,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _entry(index: int = 1, *, title: str = "央行开展逆回购操作"):
+    return SimpleNamespace(
+        title=title,
+        link=f"https://news.example.test/article/{index}",
+        summary="政策工具释放流动性",
+        published="2026-08-09T08:00:00+08:00",
+    )
+
+
+def _connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA recursive_triggers=ON")
+    return conn
+
+
+@dataclass
+class _Backend:
+    name: str
+    model: str
+    base_url: str
+    supports_max_tokens: bool = True
+    max_tokens_parameter: str = "max_tokens"
+    supports_temperature: bool = True
+    fixed_temperature: float | None = None
+    min_output_tokens: int | None = None
+    max_output_tokens: int | None = None
+    thinking: str | None = None
+    structured_output_mode: str = "json_schema"
+    timeout: int = 25
+    client: object | None = None
+    fail_count: int = 0
+
+    def is_healthy(self) -> bool:
+        return True
+
+    def record_fail(self) -> None:
+        self.fail_count += 1
+
+    def record_success(self) -> None:
+        self.fail_count = 0
+
+    def rate_limit_wait(self) -> None:
+        return None
+
+    def call_temperature(self, default: float = 0.05) -> float:
+        return self.fixed_temperature if self.fixed_temperature is not None else default
+
+    def effective_max_tokens(self, requested: int) -> int:
+        effective = max(1, requested)
+        if self.min_output_tokens is not None:
+            effective = max(effective, self.min_output_tokens)
+        if self.max_output_tokens is not None:
+            effective = min(effective, self.max_output_tokens)
+        return effective
+
+    def request_extra_body(self) -> dict:
+        if self.thinking is None:
+            return {}
+        return {"thinking": {"type": self.thinking}}
+
+    @staticmethod
+    def is_rate_limit_error(exc: Exception) -> bool:
+        return getattr(exc, "status_code", None) == 429
+
+
+class _FakeCompletions:
+    def __init__(self, scorer, backend):
+        self.scorer = scorer
+        self.backend = backend
+
+    def create(self, **kwargs):
+        return self.scorer._sdk_create(self.backend, kwargs)
+
+
+class _Scorer:
+    def __init__(self, responses: dict[str, object], timeline: list | None = None):
+        self.backends = [
+            _Backend(
+                "siliconflow-qwen",
+                "Qwen/Qwen2.5-7B-Instruct",
+                "https://primary.example.test/v1",
+                structured_output_mode="json_object",
+            ),
+            _Backend(
+                "kimi-code",
+                "kimi-for-coding",
+                "https://secondary.example.test/coding/v1",
+                max_output_tokens=128,
+                thinking="disabled",
+            ),
+        ]
+        self.responses = {name: list(values) for name, values in responses.items()}
+        self.calls: list[dict] = []
+        self.logs: list[dict] = []
+        self.timeline = timeline if timeline is not None else []
+        self.usage_total = 18
+        for backend in self.backends:
+            backend.client = SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=_FakeCompletions(self, backend)
+                )
+            )
+
+    def _sdk_create(self, backend, kwargs):
+        messages = kwargs["messages"]
+        phase = json.loads(messages[-1]["content"])["phase"]
+        purpose = f"score_v3_{phase}"
+        self.timeline.append(("sdk", backend.name))
+        self.calls.append(
+            {
+                "backend": backend.name,
+                "messages": messages,
+                "max_tokens": kwargs.get(
+                    "max_tokens", kwargs.get("max_completion_tokens")
+                ),
+                "purpose": purpose,
+                "response_format": kwargs.get("response_format"),
+            }
+        )
+        value = self.responses[backend.name].pop(0)
+        if isinstance(value, Exception):
+            raise value
+        if not isinstance(value, str):
+            return value
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=value))],
+            model=backend.model,
+            usage=SimpleNamespace(
+                prompt_tokens=10,
+                completion_tokens=8,
+                total_tokens=self.usage_total,
+            ),
+        )
+
+    def _estimate_cost(self, *_args, **_kwargs) -> float:
+        return 0.0
+
+    def _log_llm_call(self, **kwargs) -> None:
+        self.logs.append(kwargs)
+
+
+def test_contract_payload_is_secret_free_and_operational_flags_are_excluded():
+    cfg = _config(sample_rate=0.25, enabled=True)
+    cfg["llm"][0]["api_key"] = "never-persist-me"
+
+    first = canonical_contract_payload(cfg)
+    cfg["scoring_v3"]["shadow"].update(
+        enabled=False, sample_rate=0.9, lease_seconds=999
+    )
+    second = canonical_contract_payload(cfg)
+
+    assert first == second
+    assert "never-persist-me" not in json.dumps(first, ensure_ascii=False)
+    assert first["routes"]["primary"]["structured_output_mode"] == "json_object"
+    assert first["routes"]["reviewer"]["structured_output_mode"] == "prompt_only"
+
+
+def test_disabled_review_has_no_reviewer_binding_and_ignores_unused_model_changes():
+    first_cfg = _config()
+    first_cfg["scoring_v3"]["contract"]["review"]["enabled"] = False
+    first_cfg["scoring_v3"]["contract"]["routes"].pop("reviewer")
+    first_cfg["llm"] = [first_cfg["llm"][0]]
+    first = canonical_contract_payload(first_cfg)
+
+    second_cfg = _config()
+    second_cfg["scoring_v3"]["contract"]["review"]["enabled"] = False
+    second_cfg["scoring_v3"]["contract"]["review"].update(
+        boundary_min="unused-boundary",
+        boundary_max={"unused": True},
+        max_delta="unused-delta",
+    )
+    second_cfg["llm"][1]["model"] = "unused-reviewer-model-v99"
+    second = canonical_contract_payload(second_cfg)
+
+    assert first == second
+    assert first["routes"]["reviewer"] is None
+    assert first["review"] == {
+        "enabled": False,
+        "boundary_min": None,
+        "boundary_max": None,
+        "max_delta": None,
+    }
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []}
+    )
+    result = build_scoring_v3_engine(first_cfg, scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+    assert result.status is ScoreStatus.REJECTED
+    assert len(scorer.calls) == 1
+
+
+def test_secret_bearing_provider_base_url_query_is_rejected_without_echo():
+    cfg = _config()
+    secret = "SYNTHETIC_QUERY_MARKER"
+    cfg["llm"][0]["base_url"] = f"https://api.example.test/v1?api_key={secret}"
+
+    with pytest.raises(ProviderRouteError) as error:
+        canonical_contract_payload(cfg)
+
+    assert secret not in str(error.value)
+
+
+def test_secret_bearing_provider_base_url_path_is_rejected_without_echo():
+    cfg = _config()
+    secret = "SYNTHETIC_PATH_MARKER"
+    cfg["llm"][0]["base_url"] = (
+        f"https://api.example.test/v1/access_token/{secret}"
+    )
+
+    with pytest.raises(ProviderRouteError) as error:
+        canonical_contract_payload(cfg)
+
+    assert secret not in str(error.value)
+
+
+def test_selected_provider_must_support_a_hard_output_token_cap():
+    cfg = _config()
+    cfg["llm"][0]["supports_max_tokens"] = False
+
+    with pytest.raises(ProviderRouteError, match="cannot enforce max_output_tokens"):
+        canonical_contract_payload(cfg)
+
+
+def test_selected_provider_minimum_cannot_raise_contract_output_cap():
+    cfg = _config()
+    cfg["llm"][1]["min_output_tokens"] = 257
+    cfg["llm"][1].pop("max_output_tokens")
+
+    with pytest.raises(ProviderRouteError, match="minimum exceeds contract"):
+        canonical_contract_payload(cfg)
+
+
+def test_llm_backend_name_with_surrounding_whitespace_is_rejected():
+    cfg = _config()
+    cfg["llm"][0]["name"] = " siliconflow-qwen "
+
+    with pytest.raises(ProviderRouteError, match="must already be normalized"):
+        canonical_contract_payload(cfg)
+
+
+def test_prompt_matches_grounding_policy_for_context_numbers():
+    assert "logic 中的数字只可逐项引用 title 或 summary" in SCORING_V3_SYSTEM_PROMPT
+    assert "context 中的数字不得作为 logic" in SCORING_V3_SYSTEM_PROMPT
+
+
+def test_primary_adapter_is_one_sdk_call_without_hidden_fallback():
+    timeline: list[tuple[str, str]] = []
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []},
+        timeline,
+    )
+
+    def before_call(phase, backend, _model):
+        timeline.append(("intent", backend))
+
+    engine = build_scoring_v3_engine(
+        _config(), scorer=scorer, before_call=before_call
+    )
+    result = engine.score(ScoringInput("央行开展逆回购操作", "释放流动性"))
+
+    assert result.status is ScoreStatus.REJECTED
+    assert timeline == [
+        ("intent", "siliconflow-qwen"),
+        ("sdk", "siliconflow-qwen"),
+    ]
+    assert len(scorer.calls) == 1
+    assert scorer.calls[0]["response_format"] == {"type": "json_object"}
+    assert scorer.calls[0]["purpose"] == "score_v3_primary"
+
+
+def test_boundary_review_uses_kimi_prompt_only_and_total_calls_stay_at_two():
+    scorer = _Scorer(
+        {
+            "siliconflow-qwen": [_response(2.5, 2.0, 1.5, 1.0)],
+            "kimi-code": [_response(2.5, 2.2, 1.5, 1.0)],
+        }
+    )
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("政策工具落地", "政策影响流动性预期")
+    )
+
+    assert result.status is ScoreStatus.SCORED
+    assert result.reviewed is True
+    assert result.score == 7.2
+    assert [call["backend"] for call in scorer.calls] == [
+        "siliconflow-qwen",
+        "kimi-code",
+    ]
+    assert scorer.calls[1]["response_format"] is None
+    assert scorer.calls[1]["purpose"] == "score_v3_review"
+    assert scorer.calls[1]["max_tokens"] == 128
+    assert "candidate" in json.loads(scorer.calls[1]["messages"][1]["content"])
+
+
+def test_transport_error_is_deferred_after_exactly_one_sdk_attempt():
+    scorer = _Scorer(
+        {"siliconflow-qwen": [TimeoutError("secret endpoint")], "kimi-code": []}
+    )
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    assert result.status is ScoreStatus.DEFERRED
+    assert result.score is None
+    assert result.reason == "provider_unavailable"
+    assert len(scorer.calls) == 1
+    assert scorer.backends[0].fail_count == 1
+    serialized = json.dumps(result.as_dict(), ensure_ascii=False)
+    assert "secret endpoint" not in serialized
+
+
+def test_enqueue_time_threshold_override_is_used_without_mutating_contract():
+    cfg = _config()
+    cfg["scoring_v3"]["contract"]["review"]["enabled"] = False
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2.5, 2.0, 1.0, 1.5)], "kimi-code": []}
+    )
+    result = build_scoring_v3_engine(
+        cfg, scorer=scorer, decision_threshold=7.5
+    ).score(ScoringInput("行业政策更新", "政策影响行业预期"))
+
+    assert result.score == 7.0
+    assert result.threshold == 7.5
+    assert result.status is ScoreStatus.REJECTED
+
+
+@pytest.mark.parametrize("override", [True, "7.5"])
+def test_decision_threshold_override_is_not_coerced(override):
+    with pytest.raises((TypeError, ValueError)):
+        build_scoring_v3_engine(
+            _config(),
+            scorer=_Scorer(
+                {"siliconflow-qwen": [], "kimi-code": []}
+            ),
+            decision_threshold=override,
+        )
+
+
+def test_model_context_numbers_cannot_ground_model_authored_logic():
+    scorer = _Scorer(
+        {
+            "siliconflow-qwen": [
+                _response(2, 2, 1, 1, logic="基线规模5000亿元")
+            ],
+            "kimi-code": [],
+        }
+    )
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("央行开展操作", "释放流动性", context="基线规模5000亿元")
+    )
+
+    assert result.status is ScoreStatus.DEFERRED
+    assert result.reason == "contract_exhausted"
+
+
+def test_remote_rate_limit_does_not_increment_backend_fail_count():
+    class RemoteRateLimit(RuntimeError):
+        status_code = 429
+
+    scorer = _Scorer(
+        {"siliconflow-qwen": [RemoteRateLimit("do not persist")], "kimi-code": []}
+    )
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    assert result.status is ScoreStatus.DEFERRED
+    assert scorer.backends[0].fail_count == 0
+    assert len(scorer.calls) == 1
+
+
+def test_token_total_is_normalized_before_entering_core_attempt_metadata():
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []}
+    )
+    scorer.usage_total = 1
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    assert result.attempts[0].prompt_tokens == 10
+    assert result.attempts[0].completion_tokens == 8
+    assert result.attempts[0].total_tokens == 18
+
+
+def test_runtime_model_mismatch_is_received_invalid_with_hash_not_transport_failure():
+    raw = _response(2, 2, 1, 1, logic="unique raw response marker")
+    sdk_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=raw))],
+        model="unexpected/model-v99",
+        usage=SimpleNamespace(
+            prompt_tokens=10, completion_tokens=8, total_tokens=18
+        ),
+    )
+    scorer = _Scorer(
+        {"siliconflow-qwen": [sdk_response], "kimi-code": []}
+    )
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    attempt = result.attempts[0]
+    assert result.status is ScoreStatus.DEFERRED
+    assert attempt.transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert attempt.contract_status is ContractStatus.INVALID
+    assert attempt.error_code == "runtime_model_mismatch"
+    assert attempt.model_name == "Qwen/Qwen2.5-7B-Instruct"
+    assert attempt.response_sha256 == hashlib.sha256(raw.encode()).hexdigest()
+    assert scorer.backends[0].fail_count == 1
+    assert "unique raw response marker" not in json.dumps(result.as_dict())
+
+
+def test_malformed_usage_after_response_is_received_invalid_and_secret_free():
+    raw = _response(2, 2, 1, 1)
+    invalid_usage = "SECRET_USAGE_VALUE"
+    sdk_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=raw))],
+        model="Qwen/Qwen2.5-7B-Instruct",
+        usage=SimpleNamespace(
+            prompt_tokens=invalid_usage,
+            completion_tokens=8,
+            total_tokens=18,
+        ),
+    )
+    scorer = _Scorer(
+        {"siliconflow-qwen": [sdk_response], "kimi-code": []}
+    )
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    attempt = result.attempts[0]
+    assert attempt.transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert attempt.contract_status is ContractStatus.INVALID
+    assert attempt.error_code == "provider_metadata_invalid"
+    assert attempt.response_sha256 == hashlib.sha256(raw.encode()).hexdigest()
+    assert attempt.prompt_tokens == 0
+    assert attempt.total_tokens == 0
+    assert scorer.backends[0].fail_count == 1
+    assert invalid_usage not in json.dumps(result.as_dict())
+
+
+def test_out_of_bounds_completion_metadata_is_received_invalid_with_response_hash():
+    raw = _response(2, 2, 1, 1)
+    sdk_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=raw))],
+        model="Qwen/Qwen2.5-7B-Instruct",
+        usage=SimpleNamespace(
+            prompt_tokens=100_000_001,
+            completion_tokens=8,
+            total_tokens=100_000_009,
+        ),
+    )
+    scorer = _Scorer(
+        {"siliconflow-qwen": [sdk_response], "kimi-code": []}
+    )
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    attempt = result.attempts[0]
+    assert attempt.transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert attempt.contract_status is ContractStatus.INVALID
+    assert attempt.error_code == "provider_metadata_invalid"
+    assert attempt.response_sha256 == hashlib.sha256(raw.encode()).hexdigest()
+    assert attempt.prompt_tokens == 0
+    assert scorer.backends[0].fail_count == 1
+
+
+@pytest.mark.parametrize("content", [None, {"unexpected": "object"}])
+def test_non_text_sdk_content_is_received_invalid_without_a_fake_raw_hash(content):
+    sdk_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        model="Qwen/Qwen2.5-7B-Instruct",
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=8, total_tokens=18),
+    )
+    scorer = _Scorer(
+        {"siliconflow-qwen": [sdk_response], "kimi-code": []}
+    )
+
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    attempt = result.attempts[0]
+    assert len(scorer.calls) == 1
+    assert attempt.transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert attempt.contract_status is ContractStatus.INVALID
+    assert attempt.error_code == "non_text_response"
+    assert attempt.response_sha256 == ""
+    assert scorer.backends[0].fail_count == 1
+
+
+def test_malformed_sdk_response_shape_is_received_invalid_not_transport_failed():
+    scorer = _Scorer(
+        {
+            "siliconflow-qwen": [
+                SimpleNamespace(
+                    model="Qwen/Qwen2.5-7B-Instruct",
+                    usage=SimpleNamespace(
+                        prompt_tokens=10, completion_tokens=8, total_tokens=18
+                    ),
+                )
+            ],
+            "kimi-code": [],
+        }
+    )
+
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    attempt = result.attempts[0]
+    assert len(scorer.calls) == 1
+    assert attempt.transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert attempt.contract_status is ContractStatus.INVALID
+    assert attempt.error_code == "provider_response_shape_invalid"
+    assert scorer.backends[0].fail_count == 1
+
+
+def test_missing_response_model_attestation_is_received_invalid():
+    raw = _response(2, 2, 1, 1)
+    scorer = _Scorer(
+        {
+            "siliconflow-qwen": [
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(message=SimpleNamespace(content=raw))
+                    ],
+                    usage=SimpleNamespace(
+                        prompt_tokens=10, completion_tokens=8, total_tokens=18
+                    ),
+                )
+            ],
+            "kimi-code": [],
+        }
+    )
+
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    attempt = result.attempts[0]
+    assert len(scorer.calls) == 1
+    assert attempt.transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert attempt.contract_status is ContractStatus.INVALID
+    assert attempt.error_code == "provider_metadata_invalid"
+    assert attempt.response_sha256 == hashlib.sha256(raw.encode()).hexdigest()
+
+
+def test_received_invalid_outcome_survives_health_recorder_exception():
+    scorer = _Scorer(
+        {
+            "siliconflow-qwen": [
+                SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=None))],
+                    model="Qwen/Qwen2.5-7B-Instruct",
+                    usage=None,
+                )
+            ],
+            "kimi-code": [],
+        }
+    )
+
+    def broken_record_fail():
+        raise RuntimeError("health recorder must not escape")
+
+    scorer.backends[0].record_fail = broken_record_fail
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    attempt = result.attempts[0]
+    assert attempt.transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert attempt.contract_status is ContractStatus.INVALID
+    assert attempt.error_code == "non_text_response"
+
+
+def test_valid_outcome_survives_health_recorder_exception():
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []}
+    )
+
+    def broken_record_success():
+        raise RuntimeError("health recorder must not escape")
+
+    scorer.backends[0].record_success = broken_record_success
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    assert result.status is ScoreStatus.REJECTED
+    assert result.attempts[0].transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert result.attempts[0].contract_status is ContractStatus.VALID
+
+
+@pytest.mark.parametrize("error", [RuntimeError("bad pricing"), AttributeError("bad price")])
+def test_valid_outcome_survives_cost_telemetry_exception(error):
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []}
+    )
+
+    def broken_estimator(*_args, **_kwargs):
+        raise error
+
+    scorer._estimate_cost = broken_estimator
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    assert result.status is ScoreStatus.REJECTED
+    assert result.attempts[0].transport_status is TransportStatus.RESPONSE_RECEIVED
+    assert result.attempts[0].contract_status is ContractStatus.VALID
+    assert scorer.logs[0]["result"].estimated_cost == 0.0
+
+
+def test_raw_content_hash_preserves_provider_whitespace():
+    raw = f" \n{_response(2, 2, 1, 1)}\n "
+    scorer = _Scorer(
+        {"siliconflow-qwen": [raw], "kimi-code": []}
+    )
+
+    result = build_scoring_v3_engine(_config(), scorer=scorer).score(
+        ScoringInput("测试新闻", "测试摘要")
+    )
+
+    assert result.attempts[0].response_sha256 == hashlib.sha256(
+        raw.encode()
+    ).hexdigest()
+
+
+def test_disabled_and_unsampled_paths_do_not_install_or_write_schema():
+    conn = _connection()
+    conn.execute("CREATE TABLE v2_sentinel (value TEXT NOT NULL)")
+    conn.execute("INSERT INTO v2_sentinel VALUES ('unchanged')")
+    conn.commit()
+
+    disabled = _config(enabled=False)
+    assert enqueue_shadow_observation(
+        _entry(),
+        cfg=disabled,
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    ) == {"status": "disabled"}
+    assert process_shadow_jobs(cfg=disabled, connection=conn) == {
+        "status": "disabled"
+    }
+
+    unsampled = _config(sample_rate=0.0)
+    assert enqueue_shadow_observation(
+        _entry(),
+        cfg=unsampled,
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    ) == {"status": "not_sampled"}
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert tables == {"v2_sentinel"}
+    assert conn.execute("SELECT value FROM v2_sentinel").fetchone()[0] == "unchanged"
+
+
+def test_canonical_input_rejects_isolated_unicode_surrogates():
+    with pytest.raises(ValueError, match="invalid Unicode"):
+        canonical_json({"title": "broken-\ud800-title"})
+
+    conn = _connection()
+    result = enqueue_shadow_observation(
+        _entry(title="broken-\ud800-title"),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    assert result["status"] == "invalid_input"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+    ).fetchone()[0] == 0
+
+
+def test_baseline_rejects_isolated_unicode_surrogates_before_schema_write():
+    conn = _connection()
+    result = enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        v2_snapshot={"logic": "broken-\udfff-baseline"},
+        connection=conn,
+    )
+    assert result["status"] == "invalid_input"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+    ).fetchone()[0] == 0
+
+
+def test_canonical_observation_separates_model_context_from_v2_baseline():
+    cfg = _config()
+    cfg["feeds"] = [
+        {
+            "url": "https://feed.example.test/rss",
+            "name": "官方来源",
+            "tier": "official",
+            "prompt": "macro",
+            "pass_threshold": 7.8,
+        }
+    ]
+    observation = build_shadow_observation(
+        _entry(),
+        cfg=cfg,
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        v2_snapshot={
+            "score": 9.1,
+            "score_path": "stage2",
+            "error_type": "",
+            "raw_response": "must-not-be-copied",
+        },
+    )
+
+    model_context = json.loads(observation.payload["context"])
+    assert model_context == {
+        "prompt_key": "macro",
+        "published_at": "2026-08-09T08:00:00+08:00",
+        "source_tier": "official",
+    }
+    assert "decision_threshold" not in model_context
+    assert "baseline" not in model_context
+    assert observation.payload["decision_threshold"] == 7.8
+    assert observation.payload["baseline"] == {
+        "score": 9.1,
+        "score_path": "stage2",
+    }
+    assert "must-not-be-copied" not in json.dumps(
+        observation.payload, ensure_ascii=False
+    )
+
+
+def test_sampling_is_stable_and_uses_the_full_unit_interval_edges():
+    key = "a" * 64
+    assert deterministically_sampled(key, rate=0.0, salt="cohort") is False
+    assert deterministically_sampled(key, rate=1.0, salt="cohort") is True
+    assert deterministically_sampled(key, rate=0.37, salt="cohort") == (
+        deterministically_sampled(key, rate=0.37, salt="cohort")
+    )
+
+
+def test_enqueue_is_idempotent_and_freezes_input_without_touching_v2_tables():
+    conn = _connection()
+    for table in ("news_cache", "events", "backtest_signals", "integration_signal_outbox"):
+        conn.execute(f"CREATE TABLE {table} (value TEXT NOT NULL)")
+        conn.execute(f"INSERT INTO {table} VALUES ('{table}-sentinel')")
+    conn.commit()
+    baseline = {"score": 6.0, "score_path": "stage1", "model_name": "v2-model"}
+
+    first = enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        v2_snapshot=baseline,
+        connection=conn,
+    )
+    second = enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        v2_snapshot=baseline,
+        connection=conn,
+    )
+
+    assert first["status"] == "enqueued"
+    assert second["status"] == "already_enqueued"
+    assert first["job_id"] == second["job_id"]
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_contracts").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_requests").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_shadow_jobs").fetchone()[0] == 1
+    for table in ("news_cache", "events", "backtest_signals", "integration_signal_outbox"):
+        assert conn.execute(f"SELECT value FROM {table}").fetchone()[0] == (
+            f"{table}-sentinel"
+        )
+
+
+def test_successful_shadow_run_persists_intent_before_sdk_and_never_advances_current():
+    conn = _connection()
+    queued = enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    assert queued["status"] == "enqueued"
+
+    class IntentCheckingScorer(_Scorer):
+        def _sdk_create(self, *args, **kwargs):
+            assert conn.execute("SELECT COUNT(*) FROM scoring_v3_attempts").fetchone()[0] == 1
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM scoring_v3_attempt_outcomes"
+                ).fetchone()[0]
+                == 0
+            )
+            return super()._sdk_create(*args, **kwargs)
+
+    scorer = IntentCheckingScorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []}
+    )
+    summary = process_shadow_jobs(cfg=_config(), scorer=scorer, connection=conn)
+
+    assert summary == {
+        "status": "processed",
+        "claimed": 1,
+        "succeeded": 1,
+        "deferred": 0,
+        "failed": 0,
+        "errors": 0,
+    }
+    result = conn.execute(
+        "SELECT status, score, decision_threshold, provider_name, reviewed "
+        "FROM scoring_v3_results"
+    ).fetchone()
+    assert tuple(result) == (
+        "rejected",
+        6.0,
+        7.0,
+        "siliconflow-qwen",
+        0,
+    )
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_current").fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT status FROM scoring_v3_shadow_jobs"
+    ).fetchone()[0] == "succeeded"
+
+
+def test_reviewed_shadow_result_binds_final_kimi_provenance():
+    conn = _connection()
+    enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    scorer = _Scorer(
+        {
+            "siliconflow-qwen": [_response(2.5, 2.0, 1.5, 1.0)],
+            "kimi-code": [_response(2.5, 2.2, 1.5, 1.0)],
+        }
+    )
+
+    summary = process_shadow_jobs(cfg=_config(), scorer=scorer, connection=conn)
+
+    assert summary["succeeded"] == 1, summary
+    result = conn.execute(
+        "SELECT score, provider_name, model_name, reviewed, reviewer_name, "
+        "reviewer_attempt_id FROM scoring_v3_results"
+    ).fetchone()
+    assert result[0:5] == (
+        7.2,
+        "kimi-code",
+        "kimi-for-coding",
+        1,
+        "kimi-code",
+    )
+    assert isinstance(result[5], str) and len(result[5]) == 64
+    phases = conn.execute(
+        "SELECT phase, provider_name FROM scoring_v3_attempts ORDER BY attempt_no"
+    ).fetchall()
+    assert phases == [
+        ("primary", "siliconflow-qwen"),
+        ("review", "kimi-code"),
+    ]
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_current").fetchone()[0] == 0
+
+
+def test_invalid_raw_model_text_is_hashed_only_then_retried_without_score():
+    conn = _connection()
+    enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    secret_raw = "RAW_SECRET_MODEL_TEXT_DO_NOT_STORE"
+    scorer = _Scorer(
+        {"siliconflow-qwen": [secret_raw], "kimi-code": []}
+    )
+
+    summary = process_shadow_jobs(cfg=_config(), scorer=scorer, connection=conn)
+
+    assert summary["deferred"] == 1
+    result = conn.execute(
+        "SELECT status, score, reason_code FROM scoring_v3_results"
+    ).fetchone()
+    assert tuple(result) == ("deferred", None, "contract_exhausted")
+    attempt = conn.execute(
+        "SELECT response_hash, error_code FROM scoring_v3_attempt_outcomes"
+    ).fetchone()
+    assert attempt[0] == hashlib.sha256(secret_raw.encode()).hexdigest()
+    assert attempt[1] == "invalid_json"
+    assert conn.execute(
+        "SELECT status FROM scoring_v3_shadow_jobs"
+    ).fetchone()[0] == "retry_wait"
+    assert secret_raw not in "\n".join(conn.iterdump())
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_current").fetchone()[0] == 0
+
+
+def test_non_text_sdk_content_persists_received_invalid_without_raw_or_hash():
+    conn = _connection()
+    enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    sdk_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=None))],
+        model="Qwen/Qwen2.5-7B-Instruct",
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=8, total_tokens=18),
+    )
+    scorer = _Scorer(
+        {"siliconflow-qwen": [sdk_response], "kimi-code": []}
+    )
+
+    summary = process_shadow_jobs(cfg=_config(), scorer=scorer, connection=conn)
+
+    assert summary["deferred"] == 1
+    assert conn.execute(
+        "SELECT transport_status, contract_status, response_hash, error_code "
+        "FROM scoring_v3_attempt_outcomes"
+    ).fetchone() == (
+        "response_received",
+        "invalid",
+        "",
+        "non_text_response",
+    )
+    assert conn.execute(
+        "SELECT status, reason_code FROM scoring_v3_results"
+    ).fetchone() == ("deferred", "contract_exhausted")
+    assert conn.execute(
+        "SELECT status FROM scoring_v3_shadow_jobs"
+    ).fetchone()[0] == "retry_wait"
+
+
+def test_frozen_feed_threshold_is_used_after_runtime_feed_threshold_changes():
+    conn = _connection()
+    cfg = _config()
+    cfg["scoring_v3"]["contract"]["review"]["enabled"] = False
+    cfg["feeds"] = [
+        {
+            "url": "https://feed.example.test/rss",
+            "pass_threshold": 7.8,
+            "tier": "official",
+        }
+    ]
+    queued = enqueue_shadow_observation(
+        _entry(),
+        cfg=cfg,
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    assert queued["decision_threshold"] == 7.8
+    cfg["feeds"][0]["pass_threshold"] = 9.9
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2.5, 2.5, 1.5, 1.5)], "kimi-code": []}
+    )
+
+    summary = process_shadow_jobs(cfg=cfg, scorer=scorer, connection=conn)
+
+    assert summary["succeeded"] == 1
+    assert conn.execute(
+        "SELECT status, score, decision_threshold FROM scoring_v3_results"
+    ).fetchone() == ("scored", 8.0, 7.8)
+
+
+def test_runtime_contract_mismatch_fails_closed_without_any_model_call():
+    conn = _connection()
+    queued_cfg = _config()
+    enqueue_shadow_observation(
+        _entry(),
+        cfg=queued_cfg,
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    runtime_cfg = _config()
+    runtime_cfg["scoring_v3"]["contract"]["prompt_version"] = "changed-prompt-v2"
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []}
+    )
+
+    summary = process_shadow_jobs(
+        cfg=runtime_cfg, scorer=scorer, connection=conn
+    )
+
+    assert summary["failed"] == 1
+    assert scorer.calls == []
+    assert conn.execute(
+        "SELECT status, score, reason_code FROM scoring_v3_results"
+    ).fetchone() == ("failed", None, "contract_runtime_mismatch")
+    assert conn.execute(
+        "SELECT status FROM scoring_v3_shadow_jobs"
+    ).fetchone()[0] == "failed"
+
+
+def test_deterministic_runtime_provider_route_error_fails_without_retry():
+    conn = _connection()
+    cfg = _config()
+    enqueue_shadow_observation(
+        _entry(),
+        cfg=cfg,
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    scorer = _Scorer(
+        {"siliconflow-qwen": [_response(2, 2, 1, 1)], "kimi-code": []}
+    )
+    scorer.backends[0].model = "runtime-model-does-not-match-contract"
+
+    summary = process_shadow_jobs(cfg=cfg, scorer=scorer, connection=conn)
+
+    assert summary["failed"] == 1
+    assert summary["deferred"] == 0
+    assert scorer.calls == []
+    assert conn.execute(
+        "SELECT status, reason_code FROM scoring_v3_results"
+    ).fetchone() == ("failed", "provider_route_invalid")
+    assert conn.execute(
+        "SELECT status, last_error FROM scoring_v3_shadow_jobs"
+    ).fetchone() == ("failed", "provider_route_invalid")
+
+
+def test_batch_processing_is_hard_capped_at_two_jobs():
+    conn = _connection()
+    cfg = _config()
+    for index in range(3):
+        assert enqueue_shadow_observation(
+            _entry(index + 1),
+            cfg=cfg,
+            feed_url="https://feed.example.test/rss",
+            reason="v2_scored",
+            connection=conn,
+        )["status"] == "enqueued"
+    scorer = _Scorer(
+        {
+            "siliconflow-qwen": [
+                _response(2, 2, 1, 1),
+                _response(2, 2, 1, 1),
+            ],
+            "kimi-code": [],
+        }
+    )
+
+    summary = process_shadow_jobs(
+        cfg=cfg, scorer=scorer, max_jobs=99, connection=conn
+    )
+
+    assert summary["claimed"] == 2
+    assert len(scorer.calls) == 2
+    statuses = dict(
+        conn.execute(
+            "SELECT status, COUNT(*) FROM scoring_v3_shadow_jobs GROUP BY status"
+        ).fetchall()
+    )
+    assert statuses == {"queued": 1, "succeeded": 2}
+
+
+def test_reclaimed_job_reuses_committed_valid_result_without_a_second_sdk_call(
+    monkeypatch,
+):
+    conn = _connection()
+    queued = enqueue_shadow_observation(
+        _entry(),
+        cfg=_config(),
+        feed_url="https://feed.example.test/rss",
+        reason="v2_scored",
+        connection=conn,
+    )
+    now = 2_000_000_000
+    claimed = v3_storage.claim_shadow_job(
+        conn, worker_id="crashed-worker", now=now, lease_seconds=1
+    )
+    assert claimed is not None and claimed["job_id"] == queued["job_id"]
+    run = v3_storage.start_run(
+        conn,
+        request_id=claimed["request_id"],
+        run_no=claimed["attempt_count"],
+        started_at=now,
+    )[0]
+    attempt = v3_storage.append_attempt_intent(
+        conn,
+        run_id=run["run_id"],
+        attempt_no=1,
+        phase="primary",
+        executor_kind="model",
+        provider_name="siliconflow-qwen",
+        model_name="Qwen/Qwen2.5-7B-Instruct",
+        started_at=now,
+    )[0]
+    raw = _response(2.5, 2.5, 1.5, 1.5)
+    v3_storage.finish_attempt(
+        conn,
+        attempt_id=attempt["attempt_id"],
+        outcome="succeeded",
+        transport_status="response_received",
+        contract_status="valid",
+        response_hash=hashlib.sha256(raw.encode()).hexdigest(),
+        finished_at=now,
+    )
+    persisted = v3_storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        status="scored",
+        score=8.0,
+        relevance=2.5,
+        materiality=2.5,
+        timeliness=1.5,
+        reliability=1.5,
+        decision_threshold=7.0,
+        tag="宏观",
+        logic="流动性政策影响市场风险偏好",
+        sentiment="看多",
+        provider_name="siliconflow-qwen",
+        model_name="Qwen/Qwen2.5-7B-Instruct",
+        score_path="v3_shadow_primary",
+        reason_code="threshold_met",
+        created_at=now,
+    )[0]
+    # Simulate the process dying after append_result and before queue completion.
+    assert v3_storage.get_shadow_job(conn, job_id=queued["job_id"])["status"] == "leased"
+    # Model the expired lease having been made eligible for a new worker.  The
+    # service must discover the immutable valid result before starting run 2.
+    conn.execute(
+        "UPDATE scoring_v3_shadow_jobs SET status='queued', available_at=?, "
+        "lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, last_error='', "
+        "updated_at=?, completed_at=NULL WHERE job_id=?",
+        (now + 2, now + 2, queued["job_id"]),
+    )
+    conn.commit()
+    monkeypatch.setattr(v3_storage.time, "time", lambda: now + 2)
+    scorer = _Scorer({"siliconflow-qwen": [], "kimi-code": []})
+
+    summary = process_shadow_jobs(cfg=_config(), scorer=scorer, connection=conn)
+
+    assert summary["succeeded"] == 1, summary
+    assert scorer.calls == []
+    recovered = v3_storage.get_shadow_job(conn, job_id=queued["job_id"])
+    assert recovered["status"] == "succeeded"
+    assert recovered["last_result_id"] == persisted["result_id"]
+    assert recovered["attempt_count"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_runs").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_results").fetchone()[0] == 1

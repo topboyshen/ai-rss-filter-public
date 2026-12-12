@@ -9,7 +9,7 @@ from services.production_release_lock import acquire_for_phase, retained_release
 
 
 @pytest.fixture
-def lock_path(tmp_path):
+def lock_path(tmp_path, collect_before_release_locks):
     path = tmp_path / "release.lock"
     path.touch(mode=0o600)
     return path

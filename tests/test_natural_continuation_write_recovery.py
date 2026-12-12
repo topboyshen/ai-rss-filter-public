@@ -77,6 +77,36 @@ def test_committed_but_unacknowledged_write_is_reused_after_restart(monkeypatch,
     assert _record(p.cfg)["state"] == "completed"
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_compatible_frozen_scores_do_not_request_a_new_verdict(monkeypatch, pipeline, legacy):  # noqa: F811
+    p = pipeline
+    assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+    _make_due(p.cfg)
+    p.control["mode"] = "recovered"
+
+    def fail(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(processor.DB, "set_cached_entry", fail)
+        assert p.resume()["errors"] == 1
+    paid = len(p.calls)
+    with store.locked_record(p.cfg["scoring_strategy_version"], LINK) as record:
+        data = record.data
+        result = data["frozen_result"]["result"]
+        for field in ("original_model_score", "retryable_no_verdict", "budget_retry_at"):
+            assert field in result
+            if legacy:
+                del result[field]
+        data["next_attempt_at"] = data["created_at"]
+        record.save(data)
+    processor._transport_pending_writes.clear()
+    p.scorer.clear_runtime_cache()
+    assert p.resume()["completed"] == 1
+    assert len(p.calls) == paid and len(_rows()[1]) == 1
+    assert _record(p.cfg)["state"] == "completed"
+
+
 def test_normal_unjournaled_io_failure_is_not_mislabelled_as_deferral(pipeline):  # noqa: F811
     p = pipeline
 
@@ -132,5 +162,64 @@ def test_expired_frozen_result_cannot_be_written_by_webhook_or_legacy_memory(
     monkeypatch.setattr(processor.DB, "set_cached_entry", real_write)
     assert p.run(persist=False) == (None, processor.SCORE_TERMINAL_UNSCORED_REASON)
     assert len(p.calls) == paid and _rows() == ([], [])
-    assert _record(p.cfg)["state"] == "expired"
+    assert _record(p.cfg)["state"] == "commit_pending"
+    assert _record(p.cfg)["manual_review"] == "expired"
     assert processor._transport_pending_writes == {}
+
+
+@pytest.mark.parametrize("change", ["strategy", "feed"])
+def test_frozen_write_on_contract_change_requires_manual_review(pipeline, monkeypatch, change, caplog):  # noqa: F811
+    p = pipeline
+    assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+    _make_due(p.cfg)
+    p.control["mode"] = "recovered"
+
+    def fail(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(processor.DB, "set_cached_entry", fail)
+        assert p.resume()["errors"] == 1
+    _make_due(p.cfg)
+    before, paid = _record(p.cfg), len(p.calls)
+    cfg = dict(p.cfg, scoring_strategy_version="new") if change == "strategy" else dict(p.cfg, feeds=[])
+    result = p.resume(cfg)
+    assert result["attempted"] == 0 and result["remaining"]["manual_review"] == 1
+    assert "requires manual review" in caplog.text
+    processor._transport_pending_writes.clear()
+    assert p.resume()["attempted"] == 0
+    assert p.run(persist=False) == (None, processor.SCORE_TERMINAL_UNSCORED_REASON)
+    saved = _record(p.cfg)
+    assert saved["manual_review"] == "contract_changed" and saved["state"] == "commit_pending"
+    for field in ("attempts", "payload", "frozen_result"):
+        assert saved[field] == before[field]
+    assert len(p.calls) == paid and _rows() == ([], [])
+
+
+def test_old_completion_reclaimed_only_when_same_strategy_ledger_is_readable(pipeline, monkeypatch):  # noqa: F811
+    from db import query_support
+
+    p = pipeline
+    assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+    payload = _record(p.cfg)["payload"]
+    _make_due(p.cfg)
+    p.control["mode"] = "recovered"
+    assert p.resume()["completed"] == 1
+    saved, paid = _record(p.cfg), len(p.calls)
+    other = dict(p.cfg, scoring_strategy_version="other")
+    assert store.enqueue("other", LINK, payload) == "stored"
+    with store.locked_record("other", LINK) as record:
+        record.save(record.data | {"state": "completed"})
+    later = time.time() + store.TOMBSTONE_RETENTION_SECONDS + 1
+    monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: later))
+
+    def unavailable():
+        raise sqlite3.OperationalError("database unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(query_support, "locked_read_connection", unavailable)
+        assert p.resume()["attempted"] == 0
+        assert _record(p.cfg) == saved
+    assert p.resume()["attempted"] == 0
+    assert _record(p.cfg) is None and _record(other)["state"] == "completed"
+    assert p.run(persist=False)[1] == "cache" and len(p.calls) == paid

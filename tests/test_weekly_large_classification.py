@@ -350,7 +350,8 @@ def test_plain_history_skips_markup_parser_only_without_both_marker_types(monkey
     plain = "公司\xa0\t披露  项目进度" + "项目进度" * 250
     assert weekly._weekly_plain_text(plain) == original(plain)
     assert weekly._weekly_headline_key_text(plain) == daily._headline_key_text(plain)
-    assert calls == [plain]  # Only the explicit shared-helper oracle parsed it.
+    assert daily._headline_key_text(plain) == daily._fold_headline(original(plain))
+    assert calls == []  # Both report paths now skip parsing unmarked text.
     calls.clear()
     for text in ("公司金额<5亿元", "公司披露&amp;amp;进度", "<b>公司</b>", None, 12345):
         assert weekly._weekly_plain_text(text) == original(text)
@@ -523,19 +524,25 @@ def test_no_mapped_signs_bypass_translation_but_mapped_signs_still_use_it(monkey
     assert ord("−") in lookups and ord("≧") in lookups
 
 
-def test_literal_cue_scan_stops_on_first_match_and_stance_takes_priority():
+def test_literal_cue_scan_stops_on_first_match_and_stance_takes_priority(monkeypatch):
     probes = []
+    pattern = daily._CORRECTION_CUE_RE
+    for cue in daily._CORRECTION_CUE_WORDS:
+        assert pattern.fullmatch(cue)
 
-    class CountedTitle(str):
-        def __contains__(self, cue):
-            probes.append(cue)
-            return super().__contains__(cue)
+    class CountedScan:
+        @staticmethod
+        def search(text):
+            match = pattern.search(text)
+            probes.append(match.group() if match else None)
+            return match
 
-    assert daily._headline_correction_kind(CountedTitle("公司披露正式进展"), "supports") == ""
-    assert tuple(probes) == daily._CORRECTION_CUE_WORDS
+    monkeypatch.setattr(daily, "_CORRECTION_CUE_RE", CountedScan())
+    assert daily._headline_correction_kind("公司披露正式进展", "supports") == ""
+    assert probes == [None]
     probes.clear()
-    assert daily._headline_correction_kind(CountedTitle("澄清公告"), "supports") == "denial"
+    assert daily._headline_correction_kind("澄清公告，公司否认传言", "supports") == "denial"
     assert probes == ["澄清"]
     probes.clear()
-    assert daily._headline_correction_kind(CountedTitle("公司披露正式进展"), "contradicts") == "denial"
+    assert daily._headline_correction_kind("公司披露正式进展", "contradicts") == "denial"
     assert probes == []

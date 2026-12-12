@@ -14,7 +14,7 @@ import math
 import sqlite3
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, time as datetime_time
 from functools import lru_cache
@@ -46,7 +46,7 @@ from services.backtest_policy import (
     _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS,
     _OPTIMIZATION_MIN_PROXY_COVERAGE,
     _score_optimization_state,
-    wilson_interval,
+    result_day_interval,
 )
 from services.quality_bridge_preview import load_bridge_preview
 from services.event_outcomes import is_completed_close_price
@@ -68,6 +68,34 @@ _MARKET_CLOSE = datetime_time(15, 0)
 _WIRE_DUPLICATE_WINDOW_SECONDS = 6 * 3600
 _CLOCK_SKEW_SECONDS = 5
 _THEME_OBSERVATION_SECONDS = 72 * 3600
+_UNKNOWN_THEMES = {
+    "", "主题", "未分类", "未映射", "未知", "其他", "其它",
+    "无", "无关", "无相关", "无相关标签", "无相关性标签",
+    "海外宏观政策", "海外宏观与市场联动",
+}
+
+
+def _observed_theme(mapping: dict[str, Any]) -> str:
+    """Reject the mapper's fallback labels, including arbitrary domestic tags."""
+    theme = str(mapping.get("mapped_theme") or "").strip()
+    if theme in _UNKNOWN_THEMES:
+        return ""
+    confidence = mapping.get("mapping_confidence")
+    if confidence is not None:
+        try:
+            value = float(confidence)
+        except (TypeError, ValueError, OverflowError):
+            return ""
+        if not 0 <= value <= 1:
+            return ""
+        # The unmatched path has zero confidence and no proxy. Migrated
+        # ledgers can also default confidence to zero for an explicit proxy.
+        # Never use the legacy *implicit* benchmark as proof of a match.
+        if value == 0 and not (mapping.get("backtest_symbol") and _mapped_backtest_symbol(mapping)):
+            return ""
+    # A named legacy theme may predate confidence. A matched rule may also
+    # lack a price proxy, so a missing proxy alone cannot exclude a theme.
+    return theme
 
 
 def _stable_event_id(value: Any) -> str:
@@ -84,9 +112,9 @@ def _mapping_for_article(article: dict[str, Any]) -> dict[str, Any]:
     """Use the point-in-time mapping snapshot when one is available."""
     if article.get("_signal_snapshot"):
         return {
-            # Preserve an explicit missing mapping for honest coverage.  Callers
-            # that need a display label can still fall back to ``tag``.
+            # Preserve an explicit missing mapping for honest coverage.
             "mapped_theme": article.get("mapped_theme") or "",
+            "mapping_confidence": article.get("mapping_confidence"),
             "backtest_symbol": article.get("backtest_symbol"),
         }
     return map_article_to_assets(article)
@@ -288,7 +316,7 @@ def _theme_future_win_rate(
         "count": 0, "t1_hits": 0, "t1_total": 0, "t2_hits": 0, "t2_total": 0,
         "avg_score": 0.0, "avg_confidence": 0.0,
         "asset_symbols": set(),
-        "t1_unique_days": set(), "t2_unique_days": set(),
+        "t1_day_counts": Counter(), "t2_day_counts": Counter(),
         "t1_return_sum": 0.0, "t1_return_total": 0,
         "t2_return_sum": 0.0, "t2_return_total": 0,
         "t1_excess_sum": 0.0, "t1_excess_total": 0,
@@ -297,7 +325,9 @@ def _theme_future_win_rate(
     clustered: dict[int, dict[tuple[str, str], tuple]] = {1: {}, 2: {}}
     for article in articles:
         mapping = _mapping_for_article(article)
-        theme = mapping.get("mapped_theme") or article.get("tag") or "未分类"
+        theme = _observed_theme(mapping)
+        if not theme:
+            continue
         score = float(article.get("score") or 0)
         conf = float(article.get("score_confidence") or 0)
         ts = int(article.get("created_at") or 0)
@@ -324,7 +354,7 @@ def _theme_future_win_rate(
             if market_dir is not None:
                 b[f"t{horizon}_total"] += 1
                 if result_date:
-                    b[f"t{horizon}_unique_days"].add(result_date)
+                    b[f"t{horizon}_day_counts"][result_date] += 1
                 if signal_dir == market_dir:
                     b[f"t{horizon}_hits"] += 1
             signed_return, signed_excess = _signed_returns(signal_dir, asset_row, benchmark_row)
@@ -339,7 +369,9 @@ def _theme_future_win_rate(
         for key, (rank, article) in event_rows.items():
             expected_date = key[1]
             mapping = _mapping_for_article(article)
-            theme = mapping.get("mapped_theme") or article.get("tag") or "未分类"
+            theme = _observed_theme(mapping)
+            if not theme:
+                continue
             asset_symbol = _mapped_backtest_symbol(mapping)
             signal_dir = _article_signal_direction(article)
             direction_hit = None
@@ -375,7 +407,7 @@ def _theme_outcome_rows(by_theme: dict[str, dict], clustered: dict[int, dict]) -
             "avg_score": round(b["avg_score"] / b["count"], 2),
             "avg_confidence": round(b["avg_confidence"] / b["count"], 3),
             **_direction_fields({
-                period: (b[f"{period}_hits"], b[f"{period}_total"], len(b[f"{period}_unique_days"]))
+                period: (b[f"{period}_hits"], b[f"{period}_total"], b[f"{period}_day_counts"])
                 for period in ("t1", "t2")
             }),
             "asset_symbols": sorted(b["asset_symbols"]),
@@ -704,6 +736,7 @@ def _snapshot_articles(
             "strategy_version": row.get("strategy_version") or "",
             "mapping_version": row.get("mapping_version") or "",
             "mapped_theme": row.get("mapped_theme") or "",
+            "mapping_confidence": row.get("mapping_confidence"),
             "backtest_symbol": row.get("backtest_symbol"),
             "event_id": event_id or None,
             "event_version": event_version if event_version > 0 else 0,
@@ -846,7 +879,7 @@ def _settle_score_control_cohort(
         "unselected": set(),
     }
     event_ids: dict[str, set[str]] = {"selected": set(), "unselected": set()}
-    result_days: dict[str, set[str]] = {"selected": set(), "unselected": set()}
+    result_days = {name: Counter() for name in arms}
     signed_returns: dict[str, list[float]] = {"selected": [], "unselected": []}
     signed_excess: dict[str, list[float]] = {"selected": [], "unselected": []}
 
@@ -901,7 +934,7 @@ def _settle_score_control_cohort(
             continue
         outcome_keys[name].add((event_id, expected_date))
         event_ids[name].add(event_id)
-        result_days[name].add(expected_date)
+        result_days[name][expected_date] += 1
         arm["direction_hits"] += int(signal_direction == asset_direction)
         signed_returns[name].append(signal_direction * asset_return)
         signed_excess[name].append(
@@ -916,10 +949,10 @@ def _settle_score_control_cohort(
         arm["t1_settled_event_results"] = samples
         arm["independent_events"] = len(event_ids[name])
         arm["independent_result_days"] = days
-        arm["descriptive_ready"] = (
-            samples >= _MIN_STATISTICAL_SAMPLES
-            and days >= _MIN_INDEPENDENT_RESULT_DAYS
-        )
+        arm["descriptive_ready"] = _sample_sufficient(samples, days)
+        effective_days, interval = result_day_interval(arm["direction_hits"], samples, result_days[name])
+        arm["direction_effective_days"] = effective_days
+        arm["direction_ci_method"] = "event_weighted_wilson_kish_result_days"
         arm["candidate_ready"] = (
             len(event_ids[name]) >= _OPTIMIZATION_MIN_INDEPENDENT_EVENTS
             and days >= _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS
@@ -928,7 +961,7 @@ def _settle_score_control_cohort(
         if arm["descriptive_ready"] and samples:
             hits = int(arm["direction_hits"])
             arm["direction_hit_rate"] = round(hits / samples * 100.0, 1)
-            arm["direction_hit_rate_ci95"] = wilson_interval(hits, samples)
+            arm["direction_hit_rate_ci95"] = interval
             arm["avg_signed_return_pct"] = round(
                 sum(signed_returns[name]) / len(signed_returns[name]), 3
             )
@@ -1040,8 +1073,8 @@ def _initialize_metric_accumulators() -> dict[str, Any]:
         "signal_return_total": {horizon: defaultdict(int) for horizon in (0, 1, 2)},
         "excess_return_sum": {horizon: defaultdict(float) for horizon in (0, 1, 2)},
         "excess_return_total": {horizon: defaultdict(int) for horizon in (0, 1, 2)},
-        "direction_unique_days": {horizon: defaultdict(set) for horizon in (0, 1, 2)},
-        "benchmark_unique_days": {horizon: defaultdict(set) for horizon in (0, 1, 2)},
+        "direction_unique_days": {horizon: defaultdict(Counter) for horizon in (0, 1, 2)},
+        "benchmark_unique_days": {horizon: defaultdict(Counter) for horizon in (0, 1, 2)},
         "clustered_asset_direction": {horizon: {} for horizon in (0, 1, 2)},
         "clustered_benchmark_direction": {horizon: {} for horizon in (0, 1, 2)},
         "clustered_signal_return": {horizon: {} for horizon in (0, 1, 2)},
@@ -1222,7 +1255,7 @@ def _accumulate_backtest_articles(
         if not bucket:
             continue
         mapping = _mapping_for_article(article)
-        theme = mapping.get("mapped_theme") or article.get("tag") or "未分类"
+        theme = _observed_theme(mapping)
         ts = int(article.get("created_at") or 0)
         later_ts = next_seen_by_theme.get(theme)
         # Same-second signals cannot validate each other, but must all retain
@@ -1237,7 +1270,7 @@ def _accumulate_backtest_articles(
             accum["future_theme_hits"][bucket.label] += 1
         # Pending articles remain evidence for older signals. Future-dated
         # articles are not evidence available at this evaluation cutoff.
-        if 0 < ts <= evaluation_at and next_seen_by_theme.get(theme) != ts:
+        if theme and 0 < ts <= evaluation_at and next_seen_by_theme.get(theme) != ts:
             if theme in next_seen_by_theme:
                 next_distinct_by_theme[theme] = next_seen_by_theme[theme]
             next_seen_by_theme[theme] = ts
@@ -1298,7 +1331,7 @@ def _accumulate_backtest_article_outcomes(
             accum[f"{source}_total"][horizon][bucket_label] += 1
             result_date = _snapshot_trade_date(row)
             if result_date:
-                accum[f"{source}_unique_days"][horizon][bucket_label].add(result_date)
+                accum[f"{source}_unique_days"][horizon][bucket_label][result_date] += 1
             if signal_dir == direction:
                 accum[f"{source}_hits"][horizon][bucket_label] += 1
 
@@ -1382,14 +1415,10 @@ def _clustered_direction_fields(
 ) -> dict[str, Any]:
     samples = len(entries)
     hits = sum(hit for _key, hit in entries)
-    unique_days = len({key[1] for key, _hit in entries})
+    day_counts = Counter(key[1] for key, _hit in entries)
     return {
-        f"{prefix}_samples": samples,
         f"{prefix}_hits": hits,
-        f"{prefix}_unique_days": unique_days,
-        f"{prefix}_win_rate": round(hits / samples * 100.0, 1) if samples else None,
-        f"{prefix}_win_rate_ci95": wilson_interval(hits, samples),
-        f"{prefix}_sample_sufficient": _sample_sufficient(samples, unique_days),
+        **_direction_fields({prefix: (hits, samples, day_counts)}),
     }
 
 
@@ -1438,15 +1467,17 @@ def _clustered_bucket_metrics(bucket_label: str, accum: dict[str, Any]) -> dict[
 _HORIZON_PREFIXES = ("", "t1_", "t2_")
 
 
-def _direction_fields(observations: dict[str, tuple[int, int, int]]) -> dict[str, Any]:
+def _direction_fields(observations: dict[str, tuple[int, int, Counter[str]]]) -> dict[str, Any]:
     """Publish each metric across all periods in the original JSON field order."""
     rates, totals, days, intervals, sufficient = {}, {}, {}, {}, {}
-    for prefix, (hits, samples, unique_days) in observations.items():
+    for prefix, (hits, samples, day_counts) in observations.items():
+        effective_days, interval = result_day_interval(hits, samples, day_counts)
         rates[f"{prefix}_win_rate"] = round(hits / samples * 100, 1) if samples else None
         totals[f"{prefix}_samples"] = samples
-        days[f"{prefix}_unique_days"] = unique_days
-        intervals[f"{prefix}_win_rate_ci95"] = wilson_interval(hits, samples)
-        sufficient[f"{prefix}_sample_sufficient"] = _sample_sufficient(samples, unique_days)
+        days[f"{prefix}_unique_days"] = len(day_counts)
+        days[f"{prefix}_effective_days"] = effective_days
+        intervals[f"{prefix}_win_rate_ci95"] = interval
+        sufficient[f"{prefix}_sample_sufficient"] = _sample_sufficient(samples, len(day_counts))
     return {**rates, **totals, **days, **intervals, **sufficient}
 
 
@@ -1455,7 +1486,7 @@ def _bucket_direction_fields(bucket: str, accum: dict[str, Any], source: str) ->
         f"{period}direction": (
             accum[f"{source}_hits"][horizon].get(bucket, 0),
             accum[f"{source}_total"][horizon].get(bucket, 0),
-            len(accum[f"{source}_unique_days"][horizon].get(bucket, ())),
+            accum[f"{source}_unique_days"][horizon][bucket],
         )
         for horizon, period in enumerate(_HORIZON_PREFIXES)
     })
@@ -1478,7 +1509,8 @@ def _backtest_bucket(
 ) -> dict[str, Any]:
     """Render one score bucket without dropping missing or negative outcomes."""
     sample_count = len(items)
-    theme_mapped_count = sum(1 for x in items if x.get("mapping", {}).get("mapped_theme"))
+    mapped_items = [item for item in items if item["mapped_theme"]]
+    theme_mapped_count = len(mapped_items)
     proxy_mapped_count = sum(
         1 for x in items if _mapped_backtest_symbol(x.get("mapping", {})) is not None
     )
@@ -1488,17 +1520,14 @@ def _backtest_bucket(
         if int(item.get("created_at") or 0) > 0
     }
     mature_theme_items = [
-        item for item in items
+        item for item in mapped_items
         if 0 < int(item.get("created_at") or 0) <= theme_mature_cutoff
     ]
     mature_theme_count = len(mature_theme_items)
     mature_theme_days = {
         _trade_date(int(item["created_at"])) for item in mature_theme_items
     }
-    theme_counts: dict[str, int] = defaultdict(int)
-    for item in items:
-        theme_counts[str(item.get("mapped_theme") or "未分类")] += 1
-    top_themes = sorted(theme_counts.items(), key=lambda kv: kv[1], reverse=True)[:4]
+    top_themes = Counter(item["mapped_theme"] for item in mapped_items).most_common(4)
     benchmark = _bucket_direction_fields(bucket_label, accum, "benchmark")
     asset = _bucket_direction_fields(bucket_label, accum, "direction")
     proxy_coverage = round(proxy_mapped_count / sample_count * 100, 1) if sample_count else 0
@@ -1510,6 +1539,8 @@ def _backtest_bucket(
             if sample_count else 0
         ),
         "theme_mapping_coverage": round(theme_mapped_count / sample_count * 100, 1) if sample_count else 0,
+        "theme_mapped_samples": theme_mapped_count,
+        "theme_unknown_samples": sample_count - theme_mapped_count,
         # Compatibility field now has the honest, outcome-capable meaning.
         "mapping_coverage": proxy_coverage,
         "proxy_coverage": proxy_coverage,
@@ -1518,7 +1549,7 @@ def _backtest_bucket(
             if mature_theme_count else None
         ),
         "theme_follow_samples": mature_theme_count,
-        "theme_follow_pending_samples": sample_count - mature_theme_count,
+        "theme_follow_pending_samples": theme_mapped_count - mature_theme_count,
         "theme_follow_unique_days": len(mature_theme_days),
         "theme_follow_sample_sufficient": _sample_sufficient(
             mature_theme_count, len(mature_theme_days)
@@ -1558,7 +1589,7 @@ def _backtest_sample_counts(inputs: _ScoreBacktestRun) -> dict[str, Any]:
     theme_mapped_total = proxy_mapped_total = 0
     for article in inputs.articles:
         mapping = _mapping_for_article(article)
-        theme_mapped_total += bool(mapping.get("mapped_theme"))
+        theme_mapped_total += bool(_observed_theme(mapping))
         proxy_mapped_total += _mapped_backtest_symbol(mapping) is not None
     proxy_coverage_raw = proxy_mapped_total / total * 100.0 if total else 0.0
     proxy_coverage = round(proxy_coverage_raw, 1)
@@ -1716,7 +1747,6 @@ def _backtest_history_presentation(
             "收益均为毛收益，价格变化包含隔夜跳空，但未计交易成本、滑点和成交约束，"
             "非交易策略回测。"
             "方向展示采用同一冻结事件/结果日只保留最早信号的聚类口径，"
-            "并报告 Wilson 95%CI；该区间未校正同一结果日跨事件相关性，"
             "调参仍须按结果日分块留出验证。样本充分须同时满足聚类事件数和独立结果交易日门槛。"
         )
         if history_status == "accumulating":
@@ -1734,6 +1764,11 @@ def _backtest_history_presentation(
             "长期信号快照尚无当前策略样本；当前仅展示七天短缓存的 legacy 关联结果，"
             "不代表请求的完整历史窗口，也不用于正式胜率结论。"
         )
+    note += (
+        " 主题未知的信号单列，排除在主题复现和排行之外。方向命中率按观察条数加权，"
+        "近似 95% Wilson 区间假设同日结果完全相关、各结果日相互独立，"
+        "按每日样本量计算 Kish 有效日数。"
+    )
     return {
         "actual_start_date": actual_start_date, "actual_end_date": actual_end_date,
         "actual_window_days": actual_window_days,
@@ -1819,9 +1854,9 @@ def _assemble_score_backtest_result(
         ),
         "min_statistical_samples": _MIN_STATISTICAL_SAMPLES,
         "min_independent_result_days": _MIN_INDEPENDENT_RESULT_DAYS,
-        "ci_method": "article_level_wilson_unadjusted_for_intraday_clustering",
-        "clustered_ci_method": "event_result_day_clustered_wilson_earliest_signal",
-        "clustered_ci_dependence": "not_result_day_cluster_robust",
+        "ci_method": "article_weighted_wilson_kish_result_days",
+        "clustered_ci_method": "earliest_event_result_day_wilson_kish_result_days",
+        "clustered_ci_dependence": "perfect_within_day_independent_between_days",
         "inference_unit": "canonical_event_result_day",
         "preferred_metric_prefix": "clustered_",
         "cluster_identity_fallback_samples": counts["cluster_identity_fallback_samples"],
@@ -1840,6 +1875,8 @@ def _assemble_score_backtest_result(
         "noise_rate": counts["noise_rate"],
         "dedupe_removed": max(0, len(inputs.raw_articles) - counts["deduped_total"]),
         "theme_mapping_coverage": round(counts["theme_mapped_total"] / counts["total"] * 100, 1) if counts["total"] else 0,
+        "theme_mapped_samples": counts["theme_mapped_total"],
+        "theme_unknown_samples": counts["total"] - counts["theme_mapped_total"],
         "mapping_coverage": counts["proxy_coverage"],
         "proxy_coverage": counts["proxy_coverage"],
         "proxy_mapped_samples": counts["proxy_mapped_total"],

@@ -101,6 +101,13 @@ NON_SUBSTANTIVE_SCORE_PATHS = frozenset(
     for path in paths.values()
 )
 
+# Share the same bounded paths across old and new query and display helpers.
+INSUFFICIENT_INPUT_PATHS = INSUFFICIENT_INPUT_SCORE_PATHS
+MARKET_FLASH_PATHS = frozenset(MARKET_FLASH_SCORE_PATHS.values())
+FIXED_SAFE_NEUTRAL_SCORE_PATHS = NON_SUBSTANTIVE_SCORE_PATHS.difference(
+    INSUFFICIENT_INPUT_SCORE_PATHS.values()
+)
+
 # Resolution-to-path lookup for the processor.  Safe-neutral resolutions stay
 # non-substantive; the market-flash resolution is a substantive rule score.
 RESOLUTION_SCORE_PATHS = {

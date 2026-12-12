@@ -1,0 +1,118 @@
+# Scoring V3
+
+Scoring V3 replaces the scoring subsystem without rewriting ingestion, event
+identity, market data, or public presentation. It is deliberately isolated
+from the V2 `news_cache`, event priority, backtest ledger, outbox, and
+notification path until a separate serving cutover is approved.
+
+## Why this exists
+
+V2 represents an exhausted model route as a local numeric fallback. That keeps
+ingestion available, but it also makes a technical failure look like a real
+low-confidence market judgement. A failed or malformed model response can
+consequently affect cache ranking, event priority, historical samples, and
+notification decisions.
+
+V3 makes the state distinction explicit:
+
+| State | Score allowed | Meaning |
+| --- | ---: | --- |
+| `scored` | yes | A validated model result |
+| `rejected` | yes | A validated result below its frozen decision threshold |
+| `deferred` | no | Retryable provider or output-contract failure |
+| `failed` | no | Non-retryable input or configuration failure |
+
+`deferred` and `failed` results never advance a current-score pointer and can
+never be projected into V2 cache, events, backtests, outbox, or notifications.
+
+## Contract
+
+The model does not choose the final score. It returns four bounded components
+in audited decimal steps, plus a short label, grounded rationale, and direction:
+
+- A-share relevance: 0-3
+- materiality: 0-3
+- timeliness: 0-2
+- source reliability: 0-2
+
+The application validates an exact-key JSON object, grounds numeric claims,
+and computes the 0-10 total locally with decimal half-up rounding. Provider request compatibility
+belongs to the provider adapter; semantic validation belongs to the contract.
+Transport success and contract success are recorded separately.
+
+An optional reviewer is used only for configured boundary or high-risk cases.
+The review policy is bounded. A large disagreement is a deferred conflict, not
+an arbitrary average or a local fallback score.
+
+## Storage boundaries
+
+V3 uses its own tables:
+
+- immutable contract snapshots;
+- immutable requests, execution runs, provider-attempt intents and terminal
+  attempt outcomes, and run-level terminal results;
+- a current pointer that can reference only valid `scored` or `rejected`
+  results;
+- an isolated shadow/replay queue with leases and bounded retries.
+
+Each contract freezes its canonical policy payload. Each request freezes its
+bounded canonical model-input payload and source revision. The input fingerprint
+and contract fingerprint form the idempotency boundary.
+Raw model output is not persisted; only a digest, validated structured fields,
+safe provider metadata, and token/latency counters are retained.
+
+## Rollout
+
+1. Keep V2 as the only serving scorer.
+2. Enqueue a deterministic shadow sample without changing V2 writes.
+3. Run V3 from the isolated queue and compare V2/V3 by frozen input identity.
+4. Observe at least three trading days, including official, primary-news,
+   analysis, and noise-prone source tiers.
+5. Require contract parsing success of at least 99%, no failed result in a
+   serving projection, bounded deferred rate, stable score distributions, and
+   stratified human review.
+6. Introduce a sticky serving cohort and a new V3 strategy family. Canary at
+   10%, then 50%, then 100%.
+7. Preserve V2 binaries and data as the rollback target until the V3 cohort has
+   completed the release and restore rehearsal.
+
+The first release keeps `scoring_v3.shadow.enabled: false`. Enabling shadow
+mode is a separate, reviewable configuration change. Shadow processing may
+write only the `scoring_v3_*` tables and model-call telemetry; it never
+advances a serving pointer and never sends an alert.
+
+After that separate enablement, the aggregate evaluator is read-only:
+
+```bash
+python scripts/evaluate_scoring_v3_shadow.py --db data/cache.db
+```
+
+It validates the exact schema, payload hashes, database integrity, and foreign
+keys in one read snapshot. Its JSON contains only fixed aggregate dimensions;
+it never prints titles, URLs, model rationale, raw responses, or row examples.
+
+Changing shadow-only V3 code or policy must not invalidate V2 score caches. V2
+and V3 therefore use separate contract fingerprints and separate manual
+strategy families at serving cutover.
+
+The first shadow release conservatively includes the whole shadow worker in
+the V3 implementation fingerprint because that module also owns frozen input
+construction and replay interpretation. Queue-only edits may therefore create
+a new V3 contract until the input codec is split into its own module; this is
+safe cohort churn and never changes the V2 identity.
+
+Some semantically equivalent YAML spellings are still fingerprinted
+conservatively as different V3 cohorts. This can create extra shadow cohorts,
+but cannot reuse an older contract for changed behavior; canonical identity
+unification is deferred until the provider and config share one codec.
+
+The existing V2 fingerprint remains on schema 1 during the shadow release so
+deploying disabled V3 code does not force a full V2 rescore. Its two historical
+configuration omissions can be closed later only by an explicit
+`scoring_strategy_fingerprint_schema: 2` migration and the corresponding V2
+cache/backtest rollout review. The schema-1 release also freezes an exact pair
+of current and projected legacy code digests. An unreviewed change to any
+fingerprinted V2 file therefore fails configuration loading instead of silently
+reusing the compatibility projection. Source newlines are canonicalized to LF
+before hashing so Linux and Windows checkouts of identical Git content satisfy
+the same release gate.
