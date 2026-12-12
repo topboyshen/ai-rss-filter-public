@@ -389,3 +389,159 @@ def test_live_takeover_needs_completed_original_window(guard):
     guard.window.withdraw()
     with pytest.raises(gate.AdmissionError, match="withdrawal already attempted"):
         guard.window.require_staged()
+
+
+def test_review_rejects_changed_plan_and_wrong_scope(tmp_path, monkeypatch):
+    keys = ("legacy_plan", "legacy_root", "release_lock", "producer_plan", "root", "manual",
+            "allowed_clients", "dsn", "key", "capture")
+    plan = dict.fromkeys(keys)
+    plan.update(operation_id=OPERATION, feed_binding="f" * 64, source_sha256=supervisor.source_sha256())
+    decision = dict(scope="legacy-preparation-and-withdrawal", reviewer="independent", plan_sha256=gate._hash(plan))
+    for name, data in (("PLAN", plan), ("REVIEW", decision)):
+        path = tmp_path / name
+        path.write_bytes(gate._encoded(data))
+        path.chmod(0o400)
+        monkeypatch.setattr(supervisor, name, path)
+    # Keep the OS checks on both sealed files under the real test user.
+    monkeypatch.setattr(supervisor, "os", SimpleNamespace(geteuid=lambda: 0))
+    assert supervisor._review() == (plan, decision)
+    for path, data in ((supervisor.REVIEW, dict(decision, scope="deploy")),
+                       (supervisor.PLAN, dict(plan, operation_id="c" * 64))):
+        path.chmod(0o600)
+        path.write_bytes(gate._encoded(data))
+        path.chmod(0o400)
+        with pytest.raises(gate.AdmissionError, match="independent window review"):
+            supervisor._review()
+        path.chmod(0o600)
+        path.write_bytes(gate._encoded(decision if path == supervisor.REVIEW else plan))
+        path.chmod(0o400)
+
+
+def test_capture_process_command_and_original_receiver_must_match(tmp_path, monkeypatch):
+    from test_production_legacy_takeover import container
+
+    procfs = tmp_path / "proc"
+    process = procfs / "21"
+    (process / "ns").mkdir(parents=True)
+    (process / "ns/net").touch()
+    binary = tmp_path / "interpreter"
+    binary.write_bytes(b"synthetic executable")
+    binary.chmod(0o700)
+    (process / "exe").symlink_to(binary)
+    monkeypatch.setattr(supervisor.legacy, "ROOT_UID", os.getuid())
+    python = supervisor.legacy._record(binary, executable=True)[0]
+    cfg = dict(process=dict(pid=21), listen_port=31245, listen_inode=72, python=python)
+    plan = dict(operation_id=OPERATION, key=dict(path=str(tmp_path / "key")), capture=cfg,
+                manual=dict(netns=(process / "ns/net").stat().st_ino))
+    ingress = SimpleNamespace(journal=tmp_path / "journal", archive=tmp_path / "archive",
+                              receiver_port=31246, key=b"example")
+    row = container(1, "api")
+    row["Config"]["Env"] = ["MINIFLUX_WEBHOOK_SECRET=example"]
+    cap = SimpleNamespace(plan={"docker": {"path": "fixture"}, "containers": {"api": supervisor.legacy.container_identity(row)}},
+                          transport=SimpleNamespace(inspect=lambda *_: row))
+    args = [str(binary), "-I", "-B", supervisor.wire.__file__, "--journal", str(ingress.journal),
+            "--archive", str(ingress.archive), "--operation-id", OPERATION, "--key-file", plan["key"]["path"],
+            "--receiver-port", "31246", "serve", "--listen-port", "31245", "--systemd-socket"]
+    cmd = b"\0".join(map(os.fsencode, args)) + b"\0"
+    (process / "cmdline").write_bytes(cmd)
+    monkeypatch.setattr(supervisor, "Path", lambda p: procfs / str(p)[6:] if str(p).startswith("/proc") else Path(p))
+    sockets = {procfs / "1": {72}, process: {72}}
+    monkeypatch.setattr(supervisor.manual, "_sockets", sockets.__getitem__)
+    tcp = b"0: 0100007F:7A0D 00000000:0000 0A 00000000:00000000 00:0 0 0 0 72".split()
+    monkeypatch.setattr(supervisor.manual, "_read_table", lambda _: [tcp])
+    monkeypatch.setattr(supervisor.legacy, "_process", lambda _: {"pid": 21})
+    supervisor._capture_listener(plan, cap, ingress)
+    sockets[procfs / "1"].clear()
+    with pytest.raises(gate.AdmissionError, match="listener or process"):
+        supervisor._capture_listener(plan, cap, ingress)
+    sockets[procfs / "1"].add(72)
+    (process / "cmdline").write_bytes(cmd.replace(b"31246", b"31247"))
+    with pytest.raises(gate.AdmissionError, match="capture command"):
+        supervisor._capture_listener(plan, cap, ingress)
+    (process / "cmdline").write_bytes(cmd)
+    ingress.key = b"rotated"
+    with pytest.raises(gate.AdmissionError, match="signing identity"):
+        supervisor._capture_listener(plan, cap, ingress)
+
+
+def test_window_client_and_service_dispatch_share_one_command(tmp_path, monkeypatch, capsys):
+    from threading import Thread
+    path = str(tmp_path / "control.sock")
+    monkeypatch.setattr(supervisor, "SOCKET", path)
+    calls = []
+
+    @contextmanager
+    def open_window(operation):
+        calls.append(operation)
+        yield SimpleNamespace(finish_withdrawal=lambda: {"switch_authorized": False})
+
+    monkeypatch.setattr(supervisor, "original_window", open_window)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(path)
+        listener.listen(2)
+
+        def handle():
+            client, _ = listener.accept()
+            with client:
+                # Delegate peer credentials only. All packet framing and dispatch run here.
+                class RootPeer:
+                    def getsockopt(self, *_):
+                        return supervisor.struct.pack("3i", os.getpid(), 0, 0)
+
+                    def __getattr__(self, name):
+                        return getattr(client, name)
+                client.sendall(supervisor._serve_one(RootPeer()))
+
+        monkeypatch.setattr(supervisor, "os", SimpleNamespace(geteuid=lambda: 0))
+        thread = Thread(target=handle, daemon=True)
+        thread.start()
+        assert supervisor.main(["finish-withdrawal", "--operation-id", OPERATION]) == 0
+        thread.join(3)
+        assert not thread.is_alive() and calls == [OPERATION]
+        assert gate._parsed(capsys.readouterr().out) == {"switch_authorized": False}
+
+
+def test_reviewed_operation_binds_both_locks_and_distinct_custody_directories(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from test_production_legacy_takeover import save
+
+    legacy = supervisor.legacy
+    monkeypatch.setattr(legacy, "ROOT_UID", os.geteuid())
+    roots = {name: disk.directory(tmp_path / name, create=True)
+             for name in ("window", "old", "producer", "journal", "originals", "spool")}
+
+    def identity(name):
+        return supervisor.file_identity(roots[name], directory=True)
+
+    lock = tmp_path / "release.lock"
+    disk.create_lock(lock)
+    binary = save(tmp_path / "tool", b"fixture", 0o700)
+    sender = legacy._process(os.getpid())
+    network = Path("/proc/self/ns/net").stat().st_ino
+    plan = {"operation_id": OPERATION, "root": identity("window"), "legacy_root": identity("old"),
+            "legacy_plan": save(tmp_path / "old-plan", b"original"), "key": save(tmp_path / "key", b"example"),
+            "producer_plan": {"state_directory": identity("producer")}, "release_lock": supervisor.file_identity(lock),
+            "manual": {"boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "netns": network,
+                       "port": 18505, "sender": sender, "address": "127.0.0.1", "nft": binary},
+            "capture": {"python": binary, "journal": identity("journal"), "receiver_port": 18506}}
+    old = SimpleNamespace(root=roots["old"], plan={"operation_id": OPERATION, "approved_by": "requester",
+                          "handover": {"archive": str(roots["originals"]), "spool": str(roots["spool"]), "supervisor": {}}})
+    approvals = []
+    monkeypatch.setattr(supervisor, "_review", lambda: (plan, {"reviewer": "independent"}))
+    monkeypatch.setattr(legacy, "locked_takeover", lambda path, root: nullcontext(old))
+    monkeypatch.setattr(legacy, "_approved_observer", lambda bound, peer: approvals.append((bound, peer)))
+    monkeypatch.setattr(supervisor.producers, "ProducerControl",
+                        lambda cap, release, pp, root: SimpleNamespace(root=root))
+    with supervisor.original_window(OPERATION) as window:
+        window.release.check()
+        assert window.cap is old and window.root == roots["window"] and window.wire.archive == roots["originals"]
+        assert window.wire.key == b"example" and window.wire.journal == roots["journal"]
+    assert approvals == [(old.plan, {})]
+    old.plan["handover"]["spool"] = str(roots["originals"])
+    with pytest.raises(gate.AdmissionError, match="overlap"), supervisor.original_window(OPERATION):
+        pass
+    with pytest.raises(gate.AdmissionError, match="different window operation"), supervisor.original_window("3" * 64):
+        pass
+    old.plan["approved_by"] = "independent"
+    with pytest.raises(gate.AdmissionError, match="legacy authorization differs"), supervisor.original_window(OPERATION):
+        pass

@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 from threading import Event, Thread
+from types import SimpleNamespace
 import time
 
 import pytest
@@ -163,7 +164,9 @@ class Receiver(BaseHTTPRequestHandler):
         raw = json.dumps(dict(receipts.public_record(row), status="received", state="accepted")).encode()
         if server.fault == "wrong_receipt":
             raw = raw.replace(ID.encode(), b"f" * 64)
-        self.send_response(202)
+        if server.fault == "empty_ack":
+            raw = b""
+        self.send_response(200 if server.fault == "wrong_status" else 202)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         try:
@@ -175,10 +178,10 @@ class Receiver(BaseHTTPRequestHandler):
         pass
 
 
-def post(port):
+def post(port, path="/webhook"):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
     try:
-        connection.request("POST", "/webhook", BODY, {"X-Miniflux-Signature": SIG})
+        connection.request("POST", path, BODY, {"X-Miniflux-Signature": SIG})
         return connection.getresponse().status
     finally:
         connection.close()
@@ -300,3 +303,68 @@ def test_socket_activation_keeps_independent_backlog_and_holds_accepted_partial_
             service.roster()
         with pytest.raises(gate.AdmissionError, match="incomplete reads"):
             service.reconcile(tmp_path / "spool")
+
+
+@pytest.mark.parametrize(("fault", "status"), [("success", 202), ("wrong_receipt", 503), ("wrong_status", 503),
+                                               ("empty_ack", 503), ("wrong_path", 400)])
+def test_cli_forwards_once_and_reconciles_exact_bytes(tmp_path, monkeypatch, capsys, fault, status):
+    spool = spool_at(tmp_path)
+    upstream = HTTPServer(("127.0.0.1", 0), Receiver)
+    upstream.root, upstream.store, upstream.calls = tmp_path, receipts.ReceiptStore(spool), 0
+    upstream.fault, upstream.seen, upstream.release = fault, Event(), Event()
+    upstream.release.set()
+    key = tmp_path / "secret"
+    key.touch(mode=0o600)
+    key.write_bytes(KEY)
+    with serve(upstream) as receiver, socket.create_server(("127.0.0.1", 0)) as listener:
+        service = configured(tmp_path, receiver)
+        cli = ["--receiver-port", str(receiver), "--journal", str(service.journal), "--archive", str(service.archive),
+               "--operation-id", OP, "--key-file", str(key)]
+        wire.main([*cli, "init"])
+        port = listener.getsockname()[1]
+
+        # Model systemd's fd allocation without displacing pytest's fd 3. The
+        # duplicate is a real listening TCP socket and all validation runs on it.
+        def inherited(fileno):
+            assert fileno == 3
+            return listener.dup()
+
+        monkeypatch.setattr(wire, "socket", SimpleNamespace(**dict(vars(socket), socket=inherited)))
+        monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+        monkeypatch.setenv("LISTEN_FDS", "1")
+        serve_cli = [*cli, "serve", "--listen-port", str(port), "--systemd-socket"]
+        with pytest.raises(gate.AdmissionError, match="wrong systemd listener"):
+            wire._activated_socket(0)
+
+        def handle_one(server):
+            server.timeout = 3
+            server.handle_request()
+
+        monkeypatch.setattr(wire.IngressServer, "serve_forever", handle_one)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            path = "/other" if fault == "wrong_path" else "/webhook"
+            request = pool.submit(post, port, path)
+            wire.main(serve_cli)
+            assert request.result(timeout=4) == status
+            assert capsys.readouterr().out.strip() == "ready"
+
+            if fault == "wrong_path":
+                assert upstream.calls == 0
+                with pytest.raises(gate.AdmissionError, match="incomplete reads"):
+                    wire.main([*cli, "reconcile", "--spool", str(spool)])
+                return
+
+            for directory in (service.originals, service.archive):
+                saved = disk.confirm(directory / (ID + ".json"))
+                assert saved["signature"] == SIG and base64.b64decode(saved["body"], validate=True) == BODY
+            if fault != "success":
+                with pytest.raises(gate.AdmissionError, match="unconfirmed"):
+                    wire.main([*cli, "inventory"])
+            wire.main([*cli, "reconcile", "--spool", str(spool)])
+            assert json.loads(capsys.readouterr().out)["deliveries"] == 1
+            wire.main([*cli, "inventory"])
+            assert json.loads(capsys.readouterr().out) == {"deliveries": 1, "ids_sha256": gate._hash([ID])}
+            repeat = pool.submit(post, port)
+            wire.main(serve_cli)
+            assert repeat.result(timeout=4) == 202
+            assert upstream.calls == 1

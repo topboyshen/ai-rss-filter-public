@@ -25,21 +25,38 @@ def test_operation_is_not_a_sql_identifier_input():
             guard.arm(None, OP, bad)
 
 
+def native_pg15():
+    # The CI fixture is an extracted PGDG package. Its maintainer scripts never run.
+    candidates = [Path("/opt/ai-filter-test-pg15/usr/lib/postgresql/15/bin"), Path("/usr/lib/postgresql/15/bin")]
+    if binary := shutil.which("initdb"):
+        candidates.append(Path(binary).parent)
+    for path in candidates:
+        if (path / "initdb").is_file() and (path / "postgres").is_file():
+            version = subprocess.check_output([path / "postgres", "--version"], text=True, timeout=3)
+            if version.startswith("postgres (PostgreSQL) 15."):
+                return path
+    return None
+
+
 @contextmanager
 def temporary_postgres():
     # The test exclusively owns the newly initialized cluster and socket. Never
     # consume an externally supplied DSN or data directory.
     psycopg = pytest.importorskip("psycopg")
     fixture = os.environ.get("LEGACY_PG_TEST_ROOTFS")
-    if not fixture and (not shutil.which("initdb") or os.geteuid() == 0):
-        pytest.skip("requires an unprivileged local PostgreSQL 15 installation or isolated fixture rootfs")
+    binaries = None if fixture else native_pg15()
+    if not fixture and binaries is None:
+        pytest.skip("requires local PostgreSQL 15 binaries or an isolated fixture rootfs")
     with tempfile.TemporaryDirectory(prefix="rss-pg-", dir="/tmp") as path:
         local = Path(path)
+        env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "HOME": "/tmp"}
+        credentials = {}
+        if os.geteuid() == 0:
+            os.chown(path, 65534, 65534)
         if fixture:
             root = Path(fixture).resolve(strict=True)
             # Keep the fixture's existing PG data out of the test. Mount only our
             # fresh temp directory into a private mount namespace, with networking off.
-            os.chown(path, 65534, 65534)
             command = ["unshare", "--mount", "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "--",
                        "sh", "-eu", "-c", """
                 mount --make-rprivate /
@@ -51,12 +68,14 @@ def temporary_postgres():
                   -D /tmp/data -k /tmp -c listen_addresses= -c autovacuum=off
                 """, "rss-test", path, str(root)]
         else:
-            subprocess.run(["initdb", "-D", str(local / "data"), "-U", "postgres", "--no-locale",
-                            "-E", "UTF8", "-A", "trust"], check=True, stdout=subprocess.DEVNULL)
-            command = ["postgres", "-D", str(local / "data"), "-k", path, "-c", "listen_addresses=", "-c", "autovacuum=off"]
-        env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "HOME": "/tmp"}
+            if os.geteuid() == 0:
+                credentials = {"user": 65534, "group": 65534, "extra_groups": []}
+            subprocess.run([binaries / "initdb", "-D", str(local / "data"), "-U", "postgres", "--no-locale",
+                            "-E", "UTF8", "-A", "trust"], check=True, stdout=subprocess.DEVNULL,
+                           env=env, cwd=path, **credentials)
+            command = [binaries / "postgres", "-D", str(local / "data"), "-k", path, "-c", "listen_addresses=", "-c", "autovacuum=off"]
         with (local / "server.log").open("w") as log:
-            server = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
+            server = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True, cwd=path, **credentials)
             try:
                 def connect(database):
                     return psycopg.connect(dbname=database, host=path, user="postgres", port=5432,

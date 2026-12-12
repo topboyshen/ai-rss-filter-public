@@ -16,20 +16,30 @@ def call(conn, action, binding, *, key=SECRET, operation=OP):
     return routing.route(conn, action, operation, binding, key, ORIGINAL, CAPTURE)
 
 
-def test_route_on_stock_tables(cluster, stock_fixture):
-    import psycopg
-
+def seed_stock_route(cluster, stock_fixture):
     with cluster("postgres") as admin:
         admin.execute("CREATE DATABASE synthetic_capture")
         stock_fixture(admin.info.host, "synthetic_capture")
+    with cluster("synthetic_capture") as conn:
+        user = conn.execute("INSERT INTO users(username) VALUES ('synthetic') RETURNING id").fetchone()[0]
+        cat = conn.execute("INSERT INTO categories(user_id,title) VALUES(%s,'synthetic') RETURNING id", (user,)).fetchone()[0]
+        conn.execute("""INSERT INTO feeds(user_id,category_id,title,feed_url,site_url,webhook_url)
+            VALUES (%s,%s,'synthetic','http://127.0.0.1:18081/feed','http://127.0.0.1:18081',NULL)""", (user, cat))
+        conn.execute("""INSERT INTO integrations(user_id,webhook_enabled,webhook_url,webhook_secret,pinboard_tags)
+            VALUES(%s,true,%s,%s,'preserve exact integration settings')""",
+                     (user, routing._url(ORIGINAL), SECRET.decode()))
+
+
+@pytest.mark.parametrize("schema", ["synthetic", "stock"])
+def test_route_transaction_on_pg15(cluster, request, schema):
+    import psycopg
+
+    if schema == "stock":
+        seed_stock_route(cluster, request.getfixturevalue("stock_fixture"))
+    else:
+        _seed_identical(cluster, "synthetic_capture")
+    with cluster("postgres") as admin:
         with cluster("synthetic_capture") as conn:
-            user = conn.execute("INSERT INTO users(username) VALUES ('synthetic') RETURNING id").fetchone()[0]
-            cat = conn.execute("INSERT INTO categories(user_id,title) VALUES(%s,'synthetic') RETURNING id", (user,)).fetchone()[0]
-            conn.execute("""INSERT INTO feeds(user_id,category_id,title,feed_url,site_url,webhook_url)
-                VALUES (%s,%s,'synthetic','http://127.0.0.1:18081/feed','http://127.0.0.1:18081',NULL)""", (user, cat))
-            conn.execute("""INSERT INTO integrations(user_id,webhook_enabled,webhook_url,webhook_secret,pinboard_tags)
-                VALUES(%s,true,%s,%s,'preserve exact integration settings')""",
-                         (user, routing._url(ORIGINAL), SECRET.decode()))
             original = conn.execute("SELECT to_jsonb(i) FROM integrations i").fetchone()[0]
             binding = feeds.inspect(conn)["binding"]
             assert call(conn, "inspect", binding) == "open"
@@ -62,10 +72,12 @@ def test_route_on_stock_tables(cluster, stock_fixture):
         admin.execute("DROP DATABASE synthetic_capture")
 
 
-def _seed_identical(cluster):
+def _seed_identical(cluster, db="synthetic_twins"):
+    from psycopg import sql
+
     with cluster("postgres") as admin:
-        admin.execute("CREATE DATABASE synthetic_twins")
-    with cluster("synthetic_twins") as conn:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db)))
+    with cluster(db) as conn:
         conn.execute("CREATE TABLE schema_version(version text); INSERT INTO schema_version VALUES ('131')")
         conn.execute("CREATE TABLE feeds(id bigint PRIMARY KEY, user_id int, disabled boolean, webhook_url text)")
         conn.execute("INSERT INTO feeds VALUES(1,1,false,NULL)")

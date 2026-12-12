@@ -150,6 +150,19 @@ jobs:
           pip install -r requirements.txt
           pip install --only-binary=:all: -r requirements-ops.txt
 
+      - name: Stage PostgreSQL 15 for isolated legacy transaction tests
+        run: |
+          set -euo pipefail
+          package=postgresql-15_15.18-1.pgdg24.04+1_amd64.deb
+          cd "${RUNNER_TEMP}"
+          curl --fail --silent --show-error --location --retry 3 -o "${package}" \
+            "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-15/${package}"
+          echo "5f964a307ce1e606a0bf461aed2a8ad8f1a46e26092db978c923907a47451df7  ${package}" | sha256sum --check
+          sudo install -d -m 0755 /opt/ai-filter-test-pg15
+          sudo dpkg-deb --extract "${package}" /opt/ai-filter-test-pg15
+          /opt/ai-filter-test-pg15/usr/lib/postgresql/15/bin/initdb --version
+          /opt/ai-filter-test-pg15/usr/lib/postgresql/15/bin/postgres --version
+
       - name: Validate shell and release contracts
         run: |
           bash scripts/check-shell-syntax.sh
