@@ -67,8 +67,10 @@ def _archive_route(route):
 
 
 def source_sha256():
+    readers = ("legacy_source_observer.py", "legacy_stock_profile.py", "legacy_source_drain.py")
     return gate._hash([hashlib.sha256(Path(name).read_bytes()).hexdigest()
-                       for name in (__file__, custody.__file__, custody.idle.__file__, witness.__file__)])
+                       for name in (__file__, custody.__file__, custody.idle.__file__, witness.__file__,
+                                    *(Path(__file__).with_name(reader) for reader in readers))])
 
 
 def _record(path, *, executable=False):
@@ -258,6 +260,8 @@ def _frozen_threads(pid):
 
 
 class NativeTransport:
+    _held_source = None
+
     def _sender(self, plan):
         expected = plan["containers"]["sender"]
         row = self.inspect(plan["docker"]["path"], expected["id"])
@@ -279,17 +283,30 @@ class NativeTransport:
                    "generation": spec["generation"], "plan_sha256": gate._hash(plan)} if phase in {
                        "prepare", "preflight", "sender"} else None
         frozen = witness.kernel_observation(plan, request) if request is not None else None
-        sender = frozen["sender"] if frozen is not None else None
+        sender = None
+        if frozen is not None:
+            from scripts import legacy_source_observer as source
+            sender = dict(frozen["sender"], application_sha256=source.require_idle(plan, request, frozen))
+            held = gate._hash([gate._hash(plan), sender, frozen["scheduling_epoch_sha256"]])
+            gate._require(held == self._held_source or (phase == "prepare" and self._held_source is None),
+                          "legacy sender execution since preparation or missing preparation")
+            self._held_source = held
         for role in ("api", "worker"):
             expected = plan["containers"][role]
             row = self.inspect(plan["docker"]["path"], expected["id"])
             gate._require(container_identity(row) == expected, "legacy receiver changed")
             mounts = [m for m in row["Mounts"] if m.get("Destination") == "/app/data"]
-            gate._require(len(mounts) == 1 and mounts[0].get("Type") == "bind" and mounts[0].get("RW") is True
-                          and not any(m.get("Destination", "").startswith("/app/data/") for m in row["Mounts"]),
-                          "expected one unshadowed legacy data mount")
             env = private.runtime_environment(row["Config"]["Env"])
             target = Path(env.get("WEBHOOK_SPOOL_DIR", "/app/data/webhook_spool"))
+            database = Path(env.get("AI_FILTER_DB_PATH", "/app/data/cache.db"))
+            nested = [m for m in row["Mounts"] if m.get("Destination", "").startswith("/app/data/")]
+            releases = Path("/app/data/releases")
+            gate._require(len(mounts) == 1 and mounts[0].get("Type") == "bind" and mounts[0].get("RW") is True
+                          and (not nested or (len(nested) == 1 and nested[0]["Destination"] == str(releases)
+                               and nested[0].get("Type") == "volume" and nested[0].get("RW") is False
+                               and all(path.is_relative_to("/app/data") and ".." not in path.parts
+                                       and not path.is_relative_to(releases) for path in (target, database)))),
+                          "expected one unshadowed legacy data mount")
             gate._require(target.is_relative_to("/app/data") and ".." not in target.parts
                           and target != Path("/app/data") and Path(spec["spool"]) ==
                           private.safe_path(mounts[0]["Source"]) / target.relative_to("/app/data"),

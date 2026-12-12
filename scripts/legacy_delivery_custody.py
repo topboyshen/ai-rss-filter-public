@@ -69,13 +69,20 @@ def _completed(spool, delivery):
     return row
 
 
-def _match(spool, delivery, path, operation, key):
-    saved = disk.read(path)
+def verify_original(saved, operation, key, delivery):
+    """Reauthenticate either immutable copy, including canonical body encoding."""
     body = base64.b64decode(saved["body"], validate=True)
     row = _original(operation, body, saved["signature"], key)
     gate._require(row == saved and row["delivery_id"] == delivery, "legacy original changed")
+    return body
+
+
+def _match(spool, delivery, path, operation, key):
+    row = disk.read(path)
+    body = verify_original(row, operation, key, delivery)
     payload = gate._parsed(body)
-    gate._require(isinstance(payload, dict) and isinstance(payload.get("entries"), list),
+    gate._require(isinstance(payload, dict) and payload.get("event_type") == "new_entries"
+                  and isinstance(payload.get("entries"), list),
                   "legacy delivery is not an entries batch")
     receipt = _completed(spool, delivery)
     primary = _completed(spool, receipt["primary_delivery_id"])
@@ -132,8 +139,7 @@ def _response(sock, supervisor, challenge):
     return gate._parsed(data)
 
 
-def challenge(plan, phase, roster, process, sender=None):
-    """Ask the independently supervised Linux observer for the current held generation."""
+def _exchange(plan, phase, process, *, census=False):
     spec = plan.get("handover")
     gate._require(type(spec) is dict and set(spec) == {
         "socket", "supervisor", "generation", "archive", "spool", "identities"
@@ -148,6 +154,8 @@ def challenge(plan, phase, roster, process, sender=None):
     gate._require(address.is_socket() and not address.is_symlink(), "legacy observer socket required")
     request = {"operation_id": plan["operation_id"], "plan_sha256": gate._hash(plan),
                "phase": phase, "generation": spec["generation"], "challenge": secrets.token_hex(32)}
+    if census:
+        request["scope"] = "read-stopped-scheduler"
     start = time.monotonic()
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
         sock.settimeout(2)
@@ -155,6 +163,20 @@ def challenge(plan, phase, roster, process, sender=None):
         response = _response(sock, peer, request)
     gate._require(time.monotonic() - start < 2 and process(peer["pid"]) == peer,
                   "legacy observer expired or replaced")
+    return request, response
+
+
+def authorize_census(plan, phase, frozen, process):
+    """Require the freeze owner's independent epoch before any scheduler read."""
+    request, response = _exchange(plan, phase, process, census=True)
+    expected = dict(request, state="frozen", sender_sha256=gate._hash(frozen["sender"]),
+                    scheduling_epoch_sha256=frozen["scheduling_epoch_sha256"])
+    gate._require(gate._encoded(response) == gate._encoded(expected), "source census not authorized for this freeze")
+
+
+def challenge(plan, phase, roster, process, sender=None):
+    """Ask the independently supervised Linux observer for the current held generation."""
+    request, response = _exchange(plan, phase, process)
     # Zero must be measured for each source. Missing, stale, unknown and bool
     # observations cannot stand for zero. No unsolicited release is supported.
     counters = ["manual", "scheduled", "not_queued", "worker_jobs", "async_integrations",
@@ -169,6 +191,8 @@ def challenge(plan, phase, roster, process, sender=None):
         frozen = idle.verify_frozen(*snapshots, binding_sha256=gate._hash([request, sender["process"]]),
                                     worker_count=sender["workers"])
         gate._require(sorted(snapshots[0]["threads"]) == sender["threads"], "legacy thread set changed")
+        gate._require(idle.profile_digest(snapshots[0]) == sender.get("application_sha256"),
+                      "independent legacy source observations differ")
     else:
         gate._require(phase in {"gateway", "api", "worker", "closed", "retained"}, "invalid legacy phase")
         frozen = None

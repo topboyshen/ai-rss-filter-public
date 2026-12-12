@@ -309,6 +309,17 @@ def test_execution_or_custody_change_blocks_withdrawal(guard):
     assert not (guard.root / "withdraw.intent").exists()
 
 
+def test_new_transport_cannot_replace_the_persisted_preparation_epoch(guard):
+    guard.freeze_and_stage()
+    prior = (guard.root / "stage.intent").read_bytes()
+    guard.window.cap.transport = SimpleNamespace(handover=guard.observe)
+    guard.window.require_staged()
+    guard.custody = "same process resumed and frozen again"
+    with pytest.raises(gate.AdmissionError, match="executed or custody changed"):
+        guard.window.require_staged()
+    assert prior == (guard.root / "stage.intent").read_bytes()
+
+
 def test_overdue_timer_prevents_reopening_ingress(guard):
     guard.freeze_and_stage()
     def overdue():

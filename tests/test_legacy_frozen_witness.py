@@ -86,8 +86,9 @@ def test_unreviewed_operation_is_denied_before_docker(monkeypatch):
         witness.kernel_observation(plan, request)
 
 
-@pytest.mark.parametrize("fault", ["stable", "refrozen", "unconfirmed"])
+@pytest.mark.parametrize("fault", ["stable", "refrozen", "unconfirmed", "between", "active", "changed"])
 def test_handover_requires_both_witnesses_and_binds_local_evidence(tmp_path, monkeypatch, fault):
+    from scripts import legacy_source_observer as source
     from tests.test_production_legacy_takeover import container
 
     plan, _ = _binding()
@@ -103,23 +104,36 @@ def test_handover_requires_both_witnesses_and_binds_local_evidence(tmp_path, mon
     monkeypatch.setattr(native, "inspect", lambda _, identifier: next(row for row in rows if row["Id"] == identifier))
     seen = []
     def kernel(bound, request):
-        assert bound is plan and request["phase"] == "prepare" and request["plan_sha256"] == gate._hash(plan)
+        assert bound is plan and request["plan_sha256"] == gate._hash(plan)
+        ran = (fault == "refrozen" and bool(seen)) or (fault == "between" and request["phase"] == "preflight")
         record = {"scope": "kernel_threads_stopped", "sender": {"threads": []}, "request_sha256": gate._hash(request),
-                  "scheduling_epoch_sha256": gate._hash(2 if fault == "refrozen" and seen else 1)}
+                  "scheduling_epoch_sha256": gate._hash(2 if ran else 1)}
         seen.append(record)
         return record
     monkeypatch.setattr(witness, "kernel_observation", kernel)
+    def observe(actual, request, frozen):
+        assert actual is plan and frozen is seen[-1]
+        gate._require(fault != "active", "source active")
+        return gate._hash(4 if fault == "changed" and request["phase"] == "sender" else 3)
+    monkeypatch.setattr(source, "require_idle", observe)
+    expected = {"threads": [], "application_sha256": gate._hash(3)}
     def confirm(bound, phase, _process, key, sender):
-        assert (bound, phase, key, sender) == (plan, "prepare", b"fixture", seen[0]["sender"])
+        assert (bound, key, sender) == (plan, b"fixture", expected)
         gate._require(fault != "unconfirmed", "source custody incomplete")
         return "inventory", "app-evidence"
     monkeypatch.setattr(legacy.custody, "confirm", confirm)
-    if fault == "stable":
+    if fault in {"stable", "between", "changed"}:
         result = native.handover(plan, "prepare")
         stamp = seen[0]
-        assert result == (gate._hash(["inventory", stamp["sender"], stamp["scheduling_epoch_sha256"]]),
+        assert result == (gate._hash(["inventory", expected, stamp["scheduling_epoch_sha256"]]),
                           gate._hash(["app-evidence", stamp]))
         assert len(seen) == 2 and seen[0] == seen[1]
+        for phase in ("preflight", "sender"):
+            if (fault, phase) in {("between", "preflight"), ("changed", "sender")}:
+                with pytest.raises(gate.AdmissionError, match="since preparation"):
+                    native.handover(plan, phase)
+                break
+            assert native.handover(plan, phase)[0] == "inventory"
     else:
-        with pytest.raises(gate.AdmissionError, match="scheduled|source custody"):
+        with pytest.raises(gate.AdmissionError, match="scheduled|source custody|source active"):
             native.handover(plan, "prepare")

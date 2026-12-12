@@ -95,6 +95,13 @@ def _workers(rows, count):
     return sorted(workers)
 
 
+def profile_digest(snapshot):
+    """Compare verified inventories across independent, fresh challenges."""
+    stable = dict(snapshot, threads=sorted(snapshot["threads"]), rows=sorted(snapshot["rows"], key=lambda r: r["slot"]))
+    del stable["binding_sha256"]
+    return gate._hash(stable)
+
+
 def verify_frozen(first, second, *, binding_sha256, worker_count):
     """Return an evidence hash only. Match two complete reads under the same stop."""
     gate._require(_digest(binding_sha256) and type(worker_count) is int and 0 < worker_count < 8192,
