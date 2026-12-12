@@ -466,7 +466,9 @@ def test_capture_process_command_and_original_receiver_must_match(tmp_path, monk
 
 def test_window_client_and_service_dispatch_share_one_command(tmp_path, monkeypatch, capsys):
     from threading import Thread
-    path = str(tmp_path / "control.sock")
+    # sun_path must also fit when pytest runs beneath a long isolated CI path.
+    monkeypatch.chdir(tmp_path)
+    path = "control.sock"
     monkeypatch.setattr(supervisor, "SOCKET", path)
     calls = []
 
