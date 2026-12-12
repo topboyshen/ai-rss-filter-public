@@ -153,15 +153,27 @@ jobs:
       - name: Stage PostgreSQL 15 for isolated legacy transaction tests
         run: |
           set -euo pipefail
-          package=postgresql-15_15.18-1.pgdg24.04+1_amd64.deb
-          cd "${RUNNER_TEMP}"
-          curl --fail --silent --show-error --location --retry 3 -o "${package}" \
-            "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-15/${package}"
-          echo "5f964a307ce1e606a0bf461aed2a8ad8f1a46e26092db978c923907a47451df7  ${package}" | sha256sum --check
-          sudo install -d -m 0755 /opt/ai-filter-test-pg15
-          sudo dpkg-deb --extract "${package}" /opt/ai-filter-test-pg15
-          /opt/ai-filter-test-pg15/usr/lib/postgresql/15/bin/initdb --version
-          /opt/ai-filter-test-pg15/usr/lib/postgresql/15/bin/postgres --version
+          sudo apt-get -qq -o APT::Update::Error-Mode=any update
+          if ! apt-cache show postgresql-15 >/dev/null 2>&1; then
+            sudo apt-get -y --no-install-recommends install postgresql-common
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          fi
+          stage="$(mktemp -d "${RUNNER_TEMP}/pg15.XXXXXX")"
+          cd "$stage"
+          apt-get download postgresql-15
+          package=(postgresql-15_*.deb)
+          test "${#package[@]}" = 1
+          # Resolve the signed package's own runtime dependencies for this runner.
+          # Extract just the server package so its default cluster is never created.
+          sudo apt-get -y --no-install-recommends satisfy "$(dpkg-deb -f "${package[0]}" Depends)"
+          prefix=/opt/ai-filter-test-pg15
+          sudo install -d -m 0755 "$prefix"
+          sudo dpkg-deb --extract "${package[0]}" "$prefix"
+          pg="$prefix/usr/lib/postgresql/15"
+          ldd "$pg"/bin/* "$pg"/lib/*.so > linkage.txt
+          if grep -F 'not found' linkage.txt; then exit 1; fi
+          "$pg/bin/postgres" --version
+          "$pg/bin/initdb" -D "$stage/smoke" -U postgres --no-locale -E UTF8 -A trust
 
       - name: Validate shell and release contracts
         run: |
