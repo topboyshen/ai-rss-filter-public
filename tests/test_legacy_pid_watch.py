@@ -163,3 +163,7 @@ def test_service_profile_cannot_acquire_control():
     assert "DynamicUser=yes" in unit and "CapabilityBoundingSet=\n" in unit and "PrivateNetwork=yes" in unit
     assert "ExecStart=/usr/bin/python3.11 -ISB " + str(watch.CREDENTIALS / "watch.py") in unit
     assert "pidfd_send_signal" in unit and "RestrictAddressFamilies=AF_UNIX" in unit and "Restart=no" in unit
+    # Allow the systemd 249 credentials helper during setup, before the application filter takes effect.
+    assert "TasksMax=2\n" in unit
+    denied = next(line for line in unit.splitlines() if line.startswith("SystemCallFilter=~"))
+    assert {"clone", "clone3", "fork", "vfork"} <= set(denied.split())
