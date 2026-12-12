@@ -7,7 +7,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -227,6 +226,13 @@ def test_unresolved_original_or_term_intent_prevents_withdrawal(guard, obstacle,
     assert not (guard.root / "withdraw.intent").exists() and len(guard.effects) == 4
 
 
+@pytest.fixture
+def control_socket(tmp_path, monkeypatch):
+    # sun_path also has to fit inside deeply nested release-test directories.
+    monkeypatch.chdir(tmp_path)
+    return "control.sock"
+
+
 def _request(path, packet, *, wait=True):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.settimeout(5)
@@ -242,7 +248,7 @@ def _stop(process):
 
 
 @pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0, reason="real root SO_PEERCRED required")
-def test_disconnect_restart_and_invalid_commands(guard, monkeypatch):
+def test_disconnect_restart_and_invalid_commands(guard, monkeypatch, control_socket):
     ctx = multiprocessing.get_context("fork")
     entered, proceed = ctx.Event(), ctx.Event()
 
@@ -258,9 +264,8 @@ def test_disconnect_restart_and_invalid_commands(guard, monkeypatch):
         yield guard.window
 
     monkeypatch.setattr(supervisor, "original_window", original)
-    with tempfile.TemporaryDirectory(prefix="rss-socket-") as short, socket.socket(
-            socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
-        address = short + "/window"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        address = control_socket
         listener.bind(address)
         listener.listen(4)
         stage = gate._encoded({"action": "stage", "operation_id": OPERATION})
@@ -464,12 +469,9 @@ def test_capture_process_command_and_original_receiver_must_match(tmp_path, monk
         supervisor._capture_listener(plan, cap, ingress)
 
 
-def test_window_client_and_service_dispatch_share_one_command(tmp_path, monkeypatch, capsys):
+def test_window_client_and_service_dispatch_share_one_command(control_socket, monkeypatch, capsys):
     from threading import Thread
-    # sun_path must also fit when pytest runs beneath a long isolated CI path.
-    monkeypatch.chdir(tmp_path)
-    path = "control.sock"
-    monkeypatch.setattr(supervisor, "SOCKET", path)
+    monkeypatch.setattr(supervisor, "SOCKET", control_socket)
     calls = []
 
     @contextmanager
@@ -479,7 +481,7 @@ def test_window_client_and_service_dispatch_share_one_command(tmp_path, monkeypa
 
     monkeypatch.setattr(supervisor, "original_window", open_window)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
-        listener.bind(path)
+        listener.bind(control_socket)
         listener.listen(2)
 
         def handle():
