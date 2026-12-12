@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -31,7 +32,7 @@ def test_llm_call_log_migration_preserves_historical_usage(tmp_path, monkeypatch
         1234, "stage1", "legacy-backend", "legacy-model", 101, 23, 124,
         0.0124, 987, 0, "TimeoutError", "legacy-strategy",
     )
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             "CREATE TABLE llm_call_logs ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, "
@@ -239,7 +240,7 @@ def test_read_only_cost_query_handles_unmigrated_database(tmp_path, monkeypatch,
     path = tmp_path / "unmigrated.db"
     monkeypatch.setattr(database, "DB_PATH", str(path))
     usage = ", usage_status TEXT DEFAULT 'complete'" if with_usage_status else ""
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(
             "CREATE TABLE llm_call_logs (timestamp INTEGER, purpose TEXT, backend_name TEXT, "
             "model_name TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER, "
@@ -262,7 +263,7 @@ def test_read_only_cost_query_handles_unmigrated_database(tmp_path, monkeypatch,
 def test_call_efficiency_uses_latest_revision_and_frozen_independent_identity(monkeypatch):
     from db import quality_queries
 
-    with sqlite3.connect(":memory:") as conn:
+    with closing(sqlite3.connect(":memory:")) as conn, conn:
         conn.execute("CREATE TABLE backtest_signals (id INTEGER PRIMARY KEY, available_at INTEGER, "
                      "link TEXT, strategy_version TEXT, selected INTEGER, is_similarity_copy INTEGER, "
                      "independence_key TEXT)")

@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -30,7 +31,7 @@ def _summary(records, scope="database"):
 
 def _database(tmp_path):
     path = tmp_path / "cache.db"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.executescript("""
             CREATE TABLE app_meta (k TEXT PRIMARY KEY, v TEXT);
             INSERT INTO app_meta VALUES ('schema_version', '7');
@@ -119,7 +120,7 @@ def test_real_cli_explicit_db_maintains_only_the_selected_database(
 
     assert result.returncode == 0, result.stderr
     assert _summary(_records(result.stdout))["rc"] == 0
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT id FROM items").fetchall() == [(1,)]
 
 
@@ -156,13 +157,13 @@ def test_real_sqlite_success_logs_ordered_utc_phases_and_keeps_rows(tmp_path, ca
     timestamps = [datetime.fromisoformat(r["utc"]) for r in records]
     assert all(stamp.utcoffset() == timedelta(0) for stamp in timestamps)
     assert timestamps == sorted(timestamps)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT id FROM items").fetchall() == [(1,)]
 
 
 def test_real_non_ok_integrity_result_skips_vacuum(tmp_path, monkeypatch, capsys):
     path = _database(tmp_path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA ignore_check_constraints=ON")
         connection.execute("INSERT INTO items VALUES (-1)")
     connect = sqlite3.connect
@@ -193,7 +194,7 @@ def test_real_writer_lock_reports_vacuum_failure_without_retry_or_data_change(
     tmp_path, capsys
 ):
     path = _database(tmp_path)
-    with sqlite3.connect(path) as writer:
+    with closing(sqlite3.connect(path)) as writer, writer:
         writer.execute("BEGIN IMMEDIATE")
         writer.execute("INSERT INTO items VALUES (2)")
         assert maintenance.database_maintenance(str(path), RUN_ID) == 1
@@ -210,7 +211,7 @@ def test_real_writer_lock_reports_vacuum_failure_without_retry_or_data_change(
     assert len(failures) == 1
     assert failures[0]["phase"] == "vacuum"
     assert "locked" in failures[0]["error"]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT id FROM items").fetchall() == [(1,)]
 
 
@@ -378,7 +379,7 @@ def test_host_streams_exact_source_via_stdin_and_reports_verified_success(tmp_pa
 
 def test_host_propagates_real_database_failure_and_skipped_vacuum(tmp_path):
     env = _host_env(tmp_path)
-    with sqlite3.connect(env["TEST_DB"]) as connection:
+    with closing(sqlite3.connect(env["TEST_DB"])) as connection, connection:
         connection.execute("PRAGMA ignore_check_constraints=ON")
         connection.execute("INSERT INTO items VALUES (-1)")
 
@@ -422,7 +423,7 @@ def test_actual_subprocess_timeout_retains_observed_phase_and_marks_unfinished_u
     tmp_path,
 ):
     env = _host_env(tmp_path, timeout_seconds=1)
-    with sqlite3.connect(env["TEST_DB"]) as writer:
+    with closing(sqlite3.connect(env["TEST_DB"])) as writer, writer:
         writer.execute("BEGIN IMMEDIATE")
         result = _run_host(env)
         writer.rollback()
@@ -536,11 +537,11 @@ def test_maintenance_refuses_unidentified_database(kind, tmp_path, capsys):
     if kind == "empty":
         path.touch()
     if kind == "other":
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE items(id INTEGER)")
     if kind in {"view", "version", "symlink"}:
         path = _database(tmp_path)
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             if kind == "view":
                 db.execute("DROP TABLE news_cache")
                 db.execute("CREATE VIEW news_cache AS SELECT 1 link, 2 score, 3 created_at, 4 strategy_version")

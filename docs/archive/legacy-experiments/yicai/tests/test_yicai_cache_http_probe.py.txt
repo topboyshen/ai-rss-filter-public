@@ -1,0 +1,361 @@
+"""Offline checks of HTTP-proof validation; no Docker, network or real models."""
+
+import argparse
+import base64
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+import pytest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_yicai_cache_http.py"
+SPEC = importlib.util.spec_from_file_location("yicai_http_probe", SCRIPT)
+probe = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(probe)
+
+
+def rss():
+    root = ET.Element("rss")
+    item = ET.SubElement(ET.SubElement(root, "channel"), "item")
+    for key, value in (("title", probe.TITLE), ("link", probe.LINK), ("description", "Fixture article body.")):
+        ET.SubElement(item, key).text = value
+    return ET.tostring(root)
+
+
+def record(phase, number, kind="list"):
+    return {"original": "https://www.yicai.com/api/ajax/getlatest?page=1&pagesize=30" if kind == "list" else probe.LINK,
+            "kind": kind, "phase": phase, "status": 200, "started_ms": number * 10,
+            "finished_ms": number * 10 + 2}
+
+
+def response(status, phase, records, hit=False, start=100, finish=500):
+    errors = {"html": b"TypeError: (t ?? data).map is not a function",
+              "envelope": b"TypeError: (t ?? data).map is not a function",
+              "missing_url": b"TypeError: Cannot read properties of undefined (reading 'startsWith')"}
+    raw = rss() if status == 200 else errors.get(phase, b"Error: this route is empty")
+    return {"status": status, "headers": {"rsshub-cache-status": "HIT" if hit else "MISS"},
+            "body": base64.b64encode(raw).decode(), "body_sha256": probe.sha256(raw),
+            "path": probe.ROUTE, "started_ms": start, "finished_ms": finish,
+            "stats": {"phase": phase, "records": copy.deepcopy(records)}}
+
+
+def row_for(case, mode):
+    concurrent = case["name"].startswith("concurrent")
+    normal = case["initial"] == "normal"
+    old_empty = mode == "legacy" and case["initial"] == "empty"
+    records = [record(case["initial"], 1)]
+    if normal:
+        records.append(record("normal", 2, "detail"))
+    rows = [response(200 if normal else 503, case["initial"], records)]
+    if concurrent:
+        rows.append(response(503, "empty", records, start=110, finish=510))
+    following = "empty" if normal else "normal"
+    if not normal and not old_empty:
+        records += [record("normal", len(records) + 1), record("normal", len(records) + 2, "detail")]
+    rows.append(response(503 if old_empty else 200, following, records, normal or old_empty, start=550, finish=900))
+    if normal or concurrent:
+        rows.append(response(503 if old_empty else 200, following, records, True, start=950, finish=1100))
+    return {"case": case["name"], "mode": mode, "responses": rows, "status": "passed_expected_observations",
+            "oom_killed": False, "restart_count": 0, "cleanup": "exact_owned_container_removed"}
+
+
+def report_for(mode):
+    return {"schema": 1, "image": probe.IMAGE, "image_id": probe.IMAGE_ID, "mode": mode,
+            "host": {"os": "linux", "arch": "amd64"},
+            "memory_bytes": probe.MEMORY, "pids": probe.PIDS, "fixture_sha256": probe.sha256(probe.FIXTURE.encode()),
+            "transport_sha256": probe.sha256(probe.TRANSPORT.encode()),
+            "latest_overlay_sha256": probe.FIXED_LATEST_SHA if mode == "fixed" else probe.LATEST_SHA,
+            "production_queries": 0, "real_upstream_requests": 0, "real_model_calls": 0,
+            "docker_endpoint": {"context": "local", "endpoint": "unix:///var/run/docker.sock", "subsequent_cli_host_frozen": True},
+            "emulated_functional_direct_node": False, "rows": [row_for(case, mode) for case in probe.cases()]}
+
+
+@pytest.mark.parametrize("mode", ["legacy", "fixed"])
+def test_all_scenarios_have_strict_expected_observations(mode):
+    probe.validate_report(report_for(mode))
+
+
+@pytest.mark.parametrize("direct,arch,expected", [(False, "aarch64", False), (True, "aarch64", True),
+    (False, "amd64", True), ("false", "amd64", False)])
+def test_checker_does_not_silently_turn_emulated_proof_into_native_proof(direct, arch, expected):
+    report = report_for("fixed")
+    report.update(host={"os": "linux", "arch": arch}, emulated_functional_direct_node=direct)
+    if expected:
+        probe.validate_report(report)
+    else:
+        with pytest.raises(ValueError, match="architecture"):
+            probe.validate_report(report)
+
+
+def test_received_route_body_is_preserved_when_following_stats_client_fails(tmp_path, monkeypatch):
+    step = response(503, "empty", [record("empty", 1)])
+    def failed_stats(name, port, path, **kwargs):
+        if port == 1200:
+            return step
+        raise RuntimeError("stats-client failure")
+    monkeypatch.setattr(probe, "request", failed_stats)
+    with pytest.raises(RuntimeError, match="stats-client"):
+        probe.capture("owned", tmp_path, 0)
+    assert (tmp_path / "response-0-0.body").read_bytes() == probe.decode(step)
+    assert json.loads((tmp_path / "responses-0-before-stats.json").read_text()) == [step]
+
+
+def test_client_failure_records_the_exact_local_stage(monkeypatch):
+    def failed_exec(*args, **kwargs):
+        raise RuntimeError("docker exec rc=139")
+    monkeypatch.setattr(probe, "docker", failed_exec)
+    with pytest.raises(RuntimeError, match=r"port=19090 path=/stats: docker exec rc=139"):
+        probe.request("owned", 19090, "/stats")
+
+
+@pytest.mark.parametrize("field,value", [("image", "latest"), ("image_id", "sha256:wrong"),
+    ("mode", "arbitrary"), ("memory_bytes", 1024**3), ("pids", 512), ("fixture_sha256", "wrong"),
+    ("transport_sha256", "wrong"), ("latest_overlay_sha256", probe.LATEST_SHA),
+    ("production_queries", 1), ("real_upstream_requests", 1), ("real_model_calls", 1)])
+def test_report_rejects_identity_resource_and_isolation_drift(field, value):
+    report = report_for("fixed")
+    report[field] = value
+    with pytest.raises(ValueError):
+        probe.validate_report(report)
+
+
+@pytest.mark.parametrize("problem", ["missing_case", "duplicate_case", "oom", "restart", "unconfirmed_cleanup",
+    "execution_error", "wrong_status", "wrong_body_hash", "wrong_item", "wrong_empty_error", "wrong_route",
+    "no_cache_hit", "no_upstream_recovery", "changed_history", "wrong_phase", "no_overlap", "upstream_wrong_url",
+    "upstream_unfinished", "extra_recovery_call", "recovery_wrong_phase", "wrong_parse_error",
+    "extra_cached_detail", "extra_initial_detail", "extra_recovery_detail", "last_history_changed"])
+def test_report_rejects_plausible_but_insufficient_http_proofs(problem):
+    report = report_for("fixed")
+    row = report["rows"][1]
+    step = row["responses"][0]
+    if problem == "missing_case":
+        report["rows"].pop()
+    elif problem == "duplicate_case":
+        report["rows"][-1] = copy.deepcopy(report["rows"][0])
+    elif problem == "oom":
+        row["oom_killed"] = True
+    elif problem == "restart":
+        row["restart_count"] = 1
+    elif problem == "unconfirmed_cleanup":
+        row["cleanup"] = "unconfirmed"
+    elif problem == "execution_error":
+        row["error"] = "client crashed"
+    elif problem == "wrong_status":
+        step["status"] = 200
+    elif problem == "wrong_body_hash":
+        step["body_sha256"] = "wrong"
+    elif problem in {"wrong_item", "wrong_empty_error"}:
+        step = row["responses"][1] if problem == "wrong_item" else step
+        raw = rss().replace(probe.TITLE.encode(), b"Wrong title") if problem == "wrong_item" else b"Unknown error"
+        step.update(body=base64.b64encode(raw).decode(), body_sha256=probe.sha256(raw))
+    elif problem == "wrong_route":
+        step["path"] = "/other"
+    elif problem == "no_cache_hit":
+        report["rows"][0]["responses"][-1]["headers"] = {}
+    elif problem == "no_upstream_recovery":
+        row["responses"][1]["stats"]["records"] = copy.deepcopy(step["stats"]["records"])
+    elif problem == "changed_history":
+        row["responses"][1]["stats"]["records"][0]["started_ms"] += 1
+    elif problem == "wrong_phase":
+        step["stats"]["phase"] = "normal"
+    elif problem == "no_overlap":
+        report["rows"][2]["responses"][1]["started_ms"] = 501
+    elif problem == "upstream_wrong_url":
+        step["stats"]["records"][0]["original"] = "https://real-unrelated.example/"
+    elif problem == "upstream_unfinished":
+        del step["stats"]["records"][0]["finished_ms"]
+    elif problem == "extra_recovery_call":
+        row["responses"][1]["stats"]["records"].append(record("normal", 4))
+    elif problem == "recovery_wrong_phase":
+        row["responses"][1]["stats"]["records"][1]["phase"] = "empty"
+    elif problem == "wrong_parse_error":
+        parse_step = report["rows"][3]["responses"][0]
+        raw = b"Transport error or server not ready"
+        parse_step.update(body=base64.b64encode(raw).decode(), body_sha256=probe.sha256(raw))
+    elif problem == "extra_cached_detail":
+        report["rows"][0]["responses"][1]["stats"]["records"].append(record("normal", 4, "detail"))
+    elif problem == "extra_initial_detail":
+        step["stats"]["records"].append(record("empty", 2, "detail"))
+    elif problem == "extra_recovery_detail":
+        row["responses"][1]["stats"]["records"].append(record("normal", 4, "detail"))
+    elif problem == "last_history_changed":
+        report["rows"][0]["responses"][-1]["stats"]["records"][0]["started_ms"] += 1
+    with pytest.raises((ValueError, KeyError)):
+        probe.validate_report(report)
+
+
+def inspection(directory, direct=False):
+    return {"Id": "owned-container-id", "Name": "/owned", "Image": probe.IMAGE_ID,
+            "Config": {"Labels": {probe.OWNER_LABEL: "owner"},
+                       "Entrypoint": ["node"] if direct else ["dumb-init", "--"],
+                       "Cmd": ["/app/dist/index.mjs"] if direct else ["npm", "run", "start"]},
+            "HostConfig": {"NetworkMode": "none", "PortBindings": {}, "Memory": probe.MEMORY, "PidsLimit": probe.PIDS},
+            "Mounts": [{"Source": str(source), "Destination": destination, "RW": False} for destination, source in (
+                ("/evidence", directory), ("/app/dist/" + probe.LATEST, directory / "latest.mjs"),
+                ("/app/dist/" + probe.UTILS, directory / "utils.mjs"))], "State": {"OOMKilled": False}, "RestartCount": 0}
+
+
+@pytest.mark.parametrize("problem", ["owner", "image", "network", "port", "memory", "pids", "writable", "startup"])
+def test_ownership_guard_rejects_unsafe_container(tmp_path, problem):
+    info = inspection(tmp_path)
+    if problem == "owner":
+        info["Config"]["Labels"][probe.OWNER_LABEL] = "other"
+    elif problem == "image":
+        info["Image"] = "other"
+    elif problem == "network":
+        info["HostConfig"]["NetworkMode"] = "bridge"
+    elif problem == "port":
+        info["HostConfig"]["PortBindings"] = {"1200/tcp": [{"HostPort": "1200"}]}
+    elif problem == "memory":
+        info["HostConfig"]["Memory"] *= 2
+    elif problem == "pids":
+        info["HostConfig"]["PidsLimit"] *= 2
+    elif problem == "writable":
+        info["Mounts"][0]["RW"] = True
+    else:
+        info["Config"]["Entrypoint"] = ["node"]
+    with pytest.raises(ValueError):
+        probe.assert_owned(info, "owned", "owner", False)
+
+
+def test_explicit_direct_node_mode_is_not_silently_native(tmp_path):
+    info = inspection(tmp_path, True)
+    probe.assert_owned(info, "owned", "owner", True)
+    with pytest.raises(ValueError):
+        probe.assert_owned(info, "owned", "owner", False)
+
+
+def test_cli_help_is_local_and_offline():
+    result = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True)
+    assert result.returncode == 0
+    assert "not a built-candidate" in result.stdout
+    assert "--emulated-functional-direct-node" in result.stdout
+
+
+def test_wrong_fixed_image_is_rejected_before_docker(monkeypatch, tmp_path):
+    monkeypatch.setattr(probe, "docker", lambda *args, **kwargs: pytest.fail("Docker must not run"))
+    args = argparse.Namespace(image="latest", image_id=probe.IMAGE_ID, evidence=tmp_path / "new")
+    with pytest.raises(ValueError, match="exact"):
+        probe.run(args)
+    assert not args.evidence.exists()
+
+
+def test_existing_evidence_is_never_overwritten(monkeypatch, tmp_path):
+    monkeypatch.setattr(probe, "docker", lambda *args, **kwargs: pytest.fail("Docker must not run"))
+    args = argparse.Namespace(image=probe.IMAGE, image_id=probe.IMAGE_ID, evidence=tmp_path)
+    with pytest.raises(FileExistsError):
+        probe.run(args)
+    assert not getattr(args, "evidence_created", False)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("key,value", [("DOCKER_HOST", "ssh://JD"), ("DOCKER_HOST", ""),
+    ("DOCKER_CONTEXT", "production"), ("DOCKER_CONTEXT", "")])
+def test_endpoint_environment_override_blocks_before_any_docker_call(monkeypatch, tmp_path, key, value):
+    monkeypatch.setenv(key, value)
+    monkeypatch.setattr(probe, "docker", lambda *args, **kwargs: pytest.fail("Docker must not run"))
+    args = argparse.Namespace(image=probe.IMAGE, image_id=probe.IMAGE_ID, evidence=tmp_path / "new")
+    with pytest.raises(ValueError, match="overrides"):
+        probe.run(args)
+
+
+@pytest.mark.parametrize("endpoint", ["ssh://root@JD", "tcp://127.0.0.1:2375", "https://daemon.example",
+    "unix://remote/var/run/docker.sock", "unix:relative.sock", "unix:///var/run/docker.sock?remote=JD"])
+def test_remote_or_ambiguous_context_blocks_before_image_info_or_create(monkeypatch, tmp_path, endpoint):
+    for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    calls = []
+    def context_only(*args, **kwargs):
+        calls.append(args)
+        assert args[:2] in (("context", "show"), ("context", "inspect"))
+        return argparse.Namespace(stdout=b"test-context\n" if args[1] == "show" else json.dumps(endpoint).encode())
+    monkeypatch.setattr(probe, "docker", context_only)
+    args = argparse.Namespace(image=probe.IMAGE, image_id=probe.IMAGE_ID, evidence=tmp_path / "new")
+    with pytest.raises(ValueError, match="Unix-socket"):
+        probe.run(args)
+    assert len(calls) == 2
+
+
+def test_local_context_is_frozen_in_every_later_cli_call(monkeypatch):
+    for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(probe, "DOCKER_ENDPOINT", None)
+    calls = []
+    endpoint = "unix:///Users/test/.colima/default/docker.sock"
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        output = b"colima\n" if argv[-1] == "show" else json.dumps(endpoint).encode()
+        return argparse.Namespace(returncode=0, stdout=output, stderr=b"")
+    monkeypatch.setattr(probe.subprocess, "run", fake_run)
+    proof = probe.require_local_docker()
+    probe.docker("image", "inspect", probe.IMAGE)
+    assert proof["subsequent_cli_host_frozen"] is True
+    assert calls[-1][:3] == ["docker", "--host", endpoint]
+
+
+def write_evidence(directory, monkeypatch):
+    legacy = "real-module-placeholder"
+    utils = 'import{t as n}from"./got-CzLN7yeY.mjs";'
+    patched = "patched-module-placeholder"
+    monkeypatch.setattr(probe, "LATEST_SHA", probe.sha256(legacy.encode()))
+    monkeypatch.setattr(probe, "UTILS_SHA", probe.sha256(utils.encode()))
+    monkeypatch.setattr(probe, "FIXED_LATEST_SHA", probe.sha256(patched.encode()))
+    report = report_for("fixed")
+    utils_overlay = 'import{got as n}from"/evidence/transport.mjs";'
+    report["utils_overlay_sha256"] = probe.sha256(utils_overlay.encode())
+    probe.save(directory / "RESULT.json", report)
+    probe.save(directory / "original-modules.json", {probe.LATEST: legacy, probe.UTILS: utils})
+    probe.save(directory / "IMAGE.json", {"Id": probe.IMAGE_ID, "Architecture": "amd64"})
+    probe.save(directory / "DOCKER_ENDPOINT.json", report["docker_endpoint"])
+    for case, row in zip(probe.cases(), report["rows"]):
+        folder = directory / case["name"]
+        folder.mkdir()
+        for name, value in (("fixture.mjs", probe.FIXTURE), ("transport.mjs", probe.TRANSPORT),
+                            ("client.mjs", probe.CLIENT), ("latest.mjs", patched), ("utils.mjs", utils_overlay)):
+            (folder / name).write_text(value)
+        probe.save(folder / "case.json", case)
+        probe.save(folder / "result.json", row)
+        for stage in ("created", "final"):
+            probe.save(folder / (stage + "-inspect.json"), inspection(folder))
+        index = 0
+        sizes = [2 if case["name"].startswith("concurrent") else 1, 1]
+        if case["name"] == "normal_cache" or case["name"].startswith("concurrent"):
+            sizes.append(1)
+        for batch, size in enumerate(sizes):
+            for offset in range(size):
+                (folder / f"response-{batch}-{offset}.body").write_bytes(probe.decode(row["responses"][index]))
+                index += 1
+    return report
+
+
+@pytest.mark.parametrize("problem", [None, "body", "module", "fixture", "result", "final_identity", "final_oom", "mount"])
+def test_saved_checker_is_offline_and_rejects_artifact_tampering(tmp_path, monkeypatch, problem):
+    expected = write_evidence(tmp_path, monkeypatch)
+    monkeypatch.setattr(probe, "docker", lambda *args, **kwargs: pytest.fail("Offline checker must not run Docker"))
+    folder = tmp_path / "normal_cache"
+    target = {"body": "response-0-0.body", "module": "latest.mjs", "fixture": "fixture.mjs"}.get(problem)
+    if target:
+        (folder / target).write_bytes(b"tampered")
+    elif problem == "result":
+        result = json.loads((folder / "result.json").read_text())
+        result["status"] = "invented"
+        (folder / "result.json").write_text(json.dumps(result))
+    elif problem in {"final_identity", "final_oom", "mount"}:
+        final = json.loads((folder / "final-inspect.json").read_text())
+        if problem == "final_identity":
+            final["Id"] = "other"
+        elif problem == "final_oom":
+            final["State"]["OOMKilled"] = True
+        else:
+            final["Mounts"][0]["Source"] = str(tmp_path)
+        (folder / "final-inspect.json").write_text(json.dumps(final))
+    if problem:
+        with pytest.raises(ValueError):
+            probe.check_saved(tmp_path)
+    else:
+        assert probe.check_saved(tmp_path) == expected

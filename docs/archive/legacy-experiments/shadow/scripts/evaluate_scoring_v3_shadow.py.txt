@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Evaluate Scoring V3 shadow data without mutating or exposing source content.
+
+The evaluator opens an existing SQLite file with ``mode=ro`` and additionally
+enables ``query_only``.  Exact-schema verification, payload-hash validation,
+``quick_check``, foreign-key validation, and all aggregate reads share one
+explicit read transaction.  The report contains fixed, bounded aggregate
+dimensions only; it never emits frozen input, titles, URLs, model logic, or
+row-level examples, and it has no serving/cutover action.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from typing import Any, Iterable, Mapping, Sequence
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from db import scoring_v3 as storage  # noqa: E402
+
+
+REPORT_SCHEMA_VERSION = 1
+MAX_SOURCE_TIER_GROUPS = 32
+_SOURCE_TIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}$")
+
+_JOB_STATUSES = ("queued", "leased", "retry_wait", "succeeded", "failed")
+_RESULT_STATUSES = ("scored", "rejected", "deferred", "failed")
+_RESULT_CLASSES = ("valid", "deferred", "failed")
+_ATTEMPT_OUTCOMES = ("succeeded", "deferred", "failed")
+_TRANSPORT_STATUSES = ("response_received", "transport_failed", "not_sent")
+_CONTRACT_STATUSES = ("valid", "invalid", "not_checked")
+_SCORE_BIN_NAMES = (
+    "0.0_to_1.9",
+    "2.0_to_3.9",
+    "4.0_to_5.9",
+    "6.0_to_7.9",
+    "8.0_to_10.0",
+)
+_DELTA_BIN_NAMES = (
+    "v3_lower_by_2_or_more",
+    "v3_lower_by_less_than_2",
+    "equal",
+    "v3_higher_by_less_than_2",
+    "v3_higher_by_2_or_more",
+)
+_AGREEMENT_NAMES = (
+    "both_pass",
+    "both_reject",
+    "v3_only_pass",
+    "v2_only_pass",
+)
+
+
+class EvaluationError(RuntimeError):
+    """A fail-closed evaluator error carrying only a public safe code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, _message: str) -> None:
+        raise EvaluationError("invalid_arguments")
+
+
+@dataclass(frozen=True)
+class _RequestMetadata:
+    source_tier: str
+    baseline_score: float | None
+
+
+def _rate(numerator: int, denominator: int) -> float | None:
+    if denominator == 0:
+        return None
+    return round(numerator / denominator, 6)
+
+
+def _breakdown(
+    values: Iterable[str], categories: Sequence[str], *, denominator: int | None = None
+) -> dict[str, dict[str, int | float | None]]:
+    values_list = list(values)
+    counts = Counter(values_list)
+    unexpected = set(counts).difference(categories)
+    if unexpected:
+        raise EvaluationError("validation_failed")
+    total = len(values_list) if denominator is None else denominator
+    return {
+        category: {"count": counts[category], "rate": _rate(counts[category], total)}
+        for category in categories
+    }
+
+
+def _bounded_number(value: object, *, minimum: float, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvaluationError("validation_failed")
+    number = float(value)
+    if not math.isfinite(number) or not minimum <= number <= maximum:
+        raise EvaluationError("validation_failed")
+    return number
+
+
+def _source_tier(payload: Mapping[str, Any]) -> str:
+    value: object = payload.get("source_tier")
+    if value in (None, ""):
+        context = payload.get("context")
+        if isinstance(context, str):
+            try:
+                decoded = json.loads(context)
+            except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+                decoded = None
+            if isinstance(decoded, Mapping):
+                value = decoded.get("source_tier")
+        elif isinstance(context, Mapping):
+            value = context.get("source_tier")
+    if value in (None, ""):
+        return "unknown"
+    if not isinstance(value, str) or value != value.strip():
+        return "other"
+    if not _SOURCE_TIER_RE.fullmatch(value):
+        return "other"
+    return value.lower()
+
+
+def _baseline_score(payload: Mapping[str, Any]) -> float | None:
+    baseline = payload.get("baseline")
+    if not isinstance(baseline, Mapping) or baseline.get("score") is None:
+        return None
+    try:
+        return _bounded_number(baseline["score"], minimum=0.0, maximum=10.0)
+    except EvaluationError:
+        # A request can be valid V3 input without carrying a usable V2 score.
+        # Such a baseline is unavailable for comparison, never emitted.
+        return None
+
+
+def _connect_read_only(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
+    try:
+        raw_path = os.fspath(db_path)
+        if not raw_path:
+            raise ValueError
+        resolved = Path(raw_path).expanduser().resolve(strict=True)
+    except (OSError, TypeError, ValueError):
+        raise EvaluationError("database_unavailable") from None
+    if not resolved.is_file():
+        raise EvaluationError("database_unavailable")
+
+    try:
+        conn = sqlite3.connect(
+            f"{resolved.as_uri()}?mode=ro",
+            uri=True,
+            isolation_level=None,
+            timeout=5.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA recursive_triggers = ON")
+        if int(conn.execute("PRAGMA query_only").fetchone()[0]) != 1:
+            raise EvaluationError("read_only_unavailable")
+        if int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+            raise EvaluationError("validation_failed")
+        if int(conn.execute("PRAGMA recursive_triggers").fetchone()[0]) != 1:
+            raise EvaluationError("validation_failed")
+        return conn
+    except EvaluationError:
+        if "conn" in locals():
+            conn.close()
+        raise
+    except sqlite3.Error:
+        if "conn" in locals():
+            conn.close()
+        raise EvaluationError("database_unavailable") from None
+
+
+def _integrity_checks(conn: sqlite3.Connection) -> None:
+    quick_cursor = conn.execute("PRAGMA quick_check")
+    first = quick_cursor.fetchone()
+    second = quick_cursor.fetchone()
+    quick_cursor.close()
+    if first is None or str(first[0]) != "ok" or second is not None:
+        raise EvaluationError("validation_failed")
+
+    fk_cursor = conn.execute("PRAGMA foreign_key_check")
+    violation = fk_cursor.fetchone()
+    fk_cursor.close()
+    if violation is not None:
+        raise EvaluationError("validation_failed")
+
+
+def _validate_and_read_requests(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, _RequestMetadata], int, int]:
+    contract_ids = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT contract_id FROM scoring_v3_contracts ORDER BY contract_id"
+        )
+    ]
+    for contract_id in contract_ids:
+        if storage.get_contract(conn, contract_id=contract_id) is None:
+            raise EvaluationError("validation_failed")
+
+    metadata: dict[str, _RequestMetadata] = {}
+    request_ids = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT request_id FROM scoring_v3_requests ORDER BY request_id"
+        )
+    ]
+    for request_id in request_ids:
+        request = storage.get_request(conn, request_id=request_id)
+        if request is None or not isinstance(request.get("input_payload"), Mapping):
+            raise EvaluationError("validation_failed")
+        payload = request["input_payload"]
+        metadata[request_id] = _RequestMetadata(
+            source_tier=_source_tier(payload),
+            baseline_score=_baseline_score(payload),
+        )
+
+    job_ids = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT job_id FROM scoring_v3_shadow_jobs ORDER BY job_id"
+        )
+    ]
+    for job_id in job_ids:
+        if storage.get_shadow_job(conn, job_id=job_id) is None:
+            raise EvaluationError("validation_failed")
+    return metadata, len(contract_ids), len(job_ids)
+
+
+def _collapse_source_tiers(
+    metadata: dict[str, _RequestMetadata],
+) -> dict[str, _RequestMetadata]:
+    tier_counts = Counter(item.source_tier for item in metadata.values())
+    if len(tier_counts) <= MAX_SOURCE_TIER_GROUPS:
+        return metadata
+    keep_count = MAX_SOURCE_TIER_GROUPS - 1
+    kept = {
+        tier
+        for tier, _count in sorted(
+            tier_counts.items(), key=lambda item: (-item[1], item[0])
+        )[:keep_count]
+    }
+    return {
+        request_id: _RequestMetadata(
+            source_tier=(item.source_tier if item.source_tier in kept else "other"),
+            baseline_score=item.baseline_score,
+        )
+        for request_id, item in metadata.items()
+    }
+
+
+def _score_distribution(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    scores: list[float] = []
+    for result in results:
+        if result["status"] in {"scored", "rejected"}:
+            scores.append(
+                _bounded_number(result["score"], minimum=0.0, maximum=10.0)
+            )
+        elif result["score"] is not None:
+            raise EvaluationError("validation_failed")
+    bins: list[str] = []
+    for score in scores:
+        if score < 2.0:
+            bins.append(_SCORE_BIN_NAMES[0])
+        elif score < 4.0:
+            bins.append(_SCORE_BIN_NAMES[1])
+        elif score < 6.0:
+            bins.append(_SCORE_BIN_NAMES[2])
+        elif score < 8.0:
+            bins.append(_SCORE_BIN_NAMES[3])
+        else:
+            bins.append(_SCORE_BIN_NAMES[4])
+    return {"count": len(scores), "bins": _breakdown(bins, _SCORE_BIN_NAMES)}
+
+
+def _baseline_summary(
+    results: Sequence[Mapping[str, Any]],
+    metadata: Mapping[str, _RequestMetadata],
+) -> dict[str, Any]:
+    valid_results = [
+        result for result in results if result["status"] in {"scored", "rejected"}
+    ]
+    deltas: list[float] = []
+    delta_bins: list[str] = []
+    agreement: list[str] = []
+    for result in valid_results:
+        request = metadata.get(str(result["request_id"]))
+        if request is None:
+            raise EvaluationError("validation_failed")
+        if request.baseline_score is None:
+            continue
+        v3_score = _bounded_number(result["score"], minimum=0.0, maximum=10.0)
+        threshold = _bounded_number(
+            result["decision_threshold"], minimum=0.0, maximum=10.0
+        )
+        delta = round(v3_score - request.baseline_score, 10)
+        deltas.append(delta)
+        if delta <= -2.0:
+            delta_bins.append(_DELTA_BIN_NAMES[0])
+        elif delta < 0.0:
+            delta_bins.append(_DELTA_BIN_NAMES[1])
+        elif delta == 0.0:
+            delta_bins.append(_DELTA_BIN_NAMES[2])
+        elif delta < 2.0:
+            delta_bins.append(_DELTA_BIN_NAMES[3])
+        else:
+            delta_bins.append(_DELTA_BIN_NAMES[4])
+
+        v3_pass = str(result["status"]) == "scored"
+        v2_pass = request.baseline_score >= threshold
+        if v3_pass and v2_pass:
+            agreement.append("both_pass")
+        elif not v3_pass and not v2_pass:
+            agreement.append("both_reject")
+        elif v3_pass:
+            agreement.append("v3_only_pass")
+        else:
+            agreement.append("v2_only_pass")
+
+    agreement_count = sum(
+        1 for value in agreement if value in {"both_pass", "both_reject"}
+    )
+    comparable = len(deltas)
+    mean_delta = None if not deltas else round(sum(deltas) / comparable, 6)
+    mean_absolute_delta = (
+        None
+        if not deltas
+        else round(sum(abs(value) for value in deltas) / comparable, 6)
+    )
+    if mean_delta == -0.0:
+        mean_delta = 0.0
+    return {
+        "comparable_count": comparable,
+        "coverage_rate": _rate(comparable, len(valid_results)),
+        "agreement_count": agreement_count,
+        "agreement_rate": _rate(agreement_count, comparable),
+        "mean_delta": mean_delta,
+        "mean_absolute_delta": mean_absolute_delta,
+        "agreement": _breakdown(agreement, _AGREEMENT_NAMES),
+        "delta_distribution": _breakdown(delta_bins, _DELTA_BIN_NAMES),
+    }
+
+
+def _job_summary(jobs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    statuses = [str(job["status"]) for job in jobs]
+    return {"count": len(jobs), "by_status": _breakdown(statuses, _JOB_STATUSES)}
+
+
+def _result_summary(
+    results: Sequence[Mapping[str, Any]],
+    metadata: Mapping[str, _RequestMetadata],
+) -> dict[str, Any]:
+    statuses = [str(result["status"]) for result in results]
+    classes = [
+        "valid" if status in {"scored", "rejected"} else status
+        for status in statuses
+    ]
+    return {
+        "count": len(results),
+        "by_status": _breakdown(statuses, _RESULT_STATUSES),
+        "by_terminal_class": _breakdown(classes, _RESULT_CLASSES),
+        "score_distribution": _score_distribution(results),
+        "v2_baseline": _baseline_summary(results, metadata),
+    }
+
+
+def _attempt_summary(attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    completed = [attempt for attempt in attempts if attempt["outcome"] is not None]
+    pending_count = len(attempts) - len(completed)
+    outcomes = [str(attempt["outcome"]) for attempt in completed]
+    transports = [str(attempt["transport_status"]) for attempt in completed]
+    contracts = [str(attempt["contract_status"]) for attempt in completed]
+    for attempt in attempts:
+        terminal_values = (
+            attempt["outcome"],
+            attempt["transport_status"],
+            attempt["contract_status"],
+        )
+        if any(value is None for value in terminal_values) and not all(
+            value is None for value in terminal_values
+        ):
+            raise EvaluationError("validation_failed")
+
+    matrix: dict[str, dict[str, dict[str, int | float | None]]] = {}
+    terminal_count = len(completed)
+    for transport in _TRANSPORT_STATUSES:
+        matrix[transport] = {}
+        for contract in _CONTRACT_STATUSES:
+            count = sum(
+                1
+                for attempt in completed
+                if attempt["transport_status"] == transport
+                and attempt["contract_status"] == contract
+            )
+            matrix[transport][contract] = {
+                "count": count,
+                "rate": _rate(count, terminal_count),
+            }
+    return {
+        "count": len(attempts),
+        "terminal_count": terminal_count,
+        "terminal_rate": _rate(terminal_count, len(attempts)),
+        "pending_count": pending_count,
+        "pending_rate": _rate(pending_count, len(attempts)),
+        "by_outcome": _breakdown(outcomes, _ATTEMPT_OUTCOMES),
+        "by_transport": _breakdown(transports, _TRANSPORT_STATUSES),
+        "by_contract": _breakdown(contracts, _CONTRACT_STATUSES),
+        "transport_by_contract": matrix,
+    }
+
+
+def _read_aggregate_rows(
+    conn: sqlite3.Connection, metadata: Mapping[str, _RequestMetadata]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int]:
+    runs: dict[str, str] = {}
+    for row in conn.execute("SELECT run_id, request_id FROM scoring_v3_runs"):
+        run_id, request_id = str(row[0]), str(row[1])
+        if request_id not in metadata or run_id in runs:
+            raise EvaluationError("validation_failed")
+        runs[run_id] = request_id
+
+    jobs: list[dict[str, Any]] = []
+    for row in conn.execute(
+        "SELECT request_id, status FROM scoring_v3_shadow_jobs"
+    ):
+        request_id = str(row[0])
+        if request_id not in metadata:
+            raise EvaluationError("validation_failed")
+        jobs.append({"request_id": request_id, "status": str(row[1])})
+
+    results: list[dict[str, Any]] = []
+    for row in conn.execute(
+        "SELECT request_id, status, score, decision_threshold "
+        "FROM scoring_v3_results"
+    ):
+        request_id = str(row[0])
+        if request_id not in metadata:
+            raise EvaluationError("validation_failed")
+        results.append(
+            {
+                "request_id": request_id,
+                "status": str(row[1]),
+                "score": row[2],
+                "decision_threshold": row[3],
+            }
+        )
+
+    attempts: list[dict[str, Any]] = []
+    for row in conn.execute(
+        "SELECT attempt.run_id, outcome.outcome, outcome.transport_status, "
+        "outcome.contract_status FROM scoring_v3_attempts AS attempt "
+        "LEFT JOIN scoring_v3_attempt_outcomes AS outcome "
+        "ON outcome.attempt_id = attempt.attempt_id"
+    ):
+        run_id = str(row[0])
+        request_id = runs.get(run_id)
+        if request_id is None:
+            raise EvaluationError("validation_failed")
+        attempts.append(
+            {
+                "request_id": request_id,
+                "outcome": row[1],
+                "transport_status": row[2],
+                "contract_status": row[3],
+            }
+        )
+    return jobs, results, attempts, len(runs)
+
+
+def _source_tier_summary(
+    metadata: Mapping[str, _RequestMetadata],
+    jobs: Sequence[Mapping[str, Any]],
+    results: Sequence[Mapping[str, Any]],
+    attempts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    tiers = sorted({item.source_tier for item in metadata.values()})
+    total_requests = len(metadata)
+    output: dict[str, Any] = {}
+    for tier in tiers:
+        request_ids = {
+            request_id
+            for request_id, item in metadata.items()
+            if item.source_tier == tier
+        }
+        tier_jobs = [job for job in jobs if job["request_id"] in request_ids]
+        tier_results = [
+            result for result in results if result["request_id"] in request_ids
+        ]
+        tier_attempts = [
+            attempt for attempt in attempts if attempt["request_id"] in request_ids
+        ]
+        output[tier] = {
+            "request_count": len(request_ids),
+            "request_rate": _rate(len(request_ids), total_requests),
+            "jobs": _job_summary(tier_jobs),
+            "results": _result_summary(tier_results, metadata),
+            "attempts": _attempt_summary(tier_attempts),
+        }
+    return output
+
+
+def _evaluate_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
+    # verify_scoring_v3_schema registers only connection-local deterministic
+    # readers; unlike init_scoring_v3_schema, it executes no DDL.
+    storage.verify_scoring_v3_schema(conn)
+    _integrity_checks(conn)
+    metadata, contract_count, job_verified_count = _validate_and_read_requests(conn)
+    metadata = _collapse_source_tiers(metadata)
+    jobs, results, attempts, run_count = _read_aggregate_rows(conn, metadata)
+
+    return {
+        "ok": True,
+        "report_schema_version": REPORT_SCHEMA_VERSION,
+        "scoring_v3_schema_version": storage.SCHEMA_VERSION,
+        "read_only": True,
+        "cutover_performed": False,
+        "integrity": {
+            "schema_verified": True,
+            "quick_check_ok": True,
+            "foreign_key_violation_count": 0,
+        },
+        "verified": {
+            "contract_count": contract_count,
+            "request_count": len(metadata),
+            "shadow_job_count": job_verified_count,
+        },
+        "run_count": run_count,
+        "jobs": _job_summary(jobs),
+        "results": _result_summary(results, metadata),
+        "attempts": _attempt_summary(attempts),
+        "source_tiers": _source_tier_summary(
+            metadata, jobs, results, attempts
+        ),
+    }
+
+
+def evaluate_database(db_path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Return a content-free aggregate report from one read-only snapshot."""
+
+    conn = _connect_read_only(db_path)
+    try:
+        conn.execute("BEGIN")
+        try:
+            report = _evaluate_snapshot(conn)
+        finally:
+            # End the snapshot without a commit path, even though mode=ro and
+            # query_only already make mutation impossible.
+            if conn.in_transaction:
+                conn.rollback()
+        return report
+    except EvaluationError:
+        raise
+    except storage.ScoringV3SchemaError:
+        raise EvaluationError("validation_failed") from None
+    except (sqlite3.Error, TypeError, ValueError, UnicodeError, RecursionError):
+        raise EvaluationError("validation_failed") from None
+    finally:
+        conn.close()
+
+
+def _emit(payload: Mapping[str, Any]) -> None:
+    sys.stdout.write(
+        json.dumps(
+            dict(payload), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        + "\n"
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _JsonArgumentParser(
+        description="Read-only aggregate evaluator for Scoring V3 shadow results"
+    )
+    parser.add_argument(
+        "--db",
+        default=os.environ.get(
+            "AI_FILTER_DB_PATH", "./data/synthetic.db"
+        ),
+    )
+    try:
+        args = parser.parse_args(argv)
+        _emit(evaluate_database(args.db))
+        return 0
+    except EvaluationError as exc:
+        _emit({"ok": False, "error_code": exc.code})
+        return 2
+    except Exception:
+        # Do not serialize exception text: SQLite errors and paths can contain
+        # stored or environment-derived content.
+        _emit({"ok": False, "error_code": "internal_error"})
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
