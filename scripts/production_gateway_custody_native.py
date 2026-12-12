@@ -15,8 +15,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
-import sys
 import time
 
 from scripts import private_release_contract as private
@@ -551,8 +549,7 @@ def scenario(harness, output):
         # New synthetic permission is issued once with the pre-seal exact window;
         # no already-used permission, production approval or source is rewritten.
         permit.update(p["custody_window"])
-        daemon = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(600)"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        daemon = bootstrap_native.start_file_cron_fixture()
         path = legacy_plan(harness, p, daemon, digest, image)
         evidence = p["directory"] / "legacy-stop"
         evidence.mkdir(mode=0o700)
