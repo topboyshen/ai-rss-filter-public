@@ -67,6 +67,31 @@ def _table(original, staged, cold):
             need(after == paused, "unreviewed cron metadata change")
 
 
+def _only_restored_health_job(cron, children):
+    """Debian cron may start the every-minute health check on the reload tick."""
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
+
+    daemon = cron["daemon"]
+    roots = [row for row in children if row.get("parent") == daemon["pid"]]
+    need(len(cron["entries"]) == len(roots) == 1 and roots[0].get("uid") == legacy.ROOT_UID
+         and daemon["command_sha256"] == digest(b"/usr/sbin/cron\0-f\0-P\0")
+         and roots[0].get("command_sha256") == digest(b"/usr/sbin/CRON\0-f\0-P\0"),
+         "unrecognized cron child during restoration")
+    # cron_children returns only descendants of this daemon. Require one job
+    # manager and its one exact bash invocation of the pinned health script.
+    entry = cron["entries"][0]
+    executable = entry["executable"]
+    path = os.fsencode(executable["path"])
+    jobs = [row for row in children if row.get("parent") == roots[0]["pid"]]
+    need(len(jobs) == 1 and jobs[0].get("uid") == legacy.ROOT_UID
+         and jobs[0].get("command_sha256") == digest(b"bash\0" + path + b"\0")
+         and entry["sha256"] == digest(b"* * * * * " + path + b"\n")
+         and executable["sha256"] == "b7a7c56e6b9f3075ccc94e40c331a9e3002a80345346b877280ba7d93792c78a",
+         "unexpected job during cron restoration")
+    legacy._bound(executable, executable=True)
+
+
 def _unit_file(path, digest, *, timer=False):
     fd = os.open(legacy.private.safe_path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -210,12 +235,17 @@ class ProducerControl:
                  and timestamp("NextElapseUSecMonotonic") in {0, 2**64 - 1}, "timer deadline differs")
         return {"enabled": timer["UnitFileState"] == "enabled", "active": active}
 
-    def _snapshot(self, *, running):
+    def _snapshot(self, *, running, restoring_cron=False):
         self._check()
         cron = self.cap.plan["cron"]
         raw = self.cap.transport.cron_read(cron["binary"]["path"])
         tables = {self.original: "original", self.cap.after: "cold"}
-        need(raw in tables and not self.cap.transport.cron_children(cron["daemon"]), "unknown cron or child active")
+        children = self.cap.transport.cron_children(cron["daemon"])
+        if restoring_cron and children:
+            need(raw == self.original, "unexpected cron while awaiting restoration")
+            _only_restored_health_job(cron, children)
+        else:
+            need(raw in tables and not children, "unknown cron or child active")
         result = {"cron": tables[raw], "policies": {}, "timers": {}}
         for role, expected in self.cap.plan["containers"].items():
             row = self.cap.transport.inspect(self.cap.plan["docker"]["path"], expected["id"])
@@ -276,27 +306,47 @@ class ProducerControl:
         self._apply(f"{phase}.{field}.{name}", lambda: self._timer(name)[field], current, desired,
                     lambda: self.cap.transport._run([self.p["systemctl"]["path"], action, name]), guard)
 
-    def _cron(self, name, expected, record, raw, guard):
+    def _cron(self, name, expected, record, raw, guard, *, reload_guard=None):
         cron = self.cap.plan["cron"]
         binary = cron["binary"]["path"]
+        generation = boundary = None
+
         def read():
             return self.cap.transport.cron_read(binary)
-        old_generation = self.cap.transport.cron_generation(expected)
+
         def install():
+            nonlocal generation, boundary
             need(legacy._bound(record) == raw and self.cap.transport.cron_generation(expected) == old_generation,
                  "cron generation changed before install")
             self.cap.transport.cron_install(binary, Path(record["path"]))
-        self._apply(name, read, expected, raw, install, guard)
-        generation = self.cap.transport.cron_generation(raw)
-        # Debian cron logs before parsing. Pin the installed generation first,
-        # then await a later reload event, the daemon's idle state and no children.
-        boundary = [time.time_ns() // 1000, time.monotonic_ns() // 1000]
-        until = time.monotonic() + legacy.CRON_RELOAD_SECONDS
-        while time.monotonic() < until:
-            guard()
-            event = self.cap.transport.cron_reload(cron["daemon"], self.cap.plan["host_boot_id"], boundary)
+            # Pin before a potentially slow ingress check can miss the reload.
+            generation = self.cap.transport.cron_generation(raw)
+            boundary = [time.time_ns() // 1000, time.monotonic_ns() // 1000]
+
+        def check():
+            if generation is not None and reload_guard is not None:
+                reload_guard()
+            else:
+                guard()
+
+        def readback():
             need(read() == raw and self.cap.transport.cron_generation(raw) == generation, "cron changed during reload")
-            if event and not self.cap.transport.cron_children(cron["daemon"]):
+
+        old_generation = self.cap.transport.cron_generation(expected)
+        self._apply(name, read, expected, raw, install, check)
+        until = boundary[1] / 1_000_000 + legacy.CRON_RELOAD_SECONDS
+        while time.monotonic() < until:
+            check()
+            event = self.cap.transport.cron_reload(cron["daemon"], self.cap.plan["host_boot_id"], boundary)
+            readback()
+            children = self.cap.transport.cron_children(cron["daemon"])
+            if children and reload_guard is not None:
+                _only_restored_health_job(cron, children)
+            if event and not children:
+                guard()
+                readback()
+                need(not self.cap.transport.cron_children(cron["daemon"]) and time.monotonic() < until,
+                     "cron reload confirmation lost")
                 self._mark(name + ".confirmed", generation=generation, boundary_us=boundary, reload=event)
                 return
             time.sleep(min(1, max(0, until - time.monotonic())))
@@ -391,10 +441,10 @@ class ProducerControl:
 
     def withdraw(self, check_ingress):
         """Caller proves original ingress restoration before every producer write."""
-        def guard():
+        def guard(*, reloading=False):
             self._check(active=True)
             self._before_term()
-            self._snapshot(running=True)
+            self._snapshot(running=True, restoring_cron=reloading)
             check_ingress()
             self._check(active=True)
         guard()
@@ -406,7 +456,8 @@ class ProducerControl:
             for field in ("enabled", "active"):
                 self._change_timer("withdraw", name, field, timer[field], True, guard)
         if current["cron"] != "original":
-            self._cron("withdraw.cron", self.cap.after, self.p["original_cron"], self.original, guard)
+            self._cron("withdraw.cron", self.cap.after, self.p["original_cron"], self.original, guard,
+                       reload_guard=lambda: guard(reloading=True))
         guard()
         self._restored(self._snapshot(running=True))
         self._mark("withdrawn")

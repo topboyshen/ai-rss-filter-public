@@ -20,10 +20,13 @@ import time
 ROLES = ("sender", "gateway", "api", "worker", "cron")
 SCOPE = "legacy-process-continuity-v1"
 ADDRESS = Path("/run/ai-rss-legacy-watch/status")
+ADDRESS2 = Path("/run/ai-rss-legacy-watch2/status")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 CREDENTIALS = Path("/run/credentials/ai-rss-legacy-watch.service")
+CREDENTIALS2 = Path("/run/credentials/ai-rss-legacy-watch2.service")
 CREDS = struct.Struct("3i")
 MAX_GAP_NS = 5_000_000_000
+JOIN_NS = 250_000_000
 
 
 def require(value):
@@ -60,33 +63,58 @@ def identity(pid):
             "cgroup_sha256": hashlib.sha256(read(proc / "cgroup")).hexdigest()}
 
 
-def _thread(task, sender):
+def _thread(task, sender, *, joining):
     data = fields(task)
-    require(data[0] == b"T")
+    pending = joining and task.name != str(sender["pid"]) and data[0] in (b"R", b"S")
+    require(data[0] == b"T" or pending)
     values = {}
     for line in read(task / "status", 65536).splitlines():
         key, _, value = line.partition(b":")
         require(key not in values)
         values[key] = value.split()
-    require(values[b"State"][:1] == [b"T"] and values[b"TracerPid"] == [b"0"]
+    stopped = values[b"State"][:1] == [b"T"]
+    require((stopped or (pending and values[b"State"][0] in (b"R", b"S"))) and values[b"TracerPid"] == [b"0"]
             and values[b"Pid"] == [task.name.encode()] and values[b"Tgid"] == [str(sender["pid"]).encode()]
             and values[b"Uid"] == [str(sender["uid"]).encode()] * 4)
     counts = [values[key] for key in (b"voluntary_ctxt_switches", b"nonvoluntary_ctxt_switches")]
     require(all(len(row) == 1 and row[0].isdigit() for row in counts))
-    return digest([task.name, int(data[19])]), [int(row[0]) for row in counts]
+    return digest([task.name, int(data[19])]), ([int(row[0]) for row in counts] if stopped else None)
 
 
-def stopped_epoch(sender):
-    """Independent implementation of the scheduling digest in legacy_frozen_witness."""
+def _slots(sender, *, joining=False):
     slots = {}
     with os.scandir(Path("/proc") / str(sender["pid"]) / "task") as entries:
         for entry in entries:
             require(len(slots) < 4096)
-            key, counts = _thread(Path(entry.path), sender)
+            key, counts = _thread(Path(entry.path), sender, joining=joining)
             require(key not in slots)
             slots[key] = counts
-    require(slots)
-    return digest(slots)
+    require(digest([str(sender["pid"]), sender["start_ticks"]]) in slots)
+    return slots
+
+
+def stopped_epoch(sender):
+    """Independent implementation of the scheduling digest in legacy_frozen_witness."""
+    return digest(_slots(sender))
+
+
+def _first_stop(sender, poll):
+    """Only a first kernel group-stop can have peers still joining the leader."""
+    deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + JOIN_NS
+    previous = None
+    while True:
+        require(not poll.poll(0) and identity(sender["pid"]) == sender)
+        slots = _slots(sender, joining=True)
+        if previous is not None:
+            require(slots.keys() == previous.keys() and
+                    all(counts is None or slots[k] == counts for k, counts in previous.items()))
+        require(time.clock_gettime_ns(time.CLOCK_BOOTTIME) < deadline)
+        if None not in slots.values():
+            epoch = digest(slots)
+            require(stopped_epoch(sender) == epoch and time.clock_gettime_ns(time.CLOCK_BOOTTIME) < deadline)
+            return epoch
+        previous = slots
+        time.sleep(0.01)
 
 
 def validate(plan):
@@ -120,10 +148,10 @@ class Watch:
         for row in self.rows.values():
             require(identity(row["pid"]) == row)
         sender = self.rows["sender"]
-        if self.epoch is not None or fields(Path("/proc") / str(sender["pid"]))[0] == b"T":
-            epoch = stopped_epoch(sender)
-            require(epoch == stopped_epoch(sender) and self.epoch in (None, epoch))
-            self.epoch = epoch
+        if self.epoch is not None:
+            require(self.epoch == stopped_epoch(sender) == stopped_epoch(sender))
+        elif fields(Path("/proc") / str(sender["pid"]))[0] == b"T":
+            self.epoch = _first_stop(sender, self.poll)
         now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         self.max_gap = max(self.max_gap, now - self.last)
         require(self.max_gap < MAX_GAP_NS and not self.poll.poll(0))
@@ -204,12 +232,15 @@ def query(address, peer, binding):
 
 def main():
     require(len(sys.argv) == 1 and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
-            and os.geteuid() != 0 and Path(__file__) == CREDENTIALS / "watch.py")
+            and os.geteuid() != 0 and sys.argv[0] == __file__)
+    endpoints = {CREDENTIALS / "watch.py": ADDRESS, CREDENTIALS2 / "watch.py": ADDRESS2}
+    source = Path(__file__)
+    require(source in endpoints)
     os.umask(0o077)
-    raw = read(CREDENTIALS / "participants", 16384)
+    raw = read(source.parent / "participants", 16384)
     plan = json.loads(raw)
     require(encode(plan) == raw and plan["source_sha256"] == hashlib.sha256(read(Path(__file__), 65536)).hexdigest())
-    serve(plan, ADDRESS, 0)
+    serve(plan, endpoints[source], 0)
 
 
 if __name__ == "__main__":

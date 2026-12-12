@@ -9,7 +9,6 @@ import os
 import select
 from pathlib import Path
 import socket
-import struct
 import sys
 
 if __package__ in (None, ""):
@@ -18,6 +17,7 @@ if __package__ in (None, ""):
 from scripts import legacy_capture_route as routing
 from scripts import legacy_feed_guard as feeds
 from scripts import legacy_manual_ingress as manual
+from scripts import legacy_pid_watch as watch
 from scripts import legacy_producer_control as producers
 from scripts import legacy_webhook_ingress as wire
 from scripts import production_legacy_takeover as legacy
@@ -33,7 +33,8 @@ ACTIONS = ("pause-producers", "stage", "query", "withdraw", "finish-withdrawal")
 
 
 def source_sha256():
-    paths = [__file__, routing.__file__, feeds.__file__, manual.__file__, producers.__file__, wire.__file__]
+    paths = [__file__, routing.__file__, feeds.__file__, manual.__file__, producers.__file__, wire.__file__,
+             watch.__file__, Path(__file__).with_name("legacy_freeze_owner.py"), Path(__file__).with_name("legacy_original_ingress.py")]
     return gate._hash([legacy.source_sha256(), *(hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths)])
 
 
@@ -123,7 +124,7 @@ class Window:
                       "window state directories overlap")
         legacy._bound(cfg["python"], executable=True)
 
-    def _binding(self, *, active=False):
+    def _original_binding(self, *, active=False):
         self.release.check()
         self.cap.check(active=active)
         self.producers._before_term()
@@ -135,6 +136,9 @@ class Window:
                       and row["HostConfig"]["NetworkMode"] == "host" and
                       legacy._process(row["State"]["Pid"]) == self.p["manual"]["sender"],
                       "manual ingress is not bound to the old host-network sender")
+
+    def _binding(self, *, active=False):
+        self._original_binding(active=active)
         _capture_listener(self.p, self.cap, self.wire)
 
     def _proof(self):
@@ -169,8 +173,9 @@ class Window:
                       "original action already attempted")
         disk.once(path, {"plan_sha256": self.digest, **evidence})
 
-    def _healthy(self):
-        self._binding(active=True)
+    def _healthy(self, *, original_only=False):
+        binding = self._original_binding if original_only else self._binding
+        binding(active=True)
         spec = self.p["manual"]
         pidfd = os.pidfd_open(spec["sender"]["pid"])
         try:
@@ -185,7 +190,7 @@ class Window:
             finally:
                 connection.close()
             _running_listener(spec)
-            self._binding(active=True)
+            binding(active=True)
             gate._require(not watcher.poll(0), "original sender exited during health check")
         finally:
             os.close(pidfd)
@@ -270,6 +275,9 @@ class Window:
         return self.query()
 
     def finish_withdrawal(self):
+        if any(p.name.startswith(("freeze.", "thaw.")) for p in gate._bounded_paths(self.root, 32)):
+            from scripts import legacy_freeze_owner
+            return legacy_freeze_owner.finish_original(self)
         current = self.query()
         if gate._present(self.root / "stage.intent"):
             gate._require(disk.confirm(self.root / "withdraw.complete") == {"plan_sha256": self.digest},
@@ -309,11 +317,9 @@ def original_window(operation):
 
 
 def _serve_one(client):
-    uid = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
-    gate._require(uid == os.geteuid() == 0, "local root control required")
+    gate._require(os.geteuid() == 0, "local root control required")
     client.settimeout(2)
-    packet, _, flags, _ = client.recvmsg(1024)
-    gate._require(not flags & socket.MSG_TRUNC, "oversized window command")
+    packet = watch._receive(client, 0, 1024)
     command = gate._parsed(packet)
     gate._require(set(command) == {"action", "operation_id"} and command["action"] in ACTIONS
                   and gate.HEX64.fullmatch(command["operation_id"]), "invalid window command")
@@ -323,6 +329,7 @@ def _serve_one(client):
 
 
 def serve(listener):
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
     while True:
         client, _ = listener.accept()
         with client:
@@ -338,9 +345,17 @@ def serve(listener):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("serve", *ACTIONS))
+    direct = {"owner-status": "status", "freeze": "freeze", "confirm-freeze": "confirm",
+              "thaw": "thaw", "confirm-resume": "resumed"}
+    parser.add_argument("action", choices=("serve", *ACTIONS, *direct))
+    parser.add_argument("--freeze-sha256")
     parser.add_argument("--operation-id")
     args = parser.parse_args(argv)
+    if args.action in direct:
+        from scripts import legacy_freeze_owner
+        result = legacy_freeze_owner.control(direct[args.action], args.operation_id, args.freeze_sha256)
+        print(gate._encoded(result).decode())
+        return 0
     if args.action == "serve":
         gate._require(os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1",
                       "systemd control socket required")

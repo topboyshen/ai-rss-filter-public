@@ -2,6 +2,8 @@
 
 This Linux preparation service owns the temporary manual-ingress rule, feed and webhook configuration changes, and the legacy scheduler and container-restart controls. A systemd socket keeps queued requests across service restarts. An operator can disconnect after submitting a command. The service finishes that attempt. A later query reads the database, process, socket, timer, cron and firewall state again.
 
+The [pre-route freeze owner](legacy-freeze-owner.md) supports a separately approved freeze and withdrawal drill only. It refuses the custody attestation required for staging. Follow its narrower sequence until the old ingress and release barriers have independent coverage.
+
 ## Before installation
 
 Use a clean, reviewed checkout and a root-owned Python 3.11 installation with the project's locked dependencies. The unit templates in `ops/systemd/legacy-window/` use a copied venv executable at `/opt/ai-rss-filter/venv/bin/python3.11` and source at `/opt/ai-rss-filter/source`. The reviewed executable and its parent paths must pass the legacy file-identity checks. The units are installed separately from the application and have no automatic boot target.

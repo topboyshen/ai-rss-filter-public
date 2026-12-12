@@ -1,0 +1,34 @@
+[Unit]
+Description=One-shot legacy source freeze and original-route withdrawal
+After=ai-rss-legacy-watch2.service
+
+[Service]
+Type=exec
+ExecStart=/opt/ai-rss-filter/owner/legacy-freeze-owner
+Restart=no
+RuntimeDirectory=ai-rss-legacy-owner
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_KILL CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_NET_ADMIN
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ai-filter-ops-install/crontab.lock /var/lib/ai-rss-legacy-window
+ReadOnlyPaths=/opt/ai-rss-filter
+ProtectHome=read-only
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @module @reboot @swap @raw-io @clock ptrace process_vm_readv process_vm_writev
+LimitCORE=0
+TasksMax=64
+MemoryMax=384M

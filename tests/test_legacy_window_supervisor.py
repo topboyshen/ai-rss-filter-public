@@ -266,6 +266,7 @@ def test_disconnect_restart_and_invalid_commands(guard, monkeypatch, control_soc
     monkeypatch.setattr(supervisor, "original_window", original)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         address = control_socket
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         listener.bind(address)
         listener.listen(4)
         stage = gate._encoded({"action": "stage", "operation_id": OPERATION})
@@ -492,6 +493,7 @@ def test_window_client_and_service_dispatch_share_one_command(control_socket, mo
 
     monkeypatch.setattr(supervisor, "original_window", open_window)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         listener.bind(control_socket)
         listener.listen(2)
 
@@ -501,7 +503,13 @@ def test_window_client_and_service_dispatch_share_one_command(control_socket, mo
                 # Delegate peer credentials only. All packet framing and dispatch run here.
                 class RootPeer:
                     def getsockopt(self, *_):
-                        return supervisor.struct.pack("3i", os.getpid(), 0, 0)
+                        return supervisor.watch.CREDS.pack(os.getpid(), 0, 0)
+
+                    def recvmsg(self, *args):
+                        packet, controls, flags, address = client.recvmsg(*args)
+                        assert len(controls) == 1 and controls[0][:2] == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
+                        assert supervisor.watch.CREDS.unpack(controls[0][2])[0] == os.getpid()
+                        return packet, [(*controls[0][:2], self.getsockopt())], flags, address
 
                     def __getattr__(self, name):
                         return getattr(client, name)

@@ -81,6 +81,21 @@ def isolated_spool(monkeypatch, tmp_path):
     _clear_owner_memory(webhook_queue)
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_report_teststatus(report, config):
+    """Record the first useful location even if the gate is later interrupted."""
+    if not report.failed or os.environ.get("AI_FILTER_RELEASE_GATE_ACTIVE") != "1":
+        return
+    terminal = config.pluginmanager.get_plugin("terminalreporter")
+    if terminal is not None:
+        # Parameters may include fixture data. Leave the normal pytest outcome
+        # and final traceback untouched and print only the test and phase here.
+        node = report.nodeid.partition("[")[0]
+        phase = getattr(report, "when", "collect")
+        terminal.write_line(f"Release gate failure ({phase}) {node}")
+        terminal.flush()
+
+
 def pytest_unconfigure(config):
     """Remove the collection-safe database only after all fixture teardown."""
     shutil.rmtree(_TEST_SESSION_DB_DIR, ignore_errors=True)

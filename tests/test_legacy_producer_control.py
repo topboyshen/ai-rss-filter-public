@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 import io
 import os
+from pathlib import Path
 import sys
 from xml.etree import ElementTree
 import time
@@ -18,13 +19,23 @@ legacy, gate = control.legacy, control.gate
 
 
 @pytest.fixture
-def open_window(legacy_case, monkeypatch):  # noqa: F811 (shared pytest fixture)
+def open_window(legacy_case, monkeypatch, request):  # noqa: F811 (shared pytest fixture)
     p = legacy_case
     base = p.evidence.parent
     release_path = base / "release.lock"
     release_path.touch(mode=0o600)
     root = base / "producers"
     root.mkdir(mode=0o700)
+    if getattr(request, "param", None) == "health":
+        # Copy the reviewed bytes into this synthetic inventory. No job is executed.
+        health = save(base / "health_check.sh", (Path(__file__).parents[1] / "deploy/health_check.sh").read_bytes(), 0o700)
+        command = b"* * * * * " + os.fsencode(health["path"]) + b"\n"
+        digest = hashlib.sha256(command).hexdigest()
+        p.plan["cron"]["daemon"]["command_sha256"] = hashlib.sha256(b"/usr/sbin/cron\0-f\0-P\0").hexdigest()
+        p.plan["cron"]["entries"] = [{"line": 2, "sha256": digest, "executable": health}]
+        meta = b"".join(p.before.splitlines(keepends=True)[:2])
+        p.before = meta + command
+        p.after = meta + f'# controlled-legacy-stop {p.plan["operation_id"]} {digest}\n'.encode()
     original_line = b"* * * * * /synthetic/refresh\n"
     paused = b"# schedule-guard paused " + hashlib.sha256(original_line).hexdigest().encode() + b"\n"
     original = p.before + original_line
@@ -150,6 +161,63 @@ def test_withdraw_confirms_original_table_reload_and_exact_retry_count(window):
     p.state.ngeneration += 1
     with pytest.raises(gate.AdmissionError, match="generation changed"):
         guard.query()
+
+
+@pytest.mark.parametrize("open_window", ["health"], indirect=True)
+@pytest.mark.parametrize("fault", [None, "unknown", "second-job", "another-manager", "new-generation",
+                                  "final-child", "continuous", "ingress", "changed-health"])
+def test_reload_waits_for_reviewed_health_only_and_rechecks_before_receipt(window, monkeypatch, fault):
+    guard, p = window
+    guard.hold()
+    cron = guard.cap.plan["cron"]
+    path = cron["entries"][0]["executable"]["path"]
+    manager = dict(pid=78, parent=cron["daemon"]["pid"], uid=legacy.ROOT_UID,
+                   command_sha256=hashlib.sha256(b"/usr/sbin/CRON\0-f\0-P\0").hexdigest())
+    job = dict(pid=79, parent=78, uid=legacy.ROOT_UID,
+               command_sha256=hashlib.sha256(b"bash\0" + os.fsencode(path) + b"\0").hexdigest())
+    children = [manager, job, dict(pid=80, parent=79)]
+    if fault == "unknown":
+        job["command_sha256"] = "f" * 64
+    elif fault == "second-job":
+        children.append(dict(job, pid=81))
+    elif fault == "another-manager":
+        children.append(dict(manager, pid=81))
+
+    installed = guard.cap.transport.cron_install
+    def install(*args):
+        installed(*args)
+        p.state.children = children
+        if fault == "changed-health":
+            Path(path).write_bytes(b"changed")
+
+    polls = 0
+    def reload(*args):
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            p.state.children = []
+            if fault == "new-generation":
+                p.state.ngeneration += 1
+        return {"source": "cron"}
+
+    def ingress():
+        if p.state.cron == guard.original and fault == "ingress":
+            raise gate.AdmissionError("ingress lost")
+        if polls == 2 and fault == "final-child":
+            p.state.children = children
+
+    if fault == "continuous":
+        monkeypatch.setattr(control.time, "monotonic", lambda: time.monotonic_ns() / 1e9 + 100 * polls)
+    monkeypatch.setattr(guard.cap.transport, "cron_install", install)
+    monkeypatch.setattr(guard.cap.transport, "cron_reload", reload)
+    if fault is None:
+        assert guard.withdraw(ingress) == "withdrawn"
+        assert polls == 2 and not p.state.children and guard._has("withdraw.cron.confirmed")
+    else:
+        with pytest.raises((gate.AdmissionError, gate.AdmissionUncertain)):
+            guard.withdraw(ingress)
+        assert not guard._has("withdraw.cron.confirmed") and not guard._has("withdrawn")
+    assert len(p.state.calls) == 2
 
 
 def test_withdraw_after_cold_cron_adoption_before_first_term(window, monkeypatch):
