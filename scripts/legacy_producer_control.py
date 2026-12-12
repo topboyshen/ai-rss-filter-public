@@ -19,6 +19,7 @@ from services import admission_fence as gate
 from services.production_migration import file_identity
 from services.production_release_lock import RetainedReleaseLock
 
+
 need = gate._require
 NO_RESTART = {"Name": "no", "MaximumRetryCount": 0}
 PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "Job",
@@ -27,6 +28,14 @@ PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "Jo
 
 def source_sha256():
     return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def _reader_source(reader):
+    with Path(__file__).with_name("legacy_systemd_249_reader.py").open("rb") as stream:
+        raw = stream.read(legacy.bounded.MAX_INPUT + 1)
+    need(0 < len(raw) <= legacy.bounded.MAX_INPUT and hashlib.sha256(raw).hexdigest() == reader["source_sha256"],
+         "legacy systemd reader source changed")
+    return raw
 
 
 def _policy(value):
@@ -89,7 +98,7 @@ class ProducerControl:
         self.directory = file_identity(self.root, directory=True)
         keys = {"legacy_sha256", "release_lock", "source_sha256", "original_cron", "systemctl", "busctl",
                 "restart_policies", "timers", "state_directory"}
-        need(type(plan) is dict and set(plan) == keys and plan["source_sha256"] == source_sha256()
+        need(type(plan) is dict and set(plan) in (keys, keys | {"systemd_249"}) and plan["source_sha256"] == source_sha256()
              and plan["legacy_sha256"] == gate._hash(cap.plan) and plan["release_lock"] == release.identity
              and plan["state_directory"] == self.directory and self.root != cap.root,
              "unbound producer plan or evidence")
@@ -98,6 +107,12 @@ class ProducerControl:
         self.original = legacy._bound(plan["original_cron"])
         _table(self.original, cap.before, cap.after)
         need(self.original != cap.before and cap.before != cap.after, "distinct staged cron tables required")
+        if "systemd_249" in plan:
+            reader = plan["systemd_249"]
+            need(type(reader) is dict and set(reader) == {"python", "source_sha256"}
+                 and reader["python"]["path"] == "/usr/bin/python3.10", "reviewed Ubuntu system reader required")
+            legacy._bound(reader["python"], executable=True)
+            _reader_source(reader)
         for key in ("systemctl", "busctl"):
             need(plan[key]["path"] == "/usr/bin/" + key, "fixed systemd client required")
             legacy._bound(plan[key], executable=True)
@@ -122,6 +137,8 @@ class ProducerControl:
         need(file_identity(self.root, directory=True) == self.directory and self.plan_hash == gate._hash(self.p)
              and file_identity(self.cap.root, directory=True) == self.legacy_directory
              and gate._hash(self.cap.plan) == self.p["legacy_sha256"], "producer binding changed")
+        if "systemd_249" in self.p:
+            legacy._metadata(self.p["systemd_249"]["python"])
         for key in ("systemctl", "busctl"):
             legacy._metadata(self.p[key])
         if active:
@@ -132,8 +149,10 @@ class ProducerControl:
         props = (*PROPERTIES, *extra)
         raw = self.cap.transport._run([self.p["systemctl"]["path"], "--no-pager", "--all", "show", name,
                                        "--property=" + ",".join(props)])
-        values = dict(line.split("=", 1) for line in raw.decode().splitlines())
-        need(set(values) == set(props) and values["Id"] == name and values["LoadState"] == "loaded"
+        lines = raw.decode().splitlines()
+        values = dict(line.split("=", 1) for line in lines)
+        need(len(values) == len(lines), "duplicate systemd property")
+        need(set(values) in (set(props), set(props) - {"UpheldBy"}) and values["Id"] == name and values["LoadState"] == "loaded"
              and values["NeedDaemonReload"] == values["Transient"] == "no" and not values["Job"]
              and not values["DropInPaths"] and values["FragmentPath"] == "/etc/systemd/system/" + name,
              "unknown systemd unit state")
@@ -142,12 +161,27 @@ class ProducerControl:
     def _timer(self, name):
         row = self.p["timers"][name]
         service = name[:-6] + ".service"
-        timer = self._show(name, "Triggers", "Persistent", "Unit", "WantedBy", "RequiredBy", "UpheldBy",
-                           "BoundBy", "RequisiteOf", "TriggeredBy")
-        target = self._show(service, "TriggeredBy", "MainPID", "ControlPID", "Type")
+        incoming = ("RequiredBy", "BoundBy", "RequisiteOf", "OnSuccessOf", "OnFailureOf")
+        timer = self._show(name, "Triggers", "Persistent", "Unit", "WantedBy", "UpheldBy", "TriggeredBy", *incoming)
+        target = self._show(service, "TriggeredBy", "MainPID", "ControlPID", "Type", "WantedBy", "UpheldBy", *incoming)
+        trigger_verified = target["TriggeredBy"] == name
+        if "UpheldBy" in timer or "UpheldBy" in target:
+            need(timer.get("UpheldBy") == target.get("UpheldBy") == "", "unknown systemd upholder")
+        else:
+            need("systemd_249" in self.p, "reviewed legacy systemd reader required")
+            reader = self.p["systemd_249"]
+            legacy._metadata(reader["python"])
+            result = legacy.bounded._capture([reader["python"]["path"], "-I", "-B", "-", "--timer-249", name,
+                                              timer["ActiveState"], timer["SubState"], timer["WantedBy"]],
+                                             input_bytes=_reader_source(reader), deadline=time.monotonic() + 3, max_bytes=64)
+            need(result == b"verified\n", "unverified legacy systemd dependency graph")
+            # An idle timer can be collected between the two systemctl calls.
+            # The reader held both references and verified the service's TriggeredBy.
+            if not target["TriggeredBy"] and timer["ActiveState"] == "inactive":
+                trigger_verified = True
         _unit_file(timer["FragmentPath"], row["timer_sha256"], timer=True)
         _unit_file(target["FragmentPath"], row["service_sha256"])
-        need(timer["Triggers"] == timer["Unit"] == service and target["TriggeredBy"] == name
+        need(timer["Triggers"] == timer["Unit"] == service and trigger_verified
              and target["ActiveState"] == "inactive" and target["SubState"] == "dead"
              and target["MainPID"] == target["ControlPID"] == "0" and target["UnitFileState"] == "static"
              and target["Type"] == "oneshot" and timer["Persistent"] == ("yes" if row["persistent"] else "no"),
@@ -155,7 +189,8 @@ class ProducerControl:
         need((timer["ActiveState"], timer["SubState"]) in {("active", "waiting"), ("inactive", "dead")}
              and timer["UnitFileState"] in {"enabled", "disabled"}
              and timer["WantedBy"] == ("timers.target" if timer["UnitFileState"] == "enabled" else "")
-             and all(not timer[key] for key in ("RequiredBy", "UpheldBy", "BoundBy", "RequisiteOf", "TriggeredBy")),
+             and not timer["TriggeredBy"] and not target["WantedBy"]
+             and all(not timer[key] and not target[key] for key in incoming),
              "unknown legacy timer state or activation source")
         if row["persistent"]:
             stamp = Path("/var/lib/systemd/timers") / ("stamp-" + name)

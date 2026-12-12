@@ -1,12 +1,16 @@
 """Offline producer lifecycle. Only synthetic files, systemd state and Docker rows."""
 from contextlib import contextmanager
 import hashlib
+import io
 import os
+import sys
+from xml.etree import ElementTree
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from scripts import legacy_producer_control as control
+from scripts import legacy_producer_control as control, legacy_systemd_249_reader as reader
 from services.production_release_lock import retained_release_lock
 from test_production_legacy_takeover import case as legacy_case, save  # noqa: F401
 
@@ -45,11 +49,11 @@ def open_window(legacy_case, monkeypatch):  # noqa: F811 (shared pytest fixture)
     original_bound = legacy._bound
     original_metadata = legacy._metadata
     def bound(rec, *, executable=False):
-        if rec["path"] in ("/usr/bin/systemctl", "/usr/bin/busctl"):
+        if rec["path"] in ("/usr/bin/systemctl", "/usr/bin/busctl", "/usr/bin/python3.10"):
             return b""
         return original_bound(rec, executable=executable)
     def metadata(rec):
-        if rec["path"] not in ("/usr/bin/systemctl", "/usr/bin/busctl"):
+        if rec["path"] not in ("/usr/bin/systemctl", "/usr/bin/busctl", "/usr/bin/python3.10"):
             original_metadata(rec)
     monkeypatch.setattr(legacy, "_bound", bound)
     monkeypatch.setattr(legacy, "_metadata", metadata)
@@ -80,7 +84,7 @@ def open_window(legacy_case, monkeypatch):  # noqa: F811 (shared pytest fixture)
     p.root, p.release_path = root, release_path
     original_record = save(base / "full", original)
     @contextmanager
-    def open_operation():
+    def open_operation(reader_plan=None):
         with retained_release_lock(release_path) as release, legacy.locked_takeover(p.path, p.evidence) as cap:
             plan = {"legacy_sha256": gate._hash(cap.plan), "release_lock": release.identity,
                     "source_sha256": control.source_sha256(), "original_cron": original_record,
@@ -88,6 +92,8 @@ def open_window(legacy_case, monkeypatch):  # noqa: F811 (shared pytest fixture)
                     "restart_policies": policies, "state_directory": control.file_identity(root, directory=True),
                     "timers": {name: {"timer_sha256": "a" * 64, "service_sha256": "b" * 64,
                              "next_us": p.state.due, "persistent": False, "stamp_mtime_ns": 0} for name in p.state.timers}}
+            if reader_plan is not None:
+                plan["systemd_249"] = reader_plan
             yield control.ProducerControl(cap, release, plan, root), p
     p.state.due = time.time_ns() // 1000 + 3600 * 1000000
     return open_operation
@@ -249,15 +255,16 @@ def test_native_timer_fingerprint_and_install_targets(tmp_path, monkeypatch):
                 control._unit_file(unit, hashlib.sha256(body).hexdigest(), timer=True)
 
 
-@pytest.mark.parametrize("drift", ["", "unexpected-activation", "overdue", "service-busy", "boot-timer"])
+@pytest.mark.parametrize("drift", ["", "unexpected-activation", "overdue", "service-busy", "boot-timer",
+                                  "249-clear", "249-idle", "249-refused", "unreviewed-reader", "missing-other-property", "service-source", "timer-success", "mixed-interface"])
 def test_native_systemd_readback_constrains_activation_and_clock(drift, monkeypatch):
-    from types import SimpleNamespace
     name, svc = "sample-clock.timer", "sample-clock.service"
     rows = {}
     for unit in (name, svc):
         rows[unit] = dict(Id=unit, LoadState="loaded", ActiveState="inactive", SubState="dead",
                           UnitFileState="static", Job="", Transient="no", NeedDaemonReload="no",
-                          FragmentPath="/etc/systemd/system/" + unit, DropInPaths="")
+                          FragmentPath="/etc/systemd/system/" + unit, DropInPaths="", OnSuccessOf="", OnFailureOf="",
+                          RequiredBy="", RequisiteOf="", BoundBy="", WantedBy="", UpheldBy="")
     rows[name].update(ActiveState="active", SubState="waiting", UnitFileState="enabled", Triggers=svc,
                       Persistent="no", Unit=svc, WantedBy="timers.target", RequiredBy="", UpheldBy="",
                       BoundBy="", RequisiteOf="", TriggeredBy="")
@@ -266,6 +273,19 @@ def test_native_systemd_readback_constrains_activation_and_clock(drift, monkeypa
         rows[name]["RequiredBy"] = "some-other.target"
     if drift == "service-busy":
         rows[svc]["MainPID"] = "7"
+    if drift in {"249-clear", "249-idle", "249-refused", "unreviewed-reader", "missing-other-property"}:
+        rows[name].pop("UpheldBy")
+    if drift in {"249-clear", "249-idle", "249-refused", "unreviewed-reader", "missing-other-property", "mixed-interface"}:
+        rows[svc].pop("UpheldBy")
+    if drift == "249-idle":
+        rows[name].update(ActiveState="inactive", SubState="dead", UnitFileState="disabled", WantedBy="")
+        rows[svc]["TriggeredBy"] = ""
+    if drift == "service-source":
+        rows[svc]["OnFailureOf"] = "another.service"
+    if drift == "timer-success":
+        rows[name]["OnSuccessOf"] = "another.service"
+    if drift == "missing-other-property":
+        rows[name].pop("BoundBy")
     def run(argv):
         if argv[0] == "/usr/bin/busctl":
             assert argv[:6] == ["/usr/bin/busctl", "--system", "get-property", "org.freedesktop.systemd1",
@@ -276,18 +296,28 @@ def test_native_systemd_readback_constrains_activation_and_clock(drift, monkeypa
             return b"t 0\n" if drift != "boot-timer" else b"t 10\n"
         assert argv[:4] == ["/usr/bin/systemctl", "--no-pager", "--all", "show"]
         values = rows[argv[4]]
-        return "".join(f"{key}={values[key]}\n" for key in argv[5].removeprefix("--property=").split(",")).encode()
+        return "".join(f"{key}={values[key]}\n" for key in argv[5].removeprefix("--property=").split(",") if key in values).encode()
     obj = control.ProducerControl.__new__(control.ProducerControl)
     obj.cap = SimpleNamespace(transport=SimpleNamespace(_run=run))
     obj.p = {"systemctl": {"path": "/usr/bin/systemctl"}, "busctl": {"path": "/usr/bin/busctl"},
              "timers": {name: {"timer_sha256": "a" * 64, "service_sha256": "b" * 64, "persistent": False,
                                "next_us": 12}}}
     monkeypatch.setattr(control, "_unit_file", lambda *a, **k: None)
-    if drift:
+    if drift in {"249-clear", "249-idle", "249-refused", "missing-other-property"}:
+        raw = control.Path(reader.__file__).read_bytes()
+        obj.p["systemd_249"] = {"python": {"path": "/usr/bin/python3.10"}, "source_sha256": hashlib.sha256(raw).hexdigest()}
+        monkeypatch.setattr(legacy, "_metadata", lambda binary: None)
+        def capture(argv, *, input_bytes, deadline, max_bytes):
+            assert argv == ["/usr/bin/python3.10", "-I", "-B", "-", "--timer-249", name,
+                            rows[name]["ActiveState"], rows[name]["SubState"], rows[name]["WantedBy"]]
+            assert input_bytes == raw and max_bytes == 64 and time.monotonic() < deadline <= time.monotonic() + 3
+            return b"verified\n" if drift in {"249-clear", "249-idle"} else b""
+        monkeypatch.setattr(legacy.bounded, "_capture", capture)
+    if drift and drift not in {"249-clear", "249-idle"}:
         with pytest.raises(gate.AdmissionError):
             obj._timer(name)
     else:
-        assert obj._timer(name) == {"active": True, "enabled": True}
+        assert obj._timer(name) == {"active": drift != "249-idle", "enabled": drift != "249-idle"}
 
 
 def test_same_bytes_installed_by_a_different_writer_cannot_be_overwritten(window):
@@ -348,3 +378,138 @@ def test_uncertain_cold_reload_cannot_arm_health_or_issue_term(window, monkeypat
     with pytest.raises(gate.AdmissionUncertain):
         guard.withdraw(lambda: None)
     assert len(p.state.calls) == 1 and not p.state.actions
+
+@pytest.mark.parametrize("drift", ["", "inactive", "inverse", "forward", "missing-section", "duplicate-section",
+                                  "missing-trigger", "wrong-state", "long-line", "truncated", "future-manager", "service-failure-source",
+                                  "unknown-bytes"])
+def test_legacy_manager_dump_requires_complete_matching_graph(drift):
+    name = "synthetic-clock.timer"
+    active, substate, wanted = ("inactive", "dead", "") if drift == "inactive" else ("active", "waiting", "timers.target")
+    header = "-> Unit " + name + ":\n"
+    source = ("Manager: systemd 249 (249.11-0ubuntu3.21)\n" + header + "\tUnit Load State: loaded\n" +
+              f"\tUnit Active State: {active}\n\tTimer State: {substate}\n\tNeed Daemon Reload: no\n\tTransient: no\n" +
+              f"\tFragment Path: /etc/systemd/system/{name}\n\tUnit: synthetic-clock.service\n" +
+              "\tTriggers: synthetic-clock.service (origin-implicit)\n")
+    if wanted:
+        source += "\tWantedBy: timers.target (destination-file)\n"
+    source += ("-> Unit synthetic-clock.service:\n\tUnit Load State: loaded\n\tUnit Active State: inactive\n"
+               f"\tNeed Daemon Reload: no\n\tTransient: no\n\tTriggeredBy: {name} (destination-implicit)\n"
+               "\tFragment Path: /etc/systemd/system/synthetic-clock.service\n")
+    if drift == "inverse":
+        source += "\tUpheldBy: keeper.service (destination-file)\n"
+    if drift == "forward":
+        source += "-> Unit keeper.service:\n\tUpholds: synthetic-clock.timer (origin-file)\n"
+    if drift == "missing-section":
+        source = source.replace(header, "-> Unit other.timer:\n")
+    if drift == "duplicate-section":
+        source += header
+    if drift == "missing-trigger":
+        source = source.replace("\tTriggers:", "\tDescription:")
+    if drift == "wrong-state":
+        source = source.replace("Timer State: waiting", "Timer State: dead")
+    if drift == "long-line":
+        source += "a" * 65536 + "\n"
+    if drift == "truncated":
+        source = source.rstrip("\n")
+    if drift == "service-failure-source":
+        source += "\tOnFailureOf: other.service (destination-file)\n"
+    if drift == "future-manager":
+        source = source.replace("systemd 249 ", "systemd 250 ")
+    raw = source.encode()
+    size = len(raw) + (drift == "unknown-bytes")
+    if drift in {"", "inactive"}:
+        reader._verify_dump(io.BytesIO(raw), size, name, active, substate, wanted)
+    else:
+        with pytest.raises(ValueError):
+            reader._verify_dump(io.BytesIO(raw), size, name, active, substate, wanted)
+
+@pytest.mark.parametrize("drift", ["", "peer", "unavailable", "denied-ref", "too-big", "absent-interface",
+                                  "published-property", "duplicate-property", "alias", "mutable", "unlinked",
+                                  "owner", "raced", "wrong-input"])
+def test_old_manager_uses_private_connection_and_valid_snapshot(drift, monkeypatch):
+    unit = "sample.timer"
+    props = ("Names", "WantedBy", "RequiredBy", "RequisiteOf", "BoundBy", "Triggers", "TriggeredBy", "OnSuccessOf", "OnFailureOf")
+    refs, closed, reads = [], [], []
+    fd = os.memfd_create("synthetic", os.MFD_ALLOW_SEALING)
+    try:
+        os.write(fd, b"synthetic")
+        os.lseek(fd, 0, os.SEEK_SET)
+        if drift != "mutable":
+            seals = reader.fcntl.F_SEAL_WRITE | reader.fcntl.F_SEAL_GROW | reader.fcntl.F_SEAL_SHRINK
+            reader.fcntl.fcntl(fd, reader.fcntl.F_ADD_SEALS, seals)
+        def stat_fd(stream):
+            reads.append(stream)
+            return SimpleNamespace(st_mode=0o100600, st_uid=int(drift == "owner"), st_nlink=int(drift == "unlinked"),
+                                   st_size=9, st_mtime_ns=int(drift == "raced" and len(reads) > 1), st_ctime_ns=10)
+        def call(owner, path, interface, method, signature, arguments, timeout):
+            assert timeout == 1
+            if method in {"GetNameOwner", "GetConnectionUnixProcessID"}:
+                assert owner == interface == "org.freedesktop.DBus"
+                return ":1.12" if method == "GetNameOwner" else (99 if drift == "peer" else 1)
+            assert owner == ":1.12"
+            if method == "RefUnit":
+                if drift == "denied-ref":
+                    raise PermissionError()
+                refs.append(arguments[0])
+            elif method == "GetUnit":
+                assert arguments[0] in refs
+                return "/sample/" + arguments[0].split(".")[1]
+            elif method == "Get":
+                return [unit, "alias.timer"] if drift == "alias" else [unit if path.endswith("/timer") else "sample.service"]
+            elif method == "Introspect":
+                xml = ElementTree.Element("node")
+                root = ElementTree.SubElement(xml, "interface", name="omitted" if drift == "absent-interface"
+                                              else "org.freedesktop.systemd1.Unit")
+                extra = {"published-property": ["UpheldBy"], "duplicate-property": ["Names"]}.get(drift, [])
+                for prop in [*props, *extra]:
+                    ElementTree.SubElement(root, "property", name=prop, type="as", access="read")
+                return " " * 131073 if drift == "too-big" else ElementTree.tostring(xml, encoding="unicode")
+            else:
+                assert method == "DumpByFileDescriptor" and refs == ["sample.timer", "sample.service"]
+                return SimpleNamespace(take=lambda: os.dup(fd))
+        def connect(address):
+            assert address == "unix:path=/run/dbus/system_bus_socket"
+            if drift == "unavailable":
+                raise ConnectionError()
+            return SimpleNamespace(call_blocking=call, close=lambda: closed.append(True))
+        def verify(stream, size, name, active, substate, wanted):
+            assert (stream.read(), size, name, active, substate, wanted) == (b"synthetic", 9, unit,
+                                                                          "active", "waiting", "timers.target")
+        monkeypatch.setitem(sys.modules, "dbus", SimpleNamespace(bus=SimpleNamespace(BusConnection=connect)))
+        monkeypatch.setattr(reader, "_verify_dump", verify)
+        monkeypatch.setattr(reader.os, "fstat", stat_fd)
+        args = (unit, "active", "waiting", "unknown" if drift == "wrong-input" else "timers.target")
+        if drift:
+            with pytest.raises((ValueError, OSError)):
+                reader._verify_249_timer(*args)
+        else:
+            reader._verify_249_timer(*args)
+        assert bool(closed) == (drift not in {"wrong-input", "unavailable"})
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("drift", ["", "wrong-runtime", "changed-source"])
+def test_legacy_reader_plan_binds_interpreter_and_exact_stdin(open_window, drift):
+    source = control.Path(reader.__file__).read_bytes()
+    plan = {"python": {"path": "/usr/bin/python3.10" if drift != "wrong-runtime" else "/tmp/python"},
+            "source_sha256": hashlib.sha256(source).hexdigest() if drift != "changed-source" else "0" * 64}
+    if drift:
+        with pytest.raises(gate.AdmissionError), open_window(plan):
+            pass
+    else:
+        with open_window(plan) as (guard, _):
+            guard._check()
+            assert control._reader_source(plan) == source
+
+
+@pytest.mark.parametrize("mode", ["clear", "failed", "invalid"])
+def test_reader_reports_only_the_verdict(mode, monkeypatch, capsys):
+    def verify(*_args):
+        if mode == "failed":
+            raise ValueError("private unit content")
+    monkeypatch.setattr(reader, "_verify_249_timer", verify)
+    args = ["--timer-249", "sample.timer", "active", "waiting", "timers.target"] if mode != "invalid" else []
+    assert reader.main(args) == (0 if mode == "clear" else 1)
+    capture = capsys.readouterr()
+    assert capture.err == "" and capture.out == ("verified\n" if mode == "clear" else "")
