@@ -21,7 +21,7 @@ from typing import Any
 from services import webhook_tasks
 from utils.environment import bounded_env_int
 from services.webhook_tasks import (
-    _DELIVERY_CONTRACT_CHANGED, _SCORE_TRANSPORT_RETRY, _WEBHOOK_PARTIAL,
+    _BATCH_DEADLINE_PROGRESS, _DELIVERY_CONTRACT_CHANGED, _SCORE_TRANSPORT_RETRY, _WEBHOOK_PARTIAL,
     _is_sqlite_locked, _SQLITE_LOCKED, _ScoreBudgetRetry, _SCORE_BUDGET_RETRY,
 )
 from services.webhook_receipts import ReceiptError, ReceiptStore, public_record
@@ -640,7 +640,7 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
     """Shared durable path; caller holds the real admission AND spool locks."""
     digest = _task_digest(task)
     store = _receipt_store(directory)
-    existing = store.find_task(digest)
+    existing, usage = store.find_task_with_usage(digest)
     if existing:
         receipt, _ = store.accept(body, task, strategy=existing["accepted_strategy"], revision=existing["accepted_revision"])
         return "duplicate", _public_delivery(directory, receipt)
@@ -662,11 +662,18 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
     if _active_task_count_unlocked(directory) >= _webhook_spool_max_tasks:
         raise OSError("delivery queue is full")
     envelope = _new_spool_envelope(task, digest)
-    envelope["receipt_context"] = {
+    context = {
         "raw_body_b64": base64.b64encode(body).decode("ascii"),
         "strategy": webhook_tasks.delivery_strategy(), "revision": os.environ.get("AI_FILTER_REVISION", "unknown"),
         "accepted_at": envelope["created_at"],
     }
+    envelope["receipt_context"] = context
+    # Both checks and writes share the spool flock. Reject a known capacity
+    # failure before publishing work, but retain the queue on uncertain I/O.
+    store.check_primary_capacity(
+        body, task, strategy=context["strategy"], revision=context["revision"],
+        accepted_at=context["accepted_at"], usage=usage,
+    )
     _atomic_write(directory, paths[0], _canonical_json(envelope))
     receipt = _delivery_receipt(directory, envelope)
     return "stored", _public_delivery(directory, receipt)
@@ -1248,18 +1255,17 @@ def _finish_spooled_task(
         result = future.result()
         if result == "task_busy":
             defer_error = "refresh_lock_busy"
-        elif result == _DASHBOARD_SNAPSHOT_INPUTS_CHANGED:
-            defer_error = _DASHBOARD_SNAPSHOT_INPUTS_CHANGED
+        elif result in (
+            _DASHBOARD_SNAPSHOT_INPUTS_CHANGED, _SCORE_TRANSPORT_RETRY,
+            _DELIVERY_CONTRACT_CHANGED, _BATCH_DEADLINE_PROGRESS,
+        ):
+            defer_error = result
         elif isinstance(result, _ScoreBudgetRetry):
             defer_error = _SCORE_BUDGET_RETRY
             budget_delay = max(0.0, result.retry_at - time.time())
-        elif result == _SCORE_TRANSPORT_RETRY:
-            defer_error = _SCORE_TRANSPORT_RETRY
         elif result == _SQLITE_LOCKED:
             defer_error = _SQLITE_LOCKED
             error = _SQLITE_LOCKED
-        elif result == _DELIVERY_CONTRACT_CHANGED:
-            defer_error = _DELIVERY_CONTRACT_CHANGED
         deferred = bool(defer_error)
         success = result is True
         partial = result == _WEBHOOK_PARTIAL

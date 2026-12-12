@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -130,6 +131,15 @@ def test_actual_frozen_session_locks_block_control_and_release_only_on_exit(actu
             )
         assert held.snapshot["states"]["acked"] == 1
         phase("same_real_pg_activity_and_metadata_locks_retained")
+        owner_pid = held.lock_identity["backend_pid"]
+    # Closing a client socket returns before PostgreSQL finishes session cleanup.
+    # Wait only for this exact backend to exit, then probe both locks once.
+    deadline = time.monotonic() + 1.0
+    while connection.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=%s)", (owner_pid,)
+    ).fetchone()[0]:
+        assert time.monotonic() < deadline, "closed lock owner's backend still running"
+        time.sleep(0.01)
     for namespace in (20261024, 20261023):
         assert (
             connection.execute(
@@ -192,7 +202,6 @@ def test_actual_held_and_wrong_database_never_yield_empty_or_original_bundle(
 
 
 def test_actual_statement_timeout_shrinks_to_remaining_total_budget(actual):
-    import time
     import psycopg
     connection, _, _, _, _, _ = actual
     phase("before_actual_remaining_statement_timeout")

@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -30,7 +31,13 @@ def _summary(records, scope="database"):
 
 def _database(tmp_path):
     path = tmp_path / "cache.db"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.executescript("""
+            CREATE TABLE app_meta (k TEXT PRIMARY KEY, v TEXT);
+            INSERT INTO app_meta VALUES ('schema_version', '7');
+            CREATE TABLE news_cache (link, score, created_at, strategy_version);
+            CREATE TABLE backtest_signals (signal_key, available_at, selected, mapping_version);
+        """)
         connection.execute("CREATE TABLE items (id INTEGER CHECK (id > 0))")
         connection.execute("INSERT INTO items VALUES (1)")
     return path
@@ -113,7 +120,7 @@ def test_real_cli_explicit_db_maintains_only_the_selected_database(
 
     assert result.returncode == 0, result.stderr
     assert _summary(_records(result.stdout))["rc"] == 0
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT id FROM items").fetchall() == [(1,)]
 
 
@@ -150,13 +157,13 @@ def test_real_sqlite_success_logs_ordered_utc_phases_and_keeps_rows(tmp_path, ca
     timestamps = [datetime.fromisoformat(r["utc"]) for r in records]
     assert all(stamp.utcoffset() == timedelta(0) for stamp in timestamps)
     assert timestamps == sorted(timestamps)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT id FROM items").fetchall() == [(1,)]
 
 
 def test_real_non_ok_integrity_result_skips_vacuum(tmp_path, monkeypatch, capsys):
     path = _database(tmp_path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA ignore_check_constraints=ON")
         connection.execute("INSERT INTO items VALUES (-1)")
     connect = sqlite3.connect
@@ -187,7 +194,7 @@ def test_real_writer_lock_reports_vacuum_failure_without_retry_or_data_change(
     tmp_path, capsys
 ):
     path = _database(tmp_path)
-    with sqlite3.connect(path) as writer:
+    with closing(sqlite3.connect(path)) as writer, writer:
         writer.execute("BEGIN IMMEDIATE")
         writer.execute("INSERT INTO items VALUES (2)")
         assert maintenance.database_maintenance(str(path), RUN_ID) == 1
@@ -204,7 +211,7 @@ def test_real_writer_lock_reports_vacuum_failure_without_retry_or_data_change(
     assert len(failures) == 1
     assert failures[0]["phase"] == "vacuum"
     assert "locked" in failures[0]["error"]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT id FROM items").fetchall() == [(1,)]
 
 
@@ -249,7 +256,7 @@ def test_real_corrupt_file_reports_integrity_exception_and_close(tmp_path, capsy
     ],
 )
 def test_phase_exception_or_exit_still_closes_and_reports_failure(
-    monkeypatch, capsys, error, rc
+    tmp_path, monkeypatch, capsys, error, rc
 ):
     class FailingConnection:
         closed = False
@@ -261,9 +268,10 @@ def test_phase_exception_or_exit_still_closes_and_reports_failure(
             self.closed = True
 
     connection = FailingConnection()
-    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda _: connection)
+    path = _database(tmp_path)
+    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda *a, **kw: connection)
 
-    assert maintenance.database_maintenance("unused", RUN_ID) == rc
+    assert maintenance.database_maintenance(str(path), RUN_ID) == rc
 
     result = _summary(_records(capsys.readouterr().out))
     assert connection.closed
@@ -274,7 +282,8 @@ def test_phase_exception_or_exit_still_closes_and_reports_failure(
 
 
 def test_close_exception_cannot_report_success(tmp_path, monkeypatch, capsys):
-    real_connection = sqlite3.connect(_database(tmp_path))
+    path = _database(tmp_path)
+    real_connection = sqlite3.connect(path)
 
     class CloseFailure:
         def execute(self, statement):
@@ -284,9 +293,9 @@ def test_close_exception_cannot_report_success(tmp_path, monkeypatch, capsys):
             real_connection.close()
             raise sqlite3.OperationalError("close failed")
 
-    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda _: CloseFailure())
+    monkeypatch.setattr(maintenance.sqlite3, "connect", lambda *a, **kw: CloseFailure())
 
-    assert maintenance.database_maintenance("unused", RUN_ID) == 1
+    assert maintenance.database_maintenance(str(path), RUN_ID) == 1
 
     result = _summary(_records(capsys.readouterr().out))
     assert result["integrity_check"] == result["vacuum"] == "success"
@@ -370,7 +379,7 @@ def test_host_streams_exact_source_via_stdin_and_reports_verified_success(tmp_pa
 
 def test_host_propagates_real_database_failure_and_skipped_vacuum(tmp_path):
     env = _host_env(tmp_path)
-    with sqlite3.connect(env["TEST_DB"]) as connection:
+    with closing(sqlite3.connect(env["TEST_DB"])) as connection, connection:
         connection.execute("PRAGMA ignore_check_constraints=ON")
         connection.execute("INSERT INTO items VALUES (-1)")
 
@@ -414,7 +423,7 @@ def test_actual_subprocess_timeout_retains_observed_phase_and_marks_unfinished_u
     tmp_path,
 ):
     env = _host_env(tmp_path, timeout_seconds=1)
-    with sqlite3.connect(env["TEST_DB"]) as writer:
+    with closing(sqlite3.connect(env["TEST_DB"])) as writer, writer:
         writer.execute("BEGIN IMMEDIATE")
         result = _run_host(env)
         writer.rollback()
@@ -520,3 +529,58 @@ def test_cron_preserves_schedule_log_path_and_no_backup_policy():
     assert lines[0].endswith(">> /var/log/ai-filter-db-maintenance.log 2>&1")
     assert "# NO_BACKUP 2026-09-10 | 30 3 * * *" in cron
     assert "# NO_BACKUP 2026-09-10 | 30 4 * * 0" in cron
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "other", "view", "version", "symlink"])
+def test_maintenance_refuses_unidentified_database(kind, tmp_path, capsys):
+    path = tmp_path / "cache.db"
+    if kind == "empty":
+        path.touch()
+    if kind == "other":
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE items(id INTEGER)")
+    if kind in {"view", "version", "symlink"}:
+        path = _database(tmp_path)
+        with closing(sqlite3.connect(path)) as db, db:
+            if kind == "view":
+                db.execute("DROP TABLE news_cache")
+                db.execute("CREATE VIEW news_cache AS SELECT 1 link, 2 score, 3 created_at, 4 strategy_version")
+            elif kind == "version":
+                db.execute("UPDATE app_meta SET v='8'")
+        if kind == "symlink":
+            target = tmp_path / "other.db"
+            target.symlink_to(path)
+            path = target
+    before = path.read_bytes() if path.exists() else None
+    assert maintenance.database_maintenance(str(path), RUN_ID) == 1
+    summary = _summary(_records(capsys.readouterr().out))
+    assert summary["vacuum"] == "skipped"
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+@pytest.mark.parametrize("low", ["database", "temp", "neither"])
+def test_maintenance_checks_db_and_sqlite_tmpdir_space(low, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    path = _database(tmp_path)
+    temp = tmp_path / "sqlite #temp"
+    temp.mkdir()
+    monkeypatch.setenv("SQLITE_TMPDIR", str(temp))
+    required = 2 * path.stat().st_size + 2 * 1024**3
+    calls = []
+
+    def disk_usage(directory):
+        calls.append(directory)
+        label = "temp" if directory == temp else "database"
+        return SimpleNamespace(free=required - int(low == label))
+
+    monkeypatch.setattr(maintenance.shutil, "disk_usage", disk_usage)
+    assert maintenance.database_maintenance(str(path), RUN_ID) == int(low != "neither")
+    assert calls == [tmp_path, temp]
+    records = _records(capsys.readouterr().out)
+    result = _summary(records)
+    assert result["integrity_check"] == result["close"] == "success"
+    assert result["vacuum"] == ("success" if low == "neither" else "skipped")
+    if low != "neither":
+        assert any(r.get("reason") == "preflight_failed" for r in records)
+        assert not any(r.get("phase") == "vacuum" and r["event"] == "phase_start" for r in records)

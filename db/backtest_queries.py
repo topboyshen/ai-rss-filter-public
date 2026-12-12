@@ -6,7 +6,9 @@ import time
 from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
-from db.event_core import EventCoreConflictError, canonical_event_group, canonical_event_id
+from db.event_core import (
+    EventCoreConflictError, canonical_event_group, canonical_event_id, normalize_evidence_text,
+)
 from db.query_support import database_file_missing, locked_read_connection
 from db.score_explanation import EXPLANATION_COLUMNS
 from scoring_provenance import (
@@ -160,8 +162,7 @@ def get_backtest_signals(
     # before applying selection; filtering first could incorrectly resurrect an
     # older selected revision after a later policy decision.
     latest: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for raw_row in rows:
-        row = dict(raw_row)
+    for row in rows:
         latest[(str(row.get("link") or ""), str(row.get("strategy_version") or ""))] = row
     effective = list(latest.values())
     if not include_similarity:
@@ -182,6 +183,50 @@ def get_backtest_signals(
     )
 
 
+def _event_roots_with_versions(
+    conn: sqlite3.Connection, stored_ids: set[str],
+) -> dict[str, tuple[str, int]]:
+    """Read only referenced events and their parents, including each root's current version."""
+    if not stored_ids:
+        return {}
+    # Leave malformed IDs and broken chains to canonical_event_id for its
+    # exact validation and diagnostics. Its 64-node bound includes the source.
+    current = {}
+    for stored in stored_ids:
+        key = normalize_evidence_text(stored)
+        if 0 < len(key) <= 36 and "\x00" not in key:
+            current[stored] = key
+    chunk_size = max(1, min(800, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+    nodes, roots = {}, {}
+    for _ in range(64):
+        # Cache nodes, not resolved paths. Sharing a parent cannot shorten
+        # another source's chain and accidentally bypass the depth bound.
+        needed = list({key for key in current.values() if key not in nodes})
+        for offset in range(0, len(needed), chunk_size):
+            chunk = needed[offset:offset + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                "SELECT event_id, merge_state, merged_into, version "
+                "FROM events WHERE event_id IN (" + placeholders + ")",
+                chunk,
+            )
+            for key, state, target, version in rows:
+                nodes[key] = (state, target, version)
+        parents = {}
+        for stored, key in current.items():
+            if key not in nodes:
+                continue
+            state, target, version = nodes[key]
+            if state == "active" and target is None:
+                roots[stored] = (key, int(version))
+            elif state == "merged" and target:
+                parents[stored] = str(target)
+        if not parents:
+            break
+        current = parents
+    return roots
+
+
 def _canonicalize_backtest_rows(
     conn: sqlite3.Connection,
     rows: List[Any],
@@ -193,15 +238,15 @@ def _canonicalize_backtest_rows(
     separate post-merge cluster.  The original UUID remains available as
     ``recorded_event_id`` in the returned in-memory row.
     """
-    canonical_cache: Dict[str, Tuple[str, int]] = {}
-    resolved: List[Dict[str, Any]] = []
-    for raw in rows:
-        row = dict(raw)
+    resolved = [dict(raw) for raw in rows]
+    stored_ids = {str(row.get("event_id") or "").strip() for row in resolved}
+    canonical_cache = _event_roots_with_versions(conn, stored_ids - {""})
+    for row in resolved:
         stored = str(row.get("event_id") or "").strip()
         if not stored:
-            resolved.append(row)
             continue
         if stored not in canonical_cache:
+            # Reuse the scalar checks for missing, invalid, cyclic or too-deep chains.
             root = canonical_event_id(conn, stored)
             version_row = conn.execute(
                 "SELECT version FROM events WHERE event_id = ?", (root,)
@@ -215,7 +260,6 @@ def _canonicalize_backtest_rows(
         row["event_id"] = root
         row["event_version"] = version
         row["independence_key"] = root
-        resolved.append(row)
     return resolved
 
 

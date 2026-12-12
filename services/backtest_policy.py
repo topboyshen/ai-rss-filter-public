@@ -13,7 +13,7 @@ _OPTIMIZATION_MIN_INDEPENDENT_RESULT_DAYS = 60
 _OPTIMIZATION_MIN_PROXY_COVERAGE = 80.0
 
 
-def wilson_interval(hits: int, total: int, z: float = 1.96) -> dict[str, float] | None:
+def wilson_interval(hits: float, total: float, z: float = 1.96) -> dict[str, float] | None:
     """Return a 95% Wilson score interval in percentage points."""
     if total <= 0:
         return None
@@ -30,6 +30,23 @@ def wilson_interval(hits: int, total: int, z: float = 1.96) -> dict[str, float] 
         "lower": round(max(0.0, center - margin) * 100.0, 1),
         "upper": round(min(1.0, center + margin) * 100.0, 1),
     }
+
+
+def result_day_interval(
+    hits: int, samples: int, day_counts: dict[str, int],
+) -> tuple[float, dict[str, float] | None]:
+    """Approximate Wilson interval with each result day treated as a cluster.
+
+    Preserve the observed article/event-weighted proportion. Under perfect
+    within-day dependence and independent days, Kish's effective sample size
+    uses each day's observation count as its weight. Repeating every event
+    the same number of times therefore adds no precision to the interval.
+    """
+    if not samples or sum(day_counts.values()) != samples:
+        return 0.0, None
+    effective_days = samples**2 / sum(count**2 for count in day_counts.values())
+    interval = wilson_interval((hits / samples) * effective_days, effective_days)
+    return round(effective_days, 2), interval
 
 
 def _score_optimization_state(

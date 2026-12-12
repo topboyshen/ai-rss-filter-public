@@ -1,0 +1,843 @@
+"""Isolated queue and persistence orchestration for Scoring V3 shadow runs.
+
+The public entry points in this module never project a V3 result into V2
+serving tables.  Frozen requests, attempts, results, and queue state live only
+in the additive ``scoring_v3_*`` schema.  Model response text is ephemeral;
+only strict validated fields and its SHA-256 digest reach storage.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any, Iterator, Mapping
+from urllib.parse import urlsplit, urlunsplit
+
+from core.scoring_v3 import ScoreStatus, ScoringInput
+from db import scoring_v3 as storage
+from db.database import (
+    canonical_feed_url,
+    get_connection,
+    get_feed_config,
+    get_feed_thresholds,
+)
+from services.scoring_v3_provider import (
+    ProviderRouteError,
+    build_scoring_v3_engine,
+    canonical_contract_payload,
+)
+from utils.helpers import plain_text_from_markup
+
+
+logger = logging.getLogger(__name__)
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_BASELINE_TEXT_LIMITS = {
+    "tag": 32,
+    "logic": 256,
+    "sentiment": 16,
+    "direction": 16,
+    "score_path": 64,
+    "model_name": 128,
+    "error_type": 128,
+    "strategy_version": 255,
+    "review_reason": 128,
+}
+_BASELINE_NUMBER_LIMITS = {
+    "score": (0.0, 10.0),
+    "stage1_score": (0.0, 10.0),
+    "stage2_score": (0.0, 10.0),
+    "score_confidence": (0.0, 1.0),
+}
+
+
+class ShadowInputError(ValueError):
+    """A deterministic observation/payload validation error."""
+
+
+class ShadowPersistenceError(RuntimeError):
+    """An internal intent/outcome mapping invariant failed."""
+
+
+@dataclass(frozen=True)
+class ShadowObservation:
+    payload: dict[str, Any]
+    input_hash: str
+    subject_key: str
+    subject_revision: str
+    decision_threshold: float
+
+
+def _contains_invalid_unicode(value: str) -> bool:
+    return any(
+        char == "\ufffd" or 0xD800 <= ord(char) <= 0xDFFF
+        for char in value
+    )
+
+
+def canonical_json(payload: Mapping[str, Any]) -> str:
+    """Return the exact finite canonical JSON spelling used by V3 storage."""
+
+    if not isinstance(payload, Mapping):
+        raise TypeError("payload must be a mapping")
+    try:
+        value = json.dumps(
+            dict(payload),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ValueError("payload must contain finite JSON values") from None
+    if _contains_invalid_unicode(value):
+        raise ValueError("payload contains invalid Unicode text")
+    return value
+
+
+def canonical_payload_hash(payload: Mapping[str, Any]) -> str:
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _mapping(value: object, field: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be a mapping")
+    return value
+
+
+def _bounded_int(value: object, field: str, minimum: int, maximum: int) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{field} must be an integer in {minimum}..{maximum}")
+    return value
+
+
+def _bounded_number(
+    value: object,
+    field: str,
+    minimum: float,
+    maximum: float,
+    *,
+    one_decimal: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(f"{field} must be numeric")
+    try:
+        parsed = Decimal(str(value))
+        quantized = parsed.quantize(Decimal("0.1"))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{field} must be finite numeric data") from None
+    if (
+        not parsed.is_finite()
+        or not Decimal(str(minimum)) <= parsed <= Decimal(str(maximum))
+        or (one_decimal and parsed != quantized)
+    ):
+        raise ValueError(f"{field} is outside its bounded range")
+    return float(parsed)
+
+
+def _clean_text(value: object, field: str, maximum: int, *, required: bool) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        value = str(value)
+    try:
+        cleaned = plain_text_from_markup(value)
+    except Exception:
+        cleaned = value
+    cleaned = re.sub(r"\s+", " ", str(cleaned)).strip()
+    if (
+        _contains_invalid_unicode(cleaned)
+        or len(cleaned) > maximum
+        or (required and not cleaned)
+    ):
+        raise ShadowInputError(f"{field} must be bounded valid text")
+    return cleaned
+
+
+def _entry_value(entry: object, *names: str) -> object:
+    for name in names:
+        value = getattr(entry, name, None)
+        if value not in (None, ""):
+            return value
+        getter = getattr(entry, "get", None)
+        if callable(getter):
+            try:
+                value = getter(name)
+            except Exception:
+                value = None
+            if value not in (None, ""):
+                return value
+    return ""
+
+
+def _normalize_source_url(value: object) -> str:
+    raw = _clean_text(value, "entry.link", 4_096, required=True)
+    try:
+        parsed = urlsplit(raw)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError
+        hostname = parsed.hostname.encode("idna").decode("ascii").lower()
+        port = parsed.port
+        default_port = (parsed.scheme.lower() == "http" and port == 80) or (
+            parsed.scheme.lower() == "https" and port == 443
+        )
+        netloc = hostname if not port or default_port else f"{hostname}:{port}"
+        return urlunsplit(
+            (parsed.scheme.lower(), netloc, parsed.path or "/", parsed.query, "")
+        )
+    except (UnicodeError, ValueError):
+        raise ShadowInputError("entry.link must be a safe HTTP URL") from None
+
+
+def _sanitize_baseline(value: object) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        return {}
+    baseline: dict[str, Any] = {}
+    for key, maximum in _BASELINE_TEXT_LIMITS.items():
+        if key not in value or value[key] in (None, ""):
+            continue
+        baseline[key] = _clean_text(
+            value[key], f"baseline.{key}", maximum, required=False
+        )
+    for key, (minimum, maximum) in _BASELINE_NUMBER_LIMITS.items():
+        if key not in value or value[key] is None:
+            continue
+        try:
+            baseline[key] = _bounded_number(
+                value[key], f"baseline.{key}", minimum, maximum
+            )
+        except ValueError:
+            continue
+    return baseline
+
+
+def _shadow_policy(cfg: Mapping[str, Any]) -> dict[str, Any] | None:
+    scoring_v3 = cfg.get("scoring_v3")
+    if not isinstance(scoring_v3, Mapping):
+        return None
+    shadow = scoring_v3.get("shadow")
+    if not isinstance(shadow, Mapping):
+        return None
+    enabled = shadow.get("enabled", False)
+    if type(enabled) is not bool:
+        raise ValueError("scoring_v3.shadow.enabled must be boolean")
+    if not enabled:
+        return None
+    if str(shadow.get("mode") or "") != "shadow":
+        raise ValueError("enabled Scoring V3 must use shadow mode")
+    rate = _bounded_number(shadow.get("sample_rate", 0), "sample_rate", 0, 1)
+    salt = str(shadow.get("sample_salt") or "").strip()
+    if not _SAFE_CODE_RE.fullmatch(salt):
+        raise ValueError("sample_salt must be a bounded safe identifier")
+    return {
+        "sample_rate": rate,
+        "sample_salt": salt,
+        "max_jobs_per_refresh": _bounded_int(
+            shadow.get("max_jobs_per_refresh", 2), "max_jobs_per_refresh", 1, 2
+        ),
+        "lease_seconds": _bounded_int(
+            shadow.get("lease_seconds", 180), "lease_seconds", 1, 3_600
+        ),
+        "retry_delay_seconds": _bounded_int(
+            shadow.get("retry_delay_seconds", 900),
+            "retry_delay_seconds",
+            1,
+            86_400,
+        ),
+        "max_job_attempts": _bounded_int(
+            shadow.get("max_job_attempts", 3), "max_job_attempts", 1, 10
+        ),
+    }
+
+
+def deterministically_sampled(subject_key: str, *, rate: float, salt: str) -> bool:
+    """Select a sticky cohort without Python's process-randomized ``hash``."""
+
+    bounded_rate = _bounded_number(rate, "sample_rate", 0, 1)
+    if bounded_rate <= 0:
+        return False
+    if bounded_rate >= 1:
+        return True
+    if not isinstance(subject_key, str) or not subject_key:
+        raise ValueError("subject_key must not be empty")
+    digest = hashlib.sha256(
+        b"ai-rss-filter-scoring-v3-shadow-sample-v1\0"
+        + salt.encode("utf-8")
+        + b"\0"
+        + subject_key.encode("utf-8")
+    ).digest()
+    bucket = int.from_bytes(digest[:8], "big")
+    cutoff = int(Decimal(str(bounded_rate)) * Decimal(1 << 64))
+    return bucket < cutoff
+
+
+def build_shadow_observation(
+    entry: object,
+    *,
+    cfg: Mapping[str, Any],
+    feed_url: str,
+    reason: str,
+    v2_snapshot: Mapping[str, Any] | None = None,
+    contract_payload: Mapping[str, Any] | None = None,
+) -> ShadowObservation:
+    """Freeze the canonical model input, audit baseline, and decision threshold."""
+
+    semantic = (
+        dict(contract_payload)
+        if contract_payload is not None
+        else canonical_contract_payload(cfg)
+    )
+    title = _clean_text(
+        _entry_value(entry, "_raw_title", "title"), "entry.title", 4_000, required=True
+    )
+    summary = _clean_text(
+        _entry_value(entry, "summary", "description"),
+        "entry.summary",
+        32_000,
+        required=False,
+    )
+    source_url = _normalize_source_url(_entry_value(entry, "link"))
+    published_at = _clean_text(
+        _entry_value(entry, "published", "updated"),
+        "entry.published",
+        128,
+        required=False,
+    )
+    reason_code = str(reason or "").strip()
+    if not _SAFE_CODE_RE.fullmatch(reason_code):
+        raise ShadowInputError("reason must be a bounded safe identifier")
+
+    canonical_feed = canonical_feed_url(dict(cfg), str(feed_url or ""))
+    canonical_feed = _clean_text(
+        canonical_feed, "feed_url", 4_096, required=False
+    )
+    feed_cfg = get_feed_config(dict(cfg), canonical_feed) or {}
+    source_tier = _clean_text(
+        feed_cfg.get("tier", ""), "source_tier", 64, required=False
+    )
+    prompt_key = _clean_text(
+        feed_cfg.get("prompt", ""), "prompt_key", 256, required=False
+    )
+    feed_name = _clean_text(
+        feed_cfg.get("name", ""), "feed_name", 256, required=False
+    )
+
+    default_threshold = _bounded_number(
+        semantic["score_threshold"],
+        "contract.score_threshold",
+        0,
+        10,
+        one_decimal=True,
+    )
+    threshold_source = "contract_default"
+    try:
+        threshold = _bounded_number(
+            get_feed_thresholds(dict(cfg), canonical_feed)["pass"],
+            "feed.pass_threshold",
+            0,
+            10,
+            one_decimal=True,
+        )
+        threshold_source = "feed_pass"
+    except Exception:
+        threshold = default_threshold
+
+    # Only this small trusted context is model-visible.  V2 comparisons and
+    # thresholds are separate audit nodes and never enter ScoringInput.context.
+    model_context = canonical_json(
+        {
+            "prompt_key": prompt_key,
+            "published_at": published_at,
+            "source_tier": source_tier,
+        }
+    )
+    payload = {
+        "schema": semantic["input_schema_version"],
+        "title": title,
+        "summary": summary,
+        "context": model_context,
+        "source_url": source_url,
+        "feed_url": canonical_feed,
+        "feed": feed_name,
+        "prompt_key": prompt_key,
+        "decision_threshold": threshold,
+        "decision_threshold_source": threshold_source,
+        "observation": {"reason": reason_code, "published_at": published_at},
+        "baseline": _sanitize_baseline(v2_snapshot),
+    }
+    subject_key = hashlib.sha256(
+        b"ai-rss-filter-scoring-v3-subject-v1\0" + source_url.encode("utf-8")
+    ).hexdigest()
+    subject_revision = canonical_payload_hash(
+        {
+            "source_url": source_url,
+            "title": title,
+            "summary": summary,
+            "published_at": published_at,
+        }
+    )
+    return ShadowObservation(
+        payload=payload,
+        input_hash=canonical_payload_hash(payload),
+        subject_key=subject_key,
+        subject_revision=subject_revision,
+        decision_threshold=threshold,
+    )
+
+
+@contextmanager
+def _connection_scope(connection: Any | None) -> Iterator[Any]:
+    if connection is not None:
+        yield connection
+        return
+    with get_connection() as conn:
+        yield conn
+
+
+def _error_code(exc: Exception, fallback: str = "shadow_internal_error") -> str:
+    name = type(exc).__name__
+    return name if _SAFE_CODE_RE.fullmatch(name) else fallback
+
+
+def enqueue_shadow_observation(
+    entry: object,
+    *,
+    cfg: Mapping[str, Any],
+    feed_url: str,
+    reason: str,
+    v2_snapshot: Mapping[str, Any] | None = None,
+    connection: Any | None = None,
+) -> dict[str, Any]:
+    """Idempotently enqueue one sampled observation without any V2 mutation."""
+
+    try:
+        policy = _shadow_policy(cfg)
+    except Exception as exc:
+        return {"status": "invalid_config", "error_code": _error_code(exc)}
+    if policy is None:
+        # Intentionally before connection/schema access: disabled means no write.
+        return {"status": "disabled"}
+    try:
+        contract_payload = canonical_contract_payload(cfg)
+    except Exception as exc:
+        return {"status": "invalid_config", "error_code": _error_code(exc)}
+    try:
+        observation = build_shadow_observation(
+            entry,
+            cfg=cfg,
+            feed_url=feed_url,
+            reason=reason,
+            v2_snapshot=v2_snapshot,
+            contract_payload=contract_payload,
+        )
+    except Exception as exc:
+        return {"status": "invalid_input", "error_code": _error_code(exc)}
+    if not deterministically_sampled(
+        observation.subject_key,
+        rate=policy["sample_rate"],
+        salt=policy["sample_salt"],
+    ):
+        return {"status": "not_sampled"}
+
+    try:
+        with _connection_scope(connection) as conn:
+            storage.init_scoring_v3_schema(conn)
+            contract, contract_created = storage.register_contract(
+                conn, contract_payload=contract_payload
+            )
+            request, request_created = storage.ensure_request(
+                conn,
+                contract_id=contract["contract_id"],
+                subject_kind="article",
+                subject_key=observation.subject_key,
+                subject_revision=observation.subject_revision,
+                input_payload=observation.payload,
+                purpose="score",
+                stage="shadow",
+                expected_input_hash=observation.input_hash,
+            )
+            job, job_created = storage.enqueue_shadow_job(
+                conn,
+                request_id=request["request_id"],
+                input_hash=observation.input_hash,
+                max_attempts=policy["max_job_attempts"],
+            )
+        return {
+            "status": "enqueued" if job_created else "already_enqueued",
+            "contract_id": contract["contract_id"],
+            "request_id": request["request_id"],
+            "job_id": job["job_id"],
+            "decision_threshold": observation.decision_threshold,
+            "contract_created": contract_created,
+            "request_created": request_created,
+            "job_created": job_created,
+        }
+    except Exception as exc:
+        logger.warning("Scoring V3 shadow enqueue failed: %s", type(exc).__name__)
+        return {"status": "error", "error_code": _error_code(exc)}
+
+
+def _finish_attempts(
+    conn: Any,
+    *,
+    intents: list[dict[str, Any]],
+    attempts: tuple[Any, ...],
+) -> None:
+    if len(intents) != len(attempts):
+        raise ShadowPersistenceError("attempt intent/result cardinality mismatch")
+    for intent, attempt in zip(intents, attempts):
+        if (
+            intent["phase"] != attempt.phase.value
+            or intent["provider_name"] != attempt.provider_name
+            or intent["model_name"] != attempt.model_name
+        ):
+            raise ShadowPersistenceError("attempt provenance mismatch")
+        storage.finish_attempt(
+            conn,
+            attempt_id=intent["attempt_id"],
+            outcome=attempt.outcome.value,
+            transport_status=attempt.transport_status.value,
+            contract_status=attempt.contract_status.value,
+            response_hash=attempt.response_sha256,
+            error_code=attempt.error_code,
+            latency_ms=attempt.latency_ms,
+            prompt_tokens=attempt.prompt_tokens,
+            completion_tokens=attempt.completion_tokens,
+            total_tokens=attempt.total_tokens,
+            finished_at=max(int(time.time()), int(intent["started_at"])),
+        )
+
+
+def _append_engine_result(
+    conn: Any,
+    *,
+    run_id: str,
+    result: Any,
+    intents: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if result.status in {ScoreStatus.SCORED, ScoreStatus.REJECTED}:
+        if result.components is None:
+            raise ShadowPersistenceError("valid result has no components")
+        kwargs: dict[str, Any] = {
+            "score": result.score,
+            **result.components.as_dict(),
+            "decision_threshold": result.threshold,
+            "tag": result.tag,
+            "logic": result.logic,
+            "sentiment": result.sentiment,
+            "provider_name": result.provider_name,
+            "model_name": result.model_name,
+            "score_path": (
+                "v3_shadow_reviewed" if result.reviewed else "v3_shadow_primary"
+            ),
+            "reason_code": result.reason,
+            "reviewed": result.reviewed,
+        }
+        if result.reviewed:
+            reviewers = [row for row in intents if row["phase"] == "review"]
+            if len(reviewers) != 1:
+                raise ShadowPersistenceError("review provenance is not unique")
+            kwargs.update(
+                reviewer_kind="model",
+                reviewer_name=reviewers[0]["provider_name"],
+                reviewer_attempt_id=reviewers[0]["attempt_id"],
+            )
+        row, _ = storage.append_result(
+            conn, run_id=run_id, status=result.status.value, **kwargs
+        )
+        return row
+    row, _ = storage.append_result(
+        conn,
+        run_id=run_id,
+        status=result.status.value,
+        reason_code=result.reason,
+    )
+    return row
+
+
+def _append_closed_result(
+    conn: Any, *, run_id: str, status: str, reason_code: str
+) -> dict[str, Any]:
+    row, _ = storage.append_result(
+        conn, run_id=run_id, status=status, reason_code=reason_code
+    )
+    return row
+
+
+def _process_claimed_job(
+    conn: Any,
+    *,
+    job: Mapping[str, Any],
+    cfg: Mapping[str, Any],
+    runtime_contract: Mapping[str, Any],
+    scorer: Any | None,
+    policy: Mapping[str, Any],
+) -> str:
+    # Crash recovery: a valid immutable result may have committed immediately
+    # before the previous worker lost its lease/process.  Reuse it instead of
+    # issuing another model call or colliding with one-valid-per-request.
+    existing_valid = storage.get_valid_result_for_request(
+        conn, request_id=job["request_id"]
+    )
+    if existing_valid is not None:
+        storage.complete_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=str(job["lease_token"]),
+            result_id=existing_valid["result_id"],
+        )
+        return "succeeded"
+    run, _ = storage.start_run(
+        conn,
+        request_id=job["request_id"],
+        run_no=int(job["attempt_count"]),
+        run_kind="shadow",
+    )
+    lease_token = str(job["lease_token"])
+    if dict(job["contract_payload"]) != dict(runtime_contract):
+        closed = _append_closed_result(
+            conn,
+            run_id=run["run_id"],
+            status="failed",
+            reason_code="contract_runtime_mismatch",
+        )
+        storage.fail_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=lease_token,
+            result_id=closed["result_id"],
+            error_code="contract_runtime_mismatch",
+        )
+        return "failed"
+
+    input_payload = _mapping(job["input_payload"], "input_payload")
+    try:
+        subject = ScoringInput(
+            title=input_payload["title"],
+            summary=input_payload.get("summary", ""),
+            context=input_payload.get("context", ""),
+        )
+        decision_threshold = _bounded_number(
+            input_payload["decision_threshold"],
+            "decision_threshold",
+            0,
+            10,
+            one_decimal=True,
+        )
+    except Exception:
+        closed = _append_closed_result(
+            conn,
+            run_id=run["run_id"],
+            status="failed",
+            reason_code="invalid_frozen_input",
+        )
+        storage.fail_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=lease_token,
+            result_id=closed["result_id"],
+            error_code="invalid_frozen_input",
+        )
+        return "failed"
+
+    intents: list[dict[str, Any]] = []
+
+    def before_call(phase: Any, provider_name: str, model_name: str) -> None:
+        intent, _ = storage.append_attempt_intent(
+            conn,
+            run_id=run["run_id"],
+            attempt_no=len(intents) + 1,
+            phase=phase.value,
+            executor_kind="model",
+            provider_name=provider_name,
+            model_name=model_name,
+        )
+        intents.append(intent)
+
+    try:
+        engine = build_scoring_v3_engine(
+            cfg,
+            scorer=scorer,
+            before_call=before_call,
+            decision_threshold=decision_threshold,
+        )
+    except ProviderRouteError:
+        closed = _append_closed_result(
+            conn,
+            run_id=run["run_id"],
+            status="failed",
+            reason_code="provider_route_invalid",
+        )
+        storage.fail_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=lease_token,
+            result_id=closed["result_id"],
+            error_code="provider_route_invalid",
+        )
+        return "failed"
+    engine_result = engine.score(subject)
+    _finish_attempts(conn, intents=intents, attempts=engine_result.attempts)
+    persisted = _append_engine_result(
+        conn,
+        run_id=run["run_id"],
+        result=engine_result,
+        intents=intents,
+    )
+    if engine_result.status in {ScoreStatus.SCORED, ScoreStatus.REJECTED}:
+        storage.complete_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=lease_token,
+            result_id=persisted["result_id"],
+        )
+        return "succeeded"
+    if engine_result.status is ScoreStatus.DEFERRED:
+        released = storage.retry_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=lease_token,
+            result_id=persisted["result_id"],
+            error_code=engine_result.reason,
+            retry_at=int(time.time()) + int(policy["retry_delay_seconds"]),
+        )
+        return "failed" if released["status"] == "failed" else "deferred"
+    storage.fail_shadow_job(
+        conn,
+        job_id=job["job_id"],
+        lease_token=lease_token,
+        result_id=persisted["result_id"],
+        error_code=engine_result.reason,
+    )
+    return "failed"
+
+
+def process_shadow_jobs(
+    *,
+    cfg: Mapping[str, Any],
+    scorer: Any | None = None,
+    max_jobs: int | None = None,
+    worker_id: str | None = None,
+    connection: Any | None = None,
+) -> dict[str, Any]:
+    """Process a bounded batch of frozen jobs without advancing V3 current."""
+
+    try:
+        policy = _shadow_policy(cfg)
+    except Exception as exc:
+        return {"status": "invalid_config", "error_code": _error_code(exc)}
+    if policy is None:
+        return {"status": "disabled"}
+    try:
+        runtime_contract = canonical_contract_payload(cfg)
+    except Exception as exc:
+        return {"status": "invalid_config", "error_code": _error_code(exc)}
+    if max_jobs is None:
+        limit = int(policy["max_jobs_per_refresh"])
+    else:
+        try:
+            requested = _bounded_int(max_jobs, "max_jobs", 0, 100)
+        except Exception as exc:
+            return {"status": "invalid_config", "error_code": _error_code(exc)}
+        limit = min(requested, int(policy["max_jobs_per_refresh"]))
+    worker = str(worker_id or f"v3shadow:{os.getpid()}").strip()
+    if not _SAFE_CODE_RE.fullmatch(worker):
+        return {"status": "invalid_config", "error_code": "invalid_worker_id"}
+
+    summary = {
+        "status": "processed",
+        "claimed": 0,
+        "succeeded": 0,
+        "deferred": 0,
+        "failed": 0,
+        "errors": 0,
+    }
+    try:
+        with _connection_scope(connection) as conn:
+            storage.init_scoring_v3_schema(conn)
+            for _ in range(limit):
+                job = storage.claim_shadow_job(
+                    conn,
+                    worker_id=worker,
+                    lease_seconds=int(policy["lease_seconds"]),
+                )
+                if job is None:
+                    break
+                summary["claimed"] += 1
+                try:
+                    outcome = _process_claimed_job(
+                        conn,
+                        job=job,
+                        cfg=cfg,
+                        runtime_contract=runtime_contract,
+                        scorer=scorer,
+                        policy=policy,
+                    )
+                    summary[outcome] += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Scoring V3 shadow job failed internally: %s",
+                        type(exc).__name__,
+                    )
+                    summary["errors"] += 1
+                    # Best effort: create a retryable closed result.  If the
+                    # database itself is unavailable the lease simply expires;
+                    # no mutable V2 state is used as an escape hatch.
+                    try:
+                        run = storage.start_run(
+                            conn,
+                            request_id=job["request_id"],
+                            run_no=int(job["attempt_count"]),
+                            run_kind="shadow",
+                        )[0]
+                        closed = _append_closed_result(
+                            conn,
+                            run_id=run["run_id"],
+                            status="deferred",
+                            reason_code="shadow_internal_error",
+                        )
+                        released = storage.retry_shadow_job(
+                            conn,
+                            job_id=job["job_id"],
+                            lease_token=job["lease_token"],
+                            result_id=closed["result_id"],
+                            error_code="shadow_internal_error",
+                            retry_at=int(time.time())
+                            + int(policy["retry_delay_seconds"]),
+                        )
+                        summary[
+                            "failed" if released["status"] == "failed" else "deferred"
+                        ] += 1
+                    except Exception:
+                        pass
+    except Exception as exc:
+        logger.warning("Scoring V3 shadow batch failed: %s", type(exc).__name__)
+        return {
+            **summary,
+            "status": "error",
+            "error_code": _error_code(exc),
+        }
+    return summary
+
+
+__all__ = [
+    "ShadowInputError",
+    "ShadowObservation",
+    "build_shadow_observation",
+    "canonical_json",
+    "canonical_payload_hash",
+    "deterministically_sampled",
+    "enqueue_shadow_observation",
+    "process_shadow_jobs",
+]

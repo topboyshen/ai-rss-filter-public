@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 
 from db.database import DB
-from db.query_support import article_source_clause, locked_read_connection
+from db.query_support import article_source_clause, locked_read_connection, relevant_article_clause
 from db.event_core import canonical_event_id
 from scoring_provenance import (
     PUBLIC_SCORE_PATHS,
@@ -329,6 +329,7 @@ def _read_candidates(
                 f"IN ({placeholders})"
             )
             public_params.extend(_PUBLIC_INTELLIGENCE_SCORE_PATHS)
+        public_where.append(relevant_article_clause(conn))
         public_params.extend(strategy_params)
         public_params.append(sql_limit)
         sql = (

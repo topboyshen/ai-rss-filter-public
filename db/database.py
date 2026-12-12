@@ -11,6 +11,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from utils.beijing_time import beijing_now
+from core.relevance import is_explicitly_irrelevant
 from typing import Optional, Tuple, List, Dict, Any
 from urllib.parse import quote
 
@@ -2300,6 +2301,8 @@ def _init_llm_call_logs(cursor) -> None:
         ("article_key", "TEXT NOT NULL DEFAULT ''"),
         ("budget_day", "INTEGER"),
         ("cost_known", "INTEGER"),
+        # Older writers can still append estimates without certifying both rates.
+        ("cost_verified", "INTEGER"),
     ):
         _add_column(cursor, "llm_call_logs", column, definition)
     cursor.execute(
@@ -3892,8 +3895,39 @@ def _record_news_processing_signal_hint(link, strategy_version, signal_key) -> N
         logger.warning("[NewsProcessing] signal association skipped", exc_info=False)
 
 
-def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any]) -> bool:
-    """Insert one immutable signal snapshot in the caller's transaction."""
+def _signal_confidence_fields(signal: dict) -> tuple[float, float, float, float | None]:
+    # Score confidence describes the score/threshold decision and must never
+    # be recycled as event-to-security mapping confidence.  Legacy snapshots
+    # without an explicit mapping score remain unknown (0), rather than being
+    # silently assigned a fabricated relationship strength.
+    score_confidence = _finite_float(
+        signal.get("score_confidence", 0.0) or 0.0,
+        "backtest_signal.score_confidence",
+    )
+    score_confidence = max(0.0, min(1.0, score_confidence))
+    mapping_confidence = _finite_float(
+        signal.get("mapping_confidence", 0.0) or 0.0,
+        "backtest_signal.mapping_confidence",
+    )
+    mapping_confidence = max(0.0, min(1.0, mapping_confidence))
+    mapping_relevance = _finite_float(
+        signal.get("mapping_relevance", 0.0) or 0.0,
+        "backtest_signal.mapping_relevance",
+    )
+    mapping_relevance = max(0.0, min(10.0, mapping_relevance))
+    raw_expected_gap = signal.get("expected_gap")
+    expected_gap = (
+        None
+        if raw_expected_gap in (None, "")
+        else _finite_float(raw_expected_gap, "backtest_signal.expected_gap")
+    )
+    if expected_gap is not None and not -100.0 <= expected_gap <= 100.0:
+        raise ValueError("backtest_signal.expected_gap must be in -100..100")
+    return score_confidence, mapping_confidence, mapping_relevance, expected_gap
+
+
+def _normalized_signal_score(signal: Dict[str, Any]) -> tuple[str, str, float, float]:
+    """Validate the immutable article identity and score before observing time."""
     if not isinstance(signal, dict):
         raise TypeError("backtest_signal must be a mapping")
     link = str(signal.get("link") or "").strip()
@@ -3911,13 +3945,157 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
     )
     if not 0.0 <= threshold <= 10.0:
         raise ValueError("backtest_signal.aggregation_threshold must be in 0..10")
-    now = int(time.time())
+    return link, strategy_version, score, threshold
+
+
+def _signal_observation_times(signal: dict, now: int) -> tuple[int, int, int | None]:
+    """Publication time cannot substitute for score availability."""
     scored_at = int(signal.get("scored_at") or now)
     available_at = max(scored_at, int(signal.get("available_at") or scored_at))
     if scored_at <= 0 or available_at <= 0:
         raise ValueError("backtest signal timestamps must be positive")
     raw_published_at = signal.get("published_at")
     published_at = int(raw_published_at) if raw_published_at not in (None, "") else None
+    return scored_at, available_at, published_at
+
+
+def _signal_revision_policy(signal: dict, *, score: float, raw_direction: str) -> tuple[str, str, bool]:
+    """Validate the score path and revision request before reading any predecessor."""
+    score_path = normalize_score_path(signal.get("score_path"))
+    if not is_recognized_score_path(score_path):
+        raise ValueError("backtest_signal.score_path is unsupported")
+    signal_stage = str(
+        signal.get("signal_stage") or score_path or "base"
+    ).strip() or "base"
+    auto_revision = bool(signal.get("auto_revision"))
+    require_insert = bool(signal.get("require_insert"))
+    _validate_safe_neutral_signal_payload(
+        signal,
+        score_path=score_path,
+        score=score,
+        direction=raw_direction,
+    )
+    if require_insert and not auto_revision:
+        raise ValueError("required signal insertion must be an auto revision")
+    if signal_stage == "quality_repair" and not (auto_revision and require_insert):
+        raise ValueError(
+            "quality repair requires an insert-required auto revision"
+        )
+    return score_path, signal_stage, auto_revision
+
+
+def _signal_predecessor(
+    conn: sqlite3.Connection, *, link: str, strategy_version: str,
+    score_path: str, quality_repair: bool,
+) -> sqlite3.Row | None:
+    """Read and validate the latest exact-contract revision in the caller's transaction."""
+    inherited_signal = conn.execute(
+        "SELECT * FROM backtest_signals "
+        "WHERE link = ? AND strategy_version = ? "
+        "ORDER BY available_at DESC, id DESC LIMIT 1",
+        (link, strategy_version),
+    ).fetchone()
+    if inherited_signal is not None:
+        _reject_non_substantive_path_transition(
+            inherited_signal["score_path"],
+            score_path,
+            source="automated revision",
+        )
+        if (
+            str(inherited_signal["score_path"] or "").strip()
+            in NON_SUBSTANTIVE_SCORE_PATHS
+        ):
+            raise EventCoreConflictError(
+                "automated revision cannot inherit a non-substantive score"
+            )
+    if quality_repair and (
+        inherited_signal is None
+        or str(inherited_signal["score_path"] or "") != "quality_quarantine"
+        or str(inherited_signal["signal_stage"] or "") != "quality_quarantine"
+    ):
+        raise EventCoreConflictError(
+            "quality repair requires the latest strategy revision to be quarantined"
+        )
+    return inherited_signal
+
+
+def _quality_revision_identity(
+    conn: sqlite3.Connection, signal: dict, inherited_signal: sqlite3.Row | None,
+) -> tuple[str, int]:
+    """Quality maintenance may only reference the predecessor's frozen event."""
+    if inherited_signal is None:
+        raise EventCoreConflictError(
+            "quality maintenance revision requires a frozen predecessor"
+        )
+    inherited_event_id = str(inherited_signal["event_id"] or "").strip()
+    supplied_event_id = str(signal.get("event_id") or "").strip()
+    if not inherited_event_id or (
+        supplied_event_id and supplied_event_id != inherited_event_id
+    ):
+        raise EventCoreConflictError(
+            "quality maintenance revision changes frozen event identity"
+        )
+    return _current_canonical_event_identity(conn, inherited_event_id)
+
+
+def _frozen_signal_identity(
+    conn: sqlite3.Connection, inherited_signal: sqlite3.Row, resolved_event_id: str,
+) -> tuple[str, int]:
+    # Radar/cache revisions revise a frozen score decision.  A later event
+    # merge changes the read-model root, but must not rewrite the immutable
+    # ledger identity underneath the predecessor's mapping FKs.  Retain the
+    # exact recorded event/version and let canonicalized readers project it
+    # onto the audited merge target.
+    inherited_event_id = str(inherited_signal["event_id"] or "").strip()
+    inherited_event_version = int(inherited_signal["event_version"] or 0)
+    if (
+        not inherited_event_id
+        or inherited_event_version < 1
+        or canonical_event_id(conn, inherited_event_id) != resolved_event_id
+    ):
+        raise EventCoreConflictError(
+            "automated revision conflicts with its frozen event identity"
+        )
+    return inherited_event_id, inherited_event_version
+
+
+def _inherited_signal_mapping_ids(
+    conn: sqlite3.Connection, inherited_signal: sqlite3.Row | None,
+) -> list[str]:
+    # Automated Radar/cache revisions change the score decision, not the
+    # historical asset snapshot.  Copy only a snapshot that was already
+    # frozen.  A legacy predecessor with no rows remains explicitly
+    # unfrozen instead of being guessed from today's mappings.
+    if inherited_signal is None:
+        return []
+    return [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT mapping_id FROM backtest_signal_securities "
+            "WHERE ledger_signal_id = ? ORDER BY mapping_id",
+            (int(inherited_signal["id"]),),
+        ).fetchall()
+    ]
+
+
+def _signal_revision_state(signal: dict, state_payload: str) -> tuple[str, int]:
+    revision_state_key = str(signal.get("revision_state_key") or "").strip()
+    if not revision_state_key:
+        revision_state_key = hashlib.sha256(state_payload.encode("utf-8")).hexdigest()
+    try:
+        revision_seq = int(signal.get("revision_seq") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("backtest_signal.revision_seq must be an integer") from exc
+    if revision_seq < 0:
+        raise ValueError("backtest_signal.revision_seq must be non-negative")
+    return revision_state_key, revision_seq
+
+
+def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any]) -> bool:
+    """Insert one immutable signal snapshot in the caller's transaction."""
+    link, strategy_version, score, threshold = _normalized_signal_score(signal)
+    now = int(time.time())
+    scored_at, available_at, published_at = _signal_observation_times(signal, now)
     event_key = str(signal.get("event_key") or "").strip()
     feed_url = str(signal.get("feed_url") or "").strip()
     raw_direction = str(signal.get("direction") or "中性").strip()
@@ -3929,75 +4107,22 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
     mapping_version = str(signal.get("mapping_version") or "").strip()
     mapped_theme = str(signal.get("mapped_theme") or "").strip()
     backtest_symbol = str(signal.get("backtest_symbol") or "").strip() or None
-    score_path = normalize_score_path(signal.get("score_path"))
-    if not is_recognized_score_path(score_path):
-        raise ValueError("backtest_signal.score_path is unsupported")
-    signal_stage = str(
-        signal.get("signal_stage") or score_path or "base"
-    ).strip() or "base"
-    auto_revision = bool(signal.get("auto_revision"))
-    require_insert = bool(signal.get("require_insert"))
+    score_path, signal_stage, auto_revision = _signal_revision_policy(
+        signal, score=score, raw_direction=raw_direction,
+    )
     quality_repair = signal_stage == "quality_repair"
-    provenance_preserving_revision = bool(
-        auto_revision
-        and signal_stage in {"quality_quarantine", "quality_repair"}
-    )
-    _validate_safe_neutral_signal_payload(
-        signal,
-        score_path=score_path,
-        score=score,
-        direction=raw_direction,
-    )
-    if require_insert and not auto_revision:
-        raise ValueError("required signal insertion must be an auto revision")
-    if quality_repair and not (auto_revision and require_insert):
-        raise ValueError(
-            "quality repair requires an insert-required auto revision"
-        )
+    provenance_preserving_revision = auto_revision and signal_stage in {
+        "quality_quarantine", "quality_repair",
+    }
     inherited_signal = None
     if auto_revision:
-        inherited_signal = conn.execute(
-            "SELECT * FROM backtest_signals "
-            "WHERE link = ? AND strategy_version = ? "
-            "ORDER BY available_at DESC, id DESC LIMIT 1",
-            (link, strategy_version),
-        ).fetchone()
-        if inherited_signal is not None:
-            _reject_non_substantive_path_transition(
-                inherited_signal["score_path"],
-                score_path,
-                source="automated revision",
-            )
-            if (
-                str(inherited_signal["score_path"] or "").strip()
-                in NON_SUBSTANTIVE_SCORE_PATHS
-            ):
-                raise EventCoreConflictError(
-                    "automated revision cannot inherit a non-substantive score"
-                )
-    if quality_repair and (
-        inherited_signal is None
-        or str(inherited_signal["score_path"] or "") != "quality_quarantine"
-        or str(inherited_signal["signal_stage"] or "") != "quality_quarantine"
-    ):
-        raise EventCoreConflictError(
-            "quality repair requires the latest strategy revision to be quarantined"
+        inherited_signal = _signal_predecessor(
+            conn, link=link, strategy_version=strategy_version,
+            score_path=score_path, quality_repair=quality_repair,
         )
     if provenance_preserving_revision:
-        if inherited_signal is None:
-            raise EventCoreConflictError(
-                "quality maintenance revision requires a frozen predecessor"
-            )
-        inherited_event_id = str(inherited_signal["event_id"] or "").strip()
-        supplied_event_id = str(signal.get("event_id") or "").strip()
-        if not inherited_event_id or (
-            supplied_event_id and supplied_event_id != inherited_event_id
-        ):
-            raise EventCoreConflictError(
-                "quality maintenance revision changes frozen event identity"
-            )
-        resolved_event_id, resolved_event_version = (
-            _current_canonical_event_identity(conn, inherited_event_id)
+        resolved_event_id, resolved_event_version = _quality_revision_identity(
+            conn, signal, inherited_signal,
         )
     else:
         resolved_event_id, resolved_event_version = _resolve_article_event(
@@ -4021,22 +4146,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             update_metadata=False,
         )
     if inherited_signal is not None:
-        # Radar/cache revisions revise a frozen score decision.  A later event
-        # merge changes the read-model root, but must not rewrite the immutable
-        # ledger identity underneath the predecessor's mapping FKs.  Retain the
-        # exact recorded event/version and let canonicalized readers project it
-        # onto the audited merge target.
-        inherited_event_id = str(inherited_signal["event_id"] or "").strip()
-        inherited_event_version = int(inherited_signal["event_version"] or 0)
-        if (
-            not inherited_event_id
-            or inherited_event_version < 1
-            or canonical_event_id(conn, inherited_event_id) != resolved_event_id
-        ):
-            raise EventCoreConflictError(
-                "automated revision conflicts with its frozen event identity"
-            )
-        event_id, event_version = inherited_event_id, inherited_event_version
+        event_id, event_version = _frozen_signal_identity(conn, inherited_signal, resolved_event_id)
     else:
         event_id, event_version = resolved_event_id, resolved_event_version
     raw_title = str(
@@ -4066,33 +4176,9 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
     ).strip() or link
     selected = bool(signal.get("selected", score >= threshold))
     is_similarity_copy = bool(signal.get("is_similarity_copy")) or score_path == "similarity"
-    # Score confidence describes the score/threshold decision and must never
-    # be recycled as event-to-security mapping confidence.  Legacy snapshots
-    # without an explicit mapping score remain unknown (0), rather than being
-    # silently assigned a fabricated relationship strength.
-    score_confidence = _finite_float(
-        signal.get("score_confidence", 0.0) or 0.0,
-        "backtest_signal.score_confidence",
+    score_confidence, mapping_confidence, mapping_relevance, expected_gap = (
+        _signal_confidence_fields(signal)
     )
-    score_confidence = max(0.0, min(1.0, score_confidence))
-    mapping_confidence = _finite_float(
-        signal.get("mapping_confidence", 0.0) or 0.0,
-        "backtest_signal.mapping_confidence",
-    )
-    mapping_confidence = max(0.0, min(1.0, mapping_confidence))
-    mapping_relevance = _finite_float(
-        signal.get("mapping_relevance", 0.0) or 0.0,
-        "backtest_signal.mapping_relevance",
-    )
-    mapping_relevance = max(0.0, min(10.0, mapping_relevance))
-    raw_expected_gap = signal.get("expected_gap")
-    expected_gap = (
-        None
-        if raw_expected_gap in (None, "")
-        else _finite_float(raw_expected_gap, "backtest_signal.expected_gap")
-    )
-    if expected_gap is not None and not -100.0 <= expected_gap <= 100.0:
-        raise ValueError("backtest_signal.expected_gap must be in -100..100")
     if quality_repair:
         _validate_quality_repair_predecessor(
             conn,
@@ -4114,25 +4200,12 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         # frozen policy contract.  It cannot silently adopt a newer feed
         # threshold or alter duplicate/canonical semantics.
         threshold = float(inherited_signal["aggregation_threshold"])
-        selected = score >= threshold
+        selected = score >= threshold and not is_explicitly_irrelevant(
+            str(signal.get("event_type") or signal.get("tag") or ""), logic
+        )
         is_similarity_copy = bool(inherited_signal["is_similarity_copy"])
     if auto_revision:
-        # Automated Radar/cache revisions change the score decision, not the
-        # historical asset snapshot.  Copy only a snapshot that was already
-        # frozen.  A legacy predecessor with no rows remains explicitly
-        # unfrozen instead of being guessed from today's mappings.
-        real_mapping_ids = (
-            [
-                str(row[0])
-                for row in conn.execute(
-                    "SELECT mapping_id FROM backtest_signal_securities "
-                    "WHERE ledger_signal_id = ? ORDER BY mapping_id",
-                    (int(inherited_signal["id"]),),
-                ).fetchall()
-            ]
-            if inherited_signal is not None
-            else []
-        )
+        real_mapping_ids = _inherited_signal_mapping_ids(conn, inherited_signal)
     else:
         real_mapping_ids = upsert_real_event_mappings(
             conn,
@@ -4204,15 +4277,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         },
         signal,
     )
-    revision_state_key = str(signal.get("revision_state_key") or "").strip()
-    if not revision_state_key:
-        revision_state_key = hashlib.sha256(state_payload.encode("utf-8")).hexdigest()
-    try:
-        revision_seq = int(signal.get("revision_seq") or 0)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("backtest_signal.revision_seq must be an integer") from exc
-    if revision_seq < 0:
-        raise ValueError("backtest_signal.revision_seq must be non-negative")
+    revision_state_key, revision_seq = _signal_revision_state(signal, state_payload)
     if auto_revision:
         latest = inherited_signal
         if latest and str(latest["revision_state_key"] or "") == revision_state_key:
@@ -5355,6 +5420,8 @@ def _configured_pricing_known(model_name: str) -> bool:
         pricing = (config.cfg or {}).get("llm_pricing", {}) or {}
     except Exception:
         return False
+    if not isinstance(pricing, dict):
+        return False
     price = pricing.get(model_name) or pricing.get(model_name.split("/")[-1])
     return (
         isinstance(price, dict)
@@ -5416,6 +5483,7 @@ def log_llm_call(
     response_mode: str = "",
     format_retry: bool = False,
     usage_status: str = "legacy",
+    cost_known: Optional[bool] = None,
     processing_id: str = "",
     article_key: str = "",
     budget_reservation=None,
@@ -5438,7 +5506,7 @@ def log_llm_call(
         try:
             with get_connection() as conn:
                 stage = "insert"
-                pricing_known = _configured_pricing_known(model_name)
+                pricing_known = cost_known is True or _configured_pricing_known(model_name)
                 recorded_cost, recorded_cost_known = _recorded_estimated_cost(
                     estimated_cost, prompt_tokens, completion_tokens,
                     total_tokens, bounded_usage_status, success, pricing_known,
@@ -5447,8 +5515,8 @@ def log_llm_call(
                     "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
                     "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
                     "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
-                    "format_retry, usage_status, processing_id, article_key, budget_day) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "format_retry, usage_status, processing_id, article_key, budget_day, cost_verified) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         timestamp, purpose, backend_name, model_name,
                         int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
@@ -5459,6 +5527,8 @@ def log_llm_call(
                         bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
                         str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
                         budget_reservation.day if budget_reservation else None,
+                        int(cost_known is True and bounded_usage_status == "complete"
+                            and recorded_cost is not None),
                     ),
                 )
                 stage = "budget"

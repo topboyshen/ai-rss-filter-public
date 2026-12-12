@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from services import webhook_tasks
+from webhook_spool_support import _claim, _clear_owner_memory, _finish
 
 SECRET = "isolated-delivery-signing-secret"
 CONTRACT = "test:durable-delivery-contract"
@@ -177,6 +178,33 @@ def test_repeated_http_delivery_after_memory_loss_uses_one_durable_task(delivery
     assert delivery.calls == []
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_same_body_after_section_rule_change_rejects_before_queue_write(delivery, alias):
+    section = "https://example.invalid/section"
+    delivery.cfg["webhook_shared_section_urls"] = []
+    body = raw_body(entries=[{"id": 42, "title": "Section item", "url": section}])
+    original = receipt(signed_post(delivery, body), body)
+    if alias:
+        body = json.dumps(json.loads(body), indent=2).encode()
+        assert receipt(signed_post(delivery, body), body)["task_digest"] == original["task_digest"]
+    before = {path: path.read_bytes() for path in pending(delivery)}
+    assert len(before) == 1
+    delivery.cfg["webhook_shared_section_urls"] = [section]
+    changed = webhook_tasks.normalize_webhook_delivery(body)
+    assert delivery.webhook._task_digest(changed) != original["task_digest"]
+
+    for _ in range(2):
+        failed = signed_post(delivery, body)
+        assert failed.status_code == 503
+        assert failed.get_json()["error"] == "durable_handoff_unconfirmed"
+    assert {path: path.read_bytes() for path in pending(delivery)} == before
+    current = receipt(signed_post(delivery, body, "/webhook/receipt"), body)
+    assert current["task_digest"] == original["task_digest"]
+    delivery.cfg["webhook_shared_section_urls"] = []
+    assert signed_post(delivery, body).get_json()["status"] == "duplicate"
+    assert delivery.calls == []
+
+
 def test_different_raw_layout_deduplicates_task_without_misattributing_receipt(delivery):
     one = raw_body()
     two = json.dumps(json.loads(one), separators=(",", ":")).encode()
@@ -231,6 +259,57 @@ def test_invalid_empty_delivery_cursor_preserves_claim(delivery, bad_cursor):
     assert not delivery.webhook._complete_spooled_task(path, envelope["digest"], envelope["owner"])
     assert path.exists()
     receipt(signed_post(delivery, body, "/webhook/receipt"), body)
+
+
+def test_deadline_yields_only_after_durable_progress_and_finishes_once(delivery, monkeypatch):
+    webhook = delivery.webhook
+    monkeypatch.setattr(webhook, "_webhook_max_attempts", 2)
+    entries = [json.loads(raw_body(i))["entries"][0] for i in range(5)]
+    body = raw_body(entries=entries)
+    assert signed_post(delivery, body).status_code == 202
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(webhook_tasks, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=time.time,
+    ))
+    process = webhook_tasks.process_entry
+
+    def slow_score(entry, **kwargs):
+        clock.now += webhook_tasks._webhook_task_deadline_seconds + 1
+        return process(entry, **kwargs)
+
+    monkeypatch.setattr(webhook_tasks, "process_entry", slow_score)
+    for index in range(len(entries)):
+        path, envelope = _claim(webhook)
+        assert envelope.get("next_entry_index", 0) == index
+        assert envelope["attempts"] == 1
+        result = webhook._execute_claimed_spooled_task(path, envelope)
+        _finish(webhook, path, envelope, result)
+        _clear_owner_memory(webhook)
+        if index + 1 < len(entries):
+            assert result == webhook._BATCH_DEADLINE_PROGRESS
+            receipt(signed_post(delivery, body, "/webhook/receipt"), body)
+        else:
+            assert result is True
+    assert delivery.calls == [(entry["url"], CONTRACT) for entry in entries]
+    receipt(signed_post(delivery, body, "/webhook/receipt"), body, "completed")
+    assert pending(delivery) == []
+    assert not list((webhook._webhook_spool_dir / "dead-letter").glob("*.json"))
+
+
+def test_deadline_without_progress_still_exhausts_attempts(delivery, monkeypatch):
+    webhook = delivery.webhook
+    monkeypatch.setattr(webhook, "_webhook_max_attempts", 2)
+    monkeypatch.setattr(webhook_tasks, "_webhook_task_deadline_seconds", 0)
+    body = raw_body()
+    assert signed_post(delivery, body).status_code == 202
+    for attempt in (1, 2):
+        path, envelope = _claim(webhook)
+        assert envelope["attempts"] == attempt
+        result = webhook._execute_claimed_spooled_task(path, envelope)
+        assert result is False
+        _finish(webhook, path, envelope, result)
+    assert delivery.calls == [] and pending(delivery) == []
+    receipt(signed_post(delivery, body, "/webhook/receipt"), body, "terminal")
 
 
 def test_real_claim_execute_complete_and_duplicate_query_never_rescore(delivery):

@@ -1,7 +1,7 @@
 """Whole-result checks, including the fixed cutoff and exact-close admission.
 
-The close-admission update changes only wrong-day T+2 article observations and
-the evaluation_at argument passed to control/theme consumers in these fixtures.
+The generic theme label is deliberately unmapped. Result-day adjustment
+changes uncertainty for repeated observations, preserving the call sequence.
 """
 
 from copy import deepcopy
@@ -19,12 +19,12 @@ from services import backtest
 _TZ = ZoneInfo("Asia/Shanghai")
 _NOW = int(datetime(2026, 9, 10, 8, tzinfo=_TZ).timestamp())
 _GOLDEN = {
-    "snapshot": "59395c59fe6dfac8dc2ca657a3455fa6c187645a815cbe6c3ecc079fb763530a",
-    "two_tuple": "59c3997ea3be5be64d17372dc9f323d7f1bf628d74ca7cb90ecc91b99bdbc472",
-    "exploratory_zero": "d046d859e93cc9723086056efd40b163235b60bb4752ac268c1d27dc968fb385",
-    "exploratory_threshold": "c2ded1476b096d58eae773486e91fdd528ca31d64ec4f31d112cba7b4a30a505",
-    "legacy": "e2c1c1e7133628dd3b25b07459aba6ab32197e013ceafbb51e2763aa0dd424f4",
-    "empty": "aabee55191b25a3d6e6e0c9182f553cd494db79d300cb39723e16e318c7454a7",
+    "snapshot": "e73a8ccaf64710c25f770f803949a1967172a59d4546979e59893e384fcaf85e",
+    "two_tuple": "fc09dc238d2f9b919f5f606d8b3ca38740124a0b72abd25d60d3933a9f7172ae",
+    "exploratory_zero": "b9bfb7aad9f7631dc93206a64262eeafc1b2a5bb86e4589bf6686aaa8ba390da",
+    "exploratory_threshold": "6040bd8423211e48aa215bb6d8cdd47d03f2e6b79cf5d09f41de927f8e1aeb23",
+    "legacy": "06a8ad6bd4b00b8060aba546121a6bc306a75b6fce4a46dd2c76b8559848c16a",
+    "empty": "a8d6bdfb489206fb773e1f6d02feacae455b5bec0b10d7a99a835c9f2f767326",
 }
 
 
@@ -141,6 +141,8 @@ def test_run_score_backtest_complete_result_and_side_effect_order(monkeypatch, c
     assert result["mapping_version"] == "mapping:exact"
     assert result["cohort_history"]["archived_selected_signals"] == 12
     assert result["optimization"]["auto_apply"] is False
+    assert result["theme_unknown_samples"] == result["deduped_samples"]
+    assert result["theme_mapping_coverage"] == 0
     for call in calls:
         if call[0] in {"control", "themes"}:
             assert call[2]["evaluation_at"] == _NOW

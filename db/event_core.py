@@ -25,7 +25,7 @@ import unicodedata
 import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 EVENT_MERGE_CONTRACT = "event-merge-snapshot-publisher-v2"
@@ -3142,37 +3142,33 @@ def record_event_mapping_replay(
         return attempts
 
 
-def upsert_event_outcome(
-    conn: sqlite3.Connection,
-    event_id: str,
-    security_id: str,
+class _OutcomeObservation(NamedTuple):
+    horizon: str
+    baseline_at: int
+    measured_at: int
+    signal_ledger_id: int | None
+    signal_available_at: int | None
+    state: str
+
+
+class _OutcomeMapping(NamedTuple):
+    event_id: str
+    security_id: str
+    mapping_id: str
+    revision: int
+    benchmark_security_id: str | None
+
+
+def _outcome_observation(
     *,
-    mapping_id: str,
     horizon: str,
     baseline_at: int,
     measured_at: int,
-    baseline_price: float | None = None,
-    gross_return: float | None = None,
-    benchmark_return: float | None = None,
-    excess_return: float | None = None,
-    mfe: float | None = None,
-    mae: float | None = None,
-    direction_hit: bool | None = None,
-    benchmark_security_id: str | None = None,
-    signal_ledger_id: int | None = None,
-    signal_available_at: int | None = None,
-    observation_state: str = "legacy_unknown",
-    method_version: str,
-    data_version: str,
-    data_quality: float = 1.0,
-    outcome_id: str | None = None,
-    now: int | None = None,
-) -> str:
-    """Append a posterior revision tied to one frozen mapping revision.
-
-    Missing market observations remain SQL ``NULL``; this API never substitutes
-    zeroes for unavailable prices or returns.  Identical payloads are no-ops.
-    """
+    signal_ledger_id: int | None,
+    signal_available_at: int | None,
+    observation_state: str,
+) -> _OutcomeObservation:
+    """Validate dates, observation state and the paired frozen signal identity."""
     horizon_value = _text(horizon, "horizon", required=True, max_length=64)
     baseline_value = _timestamp(baseline_at, "baseline_at")
     measured_value = _timestamp(measured_at, "measured_at")
@@ -3180,9 +3176,8 @@ def upsert_event_outcome(
         raise ValueError("measured_at must be >= baseline_at")
     if signal_ledger_id is None:
         signal_ledger_value = None
-    elif isinstance(signal_ledger_id, bool) or not isinstance(signal_ledger_id, int):
-        raise ValueError("signal_ledger_id must be a positive integer")
-    elif signal_ledger_id < 1:
+    elif (isinstance(signal_ledger_id, bool) or not isinstance(signal_ledger_id, int)
+          or signal_ledger_id < 1):
         raise ValueError("signal_ledger_id must be a positive integer")
     else:
         signal_ledger_value = signal_ledger_id
@@ -3218,19 +3213,341 @@ def upsert_event_outcome(
         raise ValueError(
             "complete observations require frozen signal ledger metadata"
         )
-    baseline_price_value = _optional_real(
-        baseline_price, "baseline_price", 0.000000000001, 1_000_000_000_000
+    return _OutcomeObservation(
+        horizon=horizon_value, baseline_at=baseline_value, measured_at=measured_value,
+        signal_ledger_id=signal_ledger_value, signal_available_at=signal_available_value,
+        state=state_value,
     )
-    gross_value = _optional_real(gross_return, "gross_return", -1, 1_000_000)
-    benchmark_return_value = _optional_real(
-        benchmark_return, "benchmark_return", -1_000_000, 1_000_000
+
+
+def _outcome_uuid(outcome_id: str | None) -> str | None:
+    if outcome_id is None:
+        return None
+    supplied_id = _text(outcome_id, "outcome_id", required=True, max_length=36)
+    try:
+        return str(uuid.UUID(supplied_id))
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("outcome_id must be a UUID") from exc
+
+
+def _resolve_outcome_mapping(
+    conn: sqlite3.Connection,
+    *,
+    event_id: str,
+    security_id: str,
+    mapping_id: str,
+    benchmark_security_id: str | None,
+) -> _OutcomeMapping:
+    """Check canonical ownership while retaining the original mapped event."""
+    canonical_id = canonical_event_id(conn, event_id)
+    security_value = _require_security(conn, security_id)
+    mapping_value = _text(mapping_id, "mapping_id", required=True, max_length=36)
+    mapping_event, mapping_security, mapping_revision = _mapping_row(
+        conn, mapping_value
     )
-    excess_value = _optional_real(
-        excess_return, "excess_return", -1_000_000, 1_000_000
+    if canonical_event_id(conn, mapping_event) != canonical_id:
+        raise EventCoreConflictError("mapping belongs to another canonical event")
+    if mapping_security != security_value:
+        raise EventCoreConflictError("mapping belongs to another security")
+    benchmark_value = (
+        None
+        if benchmark_security_id is None
+        else _require_security(conn, benchmark_security_id)
     )
-    mfe_value = _optional_real(mfe, "mfe", 0, 1_000_000)
-    mae_value = _optional_real(mae, "mae", -1, 0)
-    hit_value = _flag(direction_hit, "direction_hit", optional=True)
+    return _OutcomeMapping(
+        event_id=mapping_event, security_id=security_value, mapping_id=mapping_value,
+        revision=mapping_revision, benchmark_security_id=benchmark_value,
+    )
+
+
+def _require_frozen_outcome_signal(
+    conn: sqlite3.Connection,
+    observation: _OutcomeObservation,
+    mapping: _OutcomeMapping,
+) -> None:
+    # ``event_core.py`` is also loaded as a standalone schema verifier by
+    # the content-addressed restore-drill bundle.  Keep the application-
+    # only provenance dependency at the outcome-write boundary so that
+    # the isolated verifier remains self-contained.
+    from scoring_provenance import (
+        FORMAL_SIGNAL_SCORE_PATHS,
+        normalize_score_path,
+    )
+
+    try:
+        frozen = conn.execute(
+            "SELECT signal.event_id AS signal_event_id, signal.available_at, "
+            "signal.recorded_at, signal.selected, signal.is_similarity_copy, "
+            "signal.score_path, "
+            "signal.event_version, signal.mapping_version AS signal_mapping_version, "
+            "snapshot.event_id AS frozen_event_id, "
+            "snapshot.security_id AS frozen_security_id, "
+            "snapshot.mapping_revision AS frozen_mapping_revision, "
+            "snapshot.signal_available_at AS frozen_available_at, "
+            "snapshot.captured_at, mapping.mapping_version, "
+            "mapping.created_at AS mapping_created_at "
+            "FROM backtest_signals AS signal "
+            "JOIN backtest_signal_securities AS snapshot "
+            "ON snapshot.ledger_signal_id = signal.id "
+            "JOIN event_securities AS mapping ON mapping.mapping_id = snapshot.mapping_id "
+            "AND mapping.event_id = snapshot.event_id "
+            "AND mapping.security_id = snapshot.security_id "
+            "AND mapping.revision = snapshot.mapping_revision "
+            "WHERE signal.id = ? AND snapshot.mapping_id = ?",
+            (observation.signal_ledger_id, mapping.mapping_id),
+        ).fetchone()
+    except sqlite3.DatabaseError as exc:
+        raise EventCoreConflictError(
+            "frozen signal ledger is unavailable"
+        ) from exc
+    if frozen is None:
+        raise EventCoreConflictError(
+            "outcome does not match a frozen signal mapping"
+        )
+    frozen_exact = (
+        str(frozen["signal_event_id"] or "") == mapping.event_id
+        and str(frozen["frozen_event_id"] or "") == mapping.event_id
+        and str(frozen["frozen_security_id"] or "") == mapping.security_id
+        and int(frozen["frozen_mapping_revision"] or 0) == mapping.revision
+        and int(frozen["available_at"] or 0) == observation.signal_available_at
+        and int(frozen["frozen_available_at"] or 0) == observation.signal_available_at
+        and int(frozen["recorded_at"] or 0) == int(frozen["captured_at"] or 0)
+        and int(frozen["mapping_created_at"] or 0)
+        <= int(frozen["captured_at"] or 0)
+        and int(frozen["selected"] or 0) == 1
+        and int(frozen["is_similarity_copy"] or 0) == 0
+        and normalize_score_path(frozen["score_path"])
+        in FORMAL_SIGNAL_SCORE_PATHS
+        and int(frozen["event_version"] or 0) >= 1
+        and str(frozen["signal_mapping_version"] or "")
+        == str(frozen["mapping_version"] or "")
+    )
+    if not frozen_exact:
+        raise EventCoreConflictError(
+            "outcome signal metadata conflicts with its frozen mapping"
+        )
+
+
+def _frozen_price_revision_ids(data_version: str) -> list[str]:
+    if not data_version.startswith(_FROZEN_OUTCOME_DATA_VERSION_PREFIX):
+        raise EventCoreConflictError(
+            "frozen outcome has an invalid price revision contract"
+        )
+    revision_ids = data_version[
+        len(_FROZEN_OUTCOME_DATA_VERSION_PREFIX):
+    ].split(":")
+    try:
+        canonical_revision_ids = [
+            str(uuid.UUID(revision_id)) for revision_id in revision_ids
+        ]
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise EventCoreConflictError(
+            "frozen outcome has an invalid price revision contract"
+        ) from exc
+    if len(canonical_revision_ids) != 4 or canonical_revision_ids != revision_ids:
+        raise EventCoreConflictError(
+            "frozen outcome has an invalid price revision contract"
+        )
+    return canonical_revision_ids
+
+
+def _require_current_outcome_prices(
+    conn: sqlite3.Connection,
+    observation: _OutcomeObservation,
+    *,
+    data_version: str,
+    current_time: int,
+) -> None:
+    canonical_revision_ids = _frozen_price_revision_ids(data_version)
+    placeholders = ", ".join("?" for _ in canonical_revision_ids)
+    try:
+        price_revisions = conn.execute(
+            "SELECT revision.revision_id, revision.source_ts, "
+            "revision.recorded_at, current.revision_id "
+            "FROM future_price_revisions AS revision "
+            "LEFT JOIN future_prices AS current "
+            "ON current.symbol = revision.symbol "
+            "AND current.trade_date = revision.trade_date "
+            f"WHERE revision.revision_id IN ({placeholders})",
+            tuple(canonical_revision_ids),
+        ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        raise EventCoreConflictError(
+            "frozen outcome price revisions are unavailable"
+        ) from exc
+    try:
+        revision_times = {
+            str(row[0]): (int(row[1] or 0), int(row[2]))
+            for row in price_revisions
+        }
+        current_price_revisions = {
+            str(row[0]): str(row[3] or "")
+            for row in price_revisions
+        }
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise EventCoreConflictError(
+            "frozen outcome has invalid price revision timestamps"
+        ) from exc
+    if set(revision_times) != set(canonical_revision_ids) or any(
+        recorded_at <= 0 or recorded_at > current_time
+        for _, recorded_at in revision_times.values()
+    ):
+        raise EventCoreConflictError(
+            "frozen outcome references a missing or future price revision"
+        )
+    # This check executes inside the same IMMEDIATE transaction as
+    # the current-outcome swap.  A calculation read before a market
+    # correction therefore cannot commit after a newer calculation
+    # and become current merely because it ran last.
+    if any(
+        current_price_revisions.get(revision_id) != revision_id
+        for revision_id in canonical_revision_ids
+    ):
+        raise EventCoreConflictError(
+            "frozen outcome price revisions are no longer current"
+        )
+    if (
+        observation.baseline_at > current_time
+        or observation.measured_at > current_time
+        or any(
+            source_ts > current_time
+            for source_ts, _ in revision_times.values()
+        )
+    ):
+        raise EventCoreConflictError(
+            "frozen outcome references future market data"
+        )
+
+
+def _current_outcome_revision(
+    conn: sqlite3.Connection,
+    observation: _OutcomeObservation,
+    mapping: _OutcomeMapping,
+    *,
+    method_version: str,
+    supplied_id: str | None,
+) -> sqlite3.Row | tuple | None:
+    """Resolve the series by natural key and check any explicit ID against it."""
+    if observation.signal_ledger_id is not None:
+        natural = conn.execute(
+            "SELECT outcome_revision_id, outcome_id, baseline_at, measured_at, "
+            "baseline_price, gross_return, benchmark_return, excess_return, mfe, mae, "
+            "direction_hit, benchmark_security_id, data_quality, revision, data_version, "
+            "signal_ledger_id, signal_available_at, observation_state "
+            "FROM event_outcomes WHERE signal_ledger_id = ? AND mapping_id = ? "
+            "AND horizon = ? AND method_version = ? AND is_current = 1",
+            (
+                observation.signal_ledger_id,
+                mapping.mapping_id,
+                observation.horizon,
+                method_version,
+            ),
+        ).fetchone()
+    else:
+        natural = conn.execute(
+            "SELECT outcome_revision_id, outcome_id, baseline_at, measured_at, "
+            "baseline_price, gross_return, benchmark_return, excess_return, mfe, mae, "
+            "direction_hit, benchmark_security_id, data_quality, revision, data_version, "
+            "signal_ledger_id, signal_available_at, observation_state "
+            "FROM event_outcomes WHERE event_id = ? AND security_id = ? AND mapping_id = ? "
+            "AND horizon = ? AND method_version = ? AND signal_ledger_id IS NULL "
+            "AND is_current = 1",
+            (
+                mapping.event_id,
+                mapping.security_id,
+                mapping.mapping_id,
+                observation.horizon,
+                method_version,
+            ),
+        ).fetchone()
+    by_id = None
+    if supplied_id is not None:
+        by_id = conn.execute(
+            "SELECT event_id, security_id, mapping_id, horizon, method_version, "
+            "signal_ledger_id "
+            "FROM event_outcomes WHERE outcome_id = ? LIMIT 1",
+            (supplied_id,),
+        ).fetchone()
+    natural_key = (
+        mapping.event_id, mapping.security_id, mapping.mapping_id, observation.horizon,
+        method_version, observation.signal_ledger_id,
+    )
+    if natural is not None and supplied_id is not None and str(natural[1]) != supplied_id:
+        raise EventCoreConflictError("outcome natural key belongs to another outcome_id")
+    by_id_key = None if by_id is None else (
+        str(by_id[0]),
+        str(by_id[1]),
+        str(by_id[2]),
+        str(by_id[3]),
+        str(by_id[4]),
+        None if by_id[5] is None else int(by_id[5]),
+    )
+    if by_id_key is not None and by_id_key != natural_key:
+        raise EventCoreConflictError("outcome_id belongs to another outcome record")
+    if natural is None and by_id is not None:
+        raise EventCoreConflictError("outcome series has no current revision")
+    return natural
+
+
+def _stored_outcome_values(natural: sqlite3.Row | tuple) -> tuple:
+    """Normalize the current row in the same order as the candidate payload."""
+    def _maybe_float(value: object) -> float | None:
+        return None if value is None else float(value)
+
+    return (
+        int(natural[2]), int(natural[3]), _maybe_float(natural[4]),
+        _maybe_float(natural[5]), _maybe_float(natural[6]), _maybe_float(natural[7]),
+        _maybe_float(natural[8]), _maybe_float(natural[9]), natural[10], natural[11],
+        float(natural[12]), str(natural[14]), natural[15], natural[16], str(natural[17]),
+    )
+
+
+def upsert_event_outcome(
+    conn: sqlite3.Connection,
+    event_id: str,
+    security_id: str,
+    *,
+    mapping_id: str,
+    horizon: str,
+    baseline_at: int,
+    measured_at: int,
+    baseline_price: float | None = None,
+    gross_return: float | None = None,
+    benchmark_return: float | None = None,
+    excess_return: float | None = None,
+    mfe: float | None = None,
+    mae: float | None = None,
+    direction_hit: bool | None = None,
+    benchmark_security_id: str | None = None,
+    signal_ledger_id: int | None = None,
+    signal_available_at: int | None = None,
+    observation_state: str = "legacy_unknown",
+    method_version: str,
+    data_version: str,
+    data_quality: float = 1.0,
+    outcome_id: str | None = None,
+    now: int | None = None,
+) -> str:
+    """Append a posterior revision tied to one frozen mapping revision.
+
+    Missing market observations remain SQL ``NULL``; this API never substitutes
+    zeroes for unavailable prices or returns.  Identical payloads are no-ops.
+    """
+    observation = _outcome_observation(
+        horizon=horizon, baseline_at=baseline_at, measured_at=measured_at,
+        signal_ledger_id=signal_ledger_id, signal_available_at=signal_available_at,
+        observation_state=observation_state,
+    )
+    measurements = (
+        observation.baseline_at, observation.measured_at,
+        _optional_real(baseline_price, "baseline_price", 0.000000000001, 1_000_000_000_000),
+        _optional_real(gross_return, "gross_return", -1, 1_000_000),
+        _optional_real(benchmark_return, "benchmark_return", -1_000_000, 1_000_000),
+        _optional_real(excess_return, "excess_return", -1_000_000, 1_000_000),
+        _optional_real(mfe, "mfe", 0, 1_000_000),
+        _optional_real(mae, "mae", -1, 0),
+        _flag(direction_hit, "direction_hit", optional=True),
+    )
     method_value = _text(
         method_version, "method_version", required=True, max_length=255
     )
@@ -3239,278 +3556,38 @@ def upsert_event_outcome(
     )
     quality_value = _real(data_quality, "data_quality", 0, 1)
     current_time = _now(now)
-    supplied_id = (
-        None
-        if outcome_id is None
-        else _text(outcome_id, "outcome_id", required=True, max_length=36)
-    )
-    if supplied_id is not None:
-        try:
-            supplied_id = str(uuid.UUID(supplied_id))
-        except (ValueError, AttributeError) as exc:
-            raise ValueError("outcome_id must be a UUID") from exc
+    supplied_id = _outcome_uuid(outcome_id)
 
     with _atomic(conn):
-        canonical_id = canonical_event_id(conn, event_id)
-        security_value = _require_security(conn, security_id)
-        mapping_value = _text(mapping_id, "mapping_id", required=True, max_length=36)
-        mapping_event, mapping_security, mapping_revision = _mapping_row(
-            conn, mapping_value
+        mapping = _resolve_outcome_mapping(
+            conn, event_id=event_id, security_id=security_id, mapping_id=mapping_id,
+            benchmark_security_id=benchmark_security_id,
         )
-        if canonical_event_id(conn, mapping_event) != canonical_id:
-            raise EventCoreConflictError("mapping belongs to another canonical event")
-        if mapping_security != security_value:
-            raise EventCoreConflictError("mapping belongs to another security")
-        benchmark_value = (
-            None
-            if benchmark_security_id is None
-            else _require_security(conn, benchmark_security_id)
-        )
-        if signal_ledger_value is not None:
-            # ``event_core.py`` is also loaded as a standalone schema verifier by
-            # the content-addressed restore-drill bundle.  Keep the application-
-            # only provenance dependency at the outcome-write boundary so that
-            # the isolated verifier remains self-contained.
-            from scoring_provenance import (
-                FORMAL_SIGNAL_SCORE_PATHS,
-                normalize_score_path,
-            )
-
-            try:
-                frozen = conn.execute(
-                    "SELECT signal.event_id AS signal_event_id, signal.available_at, "
-                    "signal.recorded_at, signal.selected, signal.is_similarity_copy, "
-                    "signal.score_path, "
-                    "signal.event_version, signal.mapping_version AS signal_mapping_version, "
-                    "snapshot.event_id AS frozen_event_id, "
-                    "snapshot.security_id AS frozen_security_id, "
-                    "snapshot.mapping_revision AS frozen_mapping_revision, "
-                    "snapshot.signal_available_at AS frozen_available_at, "
-                    "snapshot.captured_at, mapping.mapping_version, "
-                    "mapping.created_at AS mapping_created_at "
-                    "FROM backtest_signals AS signal "
-                    "JOIN backtest_signal_securities AS snapshot "
-                    "ON snapshot.ledger_signal_id = signal.id "
-                    "JOIN event_securities AS mapping ON mapping.mapping_id = snapshot.mapping_id "
-                    "AND mapping.event_id = snapshot.event_id "
-                    "AND mapping.security_id = snapshot.security_id "
-                    "AND mapping.revision = snapshot.mapping_revision "
-                    "WHERE signal.id = ? AND snapshot.mapping_id = ?",
-                    (signal_ledger_value, mapping_value),
-                ).fetchone()
-            except sqlite3.DatabaseError as exc:
-                raise EventCoreConflictError(
-                    "frozen signal ledger is unavailable"
-                ) from exc
-            if frozen is None:
-                raise EventCoreConflictError(
-                    "outcome does not match a frozen signal mapping"
-                )
-            frozen_exact = (
-                str(frozen["signal_event_id"] or "") == mapping_event
-                and str(frozen["frozen_event_id"] or "") == mapping_event
-                and str(frozen["frozen_security_id"] or "") == security_value
-                and int(frozen["frozen_mapping_revision"] or 0) == mapping_revision
-                and int(frozen["available_at"] or 0) == signal_available_value
-                and int(frozen["frozen_available_at"] or 0) == signal_available_value
-                and int(frozen["recorded_at"] or 0) == int(frozen["captured_at"] or 0)
-                and int(frozen["mapping_created_at"] or 0)
-                <= int(frozen["captured_at"] or 0)
-                and int(frozen["selected"] or 0) == 1
-                and int(frozen["is_similarity_copy"] or 0) == 0
-                and normalize_score_path(frozen["score_path"])
-                in FORMAL_SIGNAL_SCORE_PATHS
-                and int(frozen["event_version"] or 0) >= 1
-                and str(frozen["signal_mapping_version"] or "")
-                == str(frozen["mapping_version"] or "")
-            )
-            if not frozen_exact:
-                raise EventCoreConflictError(
-                    "outcome signal metadata conflicts with its frozen mapping"
-                )
+        if observation.signal_ledger_id is not None:
+            _require_frozen_outcome_signal(conn, observation, mapping)
             if method_value == _FROZEN_OUTCOME_METHOD_VERSION:
-                if not data_value.startswith(_FROZEN_OUTCOME_DATA_VERSION_PREFIX):
-                    raise EventCoreConflictError(
-                        "frozen outcome has an invalid price revision contract"
-                    )
-                revision_ids = data_value[
-                    len(_FROZEN_OUTCOME_DATA_VERSION_PREFIX):
-                ].split(":")
-                try:
-                    canonical_revision_ids = [
-                        str(uuid.UUID(revision_id)) for revision_id in revision_ids
-                    ]
-                except (AttributeError, TypeError, ValueError) as exc:
-                    raise EventCoreConflictError(
-                        "frozen outcome has an invalid price revision contract"
-                    ) from exc
-                if len(canonical_revision_ids) != 4 or canonical_revision_ids != revision_ids:
-                    raise EventCoreConflictError(
-                        "frozen outcome has an invalid price revision contract"
-                    )
-                placeholders = ", ".join("?" for _ in canonical_revision_ids)
-                try:
-                    price_revisions = conn.execute(
-                        "SELECT revision.revision_id, revision.source_ts, "
-                        "revision.recorded_at, current.revision_id "
-                        "FROM future_price_revisions AS revision "
-                        "LEFT JOIN future_prices AS current "
-                        "ON current.symbol = revision.symbol "
-                        "AND current.trade_date = revision.trade_date "
-                        f"WHERE revision.revision_id IN ({placeholders})",
-                        tuple(canonical_revision_ids),
-                    ).fetchall()
-                except sqlite3.DatabaseError as exc:
-                    raise EventCoreConflictError(
-                        "frozen outcome price revisions are unavailable"
-                    ) from exc
-                try:
-                    revision_times = {
-                        str(row[0]): (int(row[1] or 0), int(row[2]))
-                        for row in price_revisions
-                    }
-                    current_price_revisions = {
-                        str(row[0]): str(row[3] or "")
-                        for row in price_revisions
-                    }
-                except (TypeError, ValueError, OverflowError) as exc:
-                    raise EventCoreConflictError(
-                        "frozen outcome has invalid price revision timestamps"
-                    ) from exc
-                if set(revision_times) != set(canonical_revision_ids) or any(
-                    recorded_at <= 0 or recorded_at > current_time
-                    for _, recorded_at in revision_times.values()
-                ):
-                    raise EventCoreConflictError(
-                        "frozen outcome references a missing or future price revision"
-                    )
-                # This check executes inside the same IMMEDIATE transaction as
-                # the current-outcome swap.  A calculation read before a market
-                # correction therefore cannot commit after a newer calculation
-                # and become current merely because it ran last.
-                if any(
-                    current_price_revisions.get(revision_id) != revision_id
-                    for revision_id in canonical_revision_ids
-                ):
-                    raise EventCoreConflictError(
-                        "frozen outcome price revisions are no longer current"
-                    )
-                if (
-                    baseline_value > current_time
-                    or measured_value > current_time
-                    or any(
-                        source_ts > current_time
-                        for source_ts, _ in revision_times.values()
-                    )
-                ):
-                    raise EventCoreConflictError(
-                        "frozen outcome references future market data"
-                    )
-            natural = conn.execute(
-                "SELECT outcome_revision_id, outcome_id, baseline_at, measured_at, "
-                "baseline_price, gross_return, benchmark_return, excess_return, mfe, mae, "
-                "direction_hit, benchmark_security_id, data_quality, revision, data_version, "
-                "signal_ledger_id, signal_available_at, observation_state "
-                "FROM event_outcomes WHERE signal_ledger_id = ? AND mapping_id = ? "
-                "AND horizon = ? AND method_version = ? AND is_current = 1",
-                (
-                    signal_ledger_value,
-                    mapping_value,
-                    horizon_value,
-                    method_value,
-                ),
-            ).fetchone()
-        else:
-            natural = conn.execute(
-                "SELECT outcome_revision_id, outcome_id, baseline_at, measured_at, "
-                "baseline_price, gross_return, benchmark_return, excess_return, mfe, mae, "
-                "direction_hit, benchmark_security_id, data_quality, revision, data_version, "
-                "signal_ledger_id, signal_available_at, observation_state "
-                "FROM event_outcomes WHERE event_id = ? AND security_id = ? AND mapping_id = ? "
-                "AND horizon = ? AND method_version = ? AND signal_ledger_id IS NULL "
-                "AND is_current = 1",
-                (
-                    mapping_event,
-                    security_value,
-                    mapping_value,
-                    horizon_value,
-                    method_value,
-                ),
-            ).fetchone()
-        by_id = None
-        if supplied_id is not None:
-            by_id = conn.execute(
-                "SELECT event_id, security_id, mapping_id, horizon, method_version, "
-                "signal_ledger_id "
-                "FROM event_outcomes WHERE outcome_id = ? LIMIT 1",
-                (supplied_id,),
-            ).fetchone()
-        natural_key = (
-            mapping_event, security_value, mapping_value, horizon_value,
-            method_value, signal_ledger_value,
+                _require_current_outcome_prices(
+                    conn, observation, data_version=data_value, current_time=current_time,
+                )
+        natural = _current_outcome_revision(
+            conn, observation, mapping, method_version=method_value, supplied_id=supplied_id,
         )
-        if natural is not None and supplied_id is not None and str(natural[1]) != supplied_id:
-            raise EventCoreConflictError("outcome natural key belongs to another outcome_id")
-        by_id_key = None if by_id is None else (
-            str(by_id[0]),
-            str(by_id[1]),
-            str(by_id[2]),
-            str(by_id[3]),
-            str(by_id[4]),
-            None if by_id[5] is None else int(by_id[5]),
-        )
-        if by_id_key is not None and by_id_key != natural_key:
-            raise EventCoreConflictError("outcome_id belongs to another outcome record")
-
         if natural is None:
-            if by_id is not None:
-                raise EventCoreConflictError("outcome series has no current revision")
             resolved_id = supplied_id or _new_uuid()
-            revision_id = _new_uuid()
-            conn.execute(
-                "INSERT INTO event_outcomes "
-                "(outcome_revision_id, outcome_id, event_id, security_id, mapping_id, "
-                "mapping_revision, signal_ledger_id, signal_available_at, observation_state, "
-                "horizon, baseline_at, measured_at, baseline_price, "
-                "gross_return, benchmark_return, excess_return, mfe, mae, direction_hit, "
-                "benchmark_security_id, method_version, data_version, data_quality, revision, "
-                "is_current, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)",
-                (
-                    revision_id, resolved_id, mapping_event, security_value, mapping_value,
-                    mapping_revision, signal_ledger_value, signal_available_value, state_value,
-                    horizon_value, baseline_value, measured_value,
-                    baseline_price_value, gross_value, benchmark_return_value, excess_value,
-                    mfe_value, mae_value, hit_value, benchmark_value, method_value, data_value,
-                    quality_value, current_time,
-                ),
+            next_revision = 1
+        else:
+            resolved_id = str(natural[1])
+            desired = (
+                *measurements, mapping.benchmark_security_id, quality_value, data_value,
+                observation.signal_ledger_id, observation.signal_available_at, observation.state,
             )
-            return resolved_id
-
-        resolved_id = str(natural[1])
-        desired = (
-            baseline_value, measured_value, baseline_price_value, gross_value,
-            benchmark_return_value, excess_value, mfe_value, mae_value,
-            hit_value, benchmark_value, quality_value, data_value, signal_ledger_value,
-            signal_available_value, state_value,
-        )
-        def _maybe_float(value: object) -> float | None:
-            return None if value is None else float(value)
-
-        existing = (
-            int(natural[2]), int(natural[3]), _maybe_float(natural[4]),
-            _maybe_float(natural[5]), _maybe_float(natural[6]), _maybe_float(natural[7]),
-            _maybe_float(natural[8]), _maybe_float(natural[9]), natural[10], natural[11],
-            float(natural[12]), str(natural[14]), natural[15], natural[16], str(natural[17]),
-        )
-        if desired == existing:
-            return resolved_id
-
-        next_revision = int(natural[13]) + 1
-        conn.execute(
-            "UPDATE event_outcomes SET is_current = 0 WHERE outcome_revision_id = ?",
-            (str(natural[0]),),
-        )
+            if desired == _stored_outcome_values(natural):
+                return resolved_id
+            next_revision = int(natural[13]) + 1
+            conn.execute(
+                "UPDATE event_outcomes SET is_current = 0 WHERE outcome_revision_id = ?",
+                (str(natural[0]),),
+            )
         conn.execute(
             "INSERT INTO event_outcomes "
             "(outcome_revision_id, outcome_id, event_id, security_id, mapping_id, "
@@ -3521,10 +3598,10 @@ def upsert_event_outcome(
             "is_current, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
             "?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
             (
-                _new_uuid(), resolved_id, mapping_event, security_value, mapping_value,
-                mapping_revision, signal_ledger_value, signal_available_value, state_value,
-                horizon_value, *desired[:10], method_value, data_value,
-                quality_value, next_revision, current_time,
+                _new_uuid(), resolved_id, mapping.event_id, mapping.security_id, mapping.mapping_id,
+                mapping.revision, observation.signal_ledger_id, observation.signal_available_at,
+                observation.state, observation.horizon, *measurements, mapping.benchmark_security_id,
+                method_value, data_value, quality_value, next_revision, current_time,
             ),
         )
         return resolved_id

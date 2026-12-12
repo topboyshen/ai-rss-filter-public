@@ -68,6 +68,8 @@ def selected(path, patterns):
     "scripts/legacy_feed_guard.py", "tests/test_legacy_feed_guard.py",
     "scripts/legacy_frozen_witness.py", "tests/test_legacy_frozen_witness.py",
     "scripts/legacy_manual_ingress.py", "tests/test_legacy_manual_ingress.py",
+    "scripts/legacy_pid_watch.py", "tests/test_legacy_pid_watch.py",
+    "ops/systemd/legacy-window/ai-rss-legacy-watch.service",
     "scripts/legacy_producer_control.py", "tests/test_legacy_producer_control.py",
     "scripts/legacy_webhook_ingress.py", "tests/test_legacy_webhook_ingress.py",
     "scripts/legacy_window_supervisor.py", "tests/test_legacy_window_supervisor.py",

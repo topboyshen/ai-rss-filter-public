@@ -1,0 +1,2330 @@
+"""Fail-closed SQLite storage for the isolated Scoring V3 pipeline.
+
+The schema is additive and deliberately has no foreign keys, triggers, or
+write APIs aimed at the V2 cache, event, backtest, outbox, or notification
+tables.  Scoring contracts, frozen requests, runs, attempt intents, attempt
+outcomes, and results are append-only.  Only the current projection and the
+operational shadow queue are mutable.
+
+Raw provider response text is intentionally not representable in this schema.
+Attempt outcomes retain only a SHA-256 digest plus bounded telemetry.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any, Iterator, Mapping
+
+
+SCHEMA_VERSION = 1
+
+MAX_CONTRACT_PAYLOAD_BYTES = 32 * 1024
+MAX_INPUT_PAYLOAD_BYTES = 64 * 1024
+
+_TENTH = Decimal("0.1")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,127}$")
+_VALID_RESULT_STATUSES = frozenset({"scored", "rejected"})
+_ALL_RESULT_STATUSES = _VALID_RESULT_STATUSES | {"deferred", "failed"}
+_RUN_KINDS = frozenset({"shadow", "replay", "serving", "manual"})
+_SUBJECT_KINDS = frozenset({"article", "event"})
+_PHASES = frozenset({"primary", "review"})
+_EXECUTOR_KINDS = frozenset({"model", "rule", "human"})
+_OUTCOMES = frozenset({"succeeded", "deferred", "failed"})
+_TRANSPORT_STATUSES = frozenset(
+    {"response_received", "transport_failed", "not_sent"}
+)
+_CONTRACT_STATUSES = frozenset({"valid", "invalid", "not_checked"})
+_SENTIMENTS = frozenset({"\u770b\u591a", "\u770b\u7a7a", "\u4e2d\u6027"})
+
+
+class ScoringV3SchemaError(RuntimeError):
+    """Raised when the installed V3 schema is absent, partial, or changed."""
+
+
+class ScoringV3ConflictError(RuntimeError):
+    """Raised for immutable identity, lease fencing, or projection CAS conflicts."""
+
+
+def _hex_check(column: str) -> str:
+    return f"length({column}) = 64 AND {column} NOT GLOB '*[^0-9a-f]*'"
+
+
+def _tenth_check(column: str) -> str:
+    return f"abs(({column}) * 10.0 - round(({column}) * 10.0)) < 0.000001"
+
+
+_TABLE_DDL: dict[str, str] = {
+    "scoring_v3_contracts": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_contracts (
+            contract_id TEXT NOT NULL PRIMARY KEY CHECK ({_hex_check('contract_id')}),
+            contract_payload TEXT NOT NULL CHECK (
+                length(CAST(contract_payload AS BLOB)) BETWEEN 2 AND
+                    {MAX_CONTRACT_PAYLOAD_BYTES} AND
+                scoring_v3_is_canonical_json(contract_payload) = 1 AND
+                contract_id = scoring_v3_sha256(contract_payload)
+            ),
+            created_at INTEGER NOT NULL CHECK (created_at >= 0)
+        ) STRICT
+    """,
+    "scoring_v3_requests": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_requests (
+            request_id TEXT NOT NULL PRIMARY KEY CHECK ({_hex_check('request_id')}),
+            idempotency_key TEXT NOT NULL UNIQUE CHECK (
+                {_hex_check('idempotency_key')}
+            ),
+            contract_id TEXT NOT NULL REFERENCES scoring_v3_contracts(contract_id)
+                ON DELETE RESTRICT,
+            subject_kind TEXT NOT NULL CHECK (subject_kind IN ('article', 'event')),
+            subject_key TEXT NOT NULL CHECK (
+                subject_key = trim(subject_key) AND
+                length(subject_key) BETWEEN 1 AND 2048
+            ),
+            subject_revision TEXT NOT NULL CHECK (
+                {_hex_check('subject_revision')}
+            ),
+            input_hash TEXT NOT NULL CHECK ({_hex_check('input_hash')}),
+            input_payload TEXT NOT NULL CHECK (
+                length(CAST(input_payload AS BLOB)) BETWEEN 2 AND
+                    {MAX_INPUT_PAYLOAD_BYTES} AND
+                scoring_v3_is_valid_input(input_payload) = 1 AND
+                input_hash = scoring_v3_sha256(input_payload)
+            ),
+            purpose TEXT NOT NULL CHECK (
+                purpose = trim(purpose) AND length(purpose) BETWEEN 1 AND 64
+            ),
+            stage TEXT NOT NULL CHECK (
+                stage = trim(stage) AND length(stage) BETWEEN 1 AND 64
+            ),
+            requested_at INTEGER NOT NULL CHECK (requested_at >= 0),
+            UNIQUE (
+                contract_id, subject_kind, subject_key, subject_revision,
+                input_hash, purpose, stage
+            )
+        ) STRICT
+    """,
+    "scoring_v3_runs": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_runs (
+            run_id TEXT NOT NULL PRIMARY KEY CHECK ({_hex_check('run_id')}),
+            request_id TEXT NOT NULL REFERENCES scoring_v3_requests(request_id)
+                ON DELETE RESTRICT,
+            run_no INTEGER NOT NULL CHECK (run_no >= 1),
+            run_kind TEXT NOT NULL CHECK (
+                run_kind IN ('shadow', 'replay', 'serving', 'manual')
+            ),
+            started_at INTEGER NOT NULL CHECK (started_at >= 0),
+            created_at INTEGER NOT NULL CHECK (created_at >= started_at),
+            UNIQUE (request_id, run_no)
+        ) STRICT
+    """,
+    "scoring_v3_attempts": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_attempts (
+            attempt_id TEXT NOT NULL PRIMARY KEY CHECK ({_hex_check('attempt_id')}),
+            run_id TEXT NOT NULL REFERENCES scoring_v3_runs(run_id)
+                ON DELETE RESTRICT,
+            attempt_no INTEGER NOT NULL CHECK (attempt_no >= 1),
+            phase TEXT NOT NULL CHECK (phase IN ('primary', 'review')),
+            executor_kind TEXT NOT NULL CHECK (
+                executor_kind IN ('model', 'rule', 'human')
+            ),
+            provider_name TEXT NOT NULL CHECK (
+                provider_name = trim(provider_name) AND
+                length(provider_name) BETWEEN 1 AND 128
+            ),
+            model_name TEXT NOT NULL CHECK (
+                model_name = trim(model_name) AND length(model_name) <= 128
+            ),
+            started_at INTEGER NOT NULL CHECK (started_at >= 0),
+            created_at INTEGER NOT NULL CHECK (created_at >= started_at),
+            UNIQUE (run_id, attempt_no)
+        ) STRICT
+    """,
+    "scoring_v3_attempt_outcomes": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_attempt_outcomes (
+            outcome_id TEXT NOT NULL PRIMARY KEY CHECK ({_hex_check('outcome_id')}),
+            attempt_id TEXT NOT NULL UNIQUE REFERENCES scoring_v3_attempts(attempt_id)
+                ON DELETE RESTRICT,
+            outcome TEXT NOT NULL CHECK (
+                outcome IN ('succeeded', 'deferred', 'failed')
+            ),
+            transport_status TEXT NOT NULL CHECK (
+                transport_status IN ('response_received', 'transport_failed', 'not_sent')
+            ),
+            contract_status TEXT NOT NULL CHECK (
+                contract_status IN ('valid', 'invalid', 'not_checked')
+            ),
+            finished_at INTEGER NOT NULL CHECK (finished_at >= 0),
+            latency_ms INTEGER NOT NULL CHECK (latency_ms BETWEEN 0 AND 3600000),
+            prompt_tokens INTEGER NOT NULL CHECK (
+                prompt_tokens BETWEEN 0 AND 100000000
+            ),
+            completion_tokens INTEGER NOT NULL CHECK (
+                completion_tokens BETWEEN 0 AND 100000000
+            ),
+            total_tokens INTEGER NOT NULL CHECK (
+                total_tokens BETWEEN 0 AND 100000000 AND
+                total_tokens >= prompt_tokens + completion_tokens
+            ),
+            response_hash TEXT NOT NULL CHECK (
+                response_hash = '' OR ({_hex_check('response_hash')})
+            ),
+            error_code TEXT NOT NULL CHECK (length(error_code) <= 128),
+            created_at INTEGER NOT NULL CHECK (created_at >= finished_at),
+            CHECK (
+                (outcome = 'succeeded' AND
+                    transport_status = 'response_received' AND
+                    contract_status = 'valid' AND
+                    length(response_hash) = 64 AND error_code = '') OR
+                (outcome = 'deferred' AND length(trim(error_code)) > 0 AND (
+                    (transport_status = 'transport_failed' AND
+                        contract_status = 'not_checked' AND response_hash = '') OR
+                    (transport_status = 'response_received' AND
+                        contract_status = 'invalid' AND
+                        (length(response_hash) = 64 OR
+                         (response_hash = '' AND error_code = 'non_text_response')))
+                )) OR
+                (outcome = 'failed' AND transport_status = 'not_sent' AND
+                    contract_status = 'not_checked' AND response_hash = '' AND
+                    length(trim(error_code)) > 0)
+            )
+        ) STRICT
+    """,
+    "scoring_v3_results": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_results (
+            result_id TEXT NOT NULL PRIMARY KEY CHECK ({_hex_check('result_id')}),
+            request_id TEXT NOT NULL REFERENCES scoring_v3_requests(request_id)
+                ON DELETE RESTRICT,
+            run_id TEXT NOT NULL UNIQUE REFERENCES scoring_v3_runs(run_id)
+                ON DELETE RESTRICT,
+            status TEXT NOT NULL CHECK (
+                status IN ('scored', 'rejected', 'deferred', 'failed')
+            ),
+            score REAL,
+            relevance REAL,
+            materiality REAL,
+            timeliness REAL,
+            reliability REAL,
+            decision_threshold REAL,
+            tag TEXT NOT NULL CHECK (length(tag) <= 10),
+            logic TEXT NOT NULL CHECK (length(logic) <= 80),
+            sentiment TEXT NOT NULL CHECK (length(sentiment) <= 10),
+            provider_name TEXT NOT NULL CHECK (length(provider_name) <= 128),
+            model_name TEXT NOT NULL CHECK (length(model_name) <= 128),
+            score_path TEXT NOT NULL CHECK (length(score_path) <= 128),
+            reason_code TEXT NOT NULL CHECK (length(reason_code) <= 128),
+            reviewed INTEGER NOT NULL CHECK (reviewed IN (0, 1)),
+            reviewer_kind TEXT CHECK (
+                reviewer_kind IS NULL OR reviewer_kind IN ('model', 'rule', 'human')
+            ),
+            reviewer_name TEXT CHECK (
+                reviewer_name IS NULL OR
+                (reviewer_name = trim(reviewer_name) AND
+                 length(reviewer_name) BETWEEN 1 AND 128)
+            ),
+            reviewer_attempt_id TEXT REFERENCES scoring_v3_attempts(attempt_id)
+                ON DELETE RESTRICT,
+            created_at INTEGER NOT NULL CHECK (created_at >= 0),
+            CHECK (
+                (status IN ('scored', 'rejected') AND
+                    score IS NOT NULL AND relevance IS NOT NULL AND
+                    materiality IS NOT NULL AND timeliness IS NOT NULL AND
+                    reliability IS NOT NULL AND decision_threshold IS NOT NULL AND
+                    score BETWEEN 0 AND 10 AND relevance BETWEEN 0 AND 3 AND
+                    materiality BETWEEN 0 AND 3 AND timeliness BETWEEN 0 AND 2 AND
+                    reliability BETWEEN 0 AND 2 AND
+                    decision_threshold BETWEEN 0 AND 10 AND
+                    {_tenth_check('score')} AND {_tenth_check('relevance')} AND
+                    {_tenth_check('materiality')} AND {_tenth_check('timeliness')} AND
+                    {_tenth_check('reliability')} AND
+                    {_tenth_check('decision_threshold')} AND
+                    abs(score - round(
+                        relevance + materiality + timeliness + reliability, 1
+                    )) < 0.000001 AND
+                    ((status = 'scored' AND score >= decision_threshold) OR
+                     (status = 'rejected' AND score < decision_threshold)) AND
+                    length(trim(tag)) BETWEEN 1 AND 10 AND
+                    length(trim(logic)) BETWEEN 1 AND 80 AND
+                    length(trim(sentiment)) BETWEEN 1 AND 10 AND
+                    length(trim(provider_name)) BETWEEN 1 AND 128 AND
+                    length(trim(model_name)) BETWEEN 1 AND 128 AND
+                    length(trim(score_path)) BETWEEN 1 AND 128 AND
+                    length(trim(reason_code)) BETWEEN 1 AND 128 AND
+                    ((reviewed = 0 AND reviewer_kind IS NULL AND
+                        reviewer_name IS NULL AND reviewer_attempt_id IS NULL) OR
+                     (reviewed = 1 AND reviewer_kind IS NOT NULL AND
+                        reviewer_name = provider_name AND
+                        reviewer_attempt_id IS NOT NULL))) OR
+                (status IN ('deferred', 'failed') AND score IS NULL AND
+                    relevance IS NULL AND materiality IS NULL AND
+                    timeliness IS NULL AND reliability IS NULL AND
+                    decision_threshold IS NULL AND tag = '' AND logic = '' AND
+                    sentiment = '' AND provider_name = '' AND model_name = '' AND
+                    score_path = '' AND length(trim(reason_code)) BETWEEN 1 AND 128 AND
+                    reviewed = 0 AND reviewer_kind IS NULL AND
+                    reviewer_name IS NULL AND reviewer_attempt_id IS NULL)
+            )
+        ) STRICT
+    """,
+    "scoring_v3_current": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_current (
+            subject_kind TEXT NOT NULL CHECK (subject_kind IN ('article', 'event')),
+            subject_key TEXT NOT NULL CHECK (
+                subject_key = trim(subject_key) AND
+                length(subject_key) BETWEEN 1 AND 2048
+            ),
+            purpose TEXT NOT NULL CHECK (
+                purpose = trim(purpose) AND length(purpose) BETWEEN 1 AND 64
+            ),
+            stage TEXT NOT NULL CHECK (
+                stage = trim(stage) AND length(stage) BETWEEN 1 AND 64
+            ),
+            subject_revision TEXT NOT NULL CHECK ({_hex_check('subject_revision')}),
+            contract_id TEXT NOT NULL REFERENCES scoring_v3_contracts(contract_id)
+                ON DELETE RESTRICT,
+            request_id TEXT NOT NULL REFERENCES scoring_v3_requests(request_id)
+                ON DELETE RESTRICT,
+            result_id TEXT NOT NULL UNIQUE REFERENCES scoring_v3_results(result_id)
+                ON DELETE RESTRICT,
+            requested_at INTEGER NOT NULL CHECK (requested_at >= 0),
+            projection_version INTEGER NOT NULL CHECK (projection_version >= 1),
+            updated_at INTEGER NOT NULL CHECK (updated_at >= requested_at),
+            PRIMARY KEY (subject_kind, subject_key, purpose, stage)
+        ) STRICT
+    """,
+    "scoring_v3_shadow_jobs": f"""
+        CREATE TABLE IF NOT EXISTS scoring_v3_shadow_jobs (
+            job_id TEXT NOT NULL PRIMARY KEY CHECK ({_hex_check('job_id')}),
+            idempotency_key TEXT NOT NULL UNIQUE CHECK (
+                {_hex_check('idempotency_key')}
+            ),
+            request_id TEXT NOT NULL UNIQUE REFERENCES scoring_v3_requests(request_id)
+                ON DELETE RESTRICT,
+            input_hash TEXT NOT NULL CHECK ({_hex_check('input_hash')}),
+            last_result_id TEXT REFERENCES scoring_v3_results(result_id)
+                ON DELETE RESTRICT,
+            status TEXT NOT NULL CHECK (
+                status IN ('queued', 'leased', 'retry_wait', 'succeeded', 'failed')
+            ),
+            priority INTEGER NOT NULL CHECK (priority BETWEEN -100 AND 100),
+            attempt_count INTEGER NOT NULL CHECK (attempt_count >= 0),
+            max_attempts INTEGER NOT NULL CHECK (max_attempts BETWEEN 1 AND 100),
+            available_at INTEGER NOT NULL CHECK (available_at >= 0),
+            lease_owner TEXT,
+            lease_token TEXT,
+            lease_expires_at INTEGER,
+            last_error TEXT NOT NULL CHECK (length(last_error) <= 512),
+            created_at INTEGER NOT NULL CHECK (created_at >= 0),
+            updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+            completed_at INTEGER CHECK (
+                completed_at IS NULL OR completed_at >= created_at
+            ),
+            CHECK (attempt_count <= max_attempts),
+            CHECK (
+                (status = 'queued' AND last_result_id IS NULL AND
+                    lease_owner IS NULL AND lease_token IS NULL AND
+                    lease_expires_at IS NULL AND completed_at IS NULL AND
+                    last_error = '') OR
+                (status = 'leased' AND
+                    length(trim(lease_owner)) BETWEEN 1 AND 128 AND
+                    length(lease_token) = 32 AND
+                    lease_token NOT GLOB '*[^0-9a-f]*' AND
+                    lease_expires_at > updated_at AND completed_at IS NULL AND
+                    last_error = '') OR
+                (status = 'retry_wait' AND last_result_id IS NOT NULL AND
+                    lease_owner IS NULL AND lease_token IS NULL AND
+                    lease_expires_at IS NULL AND completed_at IS NULL AND
+                    length(trim(last_error)) > 0) OR
+                (status = 'succeeded' AND last_result_id IS NOT NULL AND
+                    lease_owner IS NULL AND lease_token IS NULL AND
+                    lease_expires_at IS NULL AND completed_at IS NOT NULL AND
+                    last_error = '') OR
+                (status = 'failed' AND lease_owner IS NULL AND
+                    lease_token IS NULL AND lease_expires_at IS NULL AND
+                    completed_at IS NOT NULL AND length(trim(last_error)) > 0)
+            )
+        ) STRICT
+    """,
+}
+
+
+_INDEX_DDL: dict[str, str] = {
+    "scoring_v3_results_one_valid_per_request": """
+        CREATE UNIQUE INDEX IF NOT EXISTS scoring_v3_results_one_valid_per_request
+        ON scoring_v3_results(request_id)
+        WHERE status IN ('scored', 'rejected')
+    """,
+    "scoring_v3_runs_request_order": """
+        CREATE INDEX IF NOT EXISTS scoring_v3_runs_request_order
+        ON scoring_v3_runs(request_id, run_no)
+    """,
+    "scoring_v3_attempts_run_order": """
+        CREATE INDEX IF NOT EXISTS scoring_v3_attempts_run_order
+        ON scoring_v3_attempts(run_id, attempt_no)
+    """,
+    "scoring_v3_shadow_jobs_claim": """
+        CREATE INDEX IF NOT EXISTS scoring_v3_shadow_jobs_claim
+        ON scoring_v3_shadow_jobs(
+            status, available_at, priority DESC, created_at, job_id
+        )
+    """,
+}
+
+
+def _immutable_triggers(table: str, label: str) -> dict[str, str]:
+    return {
+        f"{table}_no_update": f"""
+            CREATE TRIGGER IF NOT EXISTS {table}_no_update
+            BEFORE UPDATE ON {table}
+            BEGIN
+                SELECT RAISE(ABORT, 'scoring v3 {label} are immutable');
+            END
+        """,
+        f"{table}_no_delete": f"""
+            CREATE TRIGGER IF NOT EXISTS {table}_no_delete
+            BEFORE DELETE ON {table}
+            BEGIN
+                SELECT RAISE(ABORT, 'scoring v3 {label} are immutable');
+            END
+        """,
+    }
+
+
+_TRIGGER_DDL: dict[str, str] = {}
+for _immutable_table, _immutable_label in (
+    ("scoring_v3_contracts", "contracts"),
+    ("scoring_v3_requests", "requests"),
+    ("scoring_v3_runs", "runs"),
+    ("scoring_v3_attempts", "attempt intents"),
+    ("scoring_v3_attempt_outcomes", "attempt outcomes"),
+    ("scoring_v3_results", "results"),
+):
+    _TRIGGER_DDL.update(_immutable_triggers(_immutable_table, _immutable_label))
+
+_TRIGGER_DDL.update(
+    {
+        "scoring_v3_attempt_outcomes_insert_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_attempt_outcomes_insert_guard
+            BEFORE INSERT ON scoring_v3_attempt_outcomes
+            WHEN NOT EXISTS (
+                SELECT 1 FROM scoring_v3_attempts AS attempt
+                WHERE attempt.attempt_id = NEW.attempt_id
+                  AND NEW.finished_at >= attempt.started_at
+                  AND NEW.created_at >= attempt.created_at
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'scoring v3 outcome conflicts with attempt');
+            END
+        """,
+        "scoring_v3_results_run_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_results_run_guard
+            BEFORE INSERT ON scoring_v3_results
+            WHEN NOT EXISTS (
+                SELECT 1 FROM scoring_v3_runs AS run
+                WHERE run.run_id = NEW.run_id
+                  AND run.request_id = NEW.request_id
+                  AND NEW.created_at >= run.started_at
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'scoring v3 result conflicts with run');
+            END
+        """,
+        "scoring_v3_results_valid_attempt_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_results_valid_attempt_guard
+            BEFORE INSERT ON scoring_v3_results
+            WHEN NEW.status IN ('scored', 'rejected') AND NOT EXISTS (
+                SELECT 1
+                FROM scoring_v3_attempts AS attempt
+                JOIN scoring_v3_attempt_outcomes AS outcome
+                  ON outcome.attempt_id = attempt.attempt_id
+                WHERE attempt.run_id = NEW.run_id
+                  AND ((NEW.reviewed = 0 AND attempt.phase = 'primary') OR
+                       (NEW.reviewed = 1 AND attempt.phase = 'review'))
+                  AND attempt.provider_name = NEW.provider_name
+                  AND attempt.model_name = NEW.model_name
+                  AND outcome.outcome = 'succeeded'
+                  AND outcome.transport_status = 'response_received'
+                  AND outcome.contract_status = 'valid'
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'valid scoring v3 result lacks a valid primary attempt');
+            END
+        """,
+        "scoring_v3_results_reviewer_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_results_reviewer_guard
+            BEFORE INSERT ON scoring_v3_results
+            WHEN NEW.reviewed = 1 AND NOT EXISTS (
+                SELECT 1
+                FROM scoring_v3_attempts AS attempt
+                JOIN scoring_v3_attempt_outcomes AS outcome
+                  ON outcome.attempt_id = attempt.attempt_id
+                WHERE attempt.attempt_id = NEW.reviewer_attempt_id
+                  AND attempt.run_id = NEW.run_id
+                  AND attempt.phase = 'review'
+                  AND attempt.executor_kind = NEW.reviewer_kind
+                  AND attempt.provider_name = NEW.reviewer_name
+                  AND attempt.provider_name = NEW.provider_name
+                  AND attempt.model_name = NEW.model_name
+                  AND outcome.outcome = 'succeeded'
+                  AND outcome.transport_status = 'response_received'
+                  AND outcome.contract_status = 'valid'
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'scoring v3 reviewer provenance is invalid');
+            END
+        """,
+        "scoring_v3_current_insert_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_current_insert_guard
+            BEFORE INSERT ON scoring_v3_current
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM scoring_v3_results AS result
+                JOIN scoring_v3_requests AS request
+                  ON request.request_id = result.request_id
+                WHERE result.result_id = NEW.result_id
+                  AND result.status IN ('scored', 'rejected')
+                  AND request.request_id = NEW.request_id
+                  AND request.contract_id = NEW.contract_id
+                  AND request.subject_kind = NEW.subject_kind
+                  AND request.subject_key = NEW.subject_key
+                  AND request.subject_revision = NEW.subject_revision
+                  AND request.purpose = NEW.purpose
+                  AND request.stage = NEW.stage
+                  AND request.requested_at = NEW.requested_at
+                  AND NEW.projection_version = 1
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'current scoring v3 pointer requires a valid result');
+            END
+        """,
+        "scoring_v3_current_update_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_current_update_guard
+            BEFORE UPDATE ON scoring_v3_current
+            WHEN NEW.subject_kind <> OLD.subject_kind
+              OR NEW.subject_key <> OLD.subject_key
+              OR NEW.purpose <> OLD.purpose
+              OR NEW.stage <> OLD.stage
+              OR NEW.result_id = OLD.result_id
+              OR NEW.projection_version <> OLD.projection_version + 1
+              OR NEW.requested_at < OLD.requested_at
+              OR NEW.updated_at < OLD.updated_at
+              OR NOT EXISTS (
+                    SELECT 1
+                    FROM scoring_v3_results AS result
+                    JOIN scoring_v3_requests AS request
+                      ON request.request_id = result.request_id
+                    WHERE result.result_id = NEW.result_id
+                      AND result.status IN ('scored', 'rejected')
+                      AND request.request_id = NEW.request_id
+                      AND request.contract_id = NEW.contract_id
+                      AND request.subject_kind = NEW.subject_kind
+                      AND request.subject_key = NEW.subject_key
+                      AND request.subject_revision = NEW.subject_revision
+                      AND request.purpose = NEW.purpose
+                      AND request.stage = NEW.stage
+                      AND request.requested_at = NEW.requested_at
+                )
+            BEGIN
+                SELECT RAISE(ABORT, 'invalid scoring v3 current transition');
+            END
+        """,
+        "scoring_v3_current_no_delete": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_current_no_delete
+            BEFORE DELETE ON scoring_v3_current
+            BEGIN
+                SELECT RAISE(ABORT, 'scoring v3 current pointers cannot be deleted');
+            END
+        """,
+        "scoring_v3_shadow_jobs_insert_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_shadow_jobs_insert_guard
+            BEFORE INSERT ON scoring_v3_shadow_jobs
+            WHEN NOT EXISTS (
+                SELECT 1 FROM scoring_v3_requests AS request
+                WHERE request.request_id = NEW.request_id
+                  AND request.input_hash = NEW.input_hash
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'shadow job input conflicts with request');
+            END
+        """,
+        "scoring_v3_shadow_jobs_identity_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_shadow_jobs_identity_guard
+            BEFORE UPDATE ON scoring_v3_shadow_jobs
+            WHEN NEW.job_id <> OLD.job_id
+              OR NEW.idempotency_key <> OLD.idempotency_key
+              OR NEW.request_id <> OLD.request_id
+              OR NEW.input_hash <> OLD.input_hash
+              OR NEW.priority <> OLD.priority
+              OR NEW.max_attempts <> OLD.max_attempts
+              OR NEW.created_at <> OLD.created_at
+            BEGIN
+                SELECT RAISE(ABORT, 'shadow job identity is immutable');
+            END
+        """,
+        "scoring_v3_shadow_jobs_result_guard": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_shadow_jobs_result_guard
+            BEFORE UPDATE ON scoring_v3_shadow_jobs
+            WHEN NEW.last_result_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM scoring_v3_results AS result
+                WHERE result.result_id = NEW.last_result_id
+                  AND result.request_id = NEW.request_id
+                  AND (
+                    (NEW.status = 'succeeded' AND
+                        result.status IN ('scored', 'rejected')) OR
+                    (NEW.status IN ('retry_wait', 'leased') AND
+                        result.status = 'deferred') OR
+                    (NEW.status = 'failed' AND
+                        result.status IN ('deferred', 'failed'))
+                  )
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'shadow job result is incompatible');
+            END
+        """,
+        "scoring_v3_shadow_jobs_no_delete": """
+            CREATE TRIGGER IF NOT EXISTS scoring_v3_shadow_jobs_no_delete
+            BEFORE DELETE ON scoring_v3_shadow_jobs
+            BEGIN
+                SELECT RAISE(ABORT, 'scoring v3 shadow jobs cannot be deleted');
+            END
+        """,
+    }
+)
+
+
+_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "scoring_v3_contracts": ("contract_id", "contract_payload", "created_at"),
+    "scoring_v3_requests": (
+        "request_id", "idempotency_key", "contract_id", "subject_kind",
+        "subject_key", "subject_revision", "input_hash", "input_payload",
+        "purpose", "stage", "requested_at",
+    ),
+    "scoring_v3_runs": (
+        "run_id", "request_id", "run_no", "run_kind", "started_at", "created_at",
+    ),
+    "scoring_v3_attempts": (
+        "attempt_id", "run_id", "attempt_no", "phase", "executor_kind",
+        "provider_name", "model_name", "started_at", "created_at",
+    ),
+    "scoring_v3_attempt_outcomes": (
+        "outcome_id", "attempt_id", "outcome", "transport_status",
+        "contract_status", "finished_at", "latency_ms", "prompt_tokens",
+        "completion_tokens", "total_tokens", "response_hash", "error_code",
+        "created_at",
+    ),
+    "scoring_v3_results": (
+        "result_id", "request_id", "run_id", "status", "score", "relevance",
+        "materiality", "timeliness", "reliability", "decision_threshold", "tag",
+        "logic", "sentiment", "provider_name", "model_name", "score_path",
+        "reason_code", "reviewed", "reviewer_kind", "reviewer_name",
+        "reviewer_attempt_id", "created_at",
+    ),
+    "scoring_v3_current": (
+        "subject_kind", "subject_key", "purpose", "stage", "subject_revision",
+        "contract_id", "request_id", "result_id", "requested_at",
+        "projection_version", "updated_at",
+    ),
+    "scoring_v3_shadow_jobs": (
+        "job_id", "idempotency_key", "request_id", "input_hash",
+        "last_result_id", "status", "priority", "attempt_count", "max_attempts",
+        "available_at", "lease_owner", "lease_token", "lease_expires_at",
+        "last_error", "created_at", "updated_at", "completed_at",
+    ),
+}
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("non-standard JSON constant")
+
+
+def _has_invalid_unicode(value: str) -> bool:
+    return "\ufffd" in value or any(
+        0xD800 <= ord(character) <= 0xDFFF for character in value
+    )
+
+
+def _utf8_bytes(value: str, field: str) -> bytes:
+    if _has_invalid_unicode(value):
+        raise ValueError(f"{field} contains invalid Unicode scalar values")
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{field} is not valid UTF-8 text") from None
+
+
+def _canonical_dump(payload: Mapping[str, Any]) -> str:
+    try:
+        value = dict(payload)
+        encoded = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ValueError("payload must contain only finite JSON values") from None
+    if _has_invalid_unicode(encoded):
+        raise ValueError("payload contains invalid Unicode scalar values")
+    try:
+        decoded = json.loads(encoded, parse_constant=_reject_json_constant)
+    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+        raise ValueError("payload is not valid JSON") from None
+    if not isinstance(decoded, dict):
+        raise ValueError("payload must be a JSON object")
+    return encoded
+
+
+def _validate_input_object(payload: Mapping[str, Any]) -> None:
+    title = payload.get("title")
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or len(title) > 4_000
+        or "\ufffd" in title
+    ):
+        raise ValueError("input_payload.title must be bounded valid text")
+    for key, maximum in (
+        ("summary", 32_000),
+        ("context", 32_000),
+        ("feed", 4_096),
+        ("feed_url", 4_096),
+        ("source_url", 4_096),
+        ("prompt_key", 256),
+    ):
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, str) or len(value) > maximum or "\ufffd" in value:
+                raise ValueError(f"input_payload.{key} must be bounded valid text")
+
+
+def _canonical_payload(
+    payload: Mapping[str, Any], field: str, *, maximum_bytes: int, is_input: bool
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"{field} must be a mapping")
+    encoded = _canonical_dump(payload)
+    if not 2 <= len(_utf8_bytes(encoded, field)) <= maximum_bytes:
+        raise ValueError(f"{field} exceeds its canonical byte limit")
+    decoded = json.loads(encoded, parse_constant=_reject_json_constant)
+    if not decoded:
+        raise ValueError(f"{field} must not be empty")
+    if is_input:
+        _validate_input_object(decoded)
+    return encoded, decoded
+
+
+def _sql_sha256(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return hashlib.sha256(_utf8_bytes(value, "SQL text")).hexdigest()
+    except ValueError:
+        return None
+
+
+def _sql_is_canonical_json(value: object) -> int:
+    if not isinstance(value, str):
+        return 0
+    try:
+        parsed = json.loads(value, parse_constant=_reject_json_constant)
+        if not isinstance(parsed, dict) or not parsed or _has_invalid_unicode(value):
+            return 0
+        return int(_canonical_dump(parsed) == value)
+    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+        return 0
+
+
+def _sql_is_valid_input(value: object) -> int:
+    if _sql_is_canonical_json(value) != 1:
+        return 0
+    try:
+        parsed = json.loads(str(value), parse_constant=_reject_json_constant)
+        _validate_input_object(parsed)
+    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+        return 0
+    return 1
+
+
+def _prepare_connection(conn: sqlite3.Connection) -> None:
+    if not isinstance(conn, sqlite3.Connection):
+        raise TypeError("conn must be a sqlite3.Connection")
+    conn.create_function("scoring_v3_sha256", 1, _sql_sha256, deterministic=True)
+    conn.create_function(
+        "scoring_v3_is_canonical_json", 1, _sql_is_canonical_json, deterministic=True
+    )
+    conn.create_function(
+        "scoring_v3_is_valid_input", 1, _sql_is_valid_input, deterministic=True
+    )
+
+
+def _require_runtime_pragmas(conn: sqlite3.Connection) -> None:
+    foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+    recursive_triggers = int(conn.execute("PRAGMA recursive_triggers").fetchone()[0])
+    if foreign_keys != 1 or recursive_triggers != 1:
+        raise ScoringV3SchemaError(
+            "Scoring V3 requires PRAGMA foreign_keys=ON and recursive_triggers=ON"
+        )
+
+
+def _normalize_schema_sql(value: object) -> str:
+    text = str(value or "").strip().lower()
+    text = re.sub(r"\bif\s+not\s+exists\s+", "", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s*([(),=<>+*])\s*", r"\1", text)
+    return text.rstrip(";")
+
+
+def _expected_objects() -> dict[tuple[str, str], str]:
+    objects: dict[tuple[str, str], str] = {}
+    objects.update({("table", name): sql for name, sql in _TABLE_DDL.items()})
+    objects.update({("index", name): sql for name, sql in _INDEX_DDL.items()})
+    objects.update({("trigger", name): sql for name, sql in _TRIGGER_DDL.items()})
+    return objects
+
+
+def verify_scoring_v3_schema(conn: sqlite3.Connection) -> None:
+    """Verify exact V3 tables, columns, indexes, and triggers."""
+
+    _prepare_connection(conn)
+    _require_runtime_pragmas(conn)
+    expected = _expected_objects()
+    rows = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE (name LIKE 'scoring_v3_%' OR tbl_name LIKE 'scoring_v3_%') "
+        "AND name NOT LIKE 'sqlite_autoindex_%'"
+    ).fetchall()
+    actual = {(str(row[0]), str(row[1])): str(row[3] or "") for row in rows}
+    if set(actual) != set(expected):
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        raise ScoringV3SchemaError(
+            f"Scoring V3 schema object mismatch; missing={missing}, extra={extra}"
+        )
+    for key, expected_sql in expected.items():
+        if _normalize_schema_sql(actual[key]) != _normalize_schema_sql(expected_sql):
+            raise ScoringV3SchemaError(f"Scoring V3 schema SQL mismatch for {key[1]}")
+    for table, expected_columns in _TABLE_COLUMNS.items():
+        actual_columns = tuple(
+            str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        )
+        if actual_columns != expected_columns:
+            raise ScoringV3SchemaError(
+                f"Scoring V3 columns mismatch for {table}: {actual_columns}"
+            )
+
+
+def scoring_v3_schema_installed(conn: sqlite3.Connection) -> bool:
+    """Return False for an empty DB; verify and return True for an installed schema."""
+
+    _prepare_connection(conn)
+    _require_runtime_pragmas(conn)
+    count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE name LIKE 'scoring_v3_%' OR tbl_name LIKE 'scoring_v3_%'"
+        ).fetchone()[0]
+    )
+    if count == 0:
+        return False
+    verify_scoring_v3_schema(conn)
+    return True
+
+
+@contextmanager
+def _transaction(
+    conn: sqlite3.Connection, label: str, *, immediate: bool = False
+) -> Iterator[None]:
+    _prepare_connection(conn)
+    _require_runtime_pragmas(conn)
+    if conn.in_transaction:
+        savepoint = f"scoring_v3_{label}_{uuid.uuid4().hex}"
+        conn.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield
+        except BaseException:
+            conn.execute(f"ROLLBACK TO {savepoint}")
+            conn.execute(f"RELEASE {savepoint}")
+            raise
+        else:
+            conn.execute(f"RELEASE {savepoint}")
+        return
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+def init_scoring_v3_schema(conn: sqlite3.Connection) -> None:
+    """Install the exact additive V3 schema or fail on any partial predecessor."""
+
+    with _transaction(conn, "schema", immediate=True):
+        for sql in _TABLE_DDL.values():
+            conn.execute(sql)
+        for sql in _INDEX_DDL.values():
+            conn.execute(sql)
+        for sql in _TRIGGER_DDL.values():
+            conn.execute(sql)
+    verify_scoring_v3_schema(conn)
+
+
+def _canonical_hash(namespace: str, payload: Mapping[str, Any]) -> str:
+    encoded = _utf8_bytes(_canonical_dump(payload), "hash payload")
+    digest = hashlib.sha256()
+    digest.update(namespace.encode("ascii"))
+    digest.update(b"\0")
+    digest.update(encoded)
+    return digest.hexdigest()
+
+
+def _hex64(value: object, field: str) -> str:
+    if not isinstance(value, str) or _HEX64_RE.fullmatch(value) is None:
+        raise ValueError(f"{field} must be a lowercase SHA-256 digest")
+    return value
+
+
+def _text(
+    value: object, field: str, *, minimum: int = 0, maximum: int
+) -> str:
+    if not isinstance(value, str) or not minimum <= len(value) <= maximum:
+        raise ValueError(f"{field} must contain {minimum}..{maximum} characters")
+    if _has_invalid_unicode(value):
+        raise ValueError(f"{field} contains invalid Unicode scalar values")
+    return value
+
+
+def _trimmed_text(value: object, field: str, *, maximum: int) -> str:
+    text = _text(value, field, minimum=1, maximum=maximum)
+    if text != text.strip():
+        raise ValueError(f"{field} must not have surrounding whitespace")
+    return text
+
+
+def _plain_text(value: object, field: str, *, maximum: int) -> str:
+    text = _trimmed_text(value, field, maximum=maximum)
+    if "```" in text or any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+        raise ValueError(f"{field} must be bounded plain text")
+    return text
+
+
+def _code(value: object, field: str, *, allow_empty: bool = False) -> str:
+    if allow_empty and value == "":
+        return ""
+    if not isinstance(value, str) or _SAFE_CODE_RE.fullmatch(value) is None:
+        raise ValueError(f"{field} must be a bounded safe identifier")
+    return value
+
+
+def _model(value: object, field: str, *, allow_empty: bool = False) -> str:
+    if allow_empty and value == "":
+        return ""
+    if not isinstance(value, str) or _SAFE_MODEL_RE.fullmatch(value) is None:
+        raise ValueError(f"{field} must be a bounded safe model identifier")
+    return value
+
+
+def _integer(
+    value: object, field: str, *, minimum: int = 0, maximum: int | None = None
+) -> int:
+    if type(value) is not int or value < minimum or (
+        maximum is not None and value > maximum
+    ):
+        ceiling = "unbounded" if maximum is None else str(maximum)
+        raise ValueError(f"{field} must be an integer in {minimum}..{ceiling}")
+    return value
+
+
+def _tenth_number(
+    value: object,
+    field: str,
+    *,
+    minimum: Decimal,
+    maximum: Decimal,
+    require_tenth: bool,
+) -> tuple[float, Decimal]:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(f"{field} must be numeric")
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{field} must be numeric") from None
+    if not parsed.is_finite() or not minimum <= parsed <= maximum:
+        raise ValueError(f"{field} must be in {minimum}..{maximum}")
+    normalized = parsed.quantize(_TENTH, rounding=ROUND_HALF_UP)
+    if require_tenth and parsed != normalized:
+        raise ValueError(f"{field} must have at most one decimal place")
+    return float(normalized), normalized
+
+
+def _row(cursor: sqlite3.Cursor) -> dict[str, Any] | None:
+    value = cursor.fetchone()
+    if value is None:
+        return None
+    columns = tuple(item[0] for item in cursor.description or ())
+    return dict(zip(columns, tuple(value)))
+
+
+def _select_one(
+    conn: sqlite3.Connection, sql: str, params: tuple[object, ...]
+) -> dict[str, Any] | None:
+    _prepare_connection(conn)
+    _require_runtime_pragmas(conn)
+    return _row(conn.execute(sql, params))
+
+
+def _same_payload(existing: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    return all(existing.get(key) == value for key, value in expected.items())
+
+
+def _decode_payload(
+    raw: object,
+    digest: object,
+    field: str,
+    *,
+    maximum_bytes: int,
+    is_input: bool,
+) -> dict[str, Any]:
+    if not isinstance(raw, str):
+        raise ScoringV3SchemaError(f"stored {field} is not text")
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+        canonical, decoded = _canonical_payload(
+            parsed, field, maximum_bytes=maximum_bytes, is_input=is_input
+        )
+    except (
+        TypeError,
+        ValueError,
+        UnicodeError,
+        json.JSONDecodeError,
+        RecursionError,
+    ) as exc:
+        raise ScoringV3SchemaError(f"stored {field} is invalid") from exc
+    if canonical != raw or _sql_sha256(raw) != digest:
+        raise ScoringV3SchemaError(f"stored {field} hash/canonical form is invalid")
+    return decoded
+
+
+def register_contract(
+    conn: sqlite3.Connection,
+    *,
+    contract_payload: Mapping[str, Any],
+    created_at: int | None = None,
+    expected_contract_id: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Idempotently freeze a bounded canonical scoring contract."""
+
+    payload_json, _ = _canonical_payload(
+        contract_payload,
+        "contract_payload",
+        maximum_bytes=MAX_CONTRACT_PAYLOAD_BYTES,
+        is_input=False,
+    )
+    contract_id = hashlib.sha256(
+        _utf8_bytes(payload_json, "contract_payload")
+    ).hexdigest()
+    if expected_contract_id is not None and _hex64(
+        expected_contract_id, "expected_contract_id"
+    ) != contract_id:
+        raise ScoringV3ConflictError("expected contract id does not match payload")
+    created = _integer(
+        int(time.time()) if created_at is None else created_at, "created_at"
+    )
+    with _transaction(conn, "contract", immediate=True):
+        existing = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_contracts WHERE contract_id = ?",
+            (contract_id,),
+        )
+        if existing is None:
+            conn.execute(
+                "INSERT INTO scoring_v3_contracts "
+                "(contract_id, contract_payload, created_at) VALUES (?, ?, ?)",
+                (contract_id, payload_json, created),
+            )
+            inserted = True
+        else:
+            if existing["contract_payload"] != payload_json:
+                raise ScoringV3ConflictError("contract id is bound to another payload")
+            inserted = False
+    contract = get_contract(conn, contract_id=contract_id)
+    if contract is None:
+        raise RuntimeError("registered contract disappeared")
+    return contract, inserted
+
+
+def get_contract(
+    conn: sqlite3.Connection, *, contract_id: str
+) -> dict[str, Any] | None:
+    """Return a contract with its canonical JSON decoded and hash revalidated."""
+
+    row = _select_one(
+        conn,
+        "SELECT * FROM scoring_v3_contracts WHERE contract_id = ?",
+        (_hex64(contract_id, "contract_id"),),
+    )
+    if row is None:
+        return None
+    raw = row["contract_payload"]
+    decoded = _decode_payload(
+        raw,
+        row["contract_id"],
+        "contract_payload",
+        maximum_bytes=MAX_CONTRACT_PAYLOAD_BYTES,
+        is_input=False,
+    )
+    row["contract_payload_json"] = raw
+    row["contract_payload"] = decoded
+    return row
+
+
+def ensure_request(
+    conn: sqlite3.Connection,
+    *,
+    contract_id: str,
+    subject_kind: str,
+    subject_key: str,
+    subject_revision: str,
+    input_payload: Mapping[str, Any],
+    purpose: str,
+    stage: str,
+    requested_at: int | None = None,
+    expected_input_hash: str | None = None,
+    expected_idempotency_key: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Freeze one canonical request; its identity binds input, contract, and revision."""
+
+    contract = _hex64(contract_id, "contract_id")
+    kind = _trimmed_text(subject_kind, "subject_kind", maximum=16)
+    if kind not in _SUBJECT_KINDS:
+        raise ValueError("subject_kind must be article or event")
+    key = _trimmed_text(subject_key, "subject_key", maximum=2048)
+    revision = _hex64(subject_revision, "subject_revision")
+    payload_json, _ = _canonical_payload(
+        input_payload,
+        "input_payload",
+        maximum_bytes=MAX_INPUT_PAYLOAD_BYTES,
+        is_input=True,
+    )
+    input_hash = hashlib.sha256(_utf8_bytes(payload_json, "input_payload")).hexdigest()
+    if expected_input_hash is not None and _hex64(
+        expected_input_hash, "expected_input_hash"
+    ) != input_hash:
+        raise ScoringV3ConflictError("expected input hash does not match payload")
+    semantic = {
+        "contract_id": contract,
+        "subject_kind": kind,
+        "subject_key": key,
+        "subject_revision": revision,
+        "input_hash": input_hash,
+        "purpose": _trimmed_text(purpose, "purpose", maximum=64),
+        "stage": _trimmed_text(stage, "stage", maximum=64),
+    }
+    request_id = _canonical_hash("ai-rss-filter-scoring-request-v3", semantic)
+    idempotency_key = _canonical_hash(
+        "ai-rss-filter-scoring-request-idempotency-v3", semantic
+    )
+    if expected_idempotency_key is not None and _hex64(
+        expected_idempotency_key, "expected_idempotency_key"
+    ) != idempotency_key:
+        raise ScoringV3ConflictError("request idempotency key is not bound to payload")
+    requested = _integer(
+        int(time.time()) if requested_at is None else requested_at, "requested_at"
+    )
+    stored = {
+        "request_id": request_id,
+        "idempotency_key": idempotency_key,
+        **semantic,
+        "input_payload": payload_json,
+        "requested_at": requested,
+    }
+    with _transaction(conn, "request", immediate=True):
+        if _select_one(
+            conn,
+            "SELECT contract_id FROM scoring_v3_contracts WHERE contract_id = ?",
+            (contract,),
+        ) is None:
+            raise KeyError(f"unknown scoring contract: {contract}")
+        existing = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_requests WHERE request_id = ? "
+            "OR idempotency_key = ?",
+            (request_id, idempotency_key),
+        )
+        if existing is not None:
+            immutable = {key: value for key, value in stored.items() if key != "requested_at"}
+            if not _same_payload(existing, immutable):
+                raise ScoringV3ConflictError(
+                    "request idempotency identity is bound to different work"
+                )
+            inserted = False
+        else:
+            try:
+                conn.execute(
+                    "INSERT INTO scoring_v3_requests "
+                    "(request_id, idempotency_key, contract_id, subject_kind, "
+                    "subject_key, subject_revision, input_hash, input_payload, "
+                    "purpose, stage, requested_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    tuple(stored[column] for column in _TABLE_COLUMNS["scoring_v3_requests"]),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ScoringV3ConflictError(
+                    "request semantic identity conflicts with frozen work"
+                ) from exc
+            inserted = True
+    request = get_request(conn, request_id=request_id)
+    if request is None:
+        raise RuntimeError("frozen request disappeared")
+    return request, inserted
+
+
+def get_request(
+    conn: sqlite3.Connection, *, request_id: str
+) -> dict[str, Any] | None:
+    """Return a request with validated frozen input and contract payloads."""
+
+    row = _select_one(
+        conn,
+        "SELECT request.*, contract.contract_payload AS contract_payload_stored "
+        "FROM scoring_v3_requests AS request "
+        "JOIN scoring_v3_contracts AS contract "
+        "ON contract.contract_id = request.contract_id "
+        "WHERE request.request_id = ?",
+        (_hex64(request_id, "request_id"),),
+    )
+    if row is None:
+        return None
+    input_raw = row["input_payload"]
+    contract_raw = row.pop("contract_payload_stored")
+    row["input_payload_json"] = input_raw
+    row["input_payload"] = _decode_payload(
+        input_raw,
+        row["input_hash"],
+        "input_payload",
+        maximum_bytes=MAX_INPUT_PAYLOAD_BYTES,
+        is_input=True,
+    )
+    row["contract_payload_json"] = contract_raw
+    row["contract_payload"] = _decode_payload(
+        contract_raw,
+        row["contract_id"],
+        "contract_payload",
+        maximum_bytes=MAX_CONTRACT_PAYLOAD_BYTES,
+        is_input=False,
+    )
+    return row
+
+
+def start_run(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    run_no: int,
+    run_kind: str = "shadow",
+    started_at: int | None = None,
+    created_at: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Append an immutable engine-run intent, idempotent by request and run number."""
+
+    request = _hex64(request_id, "request_id")
+    number = _integer(run_no, "run_no", minimum=1)
+    kind = _trimmed_text(run_kind, "run_kind", maximum=16)
+    if kind not in _RUN_KINDS:
+        raise ValueError("invalid run_kind")
+    started = _integer(
+        int(time.time()) if started_at is None else started_at, "started_at"
+    )
+    created = _integer(started if created_at is None else created_at, "created_at")
+    if created < started:
+        raise ValueError("created_at cannot precede started_at")
+    run_id = _canonical_hash(
+        "ai-rss-filter-scoring-run-v3", {"request_id": request, "run_no": number}
+    )
+    stored = {
+        "run_id": run_id,
+        "request_id": request,
+        "run_no": number,
+        "run_kind": kind,
+        "started_at": started,
+        "created_at": created,
+    }
+    with _transaction(conn, "run", immediate=True):
+        if _select_one(
+            conn,
+            "SELECT request_id FROM scoring_v3_requests WHERE request_id = ?",
+            (request,),
+        ) is None:
+            raise KeyError(f"unknown scoring request: {request}")
+        existing = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_runs WHERE run_id = ? "
+            "OR (request_id = ? AND run_no = ?)",
+            (run_id, request, number),
+        )
+        if existing is not None:
+            immutable = {"run_id": run_id, "request_id": request, "run_no": number,
+                         "run_kind": kind}
+            if not _same_payload(existing, immutable):
+                raise ScoringV3ConflictError("run number is bound to another intent")
+            return existing, False
+        conn.execute(
+            "INSERT INTO scoring_v3_runs "
+            "(run_id, request_id, run_no, run_kind, started_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            tuple(stored[column] for column in _TABLE_COLUMNS["scoring_v3_runs"]),
+        )
+        return stored, True
+
+
+def get_run(conn: sqlite3.Connection, *, run_id: str) -> dict[str, Any] | None:
+    return _select_one(
+        conn,
+        "SELECT * FROM scoring_v3_runs WHERE run_id = ?",
+        (_hex64(run_id, "run_id"),),
+    )
+
+
+def append_attempt_intent(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    attempt_no: int,
+    phase: str,
+    executor_kind: str,
+    provider_name: str,
+    model_name: str = "",
+    started_at: int | None = None,
+    created_at: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Append one immutable provider/reviewer attempt intent."""
+
+    run = _hex64(run_id, "run_id")
+    number = _integer(attempt_no, "attempt_no", minimum=1)
+    resolved_phase = _trimmed_text(phase, "phase", maximum=16)
+    if resolved_phase not in _PHASES:
+        raise ValueError("invalid attempt phase")
+    executor = _trimmed_text(executor_kind, "executor_kind", maximum=16)
+    if executor not in _EXECUTOR_KINDS:
+        raise ValueError("invalid executor_kind")
+    provider = _code(provider_name, "provider_name")
+    model_name_value = _model(model_name, "model_name", allow_empty=True)
+    started = _integer(
+        int(time.time()) if started_at is None else started_at, "started_at"
+    )
+    created = _integer(started if created_at is None else created_at, "created_at")
+    if created < started:
+        raise ValueError("created_at cannot precede started_at")
+    attempt_id = _canonical_hash(
+        "ai-rss-filter-scoring-attempt-v3", {"run_id": run, "attempt_no": number}
+    )
+    stored = {
+        "attempt_id": attempt_id,
+        "run_id": run,
+        "attempt_no": number,
+        "phase": resolved_phase,
+        "executor_kind": executor,
+        "provider_name": provider,
+        "model_name": model_name_value,
+        "started_at": started,
+        "created_at": created,
+    }
+    with _transaction(conn, "attempt", immediate=True):
+        if _select_one(
+            conn, "SELECT run_id FROM scoring_v3_runs WHERE run_id = ?", (run,)
+        ) is None:
+            raise KeyError(f"unknown scoring run: {run}")
+        existing = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_attempts WHERE attempt_id = ? "
+            "OR (run_id = ? AND attempt_no = ?)",
+            (attempt_id, run, number),
+        )
+        if existing is not None:
+            immutable = {
+                "attempt_id": attempt_id,
+                "run_id": run,
+                "attempt_no": number,
+                "phase": resolved_phase,
+                "executor_kind": executor,
+                "provider_name": provider,
+                "model_name": model_name_value,
+            }
+            if not _same_payload(existing, immutable):
+                raise ScoringV3ConflictError(
+                    "attempt number is bound to another immutable intent"
+                )
+            return existing, False
+        conn.execute(
+            "INSERT INTO scoring_v3_attempts "
+            "(attempt_id, run_id, attempt_no, phase, executor_kind, provider_name, "
+            "model_name, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(stored[column] for column in _TABLE_COLUMNS["scoring_v3_attempts"]),
+        )
+        return stored, True
+
+
+append_attempt = append_attempt_intent
+
+
+def finish_attempt(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    outcome: str,
+    transport_status: str,
+    contract_status: str,
+    response_hash: str = "",
+    error_code: str = "",
+    latency_ms: int = 0,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    finished_at: int | None = None,
+    created_at: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Append the single immutable terminal outcome for an attempt intent."""
+
+    attempt = _hex64(attempt_id, "attempt_id")
+    resolved_outcome = _trimmed_text(outcome, "outcome", maximum=16)
+    transport = _trimmed_text(transport_status, "transport_status", maximum=32)
+    contract = _trimmed_text(contract_status, "contract_status", maximum=16)
+    if resolved_outcome not in _OUTCOMES:
+        raise ValueError("invalid attempt outcome")
+    if transport not in _TRANSPORT_STATUSES:
+        raise ValueError("invalid transport_status")
+    if contract not in _CONTRACT_STATUSES:
+        raise ValueError("invalid contract_status")
+    response = "" if response_hash == "" else _hex64(response_hash, "response_hash")
+    error = _code(error_code, "error_code", allow_empty=True)
+    if resolved_outcome == "succeeded":
+        valid = transport == "response_received" and contract == "valid" and bool(response) and not error
+    elif resolved_outcome == "deferred":
+        valid = bool(error) and (
+            (transport == "transport_failed" and contract == "not_checked" and not response)
+            or (
+                transport == "response_received" and contract == "invalid" and
+                (bool(response) or error == "non_text_response")
+            )
+        )
+    else:
+        valid = (
+            transport == "not_sent" and contract == "not_checked" and
+            not response and bool(error)
+        )
+    if not valid:
+        raise ValueError("attempt outcome/transport/contract fields are inconsistent")
+    latency = _integer(latency_ms, "latency_ms", maximum=3_600_000)
+    prompt = _integer(prompt_tokens, "prompt_tokens", maximum=100_000_000)
+    completion = _integer(
+        completion_tokens, "completion_tokens", maximum=100_000_000
+    )
+    total = _integer(total_tokens, "total_tokens", maximum=100_000_000)
+    if total < prompt + completion:
+        raise ValueError("total_tokens cannot be below prompt + completion tokens")
+    finished = _integer(
+        int(time.time()) if finished_at is None else finished_at, "finished_at"
+    )
+    created = _integer(finished if created_at is None else created_at, "created_at")
+    if created < finished:
+        raise ValueError("created_at cannot precede finished_at")
+    outcome_id = _canonical_hash(
+        "ai-rss-filter-scoring-attempt-outcome-v3", {"attempt_id": attempt}
+    )
+    stored = {
+        "outcome_id": outcome_id,
+        "attempt_id": attempt,
+        "outcome": resolved_outcome,
+        "transport_status": transport,
+        "contract_status": contract,
+        "finished_at": finished,
+        "latency_ms": latency,
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "response_hash": response,
+        "error_code": error,
+        "created_at": created,
+    }
+    with _transaction(conn, "outcome", immediate=True):
+        intent = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_attempts WHERE attempt_id = ?",
+            (attempt,),
+        )
+        if intent is None:
+            raise KeyError(f"unknown scoring attempt: {attempt}")
+        if finished < int(intent["started_at"]):
+            raise ValueError("finished_at cannot precede attempt start")
+        existing = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_attempt_outcomes WHERE attempt_id = ?",
+            (attempt,),
+        )
+        if existing is not None:
+            immutable = {key: value for key, value in stored.items() if key != "created_at"}
+            if not _same_payload(existing, immutable):
+                raise ScoringV3ConflictError(
+                    "attempt already has a different terminal outcome"
+                )
+            return existing, False
+        conn.execute(
+            "INSERT INTO scoring_v3_attempt_outcomes "
+            "(outcome_id, attempt_id, outcome, transport_status, contract_status, "
+            "finished_at, latency_ms, prompt_tokens, completion_tokens, total_tokens, "
+            "response_hash, error_code, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(
+                stored[column]
+                for column in _TABLE_COLUMNS["scoring_v3_attempt_outcomes"]
+            ),
+        )
+        return stored, True
+
+
+append_attempt_outcome = finish_attempt
+
+
+def list_attempts(conn: sqlite3.Connection, *, run_id: str) -> list[dict[str, Any]]:
+    """Return ordered attempt intents with optional terminal outcome metadata."""
+
+    run = _hex64(run_id, "run_id")
+    _prepare_connection(conn)
+    _require_runtime_pragmas(conn)
+    cursor = conn.execute(
+        "SELECT attempt.*, outcome.outcome_id, outcome.outcome, "
+        "outcome.transport_status, outcome.contract_status, outcome.finished_at, "
+        "outcome.latency_ms, outcome.prompt_tokens, outcome.completion_tokens, "
+        "outcome.total_tokens, outcome.response_hash, outcome.error_code, "
+        "outcome.created_at AS outcome_created_at "
+        "FROM scoring_v3_attempts AS attempt "
+        "LEFT JOIN scoring_v3_attempt_outcomes AS outcome "
+        "ON outcome.attempt_id = attempt.attempt_id "
+        "WHERE attempt.run_id = ? ORDER BY attempt.attempt_no",
+        (run,),
+    )
+    columns = tuple(item[0] for item in cursor.description or ())
+    return [dict(zip(columns, tuple(row))) for row in cursor.fetchall()]
+
+
+def append_result(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    status: str,
+    request_id: str | None = None,
+    score: object | None = None,
+    relevance: object | None = None,
+    materiality: object | None = None,
+    timeliness: object | None = None,
+    reliability: object | None = None,
+    decision_threshold: object | None = None,
+    tag: str = "",
+    logic: str = "",
+    sentiment: str = "",
+    provider_name: str = "",
+    model_name: str = "",
+    score_path: str = "",
+    reason_code: str = "",
+    reviewed: bool = False,
+    reviewer_kind: str | None = None,
+    reviewer_name: str | None = None,
+    reviewer_attempt_id: str | None = None,
+    created_at: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Append one run-level terminal result with locally derived score invariants."""
+
+    run = _hex64(run_id, "run_id")
+    resolved_status = _trimmed_text(status, "status", maximum=16)
+    if resolved_status not in _ALL_RESULT_STATUSES:
+        raise ValueError("invalid result status")
+    if type(reviewed) is not bool:
+        raise ValueError("reviewed must be boolean")
+    run_row = get_run(conn, run_id=run)
+    if run_row is None:
+        raise KeyError(f"unknown scoring run: {run}")
+    resolved_request = str(run_row["request_id"])
+    if request_id is not None and _hex64(request_id, "request_id") != resolved_request:
+        raise ScoringV3ConflictError("result request_id does not match run")
+
+    if resolved_status in _VALID_RESULT_STATUSES:
+        component_values: dict[str, float] = {}
+        component_decimals: dict[str, Decimal] = {}
+        for field, value, maximum in (
+            ("relevance", relevance, Decimal("3")),
+            ("materiality", materiality, Decimal("3")),
+            ("timeliness", timeliness, Decimal("2")),
+            ("reliability", reliability, Decimal("2")),
+        ):
+            if value is None:
+                raise ValueError("valid results require every score component")
+            normalized, decimal_value = _tenth_number(
+                value,
+                field,
+                minimum=Decimal("0"),
+                maximum=maximum,
+                require_tenth=True,
+            )
+            component_values[field] = normalized
+            component_decimals[field] = decimal_value
+        computed = sum(component_decimals.values(), Decimal("0")).quantize(
+            _TENTH, rounding=ROUND_HALF_UP
+        )
+        if score is None:
+            score_value = float(computed)
+        else:
+            score_value, supplied = _tenth_number(
+                score,
+                "score",
+                minimum=Decimal("0"),
+                maximum=Decimal("10"),
+                require_tenth=True,
+            )
+            if supplied != computed:
+                raise ValueError("score must equal the local component total")
+        if decision_threshold is None:
+            raise ValueError("valid results require decision_threshold")
+        threshold_value, threshold_decimal = _tenth_number(
+            decision_threshold,
+            "decision_threshold",
+            minimum=Decimal("0"),
+            maximum=Decimal("10"),
+            require_tenth=True,
+        )
+        if resolved_status == "scored" and computed < threshold_decimal:
+            raise ValueError("scored results require score at or above threshold")
+        if resolved_status == "rejected" and computed >= threshold_decimal:
+            raise ValueError("rejected results require score below threshold")
+        tag_value = _plain_text(tag, "tag", maximum=10)
+        if not all(char.isalnum() for char in tag_value):
+            raise ValueError("tag must contain only alphanumeric characters")
+        logic_value = _plain_text(logic, "logic", maximum=80)
+        sentiment_value = _plain_text(sentiment, "sentiment", maximum=10)
+        if sentiment_value not in _SENTIMENTS:
+            raise ValueError("sentiment must be 看多, 看空, or 中性")
+        provider = _code(provider_name, "provider_name")
+        model_value = _model(model_name, "model_name")
+        path = _code(score_path, "score_path")
+        reason = _code(reason_code, "reason_code")
+        if reviewed:
+            if reviewer_kind is None or reviewer_name is None or reviewer_attempt_id is None:
+                raise ValueError("reviewed result requires complete reviewer provenance")
+            reviewer_kind_value = _trimmed_text(
+                reviewer_kind, "reviewer_kind", maximum=16
+            )
+            if reviewer_kind_value not in _EXECUTOR_KINDS:
+                raise ValueError("invalid reviewer_kind")
+            reviewer_name_value = _code(reviewer_name, "reviewer_name")
+            if reviewer_name_value != provider:
+                raise ValueError(
+                    "reviewer_name must match the final reviewed provider"
+                )
+            reviewer_attempt_value = _hex64(
+                reviewer_attempt_id, "reviewer_attempt_id"
+            )
+        else:
+            if any(
+                value is not None
+                for value in (reviewer_kind, reviewer_name, reviewer_attempt_id)
+            ):
+                raise ValueError("unreviewed result cannot carry reviewer provenance")
+            reviewer_kind_value = None
+            reviewer_name_value = None
+            reviewer_attempt_value = None
+        values = {
+            "score": score_value,
+            **component_values,
+            "decision_threshold": threshold_value,
+            "tag": tag_value,
+            "logic": logic_value,
+            "sentiment": sentiment_value,
+            "provider_name": provider,
+            "model_name": model_value,
+            "score_path": path,
+            "reason_code": reason,
+            "reviewed": int(reviewed),
+            "reviewer_kind": reviewer_kind_value,
+            "reviewer_name": reviewer_name_value,
+            "reviewer_attempt_id": reviewer_attempt_value,
+        }
+    else:
+        forbidden = (
+            score, relevance, materiality, timeliness, reliability, decision_threshold
+        )
+        if any(value is not None for value in forbidden):
+            raise ValueError(
+                "deferred/failed results cannot carry score components or threshold"
+            )
+        if any((tag, logic, sentiment, provider_name, model_name, score_path)):
+            raise ValueError("deferred/failed results cannot carry scored content")
+        if reviewed or any(
+            value is not None
+            for value in (reviewer_kind, reviewer_name, reviewer_attempt_id)
+        ):
+            raise ValueError("deferred/failed results cannot carry review provenance")
+        values = {
+            "score": None,
+            "relevance": None,
+            "materiality": None,
+            "timeliness": None,
+            "reliability": None,
+            "decision_threshold": None,
+            "tag": "",
+            "logic": "",
+            "sentiment": "",
+            "provider_name": "",
+            "model_name": "",
+            "score_path": "",
+            "reason_code": _code(reason_code, "reason_code"),
+            "reviewed": 0,
+            "reviewer_kind": None,
+            "reviewer_name": None,
+            "reviewer_attempt_id": None,
+        }
+    semantic = {
+        "request_id": resolved_request,
+        "run_id": run,
+        "status": resolved_status,
+        **values,
+    }
+    result_id = _canonical_hash("ai-rss-filter-scoring-result-v3", semantic)
+    stored = {
+        "result_id": result_id,
+        **semantic,
+        "created_at": _integer(
+            int(time.time()) if created_at is None else created_at, "created_at"
+        ),
+    }
+    with _transaction(conn, "result", immediate=True):
+        existing = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_results WHERE result_id = ? OR run_id = ?",
+            (result_id, run),
+        )
+        if existing is not None:
+            immutable = {key: value for key, value in stored.items() if key != "created_at"}
+            if not _same_payload(existing, immutable):
+                raise ScoringV3ConflictError(
+                    "run already has a different immutable terminal result"
+                )
+            return existing, False
+        try:
+            conn.execute(
+                "INSERT INTO scoring_v3_results "
+                "(result_id, request_id, run_id, status, score, relevance, "
+                "materiality, timeliness, reliability, decision_threshold, tag, logic, "
+                "sentiment, provider_name, model_name, score_path, reason_code, reviewed, "
+                "reviewer_kind, reviewer_name, reviewer_attempt_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                tuple(stored[column] for column in _TABLE_COLUMNS["scoring_v3_results"]),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ScoringV3ConflictError(
+                "result violates run, attempt, review, or valid-result invariants"
+            ) from exc
+        return stored, True
+
+
+def get_result(
+    conn: sqlite3.Connection, *, result_id: str
+) -> dict[str, Any] | None:
+    return _select_one(
+        conn,
+        "SELECT * FROM scoring_v3_results WHERE result_id = ?",
+        (_hex64(result_id, "result_id"),),
+    )
+
+
+def get_valid_result_for_request(
+    conn: sqlite3.Connection, *, request_id: str
+) -> dict[str, Any] | None:
+    """Recover an already-committed valid result after a shadow lease crash."""
+
+    return _select_one(
+        conn,
+        "SELECT * FROM scoring_v3_results WHERE request_id = ? "
+        "AND status IN ('scored', 'rejected')",
+        (_hex64(request_id, "request_id"),),
+    )
+
+
+def get_current(
+    conn: sqlite3.Connection,
+    *,
+    subject_kind: str,
+    subject_key: str,
+    purpose: str,
+    stage: str,
+) -> dict[str, Any] | None:
+    """Return one current pointer joined to its valid structured result."""
+
+    kind = _trimmed_text(subject_kind, "subject_kind", maximum=16)
+    key = _trimmed_text(subject_key, "subject_key", maximum=2048)
+    purpose_value = _trimmed_text(purpose, "purpose", maximum=64)
+    stage_value = _trimmed_text(stage, "stage", maximum=64)
+    return _select_one(
+        conn,
+        "SELECT current.*, result.status AS result_status, result.score, "
+        "result.relevance, result.materiality, result.timeliness, result.reliability, "
+        "result.decision_threshold, result.tag, result.logic, result.sentiment, "
+        "result.provider_name, result.model_name, result.score_path, "
+        "result.reason_code, result.reviewed, result.reviewer_kind, "
+        "result.reviewer_name, result.reviewer_attempt_id "
+        "FROM scoring_v3_current AS current "
+        "JOIN scoring_v3_results AS result ON result.result_id = current.result_id "
+        "WHERE current.subject_kind = ? AND current.subject_key = ? "
+        "AND current.purpose = ? AND current.stage = ?",
+        (kind, key, purpose_value, stage_value),
+    )
+
+
+def advance_current(
+    conn: sqlite3.Connection,
+    *,
+    result_id: str,
+    expected_result_id: str | None,
+    expected_projection_version: int,
+    updated_at: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """CAS-install a valid result; same-revision/new-contract rescoring is allowed."""
+
+    result = _hex64(result_id, "result_id")
+    expected = (
+        None
+        if expected_result_id is None
+        else _hex64(expected_result_id, "expected_result_id")
+    )
+    expected_version = _integer(
+        expected_projection_version, "expected_projection_version"
+    )
+    now = _integer(int(time.time()) if updated_at is None else updated_at, "updated_at")
+    with _transaction(conn, "current", immediate=True):
+        candidate = _select_one(
+            conn,
+            "SELECT result.result_id, result.request_id, result.status, "
+            "request.contract_id, request.subject_kind, request.subject_key, "
+            "request.subject_revision, request.purpose, request.stage, "
+            "request.requested_at "
+            "FROM scoring_v3_results AS result "
+            "JOIN scoring_v3_requests AS request "
+            "ON request.request_id = result.request_id "
+            "WHERE result.result_id = ?",
+            (result,),
+        )
+        if candidate is None:
+            raise KeyError(f"unknown scoring result: {result}")
+        if candidate["status"] not in _VALID_RESULT_STATUSES:
+            raise ScoringV3ConflictError(
+                "failed or deferred result cannot advance current"
+            )
+        key = (
+            candidate["subject_kind"],
+            candidate["subject_key"],
+            candidate["purpose"],
+            candidate["stage"],
+        )
+        current = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_current WHERE subject_kind = ? "
+            "AND subject_key = ? AND purpose = ? AND stage = ?",
+            key,
+        )
+        requested = int(candidate["requested_at"])
+        timestamp = max(now, requested)
+        if current is None:
+            if expected is not None or expected_version != 0:
+                raise ScoringV3ConflictError(
+                    "initial current CAS requires expected_result_id=None and version=0"
+                )
+            conn.execute(
+                "INSERT INTO scoring_v3_current "
+                "(subject_kind, subject_key, purpose, stage, subject_revision, "
+                "contract_id, request_id, result_id, requested_at, "
+                "projection_version, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                (
+                    *key,
+                    candidate["subject_revision"],
+                    candidate["contract_id"],
+                    candidate["request_id"],
+                    result,
+                    requested,
+                    timestamp,
+                ),
+            )
+            changed = True
+        elif str(current["result_id"]) == result:
+            changed = False
+        else:
+            if (
+                expected is None
+                or str(current["result_id"]) != expected
+                or int(current["projection_version"]) != expected_version
+            ):
+                raise ScoringV3ConflictError("current pointer compare-and-swap failed")
+            if requested < int(current["requested_at"]):
+                raise ScoringV3ConflictError(
+                    "older requested_at cannot replace the current result"
+                )
+            cursor = conn.execute(
+                "UPDATE scoring_v3_current SET subject_revision = ?, contract_id = ?, "
+                "request_id = ?, result_id = ?, requested_at = ?, "
+                "projection_version = projection_version + 1, updated_at = ? "
+                "WHERE subject_kind = ? AND subject_key = ? AND purpose = ? AND stage = ? "
+                "AND result_id = ? AND projection_version = ?",
+                (
+                    candidate["subject_revision"],
+                    candidate["contract_id"],
+                    candidate["request_id"],
+                    result,
+                    requested,
+                    max(timestamp, int(current["updated_at"])),
+                    *key,
+                    expected,
+                    expected_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ScoringV3ConflictError("current pointer compare-and-swap lost")
+            changed = True
+        resolved = get_current(
+            conn,
+            subject_kind=str(key[0]),
+            subject_key=str(key[1]),
+            purpose=str(key[2]),
+            stage=str(key[3]),
+        )
+        if resolved is None:
+            raise RuntimeError("current pointer disappeared")
+        return resolved, changed
+
+
+def _enrich_job(row: dict[str, Any]) -> dict[str, Any]:
+    input_raw = row.pop("input_payload_stored")
+    contract_raw = row.pop("contract_payload_stored")
+    row["input_payload_json"] = input_raw
+    row["input_payload"] = _decode_payload(
+        input_raw,
+        row["input_hash"],
+        "input_payload",
+        maximum_bytes=MAX_INPUT_PAYLOAD_BYTES,
+        is_input=True,
+    )
+    row["contract_payload_json"] = contract_raw
+    row["contract_payload"] = _decode_payload(
+        contract_raw,
+        row["contract_id"],
+        "contract_payload",
+        maximum_bytes=MAX_CONTRACT_PAYLOAD_BYTES,
+        is_input=False,
+    )
+    return row
+
+
+def get_shadow_job(
+    conn: sqlite3.Connection, *, job_id: str
+) -> dict[str, Any] | None:
+    """Return one job joined to validated frozen work for cross-process execution."""
+
+    row = _select_one(
+        conn,
+        "SELECT job.*, request.contract_id, request.subject_kind, "
+        "request.subject_key, request.subject_revision, request.purpose, "
+        "request.stage, request.requested_at, "
+        "request.input_payload AS input_payload_stored, "
+        "contract.contract_payload AS contract_payload_stored "
+        "FROM scoring_v3_shadow_jobs AS job "
+        "JOIN scoring_v3_requests AS request ON request.request_id = job.request_id "
+        "JOIN scoring_v3_contracts AS contract "
+        "ON contract.contract_id = request.contract_id "
+        "WHERE job.job_id = ?",
+        (_hex64(job_id, "job_id"),),
+    )
+    return None if row is None else _enrich_job(row)
+
+
+get_job = get_shadow_job
+
+
+def enqueue_shadow_job(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    input_hash: str | None = None,
+    priority: int = 0,
+    max_attempts: int = 3,
+    available_at: int | None = None,
+    created_at: int | None = None,
+    expected_idempotency_key: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Idempotently enqueue exact frozen work without reading mutable V2 tables."""
+
+    request = _hex64(request_id, "request_id")
+    request_row = get_request(conn, request_id=request)
+    if request_row is None:
+        raise KeyError(f"unknown scoring request: {request}")
+    digest = str(request_row["input_hash"])
+    if input_hash is not None and _hex64(input_hash, "input_hash") != digest:
+        raise ScoringV3ConflictError("shadow input hash does not match request")
+    semantic = {"request_id": request, "input_hash": digest}
+    job_id = _canonical_hash("ai-rss-filter-scoring-shadow-job-v3", semantic)
+    idempotency_key = _canonical_hash(
+        "ai-rss-filter-scoring-shadow-idempotency-v3", semantic
+    )
+    if expected_idempotency_key is not None and _hex64(
+        expected_idempotency_key, "expected_idempotency_key"
+    ) != idempotency_key:
+        raise ScoringV3ConflictError("shadow idempotency key is not bound to input")
+    created = _integer(
+        int(time.time()) if created_at is None else created_at, "created_at"
+    )
+    available = _integer(created if available_at is None else available_at, "available_at")
+    stored = {
+        "job_id": job_id,
+        "idempotency_key": idempotency_key,
+        "request_id": request,
+        "input_hash": digest,
+        "last_result_id": None,
+        "status": "queued",
+        "priority": _integer(priority, "priority", minimum=-100, maximum=100),
+        "attempt_count": 0,
+        "max_attempts": _integer(max_attempts, "max_attempts", minimum=1, maximum=100),
+        "available_at": available,
+        "lease_owner": None,
+        "lease_token": None,
+        "lease_expires_at": None,
+        "last_error": "",
+        "created_at": created,
+        "updated_at": created,
+        "completed_at": None,
+    }
+    with _transaction(conn, "enqueue", immediate=True):
+        existing = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_shadow_jobs WHERE job_id = ? "
+            "OR idempotency_key = ? OR request_id = ?",
+            (job_id, idempotency_key, request),
+        )
+        if existing is not None:
+            identity = {
+                "job_id": job_id,
+                "idempotency_key": idempotency_key,
+                "request_id": request,
+                "input_hash": digest,
+                "priority": stored["priority"],
+                "max_attempts": stored["max_attempts"],
+            }
+            if not _same_payload(existing, identity):
+                raise ScoringV3ConflictError(
+                    "shadow idempotency identity is bound to different work"
+                )
+            inserted = False
+        else:
+            conn.execute(
+                "INSERT INTO scoring_v3_shadow_jobs "
+                "(job_id, idempotency_key, request_id, input_hash, last_result_id, "
+                "status, priority, attempt_count, max_attempts, available_at, "
+                "lease_owner, lease_token, lease_expires_at, last_error, created_at, "
+                "updated_at, completed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                tuple(
+                    stored[column]
+                    for column in _TABLE_COLUMNS["scoring_v3_shadow_jobs"]
+                ),
+            )
+            inserted = True
+    job = get_shadow_job(conn, job_id=job_id)
+    if job is None:
+        raise RuntimeError("shadow job disappeared")
+    return job, inserted
+
+
+def claim_shadow_job(
+    conn: sqlite3.Connection,
+    *,
+    worker_id: str,
+    now: int | None = None,
+    lease_seconds: int = 60,
+) -> dict[str, Any] | None:
+    """Atomically lease work and return the validated frozen request/contract payload."""
+
+    worker = _code(worker_id, "worker_id")
+    current = _integer(int(time.time()) if now is None else now, "now")
+    lease_for = _integer(lease_seconds, "lease_seconds", minimum=1, maximum=3600)
+    token = secrets.token_hex(16)
+    with _transaction(conn, "claim", immediate=True):
+        conn.execute(
+            "UPDATE scoring_v3_shadow_jobs SET status = 'failed', "
+            "lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, "
+            "last_error = 'lease_expired_max_attempts', updated_at = ?, completed_at = ? "
+            "WHERE status = 'leased' AND lease_expires_at <= ? "
+            "AND attempt_count >= max_attempts AND NOT EXISTS ("
+            "SELECT 1 FROM scoring_v3_results AS result "
+            "WHERE result.request_id = scoring_v3_shadow_jobs.request_id "
+            "AND result.status IN ('scored', 'rejected'))",
+            (current, current, current),
+        )
+        candidate = _select_one(
+            conn,
+            "SELECT * FROM scoring_v3_shadow_jobs "
+            "WHERE (status IN ('queued', 'retry_wait') AND available_at <= ? "
+            "AND attempt_count < max_attempts) OR "
+            "(status = 'leased' AND lease_expires_at <= ? AND "
+            "(attempt_count < max_attempts OR EXISTS ("
+            "SELECT 1 FROM scoring_v3_results AS result "
+            "WHERE result.request_id = scoring_v3_shadow_jobs.request_id "
+            "AND result.status IN ('scored', 'rejected')))) "
+            "ORDER BY priority DESC, available_at ASC, created_at ASC, job_id ASC "
+            "LIMIT 1",
+            (current, current),
+        )
+        if candidate is None:
+            return None
+        cursor = conn.execute(
+            "UPDATE scoring_v3_shadow_jobs SET status = 'leased', "
+            "attempt_count = attempt_count + CASE WHEN EXISTS ("
+            "SELECT 1 FROM scoring_v3_results AS result "
+            "WHERE result.request_id = scoring_v3_shadow_jobs.request_id "
+            "AND result.status IN ('scored', 'rejected')) THEN 0 ELSE 1 END, "
+            "lease_owner = ?, lease_token = ?, "
+            "lease_expires_at = ?, last_error = '', updated_at = ? "
+            "WHERE job_id = ? AND attempt_count = ? AND status = ? "
+            "AND COALESCE(lease_token, '') = COALESCE(?, '')",
+            (
+                worker,
+                token,
+                current + lease_for,
+                current,
+                candidate["job_id"],
+                candidate["attempt_count"],
+                candidate["status"],
+                candidate["lease_token"],
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ScoringV3ConflictError("shadow lease compare-and-swap lost")
+        claimed = get_shadow_job(conn, job_id=str(candidate["job_id"]))
+        if claimed is None:
+            raise RuntimeError("claimed shadow job disappeared")
+        return claimed
+
+
+def _leased_job(
+    conn: sqlite3.Connection, *, job_id: str, lease_token: str, now: int
+) -> dict[str, Any]:
+    job = _select_one(
+        conn,
+        "SELECT * FROM scoring_v3_shadow_jobs WHERE job_id = ?",
+        (_hex64(job_id, "job_id"),),
+    )
+    token = _text(lease_token, "lease_token", minimum=32, maximum=32)
+    if (
+        job is None
+        or job["status"] != "leased"
+        or job["lease_token"] != token
+        or int(job["lease_expires_at"] or 0) <= now
+    ):
+        raise ScoringV3ConflictError("shadow lease is stale or not owned")
+    return job
+
+
+def _job_result(
+    conn: sqlite3.Connection,
+    *,
+    result_id: str,
+    request_id: str,
+    allowed_statuses: frozenset[str],
+) -> dict[str, Any]:
+    result = _select_one(
+        conn,
+        "SELECT * FROM scoring_v3_results WHERE result_id = ? AND request_id = ?",
+        (_hex64(result_id, "result_id"), request_id),
+    )
+    if result is None or result["status"] not in allowed_statuses:
+        raise ScoringV3ConflictError("shadow result does not match job/status")
+    return result
+
+
+def complete_shadow_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    lease_token: str,
+    result_id: str,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Complete only with scored/rejected; this never advances current."""
+
+    current = _integer(int(time.time()) if now is None else now, "now")
+    with _transaction(conn, "complete", immediate=True):
+        job = _leased_job(conn, job_id=job_id, lease_token=lease_token, now=current)
+        result = _job_result(
+            conn,
+            result_id=result_id,
+            request_id=str(job["request_id"]),
+            allowed_statuses=_VALID_RESULT_STATUSES,
+        )
+        cursor = conn.execute(
+            "UPDATE scoring_v3_shadow_jobs SET status = 'succeeded', "
+            "last_result_id = ?, lease_owner = NULL, lease_token = NULL, "
+            "lease_expires_at = NULL, last_error = '', updated_at = ?, completed_at = ? "
+            "WHERE job_id = ? AND status = 'leased' AND lease_token = ? "
+            "AND lease_expires_at > ?",
+            (
+                result["result_id"],
+                current,
+                current,
+                job["job_id"],
+                lease_token,
+                current,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ScoringV3ConflictError("shadow completion compare-and-swap lost")
+        completed = get_shadow_job(conn, job_id=str(job["job_id"]))
+        if completed is None:
+            raise RuntimeError("completed shadow job disappeared")
+        return completed
+
+
+def retry_shadow_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    lease_token: str,
+    result_id: str,
+    error_code: str,
+    retry_at: int,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Record a deferred result, then release for bounded retry or exhaust."""
+
+    current = _integer(int(time.time()) if now is None else now, "now")
+    retry_time = _integer(retry_at, "retry_at", minimum=current)
+    error = _code(error_code, "error_code")
+    with _transaction(conn, "retry", immediate=True):
+        job = _leased_job(conn, job_id=job_id, lease_token=lease_token, now=current)
+        result = _job_result(
+            conn,
+            result_id=result_id,
+            request_id=str(job["request_id"]),
+            allowed_statuses=frozenset({"deferred"}),
+        )
+        exhausted = int(job["attempt_count"]) >= int(job["max_attempts"])
+        status = "failed" if exhausted else "retry_wait"
+        completed_at = current if exhausted else None
+        cursor = conn.execute(
+            "UPDATE scoring_v3_shadow_jobs SET status = ?, last_result_id = ?, "
+            "lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, "
+            "last_error = ?, available_at = ?, updated_at = ?, completed_at = ? "
+            "WHERE job_id = ? AND status = 'leased' AND lease_token = ? "
+            "AND lease_expires_at > ?",
+            (
+                status,
+                result["result_id"],
+                error,
+                retry_time,
+                current,
+                completed_at,
+                job["job_id"],
+                lease_token,
+                current,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ScoringV3ConflictError("shadow retry compare-and-swap lost")
+        released = get_shadow_job(conn, job_id=str(job["job_id"]))
+        if released is None:
+            raise RuntimeError("released shadow job disappeared")
+        return released
+
+
+def fail_shadow_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    lease_token: str,
+    result_id: str,
+    error_code: str,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Terminally fail owned work with an immutable failed result."""
+
+    current = _integer(int(time.time()) if now is None else now, "now")
+    error = _code(error_code, "error_code")
+    with _transaction(conn, "fail", immediate=True):
+        job = _leased_job(conn, job_id=job_id, lease_token=lease_token, now=current)
+        result = _job_result(
+            conn,
+            result_id=result_id,
+            request_id=str(job["request_id"]),
+            allowed_statuses=frozenset({"failed"}),
+        )
+        cursor = conn.execute(
+            "UPDATE scoring_v3_shadow_jobs SET status = 'failed', "
+            "last_result_id = ?, lease_owner = NULL, lease_token = NULL, "
+            "lease_expires_at = NULL, last_error = ?, updated_at = ?, completed_at = ? "
+            "WHERE job_id = ? AND status = 'leased' AND lease_token = ? "
+            "AND lease_expires_at > ?",
+            (
+                result["result_id"],
+                error,
+                current,
+                current,
+                job["job_id"],
+                lease_token,
+                current,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ScoringV3ConflictError("shadow failure compare-and-swap lost")
+        failed = get_shadow_job(conn, job_id=str(job["job_id"]))
+        if failed is None:
+            raise RuntimeError("failed shadow job disappeared")
+        return failed
+
+
+__all__ = [
+    "MAX_CONTRACT_PAYLOAD_BYTES",
+    "MAX_INPUT_PAYLOAD_BYTES",
+    "SCHEMA_VERSION",
+    "ScoringV3ConflictError",
+    "ScoringV3SchemaError",
+    "advance_current",
+    "append_attempt",
+    "append_attempt_intent",
+    "append_attempt_outcome",
+    "append_result",
+    "claim_shadow_job",
+    "complete_shadow_job",
+    "enqueue_shadow_job",
+    "ensure_request",
+    "fail_shadow_job",
+    "finish_attempt",
+    "get_contract",
+    "get_current",
+    "get_job",
+    "get_request",
+    "get_result",
+    "get_run",
+    "get_shadow_job",
+    "get_valid_result_for_request",
+    "init_scoring_v3_schema",
+    "list_attempts",
+    "register_contract",
+    "retry_shadow_job",
+    "scoring_v3_schema_installed",
+    "start_run",
+    "verify_scoring_v3_schema",
+]

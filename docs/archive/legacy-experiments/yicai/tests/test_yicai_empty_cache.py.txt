@@ -1,0 +1,115 @@
+"""Exact Yicai latest handler semantics, not a simulated cache/HTTP proof.
+
+The fixed-image HTTP fixture run separately checks cache admission/recovery and
+overlapping requests, not distributed claim release. Only fetch/route-limit are
+isolated, so these tests cannot silently substitute another parser or cache.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CONTEXT = ROOT / "deploy" / "rsshub-compat"
+HARNESS = CONTEXT / "fixtures" / "offline-yicai.mjs"
+MODULE = "yicai-latest-CkhpqUUe.mjs"
+BEFORE_SHA = "26d83dde8d93ca9536a4dc7302886e75ed229b3a76358541ebf1d0a73635eff1"
+EMPTY_ERROR = "this route is empty, please check the original site or create an issue"
+
+
+def _run(requests, *, unpatched=False):
+    node = shutil.which("node")
+    assert node, "Yicai compatibility regressions require Node.js"
+    completed = subprocess.run(
+        [node, "--experimental-vm-modules", str(HARNESS)],
+        input=json.dumps({"requests": requests, "unpatched": unpatched}),
+        text=True, capture_output=True, timeout=10, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    assert result["source_sha256"] == BEFORE_SHA
+    assert result["proof_scope"] == "compiled handler only; no HTTP/cache behavior asserted"
+    return result
+
+
+def _items(count):
+    return [{
+        "title": f"第{index}条：同比 +12.5%，不低于100万元",
+        "link": f"https://www.yicai.com/news/{index}.html?identity={index}",
+        "description": f"<p>完整正文 [{index}] &amp; “保留”</p>",
+        "pubDate": "2026-10-22T01:00:00.000Z",
+        "author": "第一财经", "category": ["财经", "行业"],
+    } for index in range(count)]
+
+
+def test_frozen_latest_bytes_are_the_actual_fixed_image_module():
+    fixtures = json.loads((CONTEXT / "fixtures" / "candidate-modules.json").read_text())
+    assert hashlib.sha256(fixtures[MODULE].encode()).hexdigest() == BEFORE_SHA
+
+
+@pytest.mark.parametrize("count", [1, 2, 30, 50])
+@pytest.mark.parametrize("limit", [None, 1, 2, 30])
+def test_nonempty_result_and_route_metadata_are_exactly_unchanged(count, limit):
+    items = _items(count)
+    request = {"items": items, "limit": limit}
+    before, after = _run([request], unpatched=True), _run([request])
+    assert before["outcomes"] == after["outcomes"] == [{"ok": True, "result": {
+        "title": "第一财经 - 最新", "link": "https://www.yicai.com", "item": items,
+    }}]
+    assert after["metadata"] == before["metadata"]
+    assert after["metadata"]["path"] == "/latest"
+    assert "allowEmpty" not in after["metadata"]
+    assert after["calls"] == before["calls"] == [{"request_index": 0, "url":
+        f"https://www.yicai.com/api/ajax/getlatest?page=1&pagesize={30 if limit is None else limit}"}]
+
+
+@pytest.mark.parametrize("limit", [None, 1, 2, 30])
+def test_empty_result_fails_before_returning_feed_object_without_retry(limit):
+    request = {"items": [], "limit": limit}
+    before, after = _run([request], unpatched=True), _run([request])
+    assert before["outcomes"] == [{"ok": True, "result": {
+        "title": "第一财经 - 最新", "link": "https://www.yicai.com", "item": [],
+    }}]
+    assert after["outcomes"] == [{"ok": False, "error_name": "Error", "error_message": EMPTY_ERROR}]
+    assert after["calls"] == before["calls"]
+    assert len(after["calls"]) == 1
+
+
+@pytest.mark.parametrize("error", [
+    {"name": "HTTPError", "message": "Response code 403 (Forbidden)"},
+    {"name": "TypeError", "message": "data.map is not a function"},
+    {"name": "TypeError", "message": "Cannot read properties of undefined (reading 'startsWith')"},
+    {"name": "TimeoutError", "message": "upstream timeout"},
+])
+def test_existing_upstream_errors_remain_distinct_and_are_not_retried(error):
+    request = {"items": [], "error": error}
+    before, after = _run([request], unpatched=True), _run([request])
+    assert after["outcomes"] == before["outcomes"] == [{
+        "ok": False, "error_name": error["name"], "error_message": error["message"],
+    }]
+    assert after["calls"] == before["calls"]
+    assert len(after["calls"]) == 1
+
+
+@pytest.mark.parametrize("requests", [
+    [{"items": []}, {"items": _items(1)}],
+    [{"items": _items(2)}, {"items": []}],
+    [{"items": [], "delay_ms": 15}, {"items": _items(1)}, {"items": []}],
+    [{"items": _items(1), "delay_ms": 15}, {"items": []}, {"items": _items(2)}],
+])
+def test_concurrent_handler_calls_do_not_leak_empty_or_success_state(requests):
+    result = _run(requests)
+    assert len(result["calls"]) == len(requests)
+    assert [call["request_index"] for call in result["calls"]] == list(range(len(requests)))
+    for request, outcome in zip(requests, result["outcomes"]):
+        if request["items"]:
+            assert outcome == {"ok": True, "result": {
+                "title": "第一财经 - 最新", "link": "https://www.yicai.com", "item": request["items"],
+            }}
+        else:
+            assert outcome == {"ok": False, "error_name": "Error", "error_message": EMPTY_ERROR}

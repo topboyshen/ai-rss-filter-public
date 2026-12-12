@@ -229,7 +229,7 @@ def test_completed_score_remains_cache_or_ledger_reuse_not_terminal_unscored(
 
 @pytest.mark.parametrize("expire_via_sweep", [False, True])
 @pytest.mark.parametrize("restart", [False, True])
-def test_expired_frozen_write_is_terminal_without_new_attempt_or_signal(
+def test_expired_frozen_write_is_held_without_new_attempt_or_signal(
     monkeypatch, pipeline, expire_via_sweep, restart,  # noqa: F811
 ):
     p = pipeline
@@ -247,6 +247,7 @@ def test_expired_frozen_write_is_terminal_without_new_attempt_or_signal(
     assert processor._transport_pending_writes
     assert _record(p.cfg)["state"] == "commit_pending"
     assert _record(p.cfg)["attempts"] == store.MAX_ATTEMPTS
+    before = _record(p.cfg)
     _advance_expiry(monkeypatch)
     if expire_via_sweep:
         assert store.pending(p.cfg) == []
@@ -256,7 +257,9 @@ def test_expired_frozen_write_is_terminal_without_new_attempt_or_signal(
     monkeypatch.setattr(processor.DB, "set_cached_entry", real_write)
     assert p.run(persist=False) == (None, TERMINAL)
     saved = _record(p.cfg)
-    assert saved["state"] == "expired" and saved["attempts"] == store.MAX_ATTEMPTS
-    assert "frozen_result" not in saved and "payload" not in saved
+    assert saved["state"] == "commit_pending" and saved["manual_review"] == "expired"
+    for name in ("attempts", "frozen_result", "payload"):
+        assert saved[name] == before[name]
+    assert store.overview(p.cfg)["manual_review"] == 1
     assert len(p.calls) == paid and _rows() == ([], [])
     assert processor._transport_pending_writes == {}

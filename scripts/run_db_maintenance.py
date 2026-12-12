@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -60,6 +61,57 @@ def database_maintenance(path: str, run_id: str) -> int:
         return _database_maintenance_admitted(path, run_id)
 
 
+# The cron runner is streamed into the API container without app imports.
+# Match db.database._migration_groups and require real tables (not views).
+_REQUIRED_COLUMNS = {
+    "app_meta": {"k", "v"},
+    "news_cache": {"link", "score", "created_at", "strategy_version"},
+    "backtest_signals": {"signal_key", "available_at", "selected", "mapping_version"},
+}
+_WORKING_MARGIN = 2 * 1024**3
+
+
+def _check_database(connection: sqlite3.Connection) -> None:
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    for name, columns in _REQUIRED_COLUMNS.items():
+        if name not in tables or not columns.issubset(
+            row[1] for row in connection.execute(f"PRAGMA main.table_info({name})").fetchall()
+        ):
+            raise ValueError(f"unexpected maintenance database schema: {name}")
+    if connection.execute(
+        "SELECT v FROM main.app_meta WHERE k='schema_version'"
+    ).fetchall() != [("7",)]:
+        raise ValueError("unsupported maintenance schema version")
+
+
+def _temp_directory() -> Path:
+    # SQLite's Unix VFS checks these in order. Do not create a test file.
+    for name in (os.getenv("SQLITE_TMPDIR"), os.getenv("TMPDIR"),
+                 "/var/tmp", "/usr/tmp", "/tmp", "."):
+        if name and Path(name).is_dir() and os.access(name, os.W_OK | os.X_OK):
+            return Path(name)
+    raise OSError("no writable SQLite temporary directory")
+
+
+def _check_vacuum_space(connection: sqlite3.Connection, path: Path, run_id: str) -> None:
+    pages = connection.execute("PRAGMA main.page_count").fetchone()[0]
+    size = connection.execute("PRAGMA main.page_size").fetchone()[0]
+    # Include uncheckpointed growth visible via page_count. Bind mounts and
+    # the container overlay can share a backing disk despite distinct st_dev.
+    logical_bytes = max(path.stat().st_size, pages * size)
+    required = 2 * logical_bytes + _WORKING_MARGIN
+    db_free = shutil.disk_usage(path.parent).free
+    temp_free = shutil.disk_usage(_temp_directory()).free
+    log(run_id, "database", "space_check", database_bytes=logical_bytes,
+        required_bytes=required, database_free_bytes=db_free, temp_free_bytes=temp_free)
+    if min(db_free, temp_free) < required:
+        raise OSError("insufficient free space for VACUUM")
+
+
 def _database_maintenance_admitted(path: str, run_id: str) -> int:
     connection = None
     statuses = dict.fromkeys(PHASES, "skipped")
@@ -69,10 +121,14 @@ def _database_maintenance_admitted(path: str, run_id: str) -> int:
     try:
         log(run_id, "database", "phase_start", phase=phase)
         # Preserve sqlite3.connect's existing default lock timeout and settings.
-        connection = sqlite3.connect(path)
+        target = Path(path).absolute()
+        if target.is_symlink() or not target.is_file():
+            raise ValueError("maintenance requires an existing regular database")
+        connection = sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)
         log(run_id, "database", "phase_end", phase=phase, status="success")
         phase = "integrity_check"
         log(run_id, "database", "phase_start", phase=phase)
+        _check_database(connection)
         rows = connection.execute("PRAGMA integrity_check").fetchall()
         if rows != [("ok",)]:
             statuses[phase] = "failed"
@@ -89,6 +145,8 @@ def _database_maintenance_admitted(path: str, run_id: str) -> int:
         else:
             statuses[phase] = "success"
             log(run_id, "database", "phase_end", phase=phase, status="success")
+            phase = "preflight"
+            _check_vacuum_space(connection, target, run_id)
             phase = "vacuum"
             log(run_id, "database", "phase_start", phase=phase)
             connection.execute("VACUUM")

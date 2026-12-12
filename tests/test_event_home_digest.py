@@ -1,7 +1,10 @@
 """Homepage changes share the daily report's evidence semantics, not its size."""
 
 from contextlib import contextmanager
+import logging
 import sqlite3
+from types import SimpleNamespace
+import unicodedata
 
 import pytest
 
@@ -259,13 +262,76 @@ def test_public_source_preserves_safe_query_identities_exactly(url):
     assert home._public_source({"url": url})["url"] == url
 
 
-def test_read_failure_raises_unavailable_instead_of_false_empty(database, monkeypatch):
+def test_read_failure_raises_unavailable_instead_of_false_empty(database, monkeypatch, caplog):
     def fail(*_args, **_kwargs):
         raise sqlite3.OperationalError("sensitive SQL/path")
 
     monkeypatch.setattr(daily, "prepare_daily_report", fail)
     with pytest.raises(EventRadarUnavailableError, match="home event digest is unavailable"):
         home.load_home_event_digest(now=_ts(5, 12))
+    assert "phase=coverage" in caplog.text and "sensitive SQL/path" not in caplog.text
+
+
+def test_home_stops_after_expired_python_phase_and_logs_counts_only(database, monkeypatch, caplog):
+    _seed(database, "private-url", "不应写入日志的标题")
+    clock = [10.0]
+    monkeypatch.setattr(home, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    original = daily._lookback_index
+
+    def slow_match(*args, **kwargs):
+        result = original(*args, **kwargs)
+        clock[0] += 5.0
+        return result
+
+    monkeypatch.setattr(daily, "_lookback_index", slow_match)
+    monkeypatch.setattr(daily, "_cheap_daily_items", lambda *a, **kw: pytest.fail("past deadline"))
+    with pytest.raises(EventRadarUnavailableError):
+        home.load_home_event_digest(now=_ts(5, 12))
+    assert "phase=match_history elapsed_ms=5000 deadline_exceeded=True" in caplog.text
+    assert "'today_rows': 1" in caplog.text and "'groups': 1" in caplog.text
+    assert "private-url" not in caplog.text and "不应写入日志的标题" not in caplog.text
+
+
+@pytest.mark.parametrize("limit, truncated", [(1, True), (2, False)])
+def test_empty_today_checks_lookback_limit_without_projecting_rows(
+    database, monkeypatch, caplog, limit, truncated,
+):
+    for number in range(2):
+        _seed(database, f"old-{number}", f"历史记录{number}", day=4)
+    monkeypatch.setattr(daily, "MAX_LOOKBACK_EVIDENCE_ROWS", limit)
+    monkeypatch.setattr(daily, "_evidence_dict", lambda *a, **kw: pytest.fail("unused history"))
+    with caplog.at_level(logging.DEBUG, logger=home.__name__):
+        digest = home.load_home_event_digest(now=_ts(5, 12))
+    assert digest["data_state"] == "no_ingestion"
+    assert digest["highlights"] == digest["corrections"] == []
+    assert "'lookback_loaded': 0" in caplog.text
+    assert f"'lookback_truncated': {truncated}" in caplog.text
+
+
+@pytest.mark.parametrize("raw", [
+    None, "", " 甲\t公司\x1c\u00a0业绩\u3000增长 ", "A股：净利润（预告），增幅＋５．５％",
+    "甲＜乙≦丙，−1.50%—1.80%", "A，\u0301B：\u0338（①）％", "研发投入<5%",
+    "甲<em>股</em>上涨<br>5%", "&amp;lt;b&amp;gt;甲&amp;lt;/b&amp;gt;公司",
+    "乙" * 999 + "&lt;b&gt;Ａ&lt;/b&gt;，增长１０％",
+])
+def test_fast_report_text_matches_markup_and_nfkc_reference(raw):
+    expected = daily.plain_text_from_markup(raw)
+    assert daily._report_plain_text(raw) == expected
+    folded = unicodedata.normalize("NFKC", expected).translate(daily._SIGN_TRANSLATION).casefold()
+    assert daily._normalize_headline(raw) == " ".join(daily._KEY_TOKEN_RE.findall(folded))
+
+
+def test_long_lookback_does_not_evict_current_headline_cache(monkeypatch):
+    monkeypatch.setattr(daily, "_TEXT_CACHE_SIZE", 2)
+    rows = [{"evidence_id": str(i), "claim_text": f"历史{i}", "stance": "supports",
+             "observed_at": i} for i in range(5)]
+    with daily._report_text_cache():
+        assert daily._normalized_key("今日标题") == "今日标题"
+        assert daily._lookback_index(rows, headline_keys={"历史 3"}) == {"历史 3": (rows[3], rows[3])}
+        cache = daily._REPORT_TEXT_CACHE.get()[0]
+        before = cache.cache_info()
+        assert daily._normalized_key("今日标题") == "今日标题"
+        assert cache.cache_info().hits == before.hits + 1
 
 
 def test_deadline_cleanup_rolls_back_clears_handler_and_keeps_read_only(database, monkeypatch):

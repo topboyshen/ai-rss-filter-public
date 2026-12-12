@@ -1,0 +1,546 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from db import scoring_v3 as storage
+from scripts import evaluate_scoring_v3_shadow as evaluator
+
+
+_SECRET_TITLE = "SECRET_TITLE_MUST_NOT_LEAK"
+_SECRET_URL = "https://secret.example.test/path/SECRET_URL_MUST_NOT_LEAK"
+_SECRET_LOGIC = "SECRET_LOGIC_MUST_NOT_LEAK"
+_SECRET_PROMPT = "SECRET_PROMPT_MUST_NOT_LEAK"
+_SECRET_MODEL = "secret-model-must-not-leak"
+
+
+def _connection(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA recursive_triggers=ON")
+    storage.init_scoring_v3_schema(conn)
+    return conn
+
+
+def _freeze_request(
+    conn: sqlite3.Connection,
+    *,
+    contract_id: str,
+    index: int,
+    source_tier: str,
+    baseline_score: float | None,
+) -> tuple[dict, dict]:
+    baseline = (
+        {}
+        if baseline_score is None
+        else {
+            "score": baseline_score,
+            "model_name": _SECRET_MODEL,
+            "score_path": "v2",
+        }
+    )
+    request, _ = storage.ensure_request(
+        conn,
+        contract_id=contract_id,
+        subject_kind="article",
+        subject_key=f"{_SECRET_URL}/{index}",
+        subject_revision=hashlib.sha256(f"revision:{index}".encode()).hexdigest(),
+        input_payload={
+            "title": f"{_SECRET_TITLE}_{index}",
+            "summary": f"summary_{index}",
+            "context": json.dumps(
+                {"source_tier": source_tier, "prompt_key": _SECRET_PROMPT},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            "source_url": f"{_SECRET_URL}/{index}",
+            "baseline": baseline,
+        },
+        purpose="score",
+        stage="shadow",
+        requested_at=index * 100,
+    )
+    job, _ = storage.enqueue_shadow_job(
+        conn,
+        request_id=request["request_id"],
+        max_attempts=2,
+        available_at=index * 100 + 1,
+        created_at=index * 100 + 1,
+    )
+    claimed = storage.claim_shadow_job(
+        conn,
+        worker_id=f"worker-{index}",
+        now=index * 100 + 2,
+        lease_seconds=90,
+    )
+    assert claimed is not None
+    assert claimed["job_id"] == job["job_id"]
+    return request, claimed
+
+
+def _start_run(
+    conn: sqlite3.Connection, request: dict, *, index: int
+) -> dict:
+    run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=1,
+        run_kind="shadow",
+        started_at=index * 100 + 10,
+        created_at=index * 100 + 10,
+    )
+    return run
+
+
+def _finish_attempt(
+    conn: sqlite3.Connection,
+    *,
+    run: dict,
+    index: int,
+    attempt_no: int,
+    outcome: str,
+    transport_status: str,
+    contract_status: str,
+    error_code: str = "",
+) -> dict:
+    started_at = index * 100 + 10 + attempt_no * 2
+    intent, _ = storage.append_attempt_intent(
+        conn,
+        run_id=run["run_id"],
+        attempt_no=attempt_no,
+        phase="primary",
+        executor_kind="model",
+        provider_name=f"provider-{index}",
+        model_name=_SECRET_MODEL,
+        started_at=started_at,
+        created_at=started_at,
+    )
+    response_hash = (
+        hashlib.sha256(f"response:{index}:{attempt_no}".encode()).hexdigest()
+        if transport_status == "response_received"
+        else ""
+    )
+    terminal, _ = storage.finish_attempt(
+        conn,
+        attempt_id=intent["attempt_id"],
+        outcome=outcome,
+        transport_status=transport_status,
+        contract_status=contract_status,
+        response_hash=response_hash,
+        error_code=error_code,
+        latency_ms=20,
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+        finished_at=started_at + 1,
+        created_at=started_at + 1,
+    )
+    return terminal
+
+
+def _valid_result(
+    conn: sqlite3.Connection,
+    *,
+    request: dict,
+    claimed: dict,
+    index: int,
+    status: str,
+    score: float,
+) -> None:
+    run = _start_run(conn, request, index=index)
+    _finish_attempt(
+        conn,
+        run=run,
+        index=index,
+        attempt_no=1,
+        outcome="succeeded",
+        transport_status="response_received",
+        contract_status="valid",
+    )
+    if score == 8.0:
+        components = (2.5, 2.5, 1.5, 1.5)
+    else:
+        components = (2.0, 2.0, 1.0, 1.0)
+    result, _ = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        request_id=request["request_id"],
+        status=status,
+        score=score,
+        relevance=components[0],
+        materiality=components[1],
+        timeliness=components[2],
+        reliability=components[3],
+        decision_threshold=7.0,
+        tag="macro",
+        logic=_SECRET_LOGIC,
+        sentiment="中性",
+        provider_name=f"provider-{index}",
+        model_name=_SECRET_MODEL,
+        score_path="v3_shadow_primary",
+        reason_code=("threshold_met" if status == "scored" else "below_threshold"),
+        created_at=index * 100 + 30,
+    )
+    storage.complete_shadow_job(
+        conn,
+        job_id=claimed["job_id"],
+        lease_token=claimed["lease_token"],
+        result_id=result["result_id"],
+        now=index * 100 + 31,
+    )
+
+
+def _deferred_result(
+    conn: sqlite3.Connection, *, request: dict, claimed: dict, index: int
+) -> None:
+    run = _start_run(conn, request, index=index)
+    _finish_attempt(
+        conn,
+        run=run,
+        index=index,
+        attempt_no=1,
+        outcome="deferred",
+        transport_status="response_received",
+        contract_status="invalid",
+        error_code="invalid_json",
+    )
+    _finish_attempt(
+        conn,
+        run=run,
+        index=index,
+        attempt_no=2,
+        outcome="deferred",
+        transport_status="transport_failed",
+        contract_status="not_checked",
+        error_code="transport_timeout",
+    )
+    result, _ = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        request_id=request["request_id"],
+        status="deferred",
+        reason_code="providers_deferred",
+        created_at=index * 100 + 30,
+    )
+    released = storage.retry_shadow_job(
+        conn,
+        job_id=claimed["job_id"],
+        lease_token=claimed["lease_token"],
+        result_id=result["result_id"],
+        error_code="providers_deferred",
+        retry_at=10_000,
+        now=index * 100 + 31,
+    )
+    assert released["status"] == "retry_wait"
+
+
+def _failed_result(
+    conn: sqlite3.Connection, *, request: dict, claimed: dict, index: int
+) -> None:
+    run = _start_run(conn, request, index=index)
+    _finish_attempt(
+        conn,
+        run=run,
+        index=index,
+        attempt_no=1,
+        outcome="failed",
+        transport_status="not_sent",
+        contract_status="not_checked",
+        error_code="invalid_frozen_input",
+    )
+    result, _ = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        request_id=request["request_id"],
+        status="failed",
+        reason_code="invalid_frozen_input",
+        created_at=index * 100 + 30,
+    )
+    failed = storage.fail_shadow_job(
+        conn,
+        job_id=claimed["job_id"],
+        lease_token=claimed["lease_token"],
+        result_id=result["result_id"],
+        error_code="invalid_frozen_input",
+        now=index * 100 + 31,
+    )
+    assert failed["status"] == "failed"
+
+
+def _seed_database(path: Path) -> None:
+    conn = _connection(path)
+    try:
+        contract, _ = storage.register_contract(
+            conn,
+            contract_payload={
+                "contract_version": "scoring-v3-shadow-test",
+                "score_threshold": 7.0,
+            },
+            created_at=1,
+        )
+
+        first, first_job = _freeze_request(
+            conn,
+            contract_id=contract["contract_id"],
+            index=1,
+            source_tier="official",
+            baseline_score=7.0,
+        )
+        _valid_result(
+            conn,
+            request=first,
+            claimed=first_job,
+            index=1,
+            status="scored",
+            score=8.0,
+        )
+
+        second, second_job = _freeze_request(
+            conn,
+            contract_id=contract["contract_id"],
+            index=2,
+            source_tier="official",
+            baseline_score=8.0,
+        )
+        _valid_result(
+            conn,
+            request=second,
+            claimed=second_job,
+            index=2,
+            status="rejected",
+            score=6.0,
+        )
+
+        third, third_job = _freeze_request(
+            conn,
+            contract_id=contract["contract_id"],
+            index=3,
+            source_tier="analysis",
+            baseline_score=5.0,
+        )
+        _deferred_result(
+            conn, request=third, claimed=third_job, index=3
+        )
+
+        fourth, fourth_job = _freeze_request(
+            conn,
+            contract_id=contract["contract_id"],
+            index=4,
+            source_tier="noise_prone",
+            baseline_score=None,
+        )
+        _failed_result(
+            conn, request=fourth, claimed=fourth_job, index=4
+        )
+    finally:
+        conn.close()
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_report_counts_rates_baseline_and_source_tiers_are_correct(tmp_path):
+    db_path = tmp_path / "shadow.db"
+    _seed_database(db_path)
+
+    report = evaluator.evaluate_database(db_path)
+
+    assert report["ok"] is True
+    assert report["read_only"] is True
+    assert report["cutover_performed"] is False
+    assert report["integrity"] == {
+        "schema_verified": True,
+        "quick_check_ok": True,
+        "foreign_key_violation_count": 0,
+    }
+    assert report["verified"] == {
+        "contract_count": 1,
+        "request_count": 4,
+        "shadow_job_count": 4,
+    }
+    assert report["run_count"] == 4
+
+    assert report["jobs"]["count"] == 4
+    assert report["jobs"]["by_status"]["succeeded"] == {
+        "count": 2,
+        "rate": 0.5,
+    }
+    assert report["jobs"]["by_status"]["retry_wait"] == {
+        "count": 1,
+        "rate": 0.25,
+    }
+    assert report["jobs"]["by_status"]["failed"] == {
+        "count": 1,
+        "rate": 0.25,
+    }
+
+    results = report["results"]
+    assert results["count"] == 4
+    assert results["by_terminal_class"] == {
+        "valid": {"count": 2, "rate": 0.5},
+        "deferred": {"count": 1, "rate": 0.25},
+        "failed": {"count": 1, "rate": 0.25},
+    }
+    assert results["score_distribution"]["bins"]["6.0_to_7.9"] == {
+        "count": 1,
+        "rate": 0.5,
+    }
+    assert results["score_distribution"]["bins"]["8.0_to_10.0"] == {
+        "count": 1,
+        "rate": 0.5,
+    }
+    baseline = results["v2_baseline"]
+    assert baseline["comparable_count"] == 2
+    assert baseline["coverage_rate"] == 1.0
+    assert baseline["agreement_count"] == 1
+    assert baseline["agreement_rate"] == 0.5
+    assert baseline["mean_delta"] == -0.5
+    assert baseline["mean_absolute_delta"] == 1.5
+    assert baseline["agreement"]["both_pass"]["count"] == 1
+    assert baseline["agreement"]["v2_only_pass"]["count"] == 1
+
+    attempts = report["attempts"]
+    assert attempts["count"] == 5
+    assert attempts["by_outcome"] == {
+        "succeeded": {"count": 2, "rate": 0.4},
+        "deferred": {"count": 2, "rate": 0.4},
+        "failed": {"count": 1, "rate": 0.2},
+    }
+    assert attempts["by_transport"] == {
+        "response_received": {"count": 3, "rate": 0.6},
+        "transport_failed": {"count": 1, "rate": 0.2},
+        "not_sent": {"count": 1, "rate": 0.2},
+    }
+    assert attempts["by_contract"] == {
+        "valid": {"count": 2, "rate": 0.4},
+        "invalid": {"count": 1, "rate": 0.2},
+        "not_checked": {"count": 2, "rate": 0.4},
+    }
+    assert attempts["transport_by_contract"]["response_received"]["valid"] == {
+        "count": 2,
+        "rate": 0.4,
+    }
+
+    assert set(report["source_tiers"]) == {
+        "official",
+        "analysis",
+        "noise_prone",
+    }
+    assert report["source_tiers"]["official"]["request_count"] == 2
+    assert report["source_tiers"]["official"]["results"][
+        "by_terminal_class"
+    ]["valid"]["count"] == 2
+    assert report["source_tiers"]["analysis"]["results"][
+        "by_terminal_class"
+    ]["deferred"]["count"] == 1
+
+
+def test_mode_ro_query_only_and_evaluation_do_not_mutate_database(tmp_path):
+    db_path = tmp_path / "shadow.db"
+    _seed_database(db_path)
+    before = _file_sha256(db_path)
+
+    conn = evaluator._connect_read_only(db_path)
+    try:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TABLE evaluator_must_not_write(value INTEGER)")
+
+        # Disabling the belt still leaves mode=ro as the suspenders.
+        conn.execute("PRAGMA query_only=OFF")
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TABLE evaluator_still_must_not_write(value INTEGER)")
+    finally:
+        conn.close()
+
+    evaluator.evaluate_database(db_path)
+    assert _file_sha256(db_path) == before
+    writable = sqlite3.connect(db_path)
+    try:
+        assert writable.execute(
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE name IN ('evaluator_must_not_write', "
+            "'evaluator_still_must_not_write')"
+        ).fetchone()[0] == 0
+    finally:
+        writable.close()
+
+
+def test_json_output_contains_no_title_url_logic_prompt_or_model_content(
+    tmp_path, capsys
+):
+    db_path = tmp_path / "shadow.db"
+    _seed_database(db_path)
+
+    assert evaluator.main(["--db", str(db_path)]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    parsed = json.loads(output.out)
+    assert parsed["ok"] is True
+    for secret in (
+        _SECRET_TITLE,
+        _SECRET_URL,
+        _SECRET_LOGIC,
+        _SECRET_PROMPT,
+        _SECRET_MODEL,
+    ):
+        assert secret not in output.out
+    for forbidden_key in (
+        '"title"',
+        '"url"',
+        '"logic"',
+        '"input_payload"',
+        '"subject_key"',
+    ):
+        assert forbidden_key not in output.out
+
+
+@pytest.mark.parametrize("failure_kind", ["absent_schema", "tampered_payload"])
+def test_absent_schema_or_tampered_payload_hash_fails_closed(
+    tmp_path, capsys, failure_kind
+):
+    db_path = tmp_path / "shadow.db"
+    if failure_kind == "absent_schema":
+        sqlite3.connect(db_path).close()
+    else:
+        _seed_database(db_path)
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA recursive_triggers=ON")
+        # Simulate offline file tampering while restoring the exact schema so
+        # the evaluator must also detect the now-invalid frozen payload hash.
+        conn.execute("PRAGMA ignore_check_constraints=ON")
+        conn.execute("DROP TRIGGER scoring_v3_requests_no_update")
+        raw = conn.execute(
+            "SELECT input_payload FROM scoring_v3_requests ORDER BY request_id LIMIT 1"
+        ).fetchone()[0]
+        changed = raw.replace(_SECRET_TITLE, "TAMPERED_TITLE_MUST_NOT_LEAK")
+        assert changed != raw
+        conn.execute(
+            "UPDATE scoring_v3_requests SET input_payload=? "
+            "WHERE request_id=(SELECT request_id FROM scoring_v3_requests "
+            "ORDER BY request_id LIMIT 1)",
+            (changed,),
+        )
+        conn.commit()
+        storage.init_scoring_v3_schema(conn)
+        conn.close()
+
+    with pytest.raises(evaluator.EvaluationError) as raised:
+        evaluator.evaluate_database(db_path)
+    assert raised.value.code == "validation_failed"
+
+    assert evaluator.main(["--db", str(db_path)]) == 2
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out) == {
+        "ok": False,
+        "error_code": "validation_failed",
+    }
+    assert _SECRET_TITLE not in output.out
+    assert "TAMPERED_TITLE_MUST_NOT_LEAK" not in output.out

@@ -36,6 +36,8 @@ from routes.shared import (
     DASHBOARD_TEMPLATE,
 )
 from db import database
+from core.relevance import is_explicitly_irrelevant
+from services.intelligence_query import IRRELEVANT_TAGS
 from services.market_quotes import cached_quotes_html
 from services.navigation_origins import briefing_public_base, news_home_origin
 from db.database import db_lock, get_connection
@@ -416,9 +418,9 @@ def _is_clean_summary_article(row):
     title_text = str(title or "")
     if not summary_text or len(summary_text) < 18:
         return False
-    if tag_text in {"无", "无关", "无相关", "无相关标签"}:
+    if tag_text in IRRELEVANT_TAGS or is_explicitly_irrelevant(tag_text, logic):
         return False
-    if tag_text.isdigit() or tag_text in {"|`", "未知"}:
+    if tag_text.isdigit() or tag_text == "|`":
         return False
     if summary_text.count("1") > max(8, len(summary_text) // 5):
         return False
@@ -470,23 +472,20 @@ def _safe_dashboard_summary_articles(rows):
 def _get_recent_high_score_count(min_score=None, hours=48):
     """Dashboard 顶部统计：近 48 小时真实高分情报数，不要求已有 summary。"""
     cutoff = int(time.time()) - hours * 3600
-    irrelevant_tags = {"无", "无关", "无相关", "无相关标签"}
-    placeholders = ",".join("?" for _ in irrelevant_tags)
     score_paths = tuple(sorted(FORMAL_SIGNAL_SCORE_PATHS))
     path_placeholders = ",".join("?" for _ in score_paths)
     with db_lock:
         with get_connection() as conn:
             rows = conn.execute(
-                "SELECT score, feed_url FROM news_cache WHERE created_at > ? "
-                f"AND COALESCE(tag, '') NOT IN ({placeholders}) "
+                "SELECT score, feed_url, tag, logic FROM news_cache WHERE created_at > ? "
                 "AND LOWER(TRIM(COALESCE(score_path, ''))) IN "
                 f"({path_placeholders})",
-                (cutoff, *irrelevant_tags, *score_paths),
+                (cutoff, *score_paths),
             ).fetchall()
     cfg = _cfg()
     count = 0
-    for score, feed_url in rows:
-        if score is None:
+    for score, feed_url, tag, logic in rows:
+        if score is None or tag in IRRELEVANT_TAGS or is_explicitly_irrelevant(tag, logic):
             continue
         threshold = float(min_score) if min_score is not None else DB.get_feed_thresholds(cfg, feed_url or "")["aggregation"]
         if float(score) >= threshold:
@@ -538,7 +537,7 @@ def _summarize_feed_score_rows(rows, cfg):
         or cfg.get("scoring_strategy_version")
     )
     stats_map = {}
-    for feed_url, score, created_at, score_path, error_type, strategy_version in rows:
+    for feed_url, score, created_at, score_path, error_type, strategy_version, tag, logic in rows:
         feed_url = feed_url or ""
         feed_cfg = DB.get_feed_config(cfg, feed_url)
         canonical_url = feed_cfg.get("url") or feed_url
@@ -564,6 +563,8 @@ def _summarize_feed_score_rows(rows, cfg):
             DB.get_feed_thresholds(cfg, canonical_url)["aggregation"],
             error_type,
         )
+        if category == "passed" and (tag in IRRELEVANT_TAGS or is_explicitly_irrelevant(tag, logic)):
+            category = "other_excluded"
         bucket["counts"][category] += 1
         if score is not None and normalize_score_path(score_path) in FORMAL_SIGNAL_SCORE_PATHS:
             bucket["score_sum"] += float(score)
@@ -667,7 +668,7 @@ def _get_feed_health_snapshot():
         with get_connection() as conn:
             rows = conn.execute('''
                 SELECT feed_url, score, created_at, score_path, error_type,
-                       strategy_version
+                       strategy_version, tag, logic
                 FROM news_cache
                 WHERE created_at > strftime("%s", "now", "-24 hours")
             ''').fetchall()

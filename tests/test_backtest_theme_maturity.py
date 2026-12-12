@@ -61,6 +61,58 @@ def test_pending_signals_do_not_enter_either_side_of_recurrence_rate(monkeypatch
     assert result["optimization"]["can_tune_thresholds"] is False
 
 
+def test_unmapped_titles_never_validate_each_other(monkeypatch):
+    observations = [(NOW - (index + 2) * DAY, "主题") for index in range(31)]
+    result, bucket = _run(monkeypatch, observations)
+
+    for data in (result, bucket):
+        assert data["theme_mapping_coverage"] == 0
+        assert data["theme_unknown_samples"] == 31
+        assert data["theme_mapped_samples"] == 0
+    assert bucket["samples"] == 31
+    assert bucket["theme_follow_samples"] == bucket["theme_follow_pending_samples"] == 0
+    assert bucket["theme_follow_rate"] is None
+    assert not bucket["theme_follow_sample_sufficient"]
+    assert bucket["top_themes"] == []
+    html = backtest.render_backtest_html(result)
+    assert "主题未知 31条" in html
+    assert "72小时主题复现</span><b>待积累" in html
+
+
+def test_unknown_themes_stay_separate_from_pending_and_mature(monkeypatch):
+    result, bucket = _run(monkeypatch, [
+        (NOW - 6 * DAY, None),
+        (NOW - 5 * DAY, " 未分类 "),
+        (NOW - 4 * DAY, "主题A"),
+        (NOW - 2 * DAY, " 主题A "),
+        (NOW - DAY, "未知"),
+    ])
+    assert result["theme_mapping_coverage"] == bucket["theme_mapping_coverage"] == 40.0
+    assert bucket["theme_unknown_samples"] == 3
+    assert bucket["theme_follow_samples"] == bucket["theme_follow_pending_samples"] == 1
+    assert bucket["theme_follow_rate"] == 100.0
+    assert bucket["top_themes"] == [{"theme": "主题A", "count": 2}]
+
+
+@pytest.mark.parametrize("mapping, expected", [
+    ({"mapped_theme": "旧主题"}, "旧主题"),
+    ({"mapped_theme": "海外宏观政策"}, ""),
+    ({"mapped_theme": "海外宏观与市场联动"}, ""),
+    ({"mapped_theme": "新标签", "mapping_confidence": 0}, ""),
+    ({"mapped_theme": "新标签", "mapping_confidence": "0", "backtest_symbol": "?"}, ""),
+    ({"mapped_theme": "新标签", "mapping_confidence": float("nan")}, ""),
+    ({"mapped_theme": "已匹配", "mapping_confidence": 0.65, "backtest_symbol": None}, "已匹配"),
+])
+def test_named_theme_needs_explicit_match_when_confidence_is_known(mapping, expected):
+    assert backtest._observed_theme(mapping) == expected
+
+
+def test_unmatched_domestic_mapper_tag_is_not_a_recurrence_key():
+    mapping = backtest._mapping_for_article({"title": "社区活动通知", "tag": "本地社区活动"})
+    assert mapping["mapped_theme"] == "本地社区活动" and mapping["mapping_confidence"] == 0
+    assert backtest._observed_theme(mapping) == ""
+
+
 @pytest.mark.parametrize("age,mature", [(WINDOW - 1, 0), (WINDOW, 1), (WINDOW + 1, 1)])
 def test_observation_maturity_boundary(monkeypatch, age, mature):
     _, bucket = _run(monkeypatch, [(NOW - age, "only")])

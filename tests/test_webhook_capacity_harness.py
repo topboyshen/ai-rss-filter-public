@@ -136,6 +136,22 @@ def test_comparison_locks_previous_alias_bug_revision(driver):
     assert "alias" in driver.CASES and "alias-intent-restart" in driver.CASES
 
 
+@pytest.mark.parametrize("module_name,expected", [("routes.webhook_routes", 1), ("services.webhook_queue", 0)])
+def test_capacity_rejection_enforces_per_image_queue_growth(monkeypatch, module_name, expected):
+    probe = load_script("webhook_capacity_probe")
+    before = dict(records=4096, reserved_bytes=9999, actual_receipt_bytes=8888, queued_files=3)
+    after = dict(before, queued_files=3 + expected)
+    monkeypatch.setattr(probe, "census", lambda *_args: after)
+    monkeypatch.setattr(probe, "request", lambda *_args: dict(status=404, durable=False))
+    args = (None, b"body", before, None, None, SimpleNamespace(__name__=module_name))
+    result = probe.rejected_capacity(*args)
+    assert result["queued_files_delta"] == expected
+    assert result["queue_preserved_unconfirmed"] is bool(expected)
+    after["queued_files"] = 3 + (1 - expected)
+    with pytest.raises(AssertionError, match="queue growth"):
+        probe.rejected_capacity(*args)
+
+
 def test_synthetic_requests_are_distinct_and_offline_only():
     probe = load_script("webhook_capacity_probe")
     first, second = probe.raw_body(1), probe.raw_body(2)
@@ -160,6 +176,31 @@ def test_actual_store_tiny_read_allocation_control(actual_receiver):
     assert result["returned_bytes"] == 1177
     assert result["tracemalloc_peak_bytes"] < 1024 * 1024
     assert receiver.calls == []
+
+
+def test_candidate_preflights_capacity_before_queue_publish(actual_receiver, monkeypatch):
+    receiver, probe, receipts = actual_receiver
+    webhook = receiver.webhook
+    spool = webhook._webhook_spool_dir
+    monkeypatch.setattr(webhook, "ReceiptStore", lambda path: receipts.ReceiptStore(path, max_records=2))
+    assert probe.request(receiver.app, probe.raw_body(1))["status"] == 202
+    scans = []
+    read_index = receipts.ReceiptStore._header_index
+
+    def count_scan(store):
+        scans.append(1)
+        return read_index(store)
+
+    monkeypatch.setattr(receipts.ReceiptStore, "_header_index", count_scan)
+    assert probe.request(receiver.app, probe.raw_body(2))["status"] == 202
+    assert len(scans) <= 2  # One preflight and one independent check before the receipt write.
+    scans.clear()
+    before = probe.census(spool, receipts)
+    raw = probe.raw_body(3)
+    assert probe.request(receiver.app, raw)["status"] == 503
+    result = probe.rejected_capacity(receiver.app, raw, before, spool, receipts, webhook)
+    assert result["queued_files_delta"] == 0 and result["query"]["status"] == 404
+    assert len(scans) <= 1 and receiver.calls == []
 
 
 def test_actual_routes_one_MiB_and_actual_store_oversized_read(actual_receiver):

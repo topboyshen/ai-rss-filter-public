@@ -5,6 +5,7 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from scoring_provenance import (
+    FIXED_SAFE_NEUTRAL_SCORE_PATHS,
     INSUFFICIENT_INPUT_SCORE_PATHS,
     NON_SUBSTANTIVE_SCORE_PATHS,
     RECOGNIZED_SCORE_PATHS,
@@ -89,7 +90,7 @@ def render_quality_overview(result: dict) -> str:
                          if key in RECOGNIZED_SCORE_PATHS}
                 insufficient_paths = INSUFFICIENT_INPUT_SCORE_PATHS.values()
                 insufficient = sum(paths.get(path, 0) for path in insufficient_paths)
-                neutral = sum(paths.get(path, 0) for path in NON_SUBSTANTIVE_SCORE_PATHS.difference(insufficient_paths))
+                neutral = sum(paths.get(path, 0) for path in FIXED_SAFE_NEUTRAL_SCORE_PATHS)
                 other = sum(value for path, value in paths.items() if path not in NON_SUBSTANTIVE_SCORE_PATHS
                             and path not in {"llm", "stage2", "fallback_local", "parse_error", "quality_quarantine"})
                 state = "处理状态：当前评分策略，近24小时（不按映射版本拆分）。"

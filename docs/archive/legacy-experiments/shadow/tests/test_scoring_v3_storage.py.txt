@@ -1,0 +1,1008 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+import pytest
+
+from db import scoring_v3 as storage
+
+
+@pytest.fixture
+def conn():
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA recursive_triggers=ON")
+    storage.init_scoring_v3_schema(connection)
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def _freeze(
+    conn: sqlite3.Connection,
+    *,
+    marker: str = "contract-a",
+    subject_key: str = "https://example.test/news/1",
+    subject_revision: str = "a" * 64,
+    requested_at: int = 100,
+    title: str = "央行开展公开市场操作",
+):
+    contract, _ = storage.register_contract(
+        conn,
+        contract_payload={
+            "contract_version": marker,
+            "prompt_key": f"scoring-v3:{marker}",
+            "threshold": 7.0,
+        },
+        created_at=10,
+    )
+    request, _ = storage.ensure_request(
+        conn,
+        contract_id=contract["contract_id"],
+        subject_kind="article",
+        subject_key=subject_key,
+        subject_revision=subject_revision,
+        input_payload={
+            "title": title,
+            "summary": "冻结摘要",
+            "context": "冻结上下文",
+            "feed_url": "https://example.test/feed.xml",
+            "prompt_key": f"scoring-v3:{marker}",
+            "v2_comparison": {"score": 5, "strategy": "v2"},
+        },
+        purpose="shadow",
+        stage="candidate",
+        requested_at=requested_at,
+    )
+    return contract, request
+
+
+def _attempt(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    attempt_no: int = 1,
+    phase: str = "primary",
+    provider_name: str = "primary-a",
+    model_name: str = "model-a",
+    started_at: int = 120,
+):
+    intent, _ = storage.append_attempt_intent(
+        conn,
+        run_id=run_id,
+        attempt_no=attempt_no,
+        phase=phase,
+        executor_kind="model",
+        provider_name=provider_name,
+        model_name=model_name,
+        started_at=started_at,
+        created_at=started_at,
+    )
+    outcome, _ = storage.finish_attempt(
+        conn,
+        attempt_id=intent["attempt_id"],
+        outcome="succeeded",
+        transport_status="response_received",
+        contract_status="valid",
+        response_hash=hashlib.sha256(
+            f"{run_id}:{attempt_no}".encode("utf-8")
+        ).hexdigest(),
+        latency_ms=25,
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+        finished_at=started_at + 1,
+        created_at=started_at + 1,
+    )
+    return intent, outcome
+
+
+def _valid_result(
+    conn: sqlite3.Connection,
+    *,
+    request: dict,
+    run_no: int = 1,
+    started_at: int = 110,
+    provider_name: str = "primary-a",
+    model_name: str = "model-a",
+    reviewed: bool = False,
+    reviewer_intent: dict | None = None,
+):
+    run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=run_no,
+        run_kind="shadow",
+        started_at=started_at,
+        created_at=started_at,
+    )
+    primary, _ = _attempt(
+        conn,
+        run_id=run["run_id"],
+        attempt_no=1,
+        provider_name="primary-a",
+        model_name="model-a",
+        started_at=started_at + 1,
+    )
+    if reviewer_intent is None and reviewed:
+        reviewer_intent, _ = _attempt(
+            conn,
+            run_id=run["run_id"],
+            attempt_no=2,
+            phase="review",
+            provider_name=provider_name,
+            model_name=model_name,
+            started_at=started_at + 3,
+        )
+    result, _ = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        request_id=request["request_id"],
+        status="scored",
+        score=8.5,
+        relevance=2.5,
+        materiality=2.5,
+        timeliness=1.5,
+        reliability=2.0,
+        decision_threshold=7.0,
+        tag="宏观",
+        logic="操作规模与期限支持流动性预期",
+        sentiment="中性",
+        provider_name=provider_name,
+        model_name=model_name,
+        score_path="review" if reviewed else "primary",
+        reason_code="threshold_met",
+        reviewed=reviewed,
+        reviewer_kind="model" if reviewed else None,
+        reviewer_name=provider_name if reviewed else None,
+        reviewer_attempt_id=(
+            reviewer_intent["attempt_id"] if reviewer_intent is not None else None
+        ),
+        created_at=started_at + 6,
+    )
+    return run, primary, reviewer_intent, result
+
+
+def test_exact_schema_and_canonical_payloads_are_hash_revalidated(conn):
+    assert storage.scoring_v3_schema_installed(conn) is True
+    contract, request = _freeze(conn)
+
+    assert request["input_payload"]["title"] == "央行开展公开市场操作"
+    assert request["contract_payload"] == contract["contract_payload"]
+    assert request["input_payload_json"] == json.dumps(
+        request["input_payload"],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    assert request["input_hash"] == hashlib.sha256(
+        request["input_payload_json"].encode("utf-8")
+    ).hexdigest()
+    assert contract["contract_id"] == hashlib.sha256(
+        contract["contract_payload_json"].encode("utf-8")
+    ).hexdigest()
+
+    contract_again, inserted = storage.register_contract(
+        conn,
+        contract_payload={
+            "threshold": 7.0,
+            "prompt_key": "scoring-v3:contract-a",
+            "contract_version": "contract-a",
+        },
+        created_at=999,
+    )
+    assert inserted is False
+    assert contract_again["contract_id"] == contract["contract_id"]
+
+    with pytest.raises(ValueError, match="Unicode scalar"):
+        storage.register_contract(
+            conn,
+            contract_payload={"contract_version": "\ud800"},
+        )
+    with pytest.raises(ValueError, match="Unicode scalar"):
+        storage.ensure_request(
+            conn,
+            contract_id=contract["contract_id"],
+            subject_kind="article",
+            subject_key="https://example.test/news/surrogate",
+            subject_revision="8" * 64,
+            input_payload={"title": "\udfff"},
+            purpose="shadow",
+            stage="candidate",
+        )
+
+    with pytest.raises(storage.ScoringV3ConflictError):
+        storage.ensure_request(
+            conn,
+            contract_id=contract["contract_id"],
+            subject_kind="article",
+            subject_key="https://example.test/news/2",
+            subject_revision="b" * 64,
+            input_payload={"title": "另一条"},
+            purpose="shadow",
+            stage="candidate",
+            expected_input_hash="f" * 64,
+        )
+
+    noncanonical = '{"threshold": 7.0}'
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO scoring_v3_contracts "
+            "(contract_id, contract_payload, created_at) VALUES (?, ?, ?)",
+            (hashlib.sha256(noncanonical.encode()).hexdigest(), noncanonical, 1),
+        )
+
+    escaped_surrogate_contract = r'{"contract_version":"\ud800"}'
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO scoring_v3_contracts "
+            "(contract_id, contract_payload, created_at) VALUES (?, ?, ?)",
+            (
+                hashlib.sha256(escaped_surrogate_contract.encode()).hexdigest(),
+                escaped_surrogate_contract,
+                1,
+            ),
+        )
+
+    escaped_surrogate_input = r'{"title":"\udfff"}'
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO scoring_v3_requests "
+            "(request_id, idempotency_key, contract_id, subject_kind, subject_key, "
+            "subject_revision, input_hash, input_payload, purpose, stage, requested_at) "
+            "VALUES (?, ?, ?, 'article', ?, ?, ?, ?, 'shadow', 'candidate', 1)",
+            (
+                "1" * 64,
+                "2" * 64,
+                contract["contract_id"],
+                "https://example.test/news/direct-surrogate",
+                "3" * 64,
+                hashlib.sha256(escaped_surrogate_input.encode()).hexdigest(),
+                escaped_surrogate_input,
+            ),
+        )
+
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+    assert not ({"news_cache", "events", "backtest_signals", "outbox"} & tables)
+
+    conn.execute("CREATE TABLE scoring_v3_unexpected (id INTEGER)")
+    with pytest.raises(storage.ScoringV3SchemaError):
+        storage.verify_scoring_v3_schema(conn)
+
+
+def test_repository_transactions_compose_with_caller_rollback(conn):
+    conn.execute("BEGIN")
+    contract, inserted = storage.register_contract(
+        conn,
+        contract_payload={"contract_version": "outer-transaction"},
+        created_at=1,
+    )
+    assert inserted is True
+    assert conn.in_transaction is True
+    assert storage.get_contract(conn, contract_id=contract["contract_id"]) is not None
+
+    conn.rollback()
+    assert storage.get_contract(conn, contract_id=contract["contract_id"]) is None
+
+
+def test_run_attempt_outcome_result_are_separate_append_only_records(conn):
+    contract, request = _freeze(conn)
+    run, primary, _, result = _valid_result(conn, request=request)
+
+    assert result["score"] == 8.5
+    assert result["score"] == sum(
+        result[key]
+        for key in ("relevance", "materiality", "timeliness", "reliability")
+    )
+    attempts = storage.list_attempts(conn, run_id=run["run_id"])
+    assert len(attempts) == 1
+    assert attempts[0]["outcome"] == "succeeded"
+    assert len(attempts[0]["response_hash"]) == 64
+
+    outcome_columns = {
+        row[1] for row in conn.execute(
+            "PRAGMA table_info(scoring_v3_attempt_outcomes)"
+        ).fetchall()
+    }
+    assert "raw_body" not in outcome_columns
+    assert "response_body" not in outcome_columns
+    assert "response_hash" in outcome_columns
+
+    result_again, inserted = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        status="scored",
+        score=8.5,
+        relevance=2.5,
+        materiality=2.5,
+        timeliness=1.5,
+        reliability=2.0,
+        decision_threshold=7,
+        tag="宏观",
+        logic="操作规模与期限支持流动性预期",
+        sentiment="中性",
+        provider_name="primary-a",
+        model_name="model-a",
+        score_path="primary",
+        reason_code="threshold_met",
+    )
+    assert inserted is False
+    assert result_again["result_id"] == result["result_id"]
+
+    with pytest.raises(ValueError, match="at most one decimal place"):
+        storage.append_result(
+            conn,
+            run_id=run["run_id"],
+            status="scored",
+            relevance=2.5,
+            materiality=2.5,
+            timeliness=1.5,
+            reliability=2.0,
+            decision_threshold=7.05,
+            tag="宏观",
+            logic="操作规模与期限支持流动性预期",
+            sentiment="中性",
+            provider_name="primary-a",
+            model_name="model-a",
+            score_path="primary",
+            reason_code="threshold_met",
+        )
+
+    identities = (
+        ("scoring_v3_contracts", "contract_id", contract["contract_id"]),
+        ("scoring_v3_requests", "request_id", request["request_id"]),
+        ("scoring_v3_runs", "run_id", run["run_id"]),
+        ("scoring_v3_attempts", "attempt_id", primary["attempt_id"]),
+        (
+            "scoring_v3_attempt_outcomes",
+            "attempt_id",
+            primary["attempt_id"],
+        ),
+        ("scoring_v3_results", "result_id", result["result_id"]),
+    )
+    for table, key, value in identities:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                f"UPDATE {table} SET {key} = {key} WHERE {key} = ?", (value,)
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(f"DELETE FROM {table} WHERE {key} = ?", (value,))
+
+
+def test_result_contract_is_fail_closed_in_application_and_ddl(conn):
+    _, request = _freeze(conn)
+    run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=1,
+        started_at=110,
+        created_at=110,
+    )
+    attempt, _ = storage.append_attempt_intent(
+        conn,
+        run_id=run["run_id"],
+        attempt_no=1,
+        phase="primary",
+        executor_kind="model",
+        provider_name="primary-a",
+        model_name="model-a",
+        started_at=111,
+        created_at=111,
+    )
+    storage.finish_attempt(
+        conn,
+        attempt_id=attempt["attempt_id"],
+        outcome="deferred",
+        transport_status="transport_failed",
+        contract_status="not_checked",
+        error_code="timeout",
+        finished_at=112,
+        created_at=112,
+    )
+    deferred, _ = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        status="deferred",
+        reason_code="provider_exhausted",
+        created_at=113,
+    )
+    for key in (
+        "score",
+        "relevance",
+        "materiality",
+        "timeliness",
+        "reliability",
+        "decision_threshold",
+    ):
+        assert deferred[key] is None
+    assert deferred["reviewed"] == 0
+
+    with pytest.raises(ValueError):
+        storage.append_result(
+            conn,
+            run_id=run["run_id"],
+            status="deferred",
+            score=5,
+            reason_code="provider_exhausted",
+        )
+    with pytest.raises(storage.ScoringV3ConflictError):
+        storage.advance_current(
+            conn,
+            result_id=deferred["result_id"],
+            expected_result_id=None,
+            expected_projection_version=0,
+        )
+
+    failed_run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=2,
+        started_at=120,
+        created_at=120,
+    )
+    failed, _ = storage.append_result(
+        conn,
+        run_id=failed_run["run_id"],
+        status="failed",
+        reason_code="invalid_input",
+        created_at=121,
+    )
+    assert failed["score"] is None
+
+    mismatch_run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=3,
+        started_at=130,
+        created_at=130,
+    )
+    _attempt(conn, run_id=mismatch_run["run_id"], started_at=131)
+    with pytest.raises(ValueError, match="local component total"):
+        storage.append_result(
+            conn,
+            run_id=mismatch_run["run_id"],
+            status="scored",
+            score=8.4,
+            relevance=2.5,
+            materiality=2.5,
+            timeliness=1.5,
+            reliability=2,
+            decision_threshold=7,
+            tag="宏观",
+            logic="操作规模与期限支持流动性预期",
+            sentiment="中性",
+            provider_name="primary-a",
+            model_name="model-a",
+            score_path="primary",
+            reason_code="threshold_met",
+        )
+
+    ddl_run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=4,
+        started_at=140,
+        created_at=140,
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO scoring_v3_results "
+            "(result_id, request_id, run_id, status, score, relevance, materiality, "
+            "timeliness, reliability, decision_threshold, tag, logic, sentiment, "
+            "provider_name, model_name, score_path, reason_code, reviewed, "
+            "reviewer_kind, reviewer_name, reviewer_attempt_id, created_at) "
+            "VALUES (?, ?, ?, 'deferred', 5, NULL, NULL, NULL, NULL, NULL, "
+            "'', '', '', '', '', '', 'provider_exhausted', 0, NULL, NULL, NULL, ?)",
+            ("e" * 64, request["request_id"], ddl_run["run_id"], 141),
+        )
+
+    nontext_run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=5,
+        started_at=150,
+        created_at=150,
+    )
+    nontext_intent, _ = storage.append_attempt_intent(
+        conn,
+        run_id=nontext_run["run_id"],
+        attempt_no=1,
+        phase="primary",
+        executor_kind="model",
+        provider_name="primary-a",
+        model_name="model-a",
+        started_at=151,
+        created_at=151,
+    )
+    nontext, _ = storage.finish_attempt(
+        conn,
+        attempt_id=nontext_intent["attempt_id"],
+        outcome="deferred",
+        transport_status="response_received",
+        contract_status="invalid",
+        error_code="non_text_response",
+        finished_at=152,
+        created_at=152,
+    )
+    assert nontext["response_hash"] == ""
+
+
+def test_core_non_text_attempt_persists_end_to_end_without_inventing_a_hash(conn):
+    from core.scoring_v3 import ScoreStatus, ScoringV3Engine
+
+    class NonTextProvider:
+        name = "primary-a"
+        model_name = "model-a"
+
+        @staticmethod
+        def complete(_request):
+            return object()
+
+    engine_result = ScoringV3Engine([NonTextProvider()]).score_text(
+        "非文本响应回归"
+    )
+    assert engine_result.status is ScoreStatus.DEFERRED
+    assert engine_result.reason == "contract_exhausted"
+    assert len(engine_result.attempts) == 1
+    core_attempt = engine_result.attempts[0]
+    assert core_attempt.response_sha256 == ""
+    assert core_attempt.error_code == "non_text_response"
+
+    _, request = _freeze(
+        conn,
+        marker="non-text-e2e",
+        subject_key="https://example.test/news/non-text-e2e",
+        subject_revision="7" * 64,
+    )
+    run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=1,
+        started_at=200,
+        created_at=200,
+    )
+    intent, _ = storage.append_attempt_intent(
+        conn,
+        run_id=run["run_id"],
+        attempt_no=1,
+        phase=core_attempt.phase.value,
+        executor_kind="model",
+        provider_name=core_attempt.provider_name,
+        model_name=core_attempt.model_name,
+        started_at=201,
+        created_at=201,
+    )
+
+    with pytest.raises(ValueError):
+        storage.finish_attempt(
+            conn,
+            attempt_id=intent["attempt_id"],
+            outcome="succeeded",
+            transport_status="response_received",
+            contract_status="valid",
+            response_hash="",
+            finished_at=202,
+        )
+    with pytest.raises(ValueError):
+        storage.finish_attempt(
+            conn,
+            attempt_id=intent["attempt_id"],
+            outcome="deferred",
+            transport_status="response_received",
+            contract_status="invalid",
+            response_hash="",
+            error_code="invalid_json",
+            finished_at=202,
+        )
+
+    outcome, _ = storage.finish_attempt(
+        conn,
+        attempt_id=intent["attempt_id"],
+        outcome=core_attempt.outcome.value,
+        transport_status=core_attempt.transport_status.value,
+        contract_status=core_attempt.contract_status.value,
+        response_hash=core_attempt.response_sha256,
+        error_code=core_attempt.error_code,
+        latency_ms=core_attempt.latency_ms,
+        prompt_tokens=core_attempt.prompt_tokens,
+        completion_tokens=core_attempt.completion_tokens,
+        total_tokens=core_attempt.total_tokens,
+        finished_at=202,
+        created_at=202,
+    )
+    persisted, _ = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        status=engine_result.status.value,
+        reason_code=engine_result.reason,
+        created_at=203,
+    )
+    assert outcome["outcome"] == "deferred"
+    assert outcome["response_hash"] == ""
+    assert persisted["status"] == "deferred"
+    assert persisted["score"] is None
+
+
+def test_reviewed_result_binds_full_multi_attempt_run_provenance(conn):
+    _, request = _freeze(conn)
+    run, _, reviewer, result = _valid_result(
+        conn,
+        request=request,
+        provider_name="reviewer-kimi",
+        model_name="kimi-k2",
+        reviewed=True,
+    )
+    assert result["reviewed"] == 1
+    assert result["provider_name"] == "reviewer-kimi"
+    assert result["reviewer_attempt_id"] == reviewer["attempt_id"]
+    attempts = storage.list_attempts(conn, run_id=run["run_id"])
+    assert [row["phase"] for row in attempts] == ["primary", "review"]
+    assert all(row["outcome"] == "succeeded" for row in attempts)
+
+
+def test_current_cas_allows_same_revision_new_contract_and_fences_stale_writers(conn):
+    revision = "d" * 64
+    requests = []
+    for marker, requested_at in (
+        ("contract-1", 100),
+        ("contract-2", 200),
+        ("contract-old", 150),
+        ("contract-3", 300),
+    ):
+        _, request = _freeze(
+            conn,
+            marker=marker,
+            subject_revision=revision,
+            requested_at=requested_at,
+        )
+        requests.append(request)
+
+    results = []
+    for index, request in enumerate(requests, start=1):
+        _, _, _, result = _valid_result(
+            conn,
+            request=request,
+            started_at=400 + index * 10,
+        )
+        results.append(result)
+
+    current, changed = storage.advance_current(
+        conn,
+        result_id=results[0]["result_id"],
+        expected_result_id=None,
+        expected_projection_version=0,
+        updated_at=500,
+    )
+    assert changed is True
+    assert current["projection_version"] == 1
+
+    current, changed = storage.advance_current(
+        conn,
+        result_id=results[1]["result_id"],
+        expected_result_id=results[0]["result_id"],
+        expected_projection_version=1,
+        updated_at=510,
+    )
+    assert changed is True
+    assert current["projection_version"] == 2
+    assert current["subject_revision"] == revision
+    assert current["contract_id"] == requests[1]["contract_id"]
+
+    with pytest.raises(storage.ScoringV3ConflictError, match="older requested_at"):
+        storage.advance_current(
+            conn,
+            result_id=results[2]["result_id"],
+            expected_result_id=results[1]["result_id"],
+            expected_projection_version=2,
+            updated_at=520,
+        )
+    with pytest.raises(storage.ScoringV3ConflictError, match="compare-and-swap"):
+        storage.advance_current(
+            conn,
+            result_id=results[3]["result_id"],
+            expected_result_id=results[1]["result_id"],
+            expected_projection_version=1,
+            updated_at=530,
+        )
+
+    current, _ = storage.advance_current(
+        conn,
+        result_id=results[3]["result_id"],
+        expected_result_id=results[1]["result_id"],
+        expected_projection_version=2,
+        updated_at=530,
+    )
+    retry, changed = storage.advance_current(
+        conn,
+        result_id=results[3]["result_id"],
+        expected_result_id=results[1]["result_id"],
+        expected_projection_version=2,
+        updated_at=530,
+    )
+    assert changed is False
+    assert retry["result_id"] == current["result_id"]
+    assert retry["projection_version"] == 3
+
+
+def test_shadow_jobs_rebuild_frozen_input_and_fence_stale_leases(conn):
+    _, request = _freeze(conn)
+    job, inserted = storage.enqueue_shadow_job(
+        conn,
+        request_id=request["request_id"],
+        input_hash=request["input_hash"],
+        priority=7,
+        max_attempts=3,
+        created_at=100,
+        available_at=100,
+    )
+    assert inserted is True
+    assert job["input_payload"]["title"] == request["input_payload"]["title"]
+    assert job["contract_payload"] == request["contract_payload"]
+
+    claimed = storage.claim_shadow_job(
+        conn, worker_id="worker-a", now=110, lease_seconds=30
+    )
+    assert claimed is not None
+    assert claimed["attempt_count"] == 1
+    first_token = claimed["lease_token"]
+    assert storage.claim_shadow_job(
+        conn, worker_id="worker-b", now=111, lease_seconds=30
+    ) is None
+
+    run1, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=1,
+        started_at=112,
+        created_at=112,
+    )
+    intent1, _ = storage.append_attempt_intent(
+        conn,
+        run_id=run1["run_id"],
+        attempt_no=1,
+        phase="primary",
+        executor_kind="model",
+        provider_name="primary-a",
+        model_name="model-a",
+        started_at=113,
+        created_at=113,
+    )
+    storage.finish_attempt(
+        conn,
+        attempt_id=intent1["attempt_id"],
+        outcome="deferred",
+        transport_status="transport_failed",
+        contract_status="not_checked",
+        error_code="timeout",
+        finished_at=114,
+        created_at=114,
+    )
+    deferred, _ = storage.append_result(
+        conn,
+        run_id=run1["run_id"],
+        status="deferred",
+        reason_code="provider_exhausted",
+        created_at=115,
+    )
+    with pytest.raises(storage.ScoringV3ConflictError):
+        storage.complete_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=first_token,
+            result_id=deferred["result_id"],
+            now=116,
+        )
+    waiting = storage.retry_shadow_job(
+        conn,
+        job_id=job["job_id"],
+        lease_token=first_token,
+        result_id=deferred["result_id"],
+        error_code="provider_exhausted",
+        retry_at=120,
+        now=116,
+    )
+    assert waiting["status"] == "retry_wait"
+    assert waiting["last_result_id"] == deferred["result_id"]
+
+    assert storage.claim_shadow_job(
+        conn, worker_id="worker-b", now=119, lease_seconds=30
+    ) is None
+    reclaimed = storage.claim_shadow_job(
+        conn, worker_id="worker-b", now=120, lease_seconds=30
+    )
+    assert reclaimed is not None
+    assert reclaimed["lease_token"] != first_token
+    with pytest.raises(storage.ScoringV3ConflictError):
+        storage.retry_shadow_job(
+            conn,
+            job_id=job["job_id"],
+            lease_token=first_token,
+            result_id=deferred["result_id"],
+            error_code="stale",
+            retry_at=125,
+            now=121,
+        )
+
+    _, _, _, valid = _valid_result(
+        conn,
+        request=request,
+        run_no=2,
+        started_at=121,
+    )
+    recovered = storage.get_valid_result_for_request(
+        conn, request_id=request["request_id"]
+    )
+    assert recovered is not None
+    assert recovered["result_id"] == valid["result_id"]
+    complete = storage.complete_shadow_job(
+        conn,
+        job_id=job["job_id"],
+        lease_token=reclaimed["lease_token"],
+        result_id=valid["result_id"],
+        now=128,
+    )
+    assert complete["status"] == "succeeded"
+    assert complete["last_result_id"] == valid["result_id"]
+    assert conn.execute("SELECT COUNT(*) FROM scoring_v3_current").fetchone()[0] == 0
+
+    same_job, inserted = storage.enqueue_shadow_job(
+        conn,
+        request_id=request["request_id"],
+        priority=7,
+        max_attempts=3,
+        created_at=999,
+    )
+    assert inserted is False
+    assert same_job["job_id"] == job["job_id"]
+    with pytest.raises(storage.ScoringV3ConflictError):
+        storage.enqueue_shadow_job(
+            conn,
+            request_id=request["request_id"],
+            input_hash="f" * 64,
+        )
+
+
+def test_shadow_retry_budget_is_bounded(conn):
+    _, request = _freeze(
+        conn,
+        marker="retry-budget",
+        subject_key="https://example.test/news/retry-budget",
+        subject_revision="f" * 64,
+    )
+    job, _ = storage.enqueue_shadow_job(
+        conn,
+        request_id=request["request_id"],
+        max_attempts=1,
+        created_at=100,
+    )
+    claimed = storage.claim_shadow_job(
+        conn, worker_id="worker-a", now=101, lease_seconds=30
+    )
+    assert claimed is not None
+
+    run, _ = storage.start_run(
+        conn,
+        request_id=request["request_id"],
+        run_no=1,
+        started_at=102,
+        created_at=102,
+    )
+    intent, _ = storage.append_attempt_intent(
+        conn,
+        run_id=run["run_id"],
+        attempt_no=1,
+        phase="primary",
+        executor_kind="model",
+        provider_name="primary-a",
+        model_name="model-a",
+        started_at=103,
+        created_at=103,
+    )
+    storage.finish_attempt(
+        conn,
+        attempt_id=intent["attempt_id"],
+        outcome="deferred",
+        transport_status="transport_failed",
+        contract_status="not_checked",
+        error_code="timeout",
+        finished_at=104,
+        created_at=104,
+    )
+    deferred, _ = storage.append_result(
+        conn,
+        run_id=run["run_id"],
+        status="deferred",
+        reason_code="provider_unavailable",
+        created_at=105,
+    )
+    exhausted = storage.retry_shadow_job(
+        conn,
+        job_id=job["job_id"],
+        lease_token=claimed["lease_token"],
+        result_id=deferred["result_id"],
+        error_code="provider_unavailable",
+        retry_at=120,
+        now=106,
+    )
+    assert exhausted["status"] == "failed"
+    assert exhausted["attempt_count"] == exhausted["max_attempts"] == 1
+    assert storage.claim_shadow_job(
+        conn, worker_id="worker-b", now=121, lease_seconds=30
+    ) is None
+
+
+def test_expired_final_lease_recovers_an_already_committed_valid_result(conn):
+    _, request = _freeze(
+        conn,
+        marker="commit-window",
+        subject_key="https://example.test/news/commit-window",
+        subject_revision="9" * 64,
+    )
+    job, _ = storage.enqueue_shadow_job(
+        conn,
+        request_id=request["request_id"],
+        max_attempts=1,
+        created_at=100,
+    )
+    claimed = storage.claim_shadow_job(
+        conn, worker_id="worker-a", now=100, lease_seconds=20
+    )
+    assert claimed is not None
+    _, _, _, valid = _valid_result(
+        conn,
+        request=request,
+        run_no=1,
+        started_at=101,
+    )
+
+    # Simulate process death after result commit and before job completion.
+    reclaimed = storage.claim_shadow_job(
+        conn, worker_id="worker-b", now=120, lease_seconds=20
+    )
+    assert reclaimed is not None
+    assert reclaimed["attempt_count"] == reclaimed["max_attempts"] == 1
+    recovered_valid = storage.get_valid_result_for_request(
+        conn, request_id=request["request_id"]
+    )
+    assert recovered_valid is not None
+    recovered = storage.complete_shadow_job(
+        conn,
+        job_id=job["job_id"],
+        lease_token=reclaimed["lease_token"],
+        result_id=recovered_valid["result_id"],
+        now=121,
+    )
+    assert recovered is not None
+    assert recovered["status"] == "succeeded"
+    assert recovered["last_result_id"] == valid["result_id"]
+    assert recovered["attempt_count"] == recovered["max_attempts"] == 1
+
+
+def test_public_execution_api_is_exported():
+    expected = {
+        "get_contract",
+        "get_request",
+        "start_run",
+        "get_run",
+        "append_attempt_intent",
+        "append_attempt",
+        "finish_attempt",
+        "append_attempt_outcome",
+        "list_attempts",
+        "append_result",
+        "get_result",
+        "get_valid_result_for_request",
+        "get_shadow_job",
+        "get_job",
+        "enqueue_shadow_job",
+        "claim_shadow_job",
+    }
+    assert expected <= set(storage.__all__)

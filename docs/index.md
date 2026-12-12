@@ -9,6 +9,9 @@
 | [事件层可能同一事件（设计稿）](event-layer-possible-same.md) | 事件关系与读模型开发者 | 硬归并 vs 可逆 possible-same；不改 event_id / 评分；测试骨架合同 |
 | [数据边界](data-boundaries.md) | 读者、数据与审计开发者 | 以 R01/R18 为例的记录读写、证据留存、可重建范围和证据不足展示 |
 | [部署说明](deployment.md) | 运维与发布人员 | 发布顺序、回退边界，以及不能互相证明的结果 |
+| [版本统一清单](unification-inventory.md) | 维护人员 | 功能去向、离线实验和旧仓库停用前核查 |
+| [优化验证与回退](optimization-verification.md) | 运维与发布人员 | 空间门槛、双向切换与投递队列检查 |
+| [评分质量评估框架](scoring-quality-eval-framework.md) | 评估人员 | 回测、人工一致性与收益的独立口径 |
 | [新闻首页与 Glance 阅读布局](../ops/GLANCE-READING.md) | 读者与站点维护者 | 新闻优先、手机布局、四页外观及配套安装／验收边界 |
 | [首页今日事件变化](../ops/HOME-EVENT-CHANGES.md) | 读者与站点维护者 | 日报有限投影、采集缺口、日周报入口及独立 Glance 配置候选 |
 | [模型质量与数据契约](model-quality.md) | 读者、策略与审计开发者 | 评分解释、历史后验、版本隔离和研究门槛 |

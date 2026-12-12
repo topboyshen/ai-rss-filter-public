@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from core import processor
+
+
+def _cfg(*, enabled: object) -> dict:
+    return {"scoring_v3": {"shadow": {"enabled": enabled}}}
+
+
+def _entry(*, with_meta: bool = True):
+    entry = SimpleNamespace(
+        title="央行开展逆回购",
+        _raw_title="央行开展逆回购",
+        summary="释放流动性",
+        link="https://example.com/news/1",
+    )
+    if with_meta:
+        baseline = {
+            "score": 7.0,
+            "tag": "宏观",
+            "logic": "流动性预期改善",
+            "sentiment": "看多",
+            "score_path": "llm",
+            "strategy_version": "v2:test",
+        }
+        entry.scoring_meta = {
+            "score_path": "llm",
+            "strategy_version": "v2:test",
+            "_v3_shadow_baseline": baseline,
+        }
+    return entry
+
+
+def test_disabled_shadow_enqueue_is_a_strict_noop(monkeypatch):
+    import services.scoring_v3_shadow as shadow
+
+    monkeypatch.setattr(
+        shadow,
+        "enqueue_shadow_observation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("disabled V3 must not reach the shadow module")
+        ),
+    )
+
+    processor._maybe_enqueue_scoring_v3_shadow(
+        _entry(), cfg=_cfg(enabled=False), feed_url="feed", reason="scored"
+    )
+
+
+def test_eligible_v2_result_is_copied_to_shadow_without_mutation(monkeypatch):
+    import services.scoring_v3_shadow as shadow
+
+    observed = []
+    entry = _entry()
+    original_meta = dict(entry.scoring_meta)
+    expected_baseline = dict(original_meta["_v3_shadow_baseline"])
+
+    def enqueue(candidate, **kwargs):
+        observed.append((candidate, kwargs))
+        return {"status": "enqueued"}
+
+    monkeypatch.setattr(shadow, "enqueue_shadow_observation", enqueue)
+
+    processor._maybe_enqueue_scoring_v3_shadow(
+        entry,
+        cfg=_cfg(enabled=True),
+        feed_url="https://example.com/feed",
+        reason="scored",
+    )
+
+    assert len(observed) == 1
+    assert observed[0][0] is entry
+    assert observed[0][1]["v2_snapshot"] == expected_baseline
+    assert entry.scoring_meta == original_meta
+
+
+def test_shadow_enqueue_failure_never_escapes_into_v2(monkeypatch):
+    import services.scoring_v3_shadow as shadow
+
+    monkeypatch.setattr(
+        shadow,
+        "enqueue_shadow_observation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("shadow down")),
+    )
+
+    processor._maybe_enqueue_scoring_v3_shadow(
+        _entry(), cfg=_cfg(enabled=True), feed_url="feed", reason="scored"
+    )
+
+
+def test_shadow_metadata_failure_never_escapes_into_v2(monkeypatch):
+    import services.scoring_v3_shadow as shadow
+
+    class BrokenMetadataEntry:
+        @property
+        def scoring_meta(self):
+            raise RuntimeError("legacy result must remain successful")
+
+    monkeypatch.setattr(
+        shadow,
+        "enqueue_shadow_observation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("invalid metadata must not reach enqueue")
+        ),
+    )
+
+    processor._maybe_enqueue_scoring_v3_shadow(
+        BrokenMetadataEntry(),
+        cfg=_cfg(enabled=True),
+        feed_url="feed",
+        reason="scored",
+    )
+
+
+def test_unscored_and_duplicate_inputs_are_not_shadowed(monkeypatch):
+    import services.scoring_v3_shadow as shadow
+
+    calls = []
+    monkeypatch.setattr(
+        shadow,
+        "enqueue_shadow_observation",
+        lambda *_args, **_kwargs: calls.append(1),
+    )
+
+    processor._maybe_enqueue_scoring_v3_shadow(
+        _entry(with_meta=False),
+        cfg=_cfg(enabled=True),
+        feed_url="feed",
+        reason="filtered",
+    )
+    processor._maybe_enqueue_scoring_v3_shadow(
+        _entry(),
+        cfg=_cfg(enabled=True),
+        feed_url="feed",
+        reason="similarity",
+    )
+
+    assert calls == []
+
+
+def test_database_bootstrap_installs_only_the_additive_v3_schema():
+    from db import database
+    from db.scoring_v3 import SCHEMA_VERSION, verify_scoring_v3_schema
+
+    database.init_db()
+
+    with database.get_connection() as conn:
+        verify_scoring_v3_schema(conn)
+        assert conn.execute(
+            "SELECT v FROM app_meta WHERE k = 'scoring_v3_schema_version'"
+        ).fetchone()[0] == str(SCHEMA_VERSION)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM scoring_v3_results"
+        ).fetchone()[0] == 0
+        assert conn.execute("PRAGMA foreign_key_check").fetchone() is None

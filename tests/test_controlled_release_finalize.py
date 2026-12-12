@@ -19,7 +19,7 @@ def put(path, value):
 
 
 @pytest.fixture
-def case(tmp_path, monkeypatch):
+def case(tmp_path, monkeypatch, collect_before_release_locks):
     root = tmp_path.resolve()
     registry, evidence, control, lifecycle = [root / name for name in ("registry", "finalize", "control", "lifecycle")]
     for directory in (registry, evidence, control, lifecycle, registry / "build-contracts"):
@@ -104,6 +104,22 @@ def execute(p):
 
 def recover(p):
     return final.query(p.receiver, p.sender, p.plan, p.root)
+
+
+def test_full_inherited_fd_range_fails_closed_and_keeps_original_lock(case):
+    # Real descriptors in use must not be closed or overwritten to free a slot.
+    held = []
+    try:
+        while not held or held[-1] < 199:
+            held.append(fcntl.fcntl(case.lock, fcntl.F_DUPFD_CLOEXEC, 10))
+        with pytest.raises(gate.AdmissionError, match="no bounded inherited release descriptor"):
+            final._shell_check(case.permit, case.plan, case.lock, (), (), health=False)
+        assert not case.calls
+        assert all(os.path.samestat(os.fstat(fd), os.fstat(case.lock)) for fd in held)
+    finally:
+        for fd in held:
+            os.close(fd)
+    final.activation._owned_lock(str(case.registry / "release.lock"), case.lock)
 
 
 def test_register_once_and_query_never_reposts_or_appends(case):

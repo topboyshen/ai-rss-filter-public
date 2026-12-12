@@ -3,8 +3,9 @@
 This repository starts from a reviewed code snapshot. It does not publish the
 original private Git history, private PRs, workflow logs, deployment evidence,
 databases, collected articles, raw model responses, personal holdings, private
-proxy configuration, or credentials. The private repository and its original
-evidence remain unchanged.
+proxy configuration, or credentials. The public repository contains the maintained code and selected sanitized
+experiment sources. Deployment credentials and original operational evidence
+stay outside this repository.
 
 - `example.invalid` and `ai.example.invalid` are reserved examples, not a hosted
   demo. Replace them only in an independently reviewed deployment configuration.
