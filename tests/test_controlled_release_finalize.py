@@ -34,7 +34,9 @@ def case(tmp_path, monkeypatch, collect_before_release_locks):
             "finalize_operation_id": "3" * 64, "registry_root": str(registry)}
     source = {"revision": plan["source_sha"], "tree": "b" * 40, "image_id": "sha256:" + "c" * 64,
               "private_contract_sha256": "d" * 64, "manifest_sha256": "e" * 64}
-    contract = {"source_sha": source["revision"], "source_tree": source["tree"],
+    manifest = {"services": {"candidate-" + role: {"environment": {"AI_FILTER_ROLE": role,
+                         "AI_FILTER_EVENT_WORKBENCH": "off"}} for role in ("web", "worker")}}
+    contract = {"source_sha": source["revision"], "source_tree": source["tree"], "app_services": list(manifest["services"]),
                 "files": {"compose.json": "e" * 64}, "example_config_sha256": "f" * 64,
                 "review": {"health_services": ["candidate-web", "candidate-worker"]}}
     proof = {"operation_id": "4" * 64, "descriptor_sha256": "5" * 64,
@@ -77,7 +79,7 @@ def case(tmp_path, monkeypatch, collect_before_release_locks):
         calls.append(("GET", operation))
         return {"operation_id": operation, "pg_receipt": {"state": "open", "active_leases": len(calls)}}
     monkeypatch.setattr(final.sender.SenderActivationDriver, "query_production_resume", query)
-    monkeypatch.setattr(final.private, "load", lambda *a, **kw: (deepcopy(contract), {}, "d" * 64))
+    monkeypatch.setattr(final.private, "load", lambda *a, **kw: (deepcopy(contract), deepcopy(manifest), "d" * 64))
     monkeypatch.setattr(final.lifecycle, "verify_active", lambda *a, **kw: {
         "operation_id": plan["lifecycle_operation_id"], "containers": {"web": "1" * 64, "worker": "2" * 64},
         "retained_previous_ids": ["3" * 64, "4" * 64]})
@@ -91,7 +93,7 @@ def case(tmp_path, monkeypatch, collect_before_release_locks):
     monkeypatch.setattr(final, "_check_process", check)
     try:
         yield SimpleNamespace(receiver=receiver, sender=driver, plan=plan, root=evidence, registry=registry,
-            lock=lock, calls=calls, state=state, old=old, build=build_path, contract=contract, permit=permit, check=check)
+            lock=lock, calls=calls, state=state, old=old, build=build_path, contract=contract, manifest=manifest, permit=permit, check=check)
     finally:
         os.close(lock)
 
@@ -257,6 +259,19 @@ def test_external_change_after_partial_commit_stops_recovery(case, monkeypatch):
     with pytest.raises(gate.AdmissionError, match="outside original"):
         recover(p)
     assert (p.registry / final.MARKER).exists() and not (p.root / "result.json").exists()
+
+
+@pytest.mark.parametrize("role", ["web", "worker"])
+@pytest.mark.parametrize("mode", [None, "preview", "OFF", ""])
+def test_contract_preflight_requires_explicit_off_for_each_candidate(case, role, mode):
+    env = case.manifest["services"]["candidate-" + role]["environment"]
+    if mode is None:
+        del env["AI_FILTER_EVENT_WORKBENCH"]
+    else:
+        env["AI_FILTER_EVENT_WORKBENCH"] = mode
+    with pytest.raises(gate.AdmissionError, match="production workbench must be explicitly off"):
+        final.check_contract(case.permit, case.plan, case.lock)
+    assert not case.calls and not list(case.root.iterdir())
 
 
 def test_contract_preflight_has_no_health_and_no_registration(case):

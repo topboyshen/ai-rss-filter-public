@@ -1,0 +1,41 @@
+[Unit]
+Description=Legacy sender process continuity witness (read only)
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=ai-rss-legacy-watch
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@debug @mount @module @reboot @swap @raw-io @clock @privileged kill tkill tgkill pidfd_send_signal rt_sigqueueinfo rt_tgsigqueueinfo connect clone clone3 fork vfork
+InaccessiblePaths=-/run/docker.sock -/run/containerd -/run/dbus -/run/systemd/private -/etc/ai-rss-filter -/opt -/srv -/var/lib/docker
+RuntimeDirectory=ai-rss-legacy-watch
+RuntimeDirectoryMode=0700
+UMask=0077
+TasksMax=2
+MemoryMax=48M
+CPUQuota=5%
+LimitNOFILE=32
+LimitCORE=0
+Restart=no
+LoadCredential=watch.py:/run/ai-rss-legacy-enrollment/watch.py
+LoadCredential=participants:/run/ai-rss-legacy-enrollment/participants
+ExecStart=/usr/bin/python3.11 -ISB /run/credentials/ai-rss-legacy-watch.service/watch.py

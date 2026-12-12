@@ -755,7 +755,7 @@ def test_native_cron_reload_isolated_to_exact_file_setter_and_sleeping_daemon(tm
     current = root / "cron.current"
     native._save(current, b"# before\n")
     command = native._record(root / "crontab-fixture", native.cron_command(current), 0o700)
-    with subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(600)"]) as daemon:
+    with native.start_file_cron_fixture() as daemon:
         try:
             plan = {"approved_by": "owned-synthetic-file-cron-only",
                     "cron": {"binary": command, "daemon": native.legacy._process(daemon.pid)}}
@@ -772,3 +772,22 @@ def test_native_cron_reload_isolated_to_exact_file_setter_and_sleeping_daemon(tm
                 native.bind_file_cron_fixture(cap, root, daemon)
         finally:
             daemon.terminate()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native cron fixture reads Linux process identity")
+@pytest.mark.parametrize("fault", ["no_ready", "wrong_identity"])
+def test_cron_fixture_requires_startup_and_exact_command_before_registration(monkeypatch, fault):
+    spawned = []
+    popen = subprocess.Popen
+    def start(*args, **kwargs):
+        spawned.append(popen(*args, **kwargs))
+        return spawned[-1]
+    monkeypatch.setattr(subprocess, "Popen", start)
+    if fault == "no_ready":
+        monkeypatch.setattr(native, "_file_cron_argv", lambda: [sys.executable, "-I", "-B", "-c", "pass"])
+        monkeypatch.setattr(native.legacy, "_process", lambda pid: pytest.fail("sampled before readiness"))
+    else:
+        monkeypatch.setattr(native.legacy, "_process", lambda pid: {"command_sha256": hashlib.sha256(b"").hexdigest()})
+    with pytest.raises(gate.AdmissionError, match="not ready" if fault == "no_ready" else "command differs"):
+        native.start_file_cron_fixture()
+    assert len(spawned) == 1 and spawned[0].poll() is not None and spawned[0].stdout.closed

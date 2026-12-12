@@ -1,0 +1,13 @@
+[Unit]
+Description=Preserve signed legacy requests on loopback port %i
+Requires=rss-legacy-capture@%i.socket
+After=rss-legacy-capture@%i.socket
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/ai-rss-filter/legacy-capture.env
+ExecStart=/opt/ai-rss-filter/venv/bin/python3.11 -I -B /opt/ai-rss-filter/source/scripts/legacy_webhook_ingress.py --journal ${JOURNAL} --archive ${ARCHIVE} --operation-id ${OPERATION_ID} --key-file ${KEY_FILE} --receiver-port ${RECEIVER_PORT} serve --listen-port %i --systemd-socket
+UMask=0077
+Restart=on-failure
+RestartSec=1
+LimitCORE=0

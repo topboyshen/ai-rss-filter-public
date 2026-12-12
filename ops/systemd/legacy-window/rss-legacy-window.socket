@@ -1,0 +1,8 @@
+[Unit]
+Description=Local control socket for the reviewed legacy maintenance window
+
+[Socket]
+ListenSequentialPacket=/run/ai-rss-filter-legacy/window.sock
+DirectoryMode=0700
+SocketMode=0600
+Accept=no

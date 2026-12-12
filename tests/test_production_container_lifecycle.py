@@ -28,8 +28,8 @@ def setup_lifecycle(prepared, monkeypatch):  # noqa: F811
     contract = {"app_services": ["candidate-api", "candidate-worker"], "review": {
         "existing_topology": lifecycle.private.runtime_topology(rows),
         "service_mapping": {"candidate-api": ["previous-api"], "candidate-worker": ["previous-worker"]}}}
-    manifest = {"services": {"candidate-api": {"environment": {"AI_FILTER_ROLE": "web"}},
-                             "candidate-worker": {"environment": {"AI_FILTER_ROLE": "worker"}}}}
+    manifest = {"services": {"candidate-api": {"environment": {"AI_FILTER_ROLE": "web", "AI_FILTER_EVENT_WORKBENCH": "off"}},
+                             "candidate-worker": {"environment": {"AI_FILTER_ROLE": "worker", "AI_FILTER_EVENT_WORKBENCH": "off"}}}}
     calls = []
     monkeypatch.setattr(lifecycle.private, "load", lambda *a, **kw: (contract, manifest, "e" * 64))
     monkeypatch.setattr(lifecycle.private, "preflight", lambda *a: None)
