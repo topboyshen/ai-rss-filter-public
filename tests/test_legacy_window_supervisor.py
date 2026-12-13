@@ -168,6 +168,14 @@ def test_late_restoration_veto_leaves_no_finish_intent(guard):
     assert guard.effects == [("producers", "held")]
 
 
+def test_cancel_pause_before_producer_changes_does_not_install_anything(guard):
+    guard.window._intent("pause")
+    assert guard.window.finish_withdrawal() == dict(PAUSED, producers="unattempted")
+    assert not guard.effects
+    with pytest.raises(gate.AdmissionError, match="already attempted"):
+        guard.window.finish_withdrawal()
+
+
 def test_short_pause_window_leaves_no_intent_or_effect(guard):
     def expired():
         raise gate.AdmissionError("withdrawal time")
@@ -480,6 +488,19 @@ def test_window_runtime_is_separate_and_does_not_inherit_host_packages(tmp_path)
                              stage, prefix, site], capture_output=True, check=True, text=True)
     digest = result.stdout.strip()
     assert digest == build["manifest"](stage, window=True)
+    repeat = tmp_path / "second-stage"
+    repeat.mkdir(mode=0o700)
+    previous = os.umask(0o077)
+    try:
+        assert build["window_runtime"](repeat, prefix, site) == digest
+        metadata, = site.glob("psycopg-*.dist-info/METADATA")
+        metadata.write_text("Name: psycopg\nVersion: 0.0.0\n")
+        invalid = tmp_path / "bad-stage"
+        invalid.mkdir()
+        with pytest.raises(ValueError, match="unexpected runtime distribution"):
+            build["window_runtime"](invalid, prefix, site)
+    finally:
+        os.umask(previous)
     exe = stage / "bin/python3.11"
     assert not exe.is_symlink() and exe.read_bytes() == b"fixture" and exe.stat().st_mode & 0o777 == 0o500
     assert (stage / "bin/python3.11._pth").read_text().splitlines() == [
@@ -490,6 +511,19 @@ def test_window_runtime_is_separate_and_does_not_inherit_host_packages(tmp_path)
     (stage / "deps/link").symlink_to(exe)
     with pytest.raises(ValueError, match="unsafe path"):
         build["manifest"](stage, window=True)
+
+
+def test_builder_requires_disabled_bytecode_before_creating_files(tmp_path, monkeypatch, capsys):
+    import runpy
+
+    script = "ops/systemd/legacy-window/build-owner.py"
+    stage = tmp_path / "untouched"
+    monkeypatch.setattr(sys, "argv", [script, str(stage), str(tmp_path), str(tmp_path), "--window-runtime"])
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    with pytest.raises(SystemExit) as error:
+        runpy.run_path(script, run_name="__main__")
+    assert error.value.code == 2 and "use isolated CPython" in capsys.readouterr().err
+    assert not stage.exists()
 
 
 def test_capture_process_command_and_original_receiver_must_match(tmp_path, monkeypatch):
@@ -601,7 +635,7 @@ def test_window_client_and_service_dispatch_share_one_command(control_socket, mo
 
 def test_reviewed_operation_binds_both_locks_and_distinct_custody_directories(tmp_path, monkeypatch):
     from contextlib import nullcontext
-    from test_production_legacy_takeover import save
+    from test_production_legacy_takeover import container, save
 
     legacy = supervisor.legacy
     monkeypatch.setattr(legacy, "ROOT_UID", os.geteuid())
@@ -629,9 +663,22 @@ def test_reviewed_operation_binds_both_locks_and_distinct_custody_directories(tm
     monkeypatch.setattr(legacy, "locked_takeover", lambda path, root: nullcontext(old))
     monkeypatch.setattr(legacy, "_approved_observer", lambda bound, peer: approvals.append((bound, peer)))
     monkeypatch.setattr(supervisor.producers, "ProducerControl",
-                        lambda cap, release, pp, root: SimpleNamespace(root=root))
+                        lambda cap, release, pp, root: SimpleNamespace(root=root, _before_term=lambda: None))
+    row = container(1, "sender")
+    row["State"].update(Pid=os.getpid(), Running=True)
+    row["HostConfig"]["NetworkMode"] = "host"
+    old.plan.update(containers={"sender": legacy.container_identity(row)}, docker={"path": "fixture"})
+    old.transport = SimpleNamespace(inspect=lambda *_: row)
+    old.check = lambda **kw: None
+    checked = []
+    monkeypatch.setattr(supervisor, "_capture_listener", lambda *args: checked.append(args))
     with supervisor.original_window(OPERATION) as window:
-        window.release.check()
+        window._binding(active=True)
+        assert checked == [(plan, old, window.wire)]
+        row["State"]["Running"] = False
+        with pytest.raises(gate.AdmissionError, match="manual ingress"):
+            window._binding(active=True)
+        assert len(checked) == 1
         assert window.cap is old and window.root == roots["window"] and window.wire.archive == roots["originals"]
         assert window.wire.key == b"example" and window.wire.journal == roots["journal"]
     assert approvals == [(old.plan, {})]

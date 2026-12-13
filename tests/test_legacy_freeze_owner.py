@@ -277,8 +277,10 @@ def test_observation_preserves_thaw_time_and_releases_locks_after_timeout(live, 
         assert not events
         m.setattr(legacy, "_bound", lambda record: gate._encoded(bound))
         m.setattr(windows, "OBSERVATION_SECONDS", 0.05)
+        m.setattr(windows.os, "geteuid", lambda: 0)
+        m.setattr(windows.watch, "_receive", lambda *_: gate._encoded({"action": "observe-frozen", "operation_id": OP}))
         with pytest.raises(gate.AdmissionUncertain, match="deadline"):
-            windows._observe_frozen(OP)
+            windows._serve_one(SimpleNamespace(settimeout=lambda seconds: None))
         assert events == ["locked", "released"]
     unit.admin(thaw(unit))
     assert live.calls == [signal.SIGSTOP, signal.SIGCONT]
