@@ -30,7 +30,8 @@ def legacy(fixture):  # noqa: F811
     mapping = {kind: subpaths.capture(controls / kind, "/app/data/control/" + kind, data) for kind in ("state", "freeze")}
     for name, role in (("ai-filter-api", "web"), ("ai-filter-worker", "worker")):
         service = manifest["services"][name]
-        service["environment"].update({"AI_FILTER_ROLE": role, "AI_FILTER_ADMISSION_MODE": "enforced",
+        service["environment"].update({"AI_FILTER_ROLE": role, "AI_FILTER_EVENT_WORKBENCH": "off",
+            "AI_FILTER_ADMISSION_MODE": "enforced",
             "AI_FILTER_ADMISSION_ROOT": mapping["freeze"]["target"], "AI_FILTER_ADMISSION_BINDING": json.dumps(binding),
             "AI_FILTER_DB_PATH": "/app/data/fixture.db", "AI_FILTER_PRODUCTION_STARTUP_OPERATION": operation,
             "AI_FILTER_PRODUCTION_STARTUP_ROOT": "/app/data/startup_contract"})
@@ -80,6 +81,12 @@ def test_single_legacy_bind_seals_preflights_and_verifies_actual_startup(legacy,
     for role, index in (("web", 0), ("worker", 2)):
         assert startup.verify_container(session, p["grants"], Path(p["mapping"]["state"]["source"]),
             descriptor, candidate[index]["Id"], role, running=True) == candidate[index]
+        actual = candidate[index]["Config"]["Env"]
+        actual.remove("AI_FILTER_EVENT_WORKBENCH=off")
+        with pytest.raises(private.ContractError, match="runtime environment"):
+            startup.verify_container(session, p["grants"], Path(p["mapping"]["state"]["source"]),
+                descriptor, candidate[index]["Id"], role, running=True)
+        actual.append("AI_FILTER_EVENT_WORKBENCH=off")
     migration._initial_candidates(session.permit, contract, manifest, [candidate[0], candidate[2]])
     assert private.expected_topology(manifest)[0] == {
         ("bind", str(p["data"]), "/app/data"), ("volume", "existing-project_redis-data", "/data")}

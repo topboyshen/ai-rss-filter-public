@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 import sys
@@ -351,6 +352,32 @@ def cron_command(path):
             + " fd=os.open(p.parent,os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)\n").encode()
 
 
+def _file_cron_argv():
+    return [sys.executable, "-I", "-B", "-c", "import os,time; os.write(1,b'R'); time.sleep(600)"]
+
+
+def start_file_cron_fixture():
+    """Wait for the fixed child program before recording its /proc identity."""
+    from scripts import production_native_deadline as budget
+    argv = _file_cron_argv()
+    daemon = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        # Immediately after Popen, Linux can still expose an empty cmdline.
+        with daemon.stdout, selectors.DefaultSelector() as selector:
+            selector.register(daemon.stdout, selectors.EVENT_READ)
+            gate._require(selector.select(timeout=budget.clamp(3)) and daemon.stdout.read(1) == b"R"
+                          and daemon.poll() is None, "file-only cron fixture not ready")
+        expected = hashlib.sha256(b"\0".join(map(os.fsencode, argv)) + b"\0").hexdigest()
+        gate._require(legacy._process(daemon.pid)["command_sha256"] == expected,
+                      "file-only cron fixture command differs")
+        return daemon
+    except BaseException:
+        daemon.terminate()
+        with budget.final_phase():
+            daemon.wait(timeout=budget.clamp(3))
+        raise
+
+
 def bind_file_cron_fixture(cap, directory, daemon):
     """Only the isolated native lab has a file setter and a sleeping test daemon."""
     current = directory / "cron.current"
@@ -358,7 +385,7 @@ def bind_file_cron_fixture(cap, directory, daemon):
     gate._require(cap.plan["approved_by"] == "owned-synthetic-file-cron-only"
                   and command["path"] == str(directory / "crontab-fixture")
                   and command["sha256"] == hashlib.sha256(cron_command(current)).hexdigest()
-                  and daemon.args == [sys.executable, "-I", "-B", "-c", "import time; time.sleep(600)"]
+                  and daemon.args == _file_cron_argv()
                   and cap.plan["cron"]["daemon"] == legacy._process(daemon.pid)
                   and daemon.poll() is None, "file-only cron fixture identity changed")
     legacy._bound(command, executable=True)
@@ -982,8 +1009,7 @@ def execute(repo, source, image_id, binary, output, build_evidence, *, predecess
     try:
         harness.prepare()
         (seed131 if predecessor_schema == 131 else seed132)(harness)
-        daemon = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(600)"],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        daemon = start_file_cron_fixture()
         exercise(harness, binding, daemon, records)
     except BaseException as error:
         import traceback

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -188,26 +189,32 @@ with lock_path.open("a+", encoding="utf-8") as handle:
 
 
 def _run_refresh_probe(lock_path: Path):
-    script = """
-import os
-from services import refresh
+    # Import once in the test runner. Keep the five-second deadline on
+    # probing the real shell owner's lock in a separate process.
+    from services import refresh
 
-refresh.try_acquire_refresh_lock = lambda: True
-refresh.set_refresh_running = lambda _running: None
-refresh._execute_feed_refresh = lambda: {"status": "noop"}
-print(refresh.run_refresh_command())
-"""
-    env = os.environ.copy()
-    env["AI_FILTER_REFRESH_LOCK"] = str(lock_path)
-    return subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=PROJECT_ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
+    context = multiprocessing.get_context("fork")
+    reader, writer = context.Pipe(duplex=False)
+
+    def probe():
+        os.environ["AI_FILTER_REFRESH_LOCK"] = str(lock_path)
+        refresh.try_acquire_refresh_lock = lambda: True
+        refresh.set_refresh_running = lambda _running: None
+        refresh._execute_feed_refresh = lambda: {"status": "noop"}
+        writer.send(refresh.run_refresh_command())
+
+    with reader, writer:
+        child = context.Process(target=probe)
+        child.start()
+        try:
+            child.join(timeout=5)
+            assert child.exitcode == 0 and reader.poll(), "refresh lock probe failed or timed out"
+            return reader.recv()
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(timeout=5)
+            child.close()
 
 
 def test_runner_uses_recorded_digest_manifest_and_writes_heartbeat(runner_env):
@@ -409,9 +416,7 @@ def test_enrichment_owner_makes_refresh_busy_then_releases_for_retry(runner_env)
     try:
         _wait_for_path(started, proc=enrichment)
 
-        blocked = _run_refresh_probe(pipeline_lock)
-        assert blocked.returncode == 0, blocked.stderr
-        assert blocked.stdout.strip().splitlines()[-1] == "refresh_busy"
+        assert _run_refresh_probe(pipeline_lock) == "refresh_busy"
     finally:
         release.touch()
         enrichment_stdout, enrichment_stderr = enrichment.communicate(timeout=5)
@@ -419,9 +424,7 @@ def test_enrichment_owner_makes_refresh_busy_then_releases_for_retry(runner_env)
     assert enrichment.returncode == 0, (enrichment_stdout, enrichment_stderr)
     assert json.loads(state.read_text(encoding="utf-8"))["status"] == "ok"
 
-    retried = _run_refresh_probe(pipeline_lock)
-    assert retried.returncode == 0, retried.stderr
-    assert retried.stdout.strip().splitlines()[-1] == "True"
+    assert _run_refresh_probe(pipeline_lock) is True
 
 
 def test_refresh_execution_symlink_is_rejected_before_docker(runner_env, tmp_path):

@@ -130,6 +130,7 @@ def verify_container(session, root, state, descriptor, container_id, role, *, ru
     private.verify_execution(matches[0], record, image, env, expected_running=running)
     _topology(contract, manifest, matches[0], record)
     values = private.runtime_environment(record["Config"].get("Env", []))
+    gate._require(values.get("AI_FILTER_EVENT_WORKBENCH") == "off", "production container workbench is not off")
     gate._require(values.get(runtime.ENV_OPERATION) == descriptor["operation_id"]
                   and isolation.ENV_OPERATION not in values and values.get("AI_FILTER_ADMISSION_MODE") == "enforced"
                   and values.get("AI_FILTER_ADMISSION_ROOT") == descriptor["freeze"]["root"]

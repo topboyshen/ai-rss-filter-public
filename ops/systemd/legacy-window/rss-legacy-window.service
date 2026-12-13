@@ -1,0 +1,12 @@
+[Unit]
+Description=Supervise the reviewed legacy maintenance operation
+Requires=rss-legacy-window.socket
+After=rss-legacy-window.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/ai-rss-filter/venv/bin/python3.11 -I -B /opt/ai-rss-filter/source/scripts/legacy_window_supervisor.py serve
+UMask=0077
+Restart=on-failure
+RestartSec=1
+LimitCORE=0

@@ -63,10 +63,15 @@ def test_invalid_signature_never_acknowledged(storage, signature):
 
 
 @pytest.mark.parametrize("damage", ["missing", "wrong_key", "another_operation", "orphan", "unrecorded", "duplicate",
-                                    "accepted", "terminal", "partial", "changed", "busy", "single_entry", "queue", "alias"])
+                                    "accepted", "terminal", "partial", "changed", "busy", "single_entry", "queue", "alias",
+                                    "unknown_event", "missing_event"])
 def test_unconfirmed_delivery_blocks_without_replay(storage, damage):
     archive, spool = storage
     body = b'{"entry":{"id":1}}' if damage == "single_entry" else BODY
+    if damage == "unknown_event":
+        body = BODY.replace(b"new_entries", b"save_entry")
+    if damage == "missing_event":
+        body = b'{"entries":[]}'
     ids = [capture(archive, body)]
     if damage != "missing":
         accept(spool, body, damage if damage in {"accepted", "terminal"} else "completed")

@@ -1,0 +1,7 @@
+[Unit]
+Description=Retain queued legacy webhook connections on loopback port %i
+
+[Socket]
+ListenStream=127.0.0.1:%i
+Accept=no
+Backlog=128

@@ -688,7 +688,8 @@ def test_each_term_binds_its_own_observation_and_preserves_first_close(case):
             session.check_stopped()
 
 
-@pytest.mark.parametrize("fault", ["ok", "shadow", "mismatch", "readonly", "no_key", "escape"])
+@pytest.mark.parametrize("fault", ["ok", "shadow", "mismatch", "readonly", "no_key", "escape",
+                                   "releases", "writable", "overlap", "duplicate", "bind", "shadow_db"])
 def test_native_observer_uses_both_actual_receiver_mounts_and_api_key(tmp_path, monkeypatch, fault):
     root = tmp_path.resolve()
     rows = {}
@@ -697,6 +698,15 @@ def test_native_observer_uses_both_actual_receiver_mounts_and_api_key(tmp_path, 
         row["Mounts"] = [{"Type": "bind", "Source": str(root), "RW": True, "Destination": "/app/data"}]
         row["Config"]["Env"] = ["MINIFLUX_WEBHOOK_SECRET= fixture "] if role == "api" else []
     worker = rows["worker"]
+    if fault in {"releases", "writable", "overlap", "duplicate", "bind", "shadow_db"}:
+        mount = {"Destination": "/app/data/releases", "RW": fault == "writable",
+                 "Type": "bind" if fault == "bind" else "volume"}
+        worker["Mounts"].extend([mount] * (2 if fault == "duplicate" else 1))
+        if fault == "shadow_db":
+            worker["Config"]["Env"].append("AI_FILTER_DB_PATH=/app/data/releases/cache.db")
+        if fault == "overlap":
+            for group in rows.values():
+                group["Config"]["Env"].append("WEBHOOK_SPOOL_DIR=/app/data/releases/spool")
     if fault == "shadow":
         worker["Mounts"].append({"Destination": "/app/data/webhook_spool"})
     if fault == "mismatch":
@@ -708,7 +718,7 @@ def test_native_observer_uses_both_actual_receiver_mounts_and_api_key(tmp_path, 
     if fault == "escape":
         worker["Config"]["Env"] = ["WEBHOOK_SPOOL_DIR=/app/data/../other"]
     plan = {"docker": {"path": "fixture"}, "containers": {k: legacy.container_identity(v) for k, v in rows.items()},
-            "handover": {"supervisor": {}, "spool": str(root / "webhook_spool")}}
+            "handover": {"supervisor": {}, "spool": str(root / ("releases/spool" if fault == "overlap" else "webhook_spool"))}}
     native = legacy.NativeTransport()
     monkeypatch.setattr(legacy, "_approved_observer", lambda *_args: None)
     monkeypatch.setattr(native, "inspect", lambda _, identifier: next(r for r in rows.values() if r["Id"] == identifier))
@@ -716,7 +726,7 @@ def test_native_observer_uses_both_actual_receiver_mounts_and_api_key(tmp_path, 
         assert actual is plan and phase == "gateway" and key == b"fixture" and sender is None
         return gate._hash(actual), gate._hash(phase)
     monkeypatch.setattr(legacy.custody, "confirm", confirm)
-    if fault == "ok":
+    if fault in {"ok", "releases"}:
         assert native.handover(plan, "gateway")[0] == gate._hash(plan)
     else:
         with pytest.raises(gate.AdmissionError):

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import stat
 import sys
@@ -21,12 +22,14 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import legacy_delivery_custody as custody
+from scripts import legacy_frozen_witness as witness
 from scripts import private_release_contract as private
 from scripts import sender_namespace_http as bounded
 from services import admission_fence as gate
 
 ROOT_UID = 0
 ROLES = ("sender", "gateway", "api", "worker")
+PRODUCER_HOLD = "producer-cron.json"
 MAX_CRON = 256 * 1024
 MAX_QUERIES = 32
 MAX_PROCESSES = 4096
@@ -64,8 +67,10 @@ def _archive_route(route):
 
 
 def source_sha256():
+    readers = ("legacy_source_observer.py", "legacy_stock_profile.py", "legacy_source_drain.py")
     return gate._hash([hashlib.sha256(Path(name).read_bytes()).hexdigest()
-                       for name in (__file__, custody.__file__, custody.idle.__file__)])
+                       for name in (__file__, custody.__file__, custody.idle.__file__, witness.__file__,
+                                    *(Path(__file__).with_name(reader) for reader in readers))])
 
 
 def _record(path, *, executable=False):
@@ -255,6 +260,8 @@ def _frozen_threads(pid):
 
 
 class NativeTransport:
+    _held_source = None
+
     def _sender(self, plan):
         expected = plan["containers"]["sender"]
         row = self.inspect(plan["docker"]["path"], expected["id"])
@@ -272,17 +279,34 @@ class NativeTransport:
         spec = plan.get("handover")
         gate._require(type(spec) is dict, "live legacy handover observer required")
         _approved_observer(plan, spec["supervisor"])
-        sender = self._sender(plan) if phase in {"preflight", "sender"} else None
+        request = {"phase": phase, "challenge": secrets.token_hex(32), "operation_id": plan["operation_id"],
+                   "generation": spec["generation"], "plan_sha256": gate._hash(plan)} if phase in {
+                       "prepare", "preflight", "sender"} else None
+        frozen = witness.kernel_observation(plan, request) if request is not None else None
+        sender = None
+        if frozen is not None:
+            from scripts import legacy_source_observer as source
+            sender = dict(frozen["sender"], application_sha256=source.require_idle(plan, request, frozen))
+            held = gate._hash([gate._hash(plan), sender, frozen["scheduling_epoch_sha256"]])
+            gate._require(held == self._held_source or (phase == "prepare" and self._held_source is None),
+                          "legacy sender execution since preparation or missing preparation")
+            self._held_source = held
         for role in ("api", "worker"):
             expected = plan["containers"][role]
             row = self.inspect(plan["docker"]["path"], expected["id"])
             gate._require(container_identity(row) == expected, "legacy receiver changed")
             mounts = [m for m in row["Mounts"] if m.get("Destination") == "/app/data"]
-            gate._require(len(mounts) == 1 and mounts[0].get("Type") == "bind" and mounts[0].get("RW") is True
-                          and not any(m.get("Destination", "").startswith("/app/data/") for m in row["Mounts"]),
-                          "expected one unshadowed legacy data mount")
             env = private.runtime_environment(row["Config"]["Env"])
             target = Path(env.get("WEBHOOK_SPOOL_DIR", "/app/data/webhook_spool"))
+            database = Path(env.get("AI_FILTER_DB_PATH", "/app/data/cache.db"))
+            nested = [m for m in row["Mounts"] if m.get("Destination", "").startswith("/app/data/")]
+            releases = Path("/app/data/releases")
+            gate._require(len(mounts) == 1 and mounts[0].get("Type") == "bind" and mounts[0].get("RW") is True
+                          and (not nested or (len(nested) == 1 and nested[0]["Destination"] == str(releases)
+                               and nested[0].get("Type") == "volume" and nested[0].get("RW") is False
+                               and all(path.is_relative_to("/app/data") and ".." not in path.parts
+                                       and not path.is_relative_to(releases) for path in (target, database)))),
+                          "expected one unshadowed legacy data mount")
             gate._require(target.is_relative_to("/app/data") and ".." not in target.parts
                           and target != Path("/app/data") and Path(spec["spool"]) ==
                           private.safe_path(mounts[0]["Source"]) / target.relative_to("/app/data"),
@@ -291,8 +315,13 @@ class NativeTransport:
                 key = env.get("MINIFLUX_WEBHOOK_SECRET", "").strip().encode()
                 gate._require(key, "legacy webhook verification unavailable")
         result = custody.confirm(plan, phase, _process, key, sender)
-        if sender:
-            gate._require(self._sender(plan) == sender, "legacy sender changed during handover")
+        if frozen is not None:
+            gate._require(witness.kernel_observation(plan, request) == frozen,
+                          "legacy sender scheduled or changed during handover")
+            inventory, observation = result
+            if phase == "prepare":
+                inventory = gate._hash([inventory, sender, frozen["scheduling_epoch_sha256"]])
+            result = inventory, gate._hash([observation, frozen])
         _approved_observer(plan, spec["supervisor"])
         return result
 
@@ -564,6 +593,34 @@ class LegacyTakeover:
                       "cron reload or old child completion unconfirmed")
         return gate._hash(receipt)
 
+    def _producer_cron(self, *, active):
+        """Authenticate the original complete producer hold and live cold generation."""
+        from services.production_migration import file_identity
+        self.check(active=active)
+        gate._require(not gate._present(self.root / (PRODUCER_HOLD + ".pending")), "incomplete producer cron handoff")
+        ref = gate._read(self.root / PRODUCER_HOLD)
+        gate._require(set(ref) == {"operation_id", "legacy_sha256", "producer_plan_sha256", "producer_directory",
+                                   "legacy_directory", "receipt_sha256"} and ref["operation_id"] == self.plan["operation_id"]
+                      and file_identity(self.root, directory=True) == ref["legacy_directory"]
+                      and ref["legacy_sha256"] == gate._hash(self.plan)
+                      and gate.HEX64.fullmatch(str(ref["producer_plan_sha256"])), "foreign producer cron hold")
+        root = Path(ref["producer_directory"]["path"])
+        gate._require(file_identity(root, directory=True) == ref["producer_directory"]
+                      and not any(gate._present(root / name) for name in
+                        ("held.json.pending", "hold.cron.confirmed.json.pending", "withdraw.json", "withdraw.json.pending"))
+                      and gate._read(root / "held.json") == {"step": "held", "plan": ref["producer_plan_sha256"]}
+                      and _record(root / "cron.cold")[1] == self.after,
+                      "completed producer hold missing or withdrawn")
+        receipt = gate._read(root / "hold.cron.confirmed.json")
+        gate._require(set(receipt) == {"plan", "step", "generation", "boundary_us", "reload"}
+                      and receipt["plan"] == ref["producer_plan_sha256"] and receipt["step"] == "hold.cron.confirmed"
+                      and gate._hash(receipt) == ref["receipt_sha256"] and receipt["reload"]
+                      and self._cron_barrier(receipt["generation"], active=active),
+                      "producer cron receipt or installed generation changed")
+        return {"after_sha256": self.plan["cron"]["after_sha256"], "generation": receipt["generation"],
+                "plan_sha256": ref["legacy_sha256"], "boundary_us": receipt["boundary_us"],
+                "reload": receipt["reload"], "producer_plan_sha256": ref["producer_plan_sha256"]}
+
     def _cron_stop(self):
         binary = self.plan["cron"]["binary"]["path"]
         gate._require(self.transport.cron_read(binary) == self.before, "root crontab changed before stop")
@@ -600,9 +657,15 @@ class LegacyTakeover:
                           for value in (inventory, observation)), "missing legacy handover proof")
         return inventory, observation
 
-    def stop(self):
+    def stop(self, *, window=None):
         self.check(active=True)
-        gate._require(not list(self.root.iterdir()), "legacy stop already attempted; query original operation only")
+        if "handover" in self.plan:
+            from scripts.legacy_window_supervisor import Window
+            gate._require(type(window) is Window and window.cap is self, "reviewed live preparation required")
+            window.require_staged()
+        evidence = {path.name for path in gate._bounded_paths(self.root, MAX_QUERIES * 3)}
+        gate._require(evidence in (set(), {PRODUCER_HOLD}), "legacy stop already attempted; query original operation only")
+        prior = self._producer_cron(active=True) if evidence else None
         rows = self._containers()
         gate._require(all(row["running"] and row["status"] == "running" for row in rows.values()), "reviewed old runtime is not running")
         preflight, observation = self._observe("preflight")
@@ -614,7 +677,12 @@ class LegacyTakeover:
             "plan_sha256": gate._hash(self.plan), "observed_containers": rows, "gateway": self.plan["gateway"],
             "handover_sha256": preflight, "observation_sha256": observation})
         try:
-            confirmed = self._cron_stop()
+            if prior is None:
+                confirmed = self._cron_stop()
+            else:
+                gate._require(prior == self._producer_cron(active=True), "producer hold changed during takeover")
+                gate._write(self.root / "cron.confirmed.json", prior)
+                confirmed = self._check_reload(active=True)
             for index, role in enumerate(ROLES):
                 self.check(active=True)
                 rows = self._containers()
@@ -760,8 +828,16 @@ def main():
     parser.add_argument("--plan", required=True, type=Path)
     parser.add_argument("--evidence-root", required=True, type=Path)
     args = parser.parse_args()
-    with locked_takeover(args.plan, args.evidence_root) as session:
-        result = session.stop() if args.action == "stop" else session.query()
+    plan, _, _ = load_plan(args.plan)
+    if args.action == "stop" and "handover" in plan:
+        from scripts.legacy_window_supervisor import original_window
+        with original_window(plan["operation_id"]) as window:
+            gate._require(args.plan == Path(window.p["legacy_plan"]["path"]) and args.evidence_root == window.cap.root
+                          and gate._hash(plan) == gate._hash(window.cap.plan), "different reviewed window")
+            result = window.cap.stop(window=window)
+    else:
+        with locked_takeover(args.plan, args.evidence_root) as session:
+            result = session.stop() if args.action == "stop" else session.query()
     print(json.dumps({"operation_id": result["operation_id"], "status": result["status"], "switch_authorized": False}))
     return 0 if result["status"] == "registered_legacy_runtime_stopped" else 2
 
