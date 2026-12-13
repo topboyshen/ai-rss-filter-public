@@ -85,26 +85,35 @@ def _sidecars(path, expected):
         gate._require(gate._present(item), "startup sidecar missing; read-only SQLite connection refused")
         info = item.lstat()
         gate._require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not item.is_symlink()
+                      and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
                       and {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid,
                            "mode": stat.S_IMODE(info.st_mode)} == expected[name], "startup sidecar identity differs")
 
 
-def _database(descriptor):
-    from db import database, startup_migration_steps as steps
-    path = _path(descriptor["database"]["path"])
+def _storage(binding):
+    from db import database
+    path = _path(binding["path"])
+    gate._directory(path.parent)
     info = path.lstat()
-    expected = descriptor["database"]["identity"]
     gate._require(str(Path(database.DB_PATH).resolve()) == str(path)
-                  and {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid} == expected
-                  and info.st_nlink == 1 and info.st_mode & 0o777 == 0o600, "startup DB identity differs")
-    _sidecars(path, descriptor["database"]["sidecars"])
+                  and {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid} == binding["identity"]
+                  and stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                  and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600, "startup DB identity differs")
+    _sidecars(path, binding["sidecars"])
+    return path
+
+
+def _database(descriptor):
+    from db import startup_migration_steps as steps
+    deadline = time.monotonic() + steps.STARTUP_READ_SECONDS
+    path = _storage(descriptor["database"])
     conn = sqlite3.connect("file:" + quote(str(path), safe="/") + "?mode=ro", uri=True, timeout=0.1)
     try:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA cache_size=-16384")
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024**2)
-        deadline = time.monotonic() + 15
         conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        conn.execute("BEGIN")
         rows = conn.execute(f"SELECT operation_id,step_number,record FROM {JOURNAL} ORDER BY step_number").fetchmany(15)
         gate._require(len(rows) == len(steps.STEP_IDS) and gate._hash([list(r) for r in rows])
                       == descriptor["migration"]["journal_sha256"], "completed migration journal differs")
@@ -122,9 +131,10 @@ def _database(descriptor):
                   "app_meta_sha256": gate._hash([list(row) for row in metadata]), "retained_outbox": steps.retained_outbox(conn)}
         gate._require(len(metadata) <= 4096 and actual == records[-1]["after"], "migration completion postcondition differs")
         steps.verify_final(conn)
-        _sidecars(path, descriptor["database"]["sidecars"])
     finally:
         conn.close()
+    _storage(descriptor["database"])
+    gate._require(time.monotonic() <= deadline, "startup database deadline exceeded")
 
 
 def load(*, active=True, verify_database=True, allow_activated=False):

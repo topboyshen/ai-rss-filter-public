@@ -68,6 +68,70 @@ class IndependentInventoryTests(unittest.TestCase):
             self.write(paths[-1], b"")
         return paths
 
+    def _receipt_change(self):
+        path = self.spool / "receipts" / (self.record["delivery_id"] + ".json")
+        raw = path.read_bytes()
+        value = drain.capacity.journal_module.parsed(raw)
+        value["completion"] = {"different": True}
+        replacement = drain.capacity.receipt._encode_record(value)
+        self.assertNotEqual(raw, replacement)
+        self.assertEqual(len(raw), len(replacement))
+        return path, replacement
+
+    def test_equal_size_completed_receipts_are_bound_to_the_evidence(self):
+        path, replacement = self._receipt_change()
+        with self.sample() as before:
+            self.assertTrue(before["storage_drained"])
+        path.write_bytes(replacement)
+        with self.sample() as after:
+            self.assertTrue(after["storage_drained"])
+            for key in ("states", "bytes_read", "records", "reserved_bytes"):
+                self.assertEqual(before["receiver"][key], after["receiver"][key])
+            self.assertNotEqual(before["evidence_sha256"], after["evidence_sha256"])
+
+    def test_receipt_change_during_sender_read_stops_before_yield(self):
+        path, replacement = self._receipt_change()
+
+        def changed():
+            path.write_bytes(replacement)
+            return self.sender()
+
+        with self.assertRaisesRegex(drain.InventoryError, "inventory file changed"), self.sample(postgres=changed):
+            self.fail("a stale receipt was exposed")
+
+    def test_new_work_during_sender_read_stops_before_yield(self):
+        def changed():
+            self.write(self.spool / "inflight" / ("a" * 64 + ".json"), b"unexpected")
+            return self.sender()
+
+        with self.assertRaisesRegex(drain.InventoryError, "inventory directory changed"), self.sample(postgres=changed):
+            self.fail("a late task escaped the scan")
+
+    def test_journal_changed_in_place_after_read_stops_before_yield(self):
+        self._terminal_with_locks(1)
+        path = next(self.journal.glob("*.json"))
+
+        def changed():
+            original = path.read_bytes()
+            modified = original.replace(b'"attempts": 1', b'"attempts": 2')
+            self.assertNotEqual(original, modified)
+            self.assertEqual(len(original), len(modified))
+            path.write_bytes(modified)
+            return self.sender()
+
+        with self.assertRaisesRegex(drain.InventoryError, "inventory file changed"), self.sample(postgres=changed):
+            self.fail("a stale continuation was exposed")
+
+    def test_publication_lag_introduced_by_sender_sample_blocks(self):
+        def changed():
+            with sqlite3.connect(self.db) as connection:
+                connection.execute("UPDATE app_meta SET v='6' WHERE k=?", (drain.META_KEYS[0],))
+            return self.sender()
+
+        with self.sample(postgres=changed) as result:
+            self.assertIn("publication_not_caught_up", result["blockers"])
+            self.assertFalse(result["storage_drained"])
+
     def test_discovery_does_not_spend_the_locked_read_budget_on_payloads(self):
         count = 16
         paths = self._terminal_with_locks(count)

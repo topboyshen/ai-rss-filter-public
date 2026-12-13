@@ -81,16 +81,20 @@ def inspect_journal(directory: Path, target_limit: int) -> dict:
         blockers.append("review_quarantine")
     if max(total, locks) >= target_limit:
         blockers.append("target_capacity")
-    if not inventory.lock_descriptors_available(locks, roots_held=False):
+    descriptors = inventory.lock_descriptor_budget(locks, roots_held=False)
+    if descriptors["shortfall"]:
         blockers.append("insufficient_lock_descriptors")
     # Lower bound only. Count discovery + recheck for each lock and a directory
     # entry, open and at least one chunk per record. Spool and larger files add work.
-    if 2 * locks + 3 * sum(states.values()) >= inventory.MAX_FILES:
+    minimum = 2 * locks + 3 * sum(states.values())
+    if minimum >= inventory.MAX_FILES:
         blockers.append("inventory_file_budget")
     if before != _stamp(directory):
         blockers.append("inventory_changed")
     return {
         "ok": not blockers, "target_limit": target_limit, "active": active, "total": total,
+        "lock_descriptors": descriptors,
+        "journal_scan": {"minimum_units": minimum, "shared_limit": inventory.MAX_FILES},
         "quarantined": quarantined, "manual_review": manual_review, "locks": locks, "states": states, "blockers": blockers,
     }
 

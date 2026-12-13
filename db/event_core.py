@@ -2301,6 +2301,20 @@ def canonical_event_id(
     raise EventCoreConflictError("event merge chain exceeds maximum depth")
 
 
+def verify_event_merge_chains(conn: sqlite3.Connection) -> None:
+    """Check every event in key order without re-querying each active root."""
+    rows = conn.execute(
+        "SELECT event_id, merge_state, merged_into FROM events ORDER BY event_id"
+    )
+    for event_id, state, target in rows:
+        # Apply the same input checks as canonical_event_id. For a
+        # normalized active primary key the row already is its own root.
+        current = _text(str(event_id), "event_id", required=True, max_length=36)
+        if current == event_id and state == "active" and target is None:
+            continue
+        canonical_event_id(conn, str(event_id))
+
+
 def canonical_event_group(conn: sqlite3.Connection, event_id: str) -> tuple[str, ...]:
     """Return the canonical root followed by every event merged into its tree."""
     root = canonical_event_id(conn, event_id)

@@ -1,9 +1,66 @@
 """Lock validation output, read-only behavior and first-failure precedence."""
 
+from contextlib import closing
+import sqlite3
+
 import pytest
 
-from db import database
+from db import database, event_core
 from db import event_migration as migration
+
+
+def test_active_roots_need_one_ordered_read_and_no_per_event_queries():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE events(event_id TEXT PRIMARY KEY, merge_state TEXT, merged_into TEXT)")
+        conn.executemany("INSERT INTO events VALUES(?, 'active', NULL)", [(str(n),) for n in range(1024)])
+        statements = []
+        conn.set_trace_callback(statements.append)
+        before = conn.total_changes
+        event_core.verify_event_merge_chains(conn)
+        assert conn.total_changes == before
+        assert len(statements) == 1
+
+
+@pytest.mark.parametrize("records", [
+    [("a", "merged", "b"), ("b", "active", None)],
+    [("a", "merged", "b"), ("b", "merged", "a")],
+    [("a", "merged", "absent")],
+    [("a", "active", "unexpected")],
+    [("a", "invalid", None)],
+    [("c" * 37, "active", None)],
+    [("a\x00b", "active", None)],
+    [(" a ", "active", None)],
+    [("", "active", None)],
+    [(str(n), "merged", str(n + 1)) for n in range(64)] + [("64", "active", None)],
+])
+def test_streaming_validation_matches_the_per_event_resolver(records):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE events(event_id TEXT PRIMARY KEY, merge_state TEXT, merged_into TEXT)")
+        conn.executemany("INSERT INTO events VALUES (?, ?, ?)", records)
+        try:
+            for row in conn.execute("SELECT event_id FROM events ORDER BY event_id"):
+                event_core.canonical_event_id(conn, row[0])
+        except (KeyError, ValueError, event_core.EventCoreConflictError) as error:
+            with pytest.raises(type(error)) as caught:
+                event_core.verify_event_merge_chains(conn)
+            assert caught.value.args == error.args
+        else:
+            event_core.verify_event_merge_chains(conn)
+
+
+def test_streamed_mapping_validation_checks_the_last_row_and_preserves_count():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE backtest_signals(id INTEGER PRIMARY KEY, event_id, event_mapping_id, "
+                     "backtest_symbol, mapping_confidence, mapping_relevance, expected_gap)")
+        conn.execute("CREATE TABLE event_securities(mapping_id PRIMARY KEY, event_id, security_id, "
+                     "confidence, relevance, expected_gap)")
+        conn.execute("INSERT INTO event_securities VALUES ('m', 'e', 'stock', 0.8, 0.9, 1.0)")
+        conn.executemany("INSERT INTO backtest_signals VALUES (?, 'e', 'm', 'STOCK', 0.8, 0.9, 1.0)",
+                         [(n,) for n in range(128)])
+        assert migration._validate_stable_ledger_mappings(conn, set()) == 128
+        conn.execute("UPDATE backtest_signals SET mapping_confidence=0.7 WHERE id=127")
+        with pytest.raises(RuntimeError, match="frozen revision"):
+            migration._validate_stable_ledger_mappings(conn, set())
 
 
 def test_empty_validation_output_and_stage_order_are_stable():
@@ -35,7 +92,7 @@ def test_empty_validation_output_and_stage_order_are_stable():
         "SELECT COUNT(*) FROM news_cache",
         "SELECT COUNT(*) FROM future_prices",
         "SELECT outcome.*",
-        "SELECT event_id FROM events ORDER BY event_id",
+        "SELECT event_id, merge_state, merged_into FROM events ORDER BY event_id",
         "PRAGMA foreign_key_check",
         "SELECT COUNT(*) FROM integration_signal_outbox",
     ]

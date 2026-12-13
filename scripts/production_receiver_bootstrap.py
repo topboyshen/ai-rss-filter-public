@@ -212,6 +212,7 @@ def _snapshot(plan, locks):
              "files": {path: {"sha256": digest, "identity": migration.file_identity(path)}
                        for path, digest in sorted(reader.fingerprints.items())}}
     gate._require(len(records.encoded(value)) <= records.MAX_BYTES, "retained metadata evidence budget exceeded")
+    reader.verify_unchanged()
     return value
 
 

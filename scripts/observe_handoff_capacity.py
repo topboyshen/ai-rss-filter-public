@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import stat
 import threading
 import time
 
@@ -85,8 +86,10 @@ def spool_identity(path):
     return {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid}
 
 
-def _files(directory, deadline, count):
+def _files(directory, deadline, count, audit=None):
     receipt._private_directory(directory)
+    if audit is not None:
+        audit.observe(directory)
     with os.scandir(directory) as entries:
         for entry in entries:
             require(time.monotonic() <= deadline, "receipt scan deadline")
@@ -95,11 +98,24 @@ def _files(directory, deadline, count):
             yield Path(entry.path)
 
 
-def _read_record(path, deadline, total):
+def _receipt_bytes(path, audit):
+    # Share the existing validated read, receipt count and byte budgets. Bind
+    # whole records, alias intents and task indexes, not only their headers.
+    if audit is not None:
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode), "unsafe receipt inventory entry")
+        audit.observe(path, info)
+    raw = receipt._read(path)
+    if audit is not None:
+        audit.fingerprints[str(path)] = hashlib.sha256(raw).hexdigest()
+    return raw
+
+
+def _read_record(path, deadline, total, audit):
     require(time.monotonic() <= deadline, "receipt scan deadline")
     require(re.fullmatch(r"[0-9a-f]{64}\.json", path.name) is not None,
             "pending, partial or unknown receipt requires separate recovery")
-    raw = receipt._read(path)
+    raw = _receipt_bytes(path, audit)
     total[0] += len(raw)
     require(total[0] <= MAX_SCAN_BYTES, "receipt scan byte budget")
     record = receipt._validate(journal_module.parsed(raw), path.stem)
@@ -128,14 +144,14 @@ def sample_receiver(spool, expected, *, seconds=3):
         os.close(lock)
 
 
-def _receiver_locked(spool, expected, deadline, count, total):
+def _receiver_locked(spool, expected, deadline, count, total, *, audit=None):
     directory = spool / "receipts"
     records, states, aliases, reserved = {}, {key: 0 for key in ("accepted", "completed", "terminal")}, {}, 0
-    for path in _files(directory, deadline, count):
+    for path in _files(directory, deadline, count, audit):
         if path.name in {"tasks", "alias-intents"}:
             receipt._private_directory(path)
             continue
-        record = _read_record(path, deadline, total)
+        record = _read_record(path, deadline, total, audit)
         key = record["delivery_id"]
         require(len(records) < RECEIVER_ROWS, "receiver hard row limit exceeded")
         reserved += record["_reserved_bytes"]
@@ -148,12 +164,12 @@ def _receiver_locked(spool, expected, deadline, count, total):
     primary = {row["task_digest"]: row for key, row in records.items() if key == row["primary_delivery_id"]}
     require(len(primary) == sum(key == row["primary_delivery_id"] for key, row in records.items()),
             "duplicate primary task identity")
-    _check_indices(directory / "tasks", primary, deadline, count, total)
+    _check_indices(directory / "tasks", primary, deadline, count, total, audit)
     seen = set()
     intent_dir = directory / "alias-intents"
     if intent_dir.exists() or intent_dir.is_symlink():
-        for path in _files(intent_dir, deadline, count):
-            value = _read_record(path, deadline, total)
+        for path in _files(intent_dir, deadline, count, audit):
+            value = _read_record(path, deadline, total, audit)
             key = value["delivery_id"]
             require(key in aliases and digest(value) == aliases[key], "alias intent is missing or conflicts")
             seen.add(key)
@@ -170,11 +186,11 @@ def _receiver_locked(spool, expected, deadline, count, total):
             "files_read": count[0], "bytes_read": total[0], "filesystem_identity": expected}
 
 
-def _check_indices(directory, primary, deadline, count, total):
+def _check_indices(directory, primary, deadline, count, total, audit):
     seen = set()
-    for path in _files(directory, deadline, count):
+    for path in _files(directory, deadline, count, audit):
         require(re.fullmatch(r"[0-9a-f]{64}\.json", path.name) is not None, "unknown or pending task index")
-        raw = receipt._read(path)
+        raw = _receipt_bytes(path, audit)
         total[0] += len(raw)
         require(len(raw) <= 2048 and total[0] <= MAX_SCAN_BYTES, "task index size exceeds reservation")
         value = journal_module.parsed(raw)

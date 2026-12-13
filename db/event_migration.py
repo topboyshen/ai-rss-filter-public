@@ -27,6 +27,7 @@ from db.event_core import (
     resolve_or_create_event,
     upsert_event_security,
     verify_event_core_backfill_state,
+    verify_event_merge_chains,
 )
 from db.integration_outbox import MAPPING_DIMENSIONS_BACKFILL_META
 
@@ -1366,8 +1367,10 @@ def _validate_stable_ledger_mappings(conn, repaired_mapping_ids):
         "LEFT JOIN event_securities AS m ON m.mapping_id = b.event_mapping_id "
         "WHERE COALESCE(TRIM(b.event_mapping_id), '') <> '' "
         "OR COALESCE(TRIM(b.backtest_symbol), '') <> '' ORDER BY b.id"
-    ).fetchall()
+    )
+    count = 0
     for row in mapping_rows:
+        count += 1
         mapping_id = str(row[2] or "").strip()
         symbol = str(row[3] or "").strip()
         if not mapping_id or not symbol or row[7] is None or row[8] is None:
@@ -1388,7 +1391,7 @@ def _validate_stable_ledger_mappings(conn, repaired_mapping_ids):
             raise RuntimeError(
                 "backtest_signals contains mapping dimensions that do not match its frozen revision"
             )
-    return mapping_rows
+    return count
 
 
 def _validate_stable_current_series(conn):
@@ -1834,11 +1837,10 @@ def validate_stable_event_core(conn: sqlite3.Connection) -> dict[str, int]:
     future_price_rows = _validate_stable_current_prices(conn)
     outcome_price_references = _validate_stable_outcome_prices(conn)
 
-    for row in conn.execute("SELECT event_id FROM events ORDER BY event_id"):
-        canonical_event_id(conn, str(row[0]))
-    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    verify_event_merge_chains(conn)
+    violations = sum(1 for _ in conn.execute("PRAGMA foreign_key_check"))
     if violations:
-        raise RuntimeError(f"foreign_key_check failed with {len(violations)} row(s)")
+        raise RuntimeError(f"foreign_key_check failed with {violations} row(s)")
     from db.integration_outbox import get_integration_outbox_state
 
     unresolved_outbox = count_unresolved_event_core_outbox_references(conn)
@@ -1852,7 +1854,7 @@ def validate_stable_event_core(conn: sqlite3.Connection) -> dict[str, int]:
         "validated_news_rows": news_rows,
         "validated_ledger_rows": ledger_rows,
         "validated_signal_mapping_rows": frozen_mapping_rows,
-        "validated_mapping_rows": len(mapping_rows),
+        "validated_mapping_rows": mapping_rows,
         "validated_outbox_rows": int(
             conn.execute("SELECT COUNT(*) FROM integration_signal_outbox").fetchone()[0]
         ),

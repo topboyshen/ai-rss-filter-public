@@ -21,7 +21,7 @@ from services import webhook_tasks
 from services import webhook_queue
 import routes.webhook_routes as webhook_routes
 from core import processor
-from db import database
+from db import database, llm_budget
 
 SECTION = "https://www.cls.cn/telegraph"
 FEED = "http://127.0.0.1:1200/cls/telegraph"
@@ -94,8 +94,8 @@ def deliver(cfg, monkeypatch):
         lambda task, *_a, **_k: queued.append(task) or ("stored", {"state": "accepted"}),
     )
 
-    def _deliver(entries):
-        body = json.dumps({"feed": {"feed_url": FEED}, "entries": entries}).encode()
+    def _deliver(entries, *, source=FEED):
+        body = json.dumps({"feed": {"feed_url": source}, "entries": entries}).encode()
         sig = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
         with app.test_client() as client:
             resp = client.post(
@@ -116,6 +116,43 @@ def _score(task, monkeypatch, calls):
 def _telegraph(entry_hash, title, entry_id):
     return {"id": entry_id, "hash": entry_hash, "title": title, "url": SECTION,
             "content": f"财联社电报：{title}"}
+
+
+def test_full_watch_and_depth_preserve_distinct_items_and_share_a_call_limit(
+    cfg, deliver, monkeypatch
+):
+    depth = "http://127.0.0.1:1200/cls/depth"
+    watch = FEED + "/watch"
+    cfg["feeds"].extend(dict(cfg["feeds"][0], url=url, name=name)
+                        for url, name in ((depth, "深度"), (watch, "精选")))
+    cfg["cost_control"] = {"daily_call_limit": 4}
+    monkeypatch.setattr(llm_budget, "time", SimpleNamespace(time=lambda: 172800.0))
+    calls = []
+
+    class MeteredScorer(CountingScorer):
+        def score_stage1_with_identity(self, title, *args, **kwargs):
+            llm_budget.reserve(cfg, {}, None, None)
+            return super().score_stage1_with_identity(title, *args, **kwargs)
+
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: MeteredScorer(calls))
+    full = [_telegraph("one", "合成甲公司披露季度报告", 1),
+            _telegraph("two", "合成乙公司公布海外订单", 2)]
+    first = dict(_telegraph("three", "合成丙公司扩产方案获批", 3),
+                 url="https://www.cls.cn/detail/9000003")
+    second = dict(_telegraph("four", "合成丁公司公布技术路线", 4),
+                  url="https://www.cls.cn/detail/9000004")
+    for source, entries in ((FEED, full), (watch, [first]), (depth, [dict(first, id=5), second])):
+        assert webhook_tasks.score_webhook_batch(deliver(entries, source=source)) is True
+    assert len(calls) == 4
+    for source, entries in ((depth, [second, first]), (FEED, full[::-1]), (watch, [first])):
+        assert webhook_tasks.score_webhook_batch(deliver(entries, source=source)) is True
+    assert len(calls) == 4
+    assert len(_cache_rows()) == 2
+    with database.get_connection() as conn:
+        assert conn.execute("SELECT count(DISTINCT link) FROM news_cache").fetchone()[0] == 4
+        assert conn.execute("SELECT calls FROM llm_daily_budget WHERE day=172800").fetchone()[0] == 4
+    with pytest.raises(llm_budget.BudgetUnavailable, match="exhausted"):
+        llm_budget.reserve(cfg, {}, None, None)
 
 
 def _cache_rows():
