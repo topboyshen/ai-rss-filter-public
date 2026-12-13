@@ -231,9 +231,7 @@ def _locked(plan, legacy, release, driver, root, *, active):
             locks[str(path)] = (fd, migration.file_identity(path))
         for path in (paths[0] / ".lock", paths[1] / ".lock"):
             retain(path)
-        _, found = inventory._journal(inventory.Reader(5), paths[1])
-        for path in sorted(found):
-            retain(path)
+        inventory.retain_journal_locks(inventory.Reader(5), paths[1], retain)
         state = {"legacy": stopped, "sender": stable_inventory(frozen.snapshot), "locks": locks, "frozen": frozen}
         _recheck(plan, legacy, release, driver, root, state, active=active)
         yield state

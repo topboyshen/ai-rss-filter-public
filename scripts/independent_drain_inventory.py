@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import sqlite3
 import stat
 import time
@@ -51,6 +52,12 @@ def require(value, reason):
 
 def _identity(info):
     return {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid}
+
+
+def _verify_lock(path, expected):
+    info = Path(path).lstat()
+    require(_identity(info) == expected and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 0, "inventory lock replaced")
 
 
 def directory_identity(path):
@@ -128,9 +135,9 @@ def existing_lock(path):
                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 0,
                 "unsafe inventory lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(_identity(info) == _identity(Path(path).lstat()), "inventory lock replaced")
+        _verify_lock(path, _identity(info))
         yield fd
-        require(_identity(info) == _identity(Path(path).lstat()), "inventory lock replaced")
+        _verify_lock(path, _identity(info))
     finally:
         os.close(fd)
 
@@ -181,6 +188,49 @@ def _envelope(reader, path, digest=None):
     return value
 
 
+def lock_descriptors_available(count, *, roots_held):
+    """Minimum local headroom, not a reservation or a change to the process limit."""
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return True
+    # Count only descriptor slots below the current soft limit. The directory
+    # listing itself uses a transient fd. Allow room for SQLite, WAL and SHM.
+    try:
+        entries = os.listdir("/proc/self/fd")
+    except FileNotFoundError:
+        entries = os.listdir("/dev/fd")
+    used = sum(int(name) < soft for name in entries if name.isdecimal())
+    return used + count + (0 if roots_held else 2) + 3 <= soft
+
+
+def _identity_paths(reader, directory):
+    locks = reader.entries(directory)
+    require(len(locks) <= continuations.MAX_RECORDS, "journal hard capacity")
+    for lock in locks:
+        require(lock.suffix == ".lock" and HEX.fullmatch(lock.stem), "unknown journal identity lock")
+    return locks
+
+
+def discover_journal_locks(reader, journal):
+    """Discover only lock names under the journal root lock. Read records after locking."""
+    directory = journal / ".locks"
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return []
+    return _identity_paths(reader, directory)
+
+
+def retain_journal_locks(reader, journal, retain):
+    locks = discover_journal_locks(reader, journal)
+    require(lock_descriptors_available(len(locks), roots_held=True),
+            "insufficient descriptors for journal locks (RLIMIT_NOFILE)")
+    for path in sorted(locks):
+        require(time.monotonic() <= reader.deadline, "inventory deadline")
+        retain(path)
+    return locks
+
+
 def _journal(reader, path):
     states = {key: 0 for key in continuations.ACTIVE_STATES | continuations.TERMINAL_STATES}
     locks = []
@@ -188,9 +238,7 @@ def _journal(reader, path):
         if item.name == ".lock":
             require(reader.read(item) == b"", "nonempty journal lock")
         elif item.name == ".locks":
-            for lock in reader.entries(item):
-                require(lock.suffix == ".lock" and HEX.fullmatch(lock.stem), "unknown journal identity lock")
-                locks.append(lock)
+            locks = _identity_paths(reader, item)
         else:
             require(item.suffix == ".json" and HEX.fullmatch(item.stem), "unknown journal artifact")
             value = continuations._validate(reader.json(item, continuations.MAX_RECORD_BYTES), key=item.stem)
@@ -261,11 +309,8 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
             lock_identities[str(path)] = _identity(os.fstat(fd))
         retain(spool / ".lock")
         retain(journal / ".lock")
-        # First discover identity locks, then reread every record while holding
-        # them. A previous terminal/empty view is not a post-lock zero proof.
-        _, locks = _journal(reader, journal)
-        for path in sorted(locks):
-            retain(path)
+        # Use a single budget for discovery, retention and the full locked read.
+        locks = retain_journal_locks(reader, journal, retain)
         states, again = _journal(reader, journal)
         require(sorted(again) == sorted(locks), "journal lock inventory changed")
         counts = _queue(reader, spool)
@@ -279,6 +324,10 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
         if publication["input"] != publication["published"]:
             blockers.append("publication_not_caught_up")
         blockers += sender_blockers(sender)
+        # A replacement at the same name could otherwise be detected only
+        # after a caller had acted on the inventory.
+        for path, identity in lock_identities.items():
+            _verify_lock(path, identity)
         reader.tick()
         result = {"schema": 1, "counts": counts, "journal": states, "receiver": receiver,
                   "publication": publication, "sender": sender, "blockers": sorted(blockers),
