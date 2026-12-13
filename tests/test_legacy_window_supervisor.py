@@ -48,17 +48,17 @@ class WindowFixture:
         window.cap = SimpleNamespace(root=self.legacy_root, plan={"handover": {"spool": "", "archive": ""}},
                                      transport=SimpleNamespace(handover=self.observe))
         window.producers = SimpleNamespace(hold=self.hold_producers, query=lambda: self.state("producers"),
+                                          require_pause_time=lambda: None,
                                           withdraw=self.restore_producers, withdrawal_preflight=lambda: None,
                                           _has=lambda name: self.state("producers") != "open")
         window.manual = SimpleNamespace(hold=self.hold_manual, withdraw=self.restore_manual, opened=self.manual_open,
                                         query=lambda: {"pending": self.pending}, _table=self.table)
-        window.wire = SimpleNamespace(roster=self.roster, key=b"synthetic")
+        window.wire = SimpleNamespace(roster=self.roster, key=b"synthetic",
+                                      verified_receipts=lambda spec: (self.roster(), gate._hash(spec)))
         window._db = self.database
         window._healthy = self.check_healthy
         window._binding = lambda **_: supervisor.producers.ProducerControl._before_term(window)
         monkeypatch.setattr(supervisor.manual, "_listeners", lambda _: 0)
-        monkeypatch.setattr(supervisor.legacy.custody, "_roster", lambda _: [])
-        monkeypatch.setattr(supervisor.legacy.custody, "reconcile", lambda *_: None)
 
     def state(self, name):
         path = self.state_root / name
@@ -109,10 +109,12 @@ class WindowFixture:
         self.change("producers", "held")
         return "held"
 
-    def restore_producers(self, restored):
+    def restore_producers(self, restored, *, before_withdraw):
         restored()
         self.check_healthy()
         assert all(self.state(name) in ("open", "restored") for name in ("manual", "route", "feeds"))
+        self.window.producers.withdrawal_preflight()
+        before_withdraw()
         self.change("producers", "withdrawn")
 
     def pause(self):
@@ -154,6 +156,26 @@ def test_pause_only_can_withdraw_while_original_healthy(guard):
     guard.pause()
     assert guard.window.finish_withdrawal() == dict(PAUSED, producers="withdrawn")
     assert guard.effects == [("producers", "held"), ("producers", "withdrawn")]
+
+
+def test_late_restoration_veto_leaves_no_finish_intent(guard):
+    guard.pause()
+    checks = iter([True, False])
+    guard.window.producers.withdrawal_preflight = lambda: gate._require(next(checks), "late veto")
+    with pytest.raises(gate.AdmissionError, match="late veto"):
+        guard.window.finish_withdrawal()
+    assert not (guard.root / "finish.intent").exists()
+    assert guard.effects == [("producers", "held")]
+
+
+def test_short_pause_window_leaves_no_intent_or_effect(guard):
+    def expired():
+        raise gate.AdmissionError("withdrawal time")
+
+    guard.window.producers.require_pause_time = expired
+    with pytest.raises(gate.AdmissionError, match="withdrawal time"):
+        guard.window.pause_producers()
+    assert not guard.effects and not list(guard.root.iterdir())
 
 
 def test_stage_requires_prior_producer_pause(guard):
@@ -434,7 +456,44 @@ def test_review_rejects_changed_plan_and_wrong_scope(tmp_path, monkeypatch):
         path.chmod(0o400)
 
 
+def test_window_runtime_is_separate_and_does_not_inherit_host_packages(tmp_path):
+    import runpy
+
+    build = runpy.run_path("ops/systemd/legacy-window/build-owner.py")
+    prefix, site, stage = (tmp_path / part for part in ("prefix", "site", "window"))
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "bin/python3.11").write_bytes(b"fixture")
+    (prefix / "lib/python3.11").mkdir(parents=True)
+    (prefix / "lib/python3.11/sitecustomize.py").touch()
+    for package in ("psycopg", "psycopg_binary", "psycopg_binary.libs", "packaging"):
+        (site / package).mkdir(parents=True)
+    (site / "typing_extensions.py").touch()
+    (site / "rogue.pth").touch()
+    for group in ("ops", "prod"):
+        for line in Path(f"requirements-{group}.txt").read_text().splitlines():
+            name, _, version = line.partition("==")
+            if name in ("psycopg", "psycopg-binary", "packaging", "typing_extensions"):
+                info = site / f"{name.replace('-', '_')}-{version}.dist-info"
+                info.mkdir()
+                (info / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+    result = subprocess.run([sys.executable, "-IB", "ops/systemd/legacy-window/build-owner.py", "--window-runtime",
+                             stage, prefix, site], capture_output=True, check=True, text=True)
+    digest = result.stdout.strip()
+    assert digest == build["manifest"](stage, window=True)
+    exe = stage / "bin/python3.11"
+    assert not exe.is_symlink() and exe.read_bytes() == b"fixture" and exe.stat().st_mode & 0o777 == 0o500
+    assert (stage / "bin/python3.11._pth").read_text().splitlines() == [
+        "../lib/python3.11", "../lib/python3.11/lib-dynload", "../deps"]
+    assert not list(stage.rglob("*.pth")) and not list(stage.rglob("sitecustomize.py"))
+    (stage / "deps/typing_extensions.py").write_bytes(b"change")
+    assert build["manifest"](stage, window=True) != digest
+    (stage / "deps/link").symlink_to(exe)
+    with pytest.raises(ValueError, match="unsafe path"):
+        build["manifest"](stage, window=True)
+
+
 def test_capture_process_command_and_original_receiver_must_match(tmp_path, monkeypatch):
+    from string import Template
     from test_production_legacy_takeover import container
 
     procfs = tmp_path / "proc"
@@ -456,9 +515,19 @@ def test_capture_process_command_and_original_receiver_must_match(tmp_path, monk
     row["Config"]["Env"] = ["MINIFLUX_WEBHOOK_SECRET=example"]
     cap = SimpleNamespace(plan={"docker": {"path": "fixture"}, "containers": {"api": supervisor.legacy.container_identity(row)}},
                           transport=SimpleNamespace(inspect=lambda *_: row))
-    args = [str(binary), "-I", "-B", supervisor.wire.__file__, "--journal", str(ingress.journal),
-            "--archive", str(ingress.archive), "--operation-id", OPERATION, "--key-file", plan["key"]["path"],
-            "--receiver-port", "31246", "serve", "--listen-port", "31245", "--systemd-socket"]
+    def service(role):
+        unit = Path(f"ops/systemd/legacy-window/rss-legacy-{role}.service").read_text()
+        command, = [line.removeprefix("ExecStart=") for line in unit.splitlines() if line.startswith("ExecStart=")]
+        return command.split()
+
+    cli = ["/opt/ai-rss-legacy-runtime/bin/python3.11", "-I", "-B"]
+    assert service("window") == cli + ["/opt/ai-rss-filter/source/scripts/legacy_window_supervisor.py", "serve"]
+    args = service("capture@")
+    assert args[:4] == cli + ["/opt/ai-rss-filter/source/scripts/legacy_webhook_ingress.py"]
+    values = dict(JOURNAL=ingress.journal, ARCHIVE=ingress.archive, OPERATION_ID=OPERATION,
+                  KEY_FILE=plan["key"]["path"], RECEIVER_PORT=ingress.receiver_port)
+    args[0], args[3] = str(binary), supervisor.wire.__file__
+    args = [Template(arg.replace("%i", str(cfg["listen_port"]))).substitute(values) for arg in args]
     cmd = b"\0".join(map(os.fsencode, args)) + b"\0"
     (process / "cmdline").write_bytes(cmd)
     monkeypatch.setattr(supervisor, "Path", lambda p: procfs / str(p)[6:] if str(p).startswith("/proc") else Path(p))
@@ -476,6 +545,12 @@ def test_capture_process_command_and_original_receiver_must_match(tmp_path, monk
     with pytest.raises(gate.AdmissionError, match="capture command"):
         supervisor._capture_listener(plan, cap, ingress)
     (process / "cmdline").write_bytes(cmd)
+    (process / "exe").unlink()
+    (process / "exe").touch()
+    with pytest.raises(gate.AdmissionError, match="listener or process"):
+        supervisor._capture_listener(plan, cap, ingress)
+    (process / "exe").unlink()
+    (process / "exe").symlink_to(binary)
     ingress.key = b"rotated"
     with pytest.raises(gate.AdmissionError, match="signing identity"):
         supervisor._capture_listener(plan, cap, ingress)

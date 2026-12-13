@@ -29,12 +29,14 @@ from services.production_release_lock import retained_release_lock
 PLAN = Path("/etc/ai-rss-filter/legacy-window.json")
 REVIEW = PLAN.with_name("legacy-window-review.json")
 SOCKET = "/run/ai-rss-filter-legacy/window.sock"
-ACTIONS = ("pause-producers", "stage", "query", "withdraw", "finish-withdrawal")
+ACTIONS = ("pause-producers", "observe-frozen", "stage", "query", "withdraw", "finish-withdrawal")
+OBSERVATION_SECONDS = 45
 
 
 def source_sha256():
     paths = [__file__, routing.__file__, feeds.__file__, manual.__file__, producers.__file__, wire.__file__,
-             watch.__file__, Path(__file__).with_name("legacy_freeze_owner.py"), Path(__file__).with_name("legacy_original_ingress.py")]
+             watch.__file__, Path(__file__).with_name("legacy_freeze_owner.py"), Path(__file__).with_name("legacy_original_ingress.py"),
+             Path(__file__).with_name("production_gateway_switch.py")]
     return gate._hash([legacy.source_sha256(), *(hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths)])
 
 
@@ -146,12 +148,9 @@ class Window:
         # The original observer independently supplies its census; the local
         # socket and archive cannot attest to work still waiting in the sender.
         inventory, _ = self.cap.transport.handover(self.cap.plan, "prepare")
-        ids = self.wire.roster()
-        handover = self.cap.plan["handover"]
-        gate._require(ids == legacy.custody._roster(handover), "capture and archive inventories differ")
-        legacy.custody.reconcile(handover["archive"], handover["spool"], self.operation, self.wire.key, ids)
+        ids, matched = self.wire.verified_receipts(self.cap.plan["handover"])
         self._binding(active=True)
-        proof = gate._hash([inventory, ids])
+        proof = gate._hash([inventory, ids, matched])
         if gate._present(self.root / "stage.intent"):
             gate._require(disk.confirm(self.root / "stage.intent") == {"plan_sha256": self.digest, "preparation": proof},
                           "sender executed or custody changed in the window")
@@ -199,9 +198,32 @@ class Window:
         self._healthy()
         gate._require(not any(self.root.iterdir()) and self._db("query") == self._db("inspect", route=True) == "open",
                       "window already active or database uncertain")
+        self.producers.require_pause_time()
         self._intent("pause")
         gate._require(self.producers.hold() == "held", "producers not fully paused")
         return self.query()
+
+    def observe_frozen(self):
+        """Observe signed first-hop receipts without authorizing a route change."""
+        from scripts import legacy_freeze_owner as owner
+        from scripts import legacy_source_observer as source
+
+        plan = self.cap.plan
+        owner._budget(plan, self.producers, producers.FREEZE_AND_WITHDRAW_SECONDS)
+        approval = _sealed(owner.REVIEW)
+
+        def check(seconds):
+            self._binding(active=True)
+            gate._require(self.cap.transport.receiver_key(plan) == self.wire.key, "receiver key changed")
+            gate._require(self.producers.query() == "held" and _sealed(owner.REVIEW) == approval,
+                          "producer hold or freeze review changed")
+            owner._unchanged(self, {"pause.intent", "freeze.intent", "freeze.complete"}, approval)
+            owner._budget(plan, self.producers, seconds)
+
+        check(producers.FREEZE_AND_WITHDRAW_SECONDS)
+        evidence = source.observe_receipts(plan, self.wire)
+        check(owner.THAW_AND_RESTORE_SECONDS)
+        return evidence
 
     def stage(self):
         current = self.query()
@@ -292,11 +314,11 @@ class Window:
             self._healthy()
 
         restored()
-        if current["producers"] != "unattempted":
+        if current["producers"] == "unattempted":
+            self._intent("finish")
+        else:
             self.producers.withdrawal_preflight()
-        self._intent("finish")
-        if current["producers"] != "unattempted":
-            self.producers.withdraw(restored)
+            self.producers.withdraw(restored, before_withdraw=lambda: self._intent("finish"))
         return self.query()
 
 
@@ -316,6 +338,21 @@ def original_window(operation):
             yield Window(plan, cap, release)
 
 
+def _observe_frozen(operation):
+    from scripts import legacy_freeze_owner as owner
+    from scripts.production_gateway_switch import _hard_deadline
+
+    # Avoid taking either lock when the time is already reserved for thaw.
+    # Bound only this read-only action, including lock acquisition and cleanup.
+    with _hard_deadline(OBSERVATION_SECONDS):
+        plan, _ = _review()
+        bound = gate._parsed(legacy._bound(plan["legacy_plan"]))
+        owner._require_budget(bound, plan["producer_plan"], producers.FREEZE_AND_WITHDRAW_SECONDS)
+        with original_window(operation) as window:
+            gate._require(window.p == plan, "window changed before observation")
+            return window.observe_frozen()
+
+
 def _serve_one(client):
     gate._require(os.geteuid() == 0, "local root control required")
     client.settimeout(2)
@@ -323,6 +360,8 @@ def _serve_one(client):
     command = gate._parsed(packet)
     gate._require(set(command) == {"action", "operation_id"} and command["action"] in ACTIONS
                   and gate.HEX64.fullmatch(command["operation_id"]), "invalid window command")
+    if command["action"] == "observe-frozen":
+        return gate._encoded(_observe_frozen(command["operation_id"]))
     with original_window(command["operation_id"]) as window:
         result = getattr(window, command["action"].replace("-", "_"))()
     return gate._encoded(result)

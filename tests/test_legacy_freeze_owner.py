@@ -219,6 +219,71 @@ def test_uncertain_ack_only_rechecks_original_signal(live, monkeypatch):
     assert live.calls == [signal.SIGSTOP, signal.SIGCONT]
 
 
+def test_frozen_observation_rechecks_approval_and_leaves_withdrawal_intact(live, monkeypatch):
+    from scripts import legacy_source_observer as source
+
+    window, unit = live.window, live.unit
+    window.wire = SimpleNamespace(key=b"fixture")
+    window.cap.transport.receiver_key = lambda plan: window.wire.key
+    window._binding = window._original_binding
+
+    def observe():
+        return windows.Window.observe_frozen(window)
+
+    with pytest.raises(gate.AdmissionError, match="pause"):
+        observe()
+    unit.admin(command("freeze"))
+    before = {p: p.read_bytes() for p in window.root.iterdir()}
+    evidence = {"scope": "frozen_source_and_first_hop", "switch_authorized": False}
+    monkeypatch.setattr(source, "observe_receipts", lambda *_: evidence)
+    assert observe() == evidence
+
+    def changed(*args):
+        live.producers = "partial"
+        return evidence
+
+    monkeypatch.setattr(source, "observe_receipts", changed)
+    with pytest.raises(gate.AdmissionError, match="producer hold"):
+        observe()
+    assert {p: p.read_bytes() for p in window.root.iterdir()} == before
+    live.producers = "held"
+    unit.admin(thaw(unit))
+    assert live.calls == [signal.SIGSTOP, signal.SIGCONT]
+
+
+def test_observation_preserves_thaw_time_and_releases_locks_after_timeout(live, monkeypatch):
+    from contextlib import contextmanager
+
+    window, unit = live.window, live.unit
+    unit.admin(command("freeze"))
+    bound = window.cap.plan
+    plan = {"legacy_plan": {}, "producer_plan": window.producers.p}
+    events = []
+
+    @contextmanager
+    def locked(operation):
+        events.append("locked")
+        try:
+            yield SimpleNamespace(p=plan, observe_frozen=lambda: time.sleep(2))
+        finally:
+            events.append("released")
+
+    with monkeypatch.context() as m:
+        m.setattr(windows, "_review", lambda: (plan, {}))
+        m.setattr(windows, "original_window", locked)
+        m.setattr(legacy, "_bound", lambda record: gate._encoded(dict(bound, expires_at=int(time.time()) + 381)))
+        with pytest.raises(gate.AdmissionError, match="insufficient time"):
+            windows._observe_frozen(OP)
+        assert not events
+        m.setattr(legacy, "_bound", lambda record: gate._encoded(bound))
+        m.setattr(windows, "OBSERVATION_SECONDS", 0.05)
+        with pytest.raises(gate.AdmissionUncertain, match="deadline"):
+            windows._observe_frozen(OP)
+        assert events == ["locked", "released"]
+    unit.admin(thaw(unit))
+    assert live.calls == [signal.SIGSTOP, signal.SIGCONT]
+
+
 def test_census_is_not_a_custody_answer(live, monkeypatch):
     unit = live.unit
     unit.admin(command("freeze"))
@@ -239,7 +304,8 @@ def test_census_is_not_a_custody_answer(live, monkeypatch):
         unit.census(request)
 
 
-def test_only_verified_original_owner_can_finish(live, monkeypatch):
+@pytest.mark.parametrize("slow", [False, True])
+def test_only_verified_original_owner_can_finish(live, monkeypatch, slow):
     unit, window = live.unit, live.window
     unit.admin(command("freeze"))
     with pytest.raises((gate.AdmissionError, FileNotFoundError)):
@@ -265,7 +331,24 @@ def test_only_verified_original_owner_can_finish(live, monkeypatch):
     with pytest.raises(gate.AdmissionError):
         windows.Window.finish_withdrawal(window)
     monkeypatch.setattr(legacy.custody, "_response", lambda client, peer, request: unit.admin(request))
-    window.producers.withdraw = lambda guard: guard() or "withdrawn"
+    now = window.cap.plan["expires_at"] - 311
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def withdraw(guard, *, before_withdraw):
+        nonlocal now
+        guard()
+        if slow:
+            now += 1
+        before_withdraw()
+        guard()
+        return "withdrawn"
+
+    window.producers.withdraw = withdraw
+    if slow:
+        with pytest.raises(gate.AdmissionError, match="insufficient time"):
+            windows.Window.finish_withdrawal(window)
+        assert not (window.root / "finish.intent").exists()
+        return
     result = windows.Window.finish_withdrawal(window)
     assert result["producers"] == "withdrawn" and result["switch_authorized"] is False
     with pytest.raises(gate.AdmissionError):

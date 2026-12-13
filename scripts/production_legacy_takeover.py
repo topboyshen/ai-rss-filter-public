@@ -291,6 +291,21 @@ class NativeTransport:
             gate._require(held == self._held_source or (phase == "prepare" and self._held_source is None),
                           "legacy sender execution since preparation or missing preparation")
             self._held_source = held
+        key = self.receiver_key(plan)
+        result = custody.confirm(plan, phase, _process, key, sender)
+        if frozen is not None:
+            gate._require(witness.kernel_observation(plan, request) == frozen,
+                          "legacy sender scheduled or changed during handover")
+            inventory, observation = result
+            if phase == "prepare":
+                inventory = gate._hash([inventory, sender, frozen["scheduling_epoch_sha256"]])
+            result = inventory, gate._hash([observation, frozen])
+        _approved_observer(plan, spec["supervisor"])
+        return result
+
+    def receiver_key(self, plan):
+        """Tie the approved receipt spool to both old roles and the API signing key."""
+        spec = plan["handover"]
         for role in ("api", "worker"):
             expected = plan["containers"][role]
             row = self.inspect(plan["docker"]["path"], expected["id"])
@@ -314,16 +329,7 @@ class NativeTransport:
             if role == "api":
                 key = env.get("MINIFLUX_WEBHOOK_SECRET", "").strip().encode()
                 gate._require(key, "legacy webhook verification unavailable")
-        result = custody.confirm(plan, phase, _process, key, sender)
-        if frozen is not None:
-            gate._require(witness.kernel_observation(plan, request) == frozen,
-                          "legacy sender scheduled or changed during handover")
-            inventory, observation = result
-            if phase == "prepare":
-                inventory = gate._hash([inventory, sender, frozen["scheduling_epoch_sha256"]])
-            result = inventory, gate._hash([observation, frozen])
-        _approved_observer(plan, spec["supervisor"])
-        return result
+        return key
 
     def _run(self, argv):
         return bounded._capture(argv, deadline=time.monotonic() + 3, max_bytes=MAX_CRON)
