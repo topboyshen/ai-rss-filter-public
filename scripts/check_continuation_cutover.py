@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import independent_drain_inventory as inventory  # noqa: E402
 from services import natural_score_continuations as store  # noqa: E402
 from services import webhook_receipts as receipts  # noqa: E402
 
@@ -80,6 +81,12 @@ def inspect_journal(directory: Path, target_limit: int) -> dict:
         blockers.append("review_quarantine")
     if max(total, locks) >= target_limit:
         blockers.append("target_capacity")
+    if not inventory.lock_descriptors_available(locks, roots_held=False):
+        blockers.append("insufficient_lock_descriptors")
+    # Lower bound only. Count discovery + recheck for each lock and a directory
+    # entry, open and at least one chunk per record. Spool and larger files add work.
+    if 2 * locks + 3 * sum(states.values()) >= inventory.MAX_FILES:
+        blockers.append("inventory_file_budget")
     if before != _stamp(directory):
         blockers.append("inventory_changed")
     return {

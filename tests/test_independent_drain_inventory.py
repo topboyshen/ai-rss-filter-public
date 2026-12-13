@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +53,104 @@ class IndependentInventoryTests(unittest.TestCase):
     def sender():
         # Sampler protocol fixture only; real PostgreSQL is a separate native test.
         return drain.capacity._postgres_counts([("outbox", "acked", 1, 1024, 1, 0, 1, 0)])
+
+    def _terminal_with_locks(self, count):
+        folder = self.journal / ".locks"
+        folder.mkdir(mode=0o700)
+        paths = []
+        for i in range(count):
+            link = f"https://example.invalid/held/{i}"
+            key = drain.continuations.identity("synthetic", link)[2]
+            value = {"schema": 1, "article_key": key, "link": link, "strategy_version": "synthetic",
+                     "state": "completed", "attempts": 1, "created_at": 100, "updated_at": 101, "next_attempt_at": 102}
+            self.write(self.journal / (key + ".json"), json.dumps(value).encode())
+            paths.append(folder / (key + ".lock"))
+            self.write(paths[-1], b"")
+        return paths
+
+    def test_discovery_does_not_spend_the_locked_read_budget_on_payloads(self):
+        count = 16
+        paths = self._terminal_with_locks(count)
+        original = drain.Reader.json
+        calls = []
+
+        def checked(reader, path, *args):
+            if path.parent == self.journal:
+                for lock in paths:
+                    with lock.open("rb") as handle, self.assertRaises(BlockingIOError):
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                calls.append(path)
+            return original(reader, path, *args)
+
+        # A smaller work budget makes the large-directory regression reproducible
+        # on hosts with low fd limits. The real 24,000-unit cap remains unchanged.
+        with mock.patch.object(drain, "MAX_FILES", 100), mock.patch.object(drain.Reader, "json", checked):
+            with self.sample() as result:
+                self.assertEqual(len(result["lock_identities"]), count + 2)
+                self.assertEqual(result["journal"]["completed"], count)
+                self.assertLessEqual(result["files_inspected"], 100)
+                self.assertFalse(result["switch_authorized"])
+        self.assertCountEqual(calls, self.journal.glob("*.json"))
+        with mock.patch.object(drain, "MAX_FILES", 60), self.assertRaisesRegex(drain.InventoryError, "file budget"):
+            with self.sample():
+                self.fail("a partial inventory cannot be returned")
+
+    def test_low_descriptor_limit_refuses_before_holding_identity_locks(self):
+        paths = self._terminal_with_locks(3)
+        with mock.patch.object(drain.resource, "getrlimit", return_value=(4, 4096)):
+            with self.assertRaisesRegex(drain.InventoryError, "RLIMIT_NOFILE"), self.sample():
+                self.fail("cannot sample with insufficient descriptors")
+        for lock in [*paths, self.spool / ".lock", self.journal / ".lock"]:
+            with drain.existing_lock(lock):
+                pass
+
+    def test_descriptor_slots_include_sqlite_and_do_not_double_count_root_locks(self):
+        # fd 12 is already above the soft limit, so it consumes no usable slot.
+        with mock.patch.object(drain.resource, "getrlimit", return_value=(10, 100)), \
+                mock.patch.object(drain.os, "listdir", side_effect=[
+                    FileNotFoundError(), ["0", "1", "2", "12"], ["0", "1", "2", "12"]]):
+            self.assertTrue(drain.lock_descriptors_available(4, roots_held=True))
+            self.assertFalse(drain.lock_descriptors_available(4, roots_held=False))
+
+    def test_lock_discovery_rejects_unknown_or_linked_lock_directories(self):
+        lock, = self._terminal_with_locks(1)
+        lock.rename(lock.with_name("unexpected.lock"))
+        with self.assertRaisesRegex(drain.InventoryError, "unknown journal identity lock"), self.sample():
+            self.fail("a malformed lock cannot pass")
+        real = self.root / "elsewhere"
+        lock.parent.rename(real)
+        lock.parent.symlink_to(real, target_is_directory=True)
+        with self.assertRaisesRegex(drain.InventoryError, "unsafe inventory directory"), self.sample():
+            self.fail("a linked directory cannot pass")
+
+    def test_lock_replaced_before_yield_is_not_an_inventory(self):
+        lock, = self._terminal_with_locks(1)
+
+        def changed():
+            lock.unlink()
+            self.write(lock, b"")
+            return self.sender()
+
+        with self.assertRaisesRegex(drain.InventoryError, "lock replaced"), self.sample(postgres=changed):
+            self.fail("the caller must not act on a replaced lock")
+
+    def test_lock_set_change_and_bad_payload_refuse_even_after_discovery(self):
+        lock, = self._terminal_with_locks(1)
+        original = drain.retain_journal_locks
+
+        def changed(*args):
+            found = original(*args)
+            self.write(lock.with_name("f" * 64 + ".lock"), b"")
+            return found
+
+        with mock.patch.object(drain, "retain_journal_locks", changed), \
+                self.assertRaisesRegex(drain.InventoryError, "lock inventory changed"), self.sample():
+            self.fail("the lock set changed")
+        payload = next(self.journal.glob("*.json"))
+        payload.write_bytes(b"broken")
+        with self.assertRaises(json.JSONDecodeError), self.sample():
+            self.fail("a malformed record cannot pass")
+        self.assertEqual(payload.read_bytes(), b"broken")
 
     @contextmanager
     def sample(self, **kwargs):

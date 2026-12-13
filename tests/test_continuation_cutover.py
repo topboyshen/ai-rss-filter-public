@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from scripts.check_continuation_cutover import main
+from scripts import independent_drain_inventory as inventory
 from services import natural_score_continuations as store
 from services.webhook_receipts import ReceiptStore
 
@@ -13,6 +14,20 @@ def check(capsys, directory: Path, *, limit=8192, expected=1):
     output = capsys.readouterr().out
     assert "sensitive" not in output
     return json.loads(output)
+
+
+def test_quiescent_lock_inventory_flags_descriptor_and_scan_limits(tmp_path, capsys, monkeypatch):
+    locks = tmp_path / ".locks"
+    locks.mkdir(mode=0o700)
+    for index in range(3):
+        (locks / f"{index:064x}.lock").touch(mode=0o600)
+    monkeypatch.setattr(inventory.resource, "getrlimit", lambda kind: (5, 4096))
+    result = check(capsys, tmp_path)
+    assert result["blockers"] == ["insufficient_lock_descriptors"]
+    monkeypatch.setattr(inventory.resource, "getrlimit", lambda kind: (inventory.resource.RLIM_INFINITY,) * 2)
+    monkeypatch.setattr(inventory, "MAX_FILES", 6)
+    assert check(capsys, tmp_path)["blockers"] == ["inventory_file_budget"]
+    assert len(list(locks.iterdir())) == 3
 
 
 def test_cutover_inventory_is_read_only_and_blocks_active_work(tmp_path, capsys, monkeypatch):

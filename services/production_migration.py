@@ -369,7 +369,7 @@ class LockedMigration:
         spool, journal = Path(spec["spool"]), Path(spec["journal"])
         gate._require(inventory.directory_identity(spool) == spec["identities"]["spool"]
                       and inventory.directory_identity(journal) == spec["identities"]["journal"], "inventory directory changed")
-        _, locks = inventory._journal(reader, journal)
+        locks = inventory.discover_journal_locks(reader, journal)
         expected_locks = {str(spool / ".lock"), str(journal / ".lock"), *map(str, locks)}
         gate._require(expected_locks == set(self.inventory["lock_identities"]), "retained inventory lock set changed")
         states, again = inventory._journal(reader, journal)
