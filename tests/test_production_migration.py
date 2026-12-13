@@ -145,6 +145,97 @@ def set_compatibility(permit):
     permit["compatibility_sha256"] = gate._hash(permit["compatibility"])
 
 
+def test_drift_after_authorization_cannot_create_migration_intent(prepared):
+    p = prepared
+    path = next((p["directory"] / "spool" / "receipts").glob("*.json"))
+    original = path.read_bytes()
+    receipt = inventory.capacity.journal_module.parsed(original)
+    receipt["completion"] = {"different": True}
+    changed = inventory.capacity.receipt._encode_record(receipt)
+    assert len(changed) == len(original) and changed != original
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        path.write_bytes(changed)
+        with pytest.raises(gate.AdmissionError, match="retained inventory changed"):
+            session.migrate()
+        assert not (p["root"] / "migration.intent.json").exists()
+        assert not steps.table_exists(p["anchor"], migration.JOURNAL)
+        assert migration.database_fingerprint(p["anchor"]) == p["permit"]["before"]
+        assert path.read_bytes() == changed
+
+
+def test_orphan_is_refused_before_authorization_even_outside_event_tables(prepared):
+    p = prepared
+    conn = p["anchor"]
+    conn.execute("CREATE TABLE foreign_parent (id INTEGER PRIMARY KEY)")
+    conn.execute("CREATE TABLE foreign_child (parent_id INTEGER REFERENCES foreign_parent)")
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("INSERT INTO foreign_child VALUES(1)")
+    conn.execute("PRAGMA foreign_keys=ON")
+    assert conn.execute("PRAGMA foreign_key_check").fetchone() is not None
+    p["permit"]["before"] = migration.database_fingerprint(conn)
+    set_compatibility(p["permit"])
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        with pytest.raises(gate.AdmissionError, match="foreign key"):
+            session.authorize()
+    assert not p["root"].exists()
+    assert not steps.table_exists(conn, migration.JOURNAL)
+    assert conn.execute("SELECT parent_id FROM foreign_child").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("phase", ["authorize", "migrate"])
+def test_startup_read_budget_is_proved_before_first_write(prepared, monkeypatch, phase):
+    p = prepared
+    original = steps.preflight
+    elapsed = [0.0]
+
+    def slow(conn):
+        assert conn.in_transaction and conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        result = original(conn)
+        elapsed[0] = 16.0
+        return result
+
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        if phase == "migrate":
+            session.authorize()
+        with monkeypatch.context() as patch:
+            patch.setattr(steps, "preflight", slow)
+            patch.setattr(migration, "time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + elapsed[0]))
+            with pytest.raises(gate.AdmissionError, match="startup read budget"):
+                getattr(session, phase)()
+        assert p["root"].exists() == (phase == "migrate")
+        assert not (p["root"] / "migration.intent.json").exists()
+        assert not steps.table_exists(p["anchor"], migration.JOURNAL)
+        assert p["permit"]["before"] == migration.database_fingerprint(p["anchor"])
+
+
+def test_readback_budget_includes_last_python_check_without_replaying_sql(prepared, monkeypatch):
+    p = prepared
+    original = steps.verify_final
+    elapsed = [0.0]
+
+    def slow(conn):
+        original(conn)
+        if conn.execute("PRAGMA query_only").fetchone()[0]:
+            assert conn.in_transaction
+            elapsed[0] = 31.0
+
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        with monkeypatch.context() as patch:
+            patch.setattr(steps, "verify_final", slow)
+            patch.setattr(migration, "time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + elapsed[0]))
+            with pytest.raises(gate.AdmissionError, match="migration readback deadline"):
+                session.migrate()
+        assert (p["root"] / "migration.intent.json").exists()
+        assert not (p["root"] / "migration.json").exists()
+        assert p["anchor"].execute(f"SELECT count(*) FROM {migration.JOURNAL}").fetchone()[0] == len(steps.STEP_IDS)
+        with pytest.raises(gate.AdmissionError, match="already attempted"):
+            session.migrate()
+        monkeypatch.setattr(steps, "apply_step", lambda *a, **kw: pytest.fail("replayed a committed step"))
+        assert session.query_migration(p["permit"]["operation_id"])["status"] == "migration_completed"
+
+
 def test_real_steps_are_atomic_journaled_and_never_reinitialize(prepared, monkeypatch):
     p = prepared
     monkeypatch.setattr(database, "init_db", lambda: pytest.fail("normal initializer must never run"))

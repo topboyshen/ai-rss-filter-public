@@ -72,6 +72,31 @@ class Reader:
         require(type(seconds) is int and 1 <= seconds <= 10, "invalid inventory deadline")
         self.deadline, self.files, self.bytes = time.monotonic() + seconds, 0, 0
         self.fingerprints = {}
+        self._observed = {}
+
+    @staticmethod
+    def _signature(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def observe(self, path, info=None):
+        # Keep the first observation across discovery and the locked scan.
+        # Atime may change on a successful read and is intentionally excluded.
+        if info is None:
+            info = path.lstat()
+        self._observed.setdefault(path, self._signature(info))
+
+    def verify_unchanged(self):
+        """Recheck metadata before exposing any result under the retained locks."""
+        for path, original in self._observed.items():
+            require(time.monotonic() <= self.deadline, "inventory deadline")
+            kind = "directory" if stat.S_ISDIR(original[2]) else "file"
+            try:
+                current = path.lstat()
+            except OSError as error:
+                raise InventoryError(f"inventory {kind} changed") from error
+            require(self._signature(current) == original, f"inventory {kind} changed")
+        require(time.monotonic() <= self.deadline, "inventory deadline")
 
     def tick(self):
         require(time.monotonic() <= self.deadline, "inventory deadline")
@@ -80,6 +105,7 @@ class Reader:
 
     def entries(self, path):
         directory_identity(path)
+        self.observe(path)
         with os.scandir(path) as items:
             result = []
             for entry in items:
@@ -103,9 +129,8 @@ class Reader:
                 raw += part
                 self.tick()
             after = os.fstat(fd)
-            def signature(info):
-                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            require(signature(before) == signature(after) == signature(Path(path).lstat())
+            self.observe(Path(path), before)
+            require(self._signature(before) == self._signature(after) == self._signature(Path(path).lstat())
                     and len(raw) == before.st_size, "inventory file changed")
         finally:
             os.close(fd)
@@ -188,11 +213,15 @@ def _envelope(reader, path, digest=None):
     return value
 
 
-def lock_descriptors_available(count, *, roots_held):
-    """Minimum local headroom, not a reservation or a change to the process limit."""
-    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+def lock_descriptor_budget(count, *, roots_held):
+    """Report headroom for this process without reserving or raising any limit."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    additional = count + (0 if roots_held else 2) + 3
+    budget = {"additional_slots": additional, "soft": None,
+              "hard": None if hard == resource.RLIM_INFINITY else hard,
+              "used_below_soft": None, "shortfall": 0}
     if soft == resource.RLIM_INFINITY:
-        return True
+        return budget
     # Count only descriptor slots below the current soft limit. The directory
     # listing itself uses a transient fd. Allow room for SQLite, WAL and SHM.
     try:
@@ -200,7 +229,12 @@ def lock_descriptors_available(count, *, roots_held):
     except FileNotFoundError:
         entries = os.listdir("/dev/fd")
     used = sum(int(name) < soft for name in entries if name.isdecimal())
-    return used + count + (0 if roots_held else 2) + 3 <= soft
+    return {**budget, "used_below_soft": used, "soft": soft,
+            "shortfall": max(0, used + additional - soft)}
+
+
+def lock_descriptors_available(count, *, roots_held):
+    return lock_descriptor_budget(count, roots_held=roots_held)["shortfall"] == 0
 
 
 def _identity_paths(reader, directory):
@@ -314,9 +348,9 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
         states, again = _journal(reader, journal)
         require(sorted(again) == sorted(locks), "journal lock inventory changed")
         counts = _queue(reader, spool)
-        receiver = capacity._receiver_locked(spool, identities["spool"], reader.deadline, [0], [0])
-        publication = _publication(reader, database, identities["database"])
+        receiver = capacity._receiver_locked(spool, identities["spool"], reader.deadline, [0], [0], audit=reader)
         sender = postgres() if postgres is not None else None
+        publication = _publication(reader, database, identities["database"])
         blockers = [key for key, count in counts.items() if count and key != "retained_dead_letters"]
         blockers += ["journal_" + key for key in continuations.ACTIVE_STATES if states[key]]
         if receiver["states"]["accepted"]:
@@ -335,6 +369,7 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
                   "lock_identities": lock_identities,
                   "files_inspected": reader.files, "bytes_read": reader.bytes,
                   "evidence_sha256": hashlib.sha256(json.dumps(reader.fingerprints, sort_keys=True).encode()).hexdigest()}
+        reader.verify_unchanged()
         yield result
         require(directory_identity(spool) == identities["spool"]
                 and directory_identity(journal) == identities["journal"], "storage identity changed")

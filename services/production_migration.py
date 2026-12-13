@@ -249,6 +249,7 @@ def _initial_candidates(permit, contract, manifest, rows):
 
 class _Connection(sqlite3.Connection):
     controlled_step = False
+    inspection_deadline: float
 
     def commit(self):
         gate._require(not self.controlled_step, "migration helper attempted an independent commit")
@@ -270,11 +271,36 @@ def _connection(path, *, readonly=False):
     conn.execute("PRAGMA recursive_triggers=ON")
     conn.execute("PRAGMA busy_timeout=100")
     conn.execute("PRAGMA query_only=ON" if readonly else "PRAGMA synchronous=FULL")
-    deadline = time.monotonic() + 30
+    deadline = conn.inspection_deadline = time.monotonic() + 30
     conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
     if not readonly:
         gate._require(conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "migration requires existing WAL mode")
     return conn
+
+
+def _read_source(conn, permit):
+    """Reject a slow or inconsistent source before any durable attempt.
+
+    The existing-schema preflight covers event joins and the retained export.
+    Include the full FK scan under the runtime budget on the same snapshot.
+    This is an early refusal only. The actual target checks must still run.
+    """
+    conn.execute("BEGIN")
+    gate._require(database_fingerprint(conn) == permit["before"] and not steps.table_exists(conn, JOURNAL),
+                  "migration source changed or was already attempted")
+    deadline = min(conn.inspection_deadline, time.monotonic() + steps.STARTUP_READ_SECONDS)
+    conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+    try:
+        preflight = steps.preflight(conn)
+        gate._require(time.monotonic() <= deadline, "startup read budget exceeded")
+        gate._require(conn.execute("PRAGMA foreign_key_check").fetchone() is None,
+                      "source foreign key violation before migration")
+    except Exception as exc:
+        if time.monotonic() > deadline:
+            raise gate.AdmissionError("startup read budget exceeded") from exc
+        raise
+    gate._require(time.monotonic() <= deadline, "startup read budget exceeded")
+    return preflight
 
 
 def _step_authorizer(conn):
@@ -375,7 +401,8 @@ class LockedMigration:
         states, again = inventory._journal(reader, journal)
         gate._require(sorted(locks) == sorted(again), "journal identity locks changed")
         counts = inventory._queue(reader, spool)
-        receiver = inventory.capacity._receiver_locked(spool, spec["identities"]["spool"], reader.deadline, [0], [0])
+        receiver = inventory.capacity._receiver_locked(spool, spec["identities"]["spool"], reader.deadline, [0], [0], audit=reader)
+        self.sender.check()
         publication = inventory._publication(reader, self.path, spec["identities"]["database"])
         reader.tick()
         actual = {**self.inventory, "counts": counts, "journal": states, "receiver": receiver, "publication": publication,
@@ -383,7 +410,9 @@ class LockedMigration:
                   "files_inspected": reader.files, "bytes_read": reader.bytes,
                   "evidence_sha256": hashlib.sha256(inventory.json.dumps(reader.fingerprints, sort_keys=True).encode()).hexdigest()}
         gate._require(inventory_fingerprint(actual) == self.permit["inventory_sha256"], "retained inventory changed")
-        self.sender.check()
+        for path, identity in self.inventory["lock_identities"].items():
+            inventory._verify_lock(path, identity)
+        reader.verify_unchanged()
         return actual
 
     def authorize(self):
@@ -396,10 +425,11 @@ class LockedMigration:
         conn = _connection(self.path, readonly=True)
         try:
             self._page_budget(conn)
-            gate._require(database_fingerprint(conn) == self.permit["before"], "migration source schema or metadata differs")
-            preflight = steps.preflight(conn)
+            preflight = _read_source(conn, self.permit)
         finally:
             conn.close()
+        self.check(active=True)
+        _same_database(self.path, self.permit["database"], initial=True)
         self.root.mkdir(mode=0o700)
         gate._write(self.root / "permit.json", self.permit)
         gate._write(self.root / "authorization.json", {"permit_sha256": gate._hash(self.permit), "preflight": preflight,
@@ -428,11 +458,14 @@ class LockedMigration:
         _same_database(self.path, self.permit["database"], initial=True)
         conn = _connection(self.path, readonly=True)
         try:
-            gate._require(database_fingerprint(conn) == self.permit["before"]
-                          and not steps.table_exists(conn, JOURNAL), "migration source changed or was already attempted")
-            steps.preflight(conn)
+            _read_source(conn, self.permit)
         finally:
             conn.close()
+        # The authorizing inventory may predate two full database scans. Check
+        # the same locks, raw storage and sender once more before the intent.
+        self.recheck_inventory()
+        self._authorization(active=True)
+        _same_database(self.path, self.permit["database"], initial=True)
         gate._write(attempt, {"operation_id": self.permit["operation_id"], "permit_sha256": gate._hash(self.permit)})
         conn = _connection(self.path)
         try:
@@ -502,6 +535,8 @@ class LockedMigration:
         gate._require(attempt == {"operation_id": operation_id, "permit_sha256": gate._hash(self.permit)}, "migration intent differs")
         conn = _connection(self.path, readonly=True)
         try:
+            deadline = conn.inspection_deadline
+            conn.execute("BEGIN")
             rows = _journal_rows(conn, self.permit)
             complete = len(rows) == len(steps.STEP_IDS)
             if complete:
@@ -509,6 +544,7 @@ class LockedMigration:
                 gate._require(rows[-1]["after"]["schema_sha256"] == self.permit["target_schema_sha256"], "target schema differs")
         finally:
             conn.close()
+        gate._require(time.monotonic() <= deadline, "migration readback deadline exceeded")
         receipt = {"schema": SCHEMA, "operation_id": operation_id, "permit_sha256": gate._hash(self.permit),
                    "status": "migration_completed" if complete else "migration_uncertain", "completed_steps": [r["step_id"] for r in rows],
                    "database": self.permit["database"]["file"], "postcondition": rows[-1]["after"] if rows else self.permit["before"],

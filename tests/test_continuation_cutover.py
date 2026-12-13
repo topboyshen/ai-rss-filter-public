@@ -24,9 +24,16 @@ def test_quiescent_lock_inventory_flags_descriptor_and_scan_limits(tmp_path, cap
     monkeypatch.setattr(inventory.resource, "getrlimit", lambda kind: (5, 4096))
     result = check(capsys, tmp_path)
     assert result["blockers"] == ["insufficient_lock_descriptors"]
+    budget = result["lock_descriptors"]
+    assert (budget["soft"], budget["hard"], budget["additional_slots"]) == (5, 4096, 8)
+    assert budget["shortfall"] == budget["used_below_soft"] + 3
+    assert result["journal_scan"] == {"minimum_units": 6, "shared_limit": 24000}
     monkeypatch.setattr(inventory.resource, "getrlimit", lambda kind: (inventory.resource.RLIM_INFINITY,) * 2)
     monkeypatch.setattr(inventory, "MAX_FILES", 6)
-    assert check(capsys, tmp_path)["blockers"] == ["inventory_file_budget"]
+    result = check(capsys, tmp_path)
+    assert result["blockers"] == ["inventory_file_budget"]
+    assert result["lock_descriptors"]["soft"] is None and result["lock_descriptors"]["shortfall"] == 0
+    assert result["journal_scan"] == {"minimum_units": 6, "shared_limit": 6}
     assert len(list(locks.iterdir())) == 3
 
 

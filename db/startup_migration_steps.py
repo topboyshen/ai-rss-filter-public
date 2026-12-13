@@ -17,6 +17,7 @@ STEP_IDS = ("base-tables", *(f"news-schema-{n}" for n in range(1, 8)),
             "event-core-backfill", "event-runtime", "market-ledgers",
             "operational-tables", "feed-health", "final-verification")
 MAX_ROWS = 100_000
+STARTUP_READ_SECONDS = 15
 
 
 def require(value, message):

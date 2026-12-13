@@ -46,6 +46,48 @@ Native application scenarios retain 768 MiB / 256 PID. PostgreSQL retains
 evidence and are not invalidated by a later successful run. Process-crash tests
 do not establish physical power-loss durability.
 
+## Rehearse the entire database path
+
+Use disposable storage with the intended CPU, memory, I/O and file descriptor
+limits. Keep the three different checks in the rehearsal.
+
+1. Run the source inspection in a read-only transaction. The migration
+   connection has a 30-second limit. Within that time, the event and outbox
+   preflight plus a full foreign-key scan must fit the 15-second startup read
+   budget. Check this during authorization and again before writing the
+   migration intent. An early refusal leaves the source database unchanged.
+2. Include the journal, space and page limits, and durable confirmation of
+   each fixed step. The per-step deadline remains 120 seconds. Count committed
+   steps from the original journal after an interruption.
+3. Query the original operation under the 30-second connection deadline and
+   run the actual 15-second startup verification on the target. Passing the
+   source check does not guarantee target latency. A timeout after commit
+   leaves the operation uncertain. Do not issue a new intent or replay SQL.
+
+Measure cold and warm reads separately. Verify the private database directory
+(0700) and regular single-link database, WAL and SHM files (0600) before and
+after the read. Use the reviewed UID. Include a writer exit, sidecar recreation
+and reconnection of read-only consumers in an isolated drill. A read-only
+mount may be unable to open a WAL database with no retained sidecars. Never
+create empty sidecars manually or change permissions beneath running services.
+
+## Bind the last inventory to the migration intent
+
+Run the quiescent precheck in the intended job environment. Its
+`lock_descriptors` report accounts for the two root locks, per-record locks,
+open descriptors and SQLite headroom. `journal_scan.minimum_units` excludes
+the spool, additional chunks and other work. Keep the shared 24,000-unit
+limit. The receipt scan has separate file and byte limits. No precheck raises
+the host limit, reserves descriptors, or authorizes a switch.
+
+Retain the root, identity and sender locks. Check the contents of receipts,
+alias intents and task indexes as well as queue and continuation records.
+Recheck observed file and directory metadata before returning the result.
+The final pre-intent scan compares the approved digest and publication
+counters under those same locks. Recreate the reviewed inventory with this
+source revision. An older digest cannot bind the additional receipt bytes.
+These checks still require independently stopped producers and writers.
+
 ## Before any production execution
 
 1. Lock the reviewed full source SHA, immutable candidate images, private

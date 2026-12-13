@@ -108,10 +108,12 @@ def reconcile(root, spool, operation, key, expected_ids):
         gate._require(not any(value for name, value in queue.items() if name != "retained_dead_letters"),
                       "legacy queue not drained")
         capacity = inventory.capacity
-        sample = capacity._receiver_locked(spool, capacity.spool_identity(spool), deadline, [0], [0])
+        sample = capacity._receiver_locked(spool, capacity.spool_identity(spool), deadline, [0], [0], audit=reader)
         gate._require(sample["states"]["accepted"] == sample["states"]["terminal"] == 0,
                       "legacy receipt incomplete")
-        return _matches(spool, entries, operation, key, deadline)
+        result = _matches(spool, entries, operation, key, deadline)
+        reader.verify_unchanged()
+        return result
 
 
 def _matches(spool, entries, operation, key, deadline):

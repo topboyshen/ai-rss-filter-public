@@ -293,6 +293,59 @@ def test_expired_original_slot_query_is_readonly_and_cannot_grant_again(started,
     assert gate._read(p["state"] / "web-1.0.json") == receipt
 
 
+@pytest.mark.parametrize("target", ["directory", "database", "wal", "shm"])
+def test_runtime_enforces_private_storage_even_if_descriptor_agrees(started, monkeypatch, target):
+    p = started
+    descriptor = deepcopy(p["descriptor"])
+    path = p["db"]
+    if target == "directory":
+        path = path.parent
+    elif target != "database":
+        path = path.with_name(path.name + "-" + target)
+        descriptor["database"]["sidecars"][target]["mode"] = 0o644
+    original = path.stat().st_mode & 0o7777
+    path.chmod(0o755 if target == "directory" else 0o644)
+    monkeypatch.setattr(runtime.sqlite3, "connect", lambda *a, **kw: pytest.fail("opened unsafe SQLite storage"))
+    try:
+        with pytest.raises(gate.AdmissionError):
+            runtime._database(descriptor)
+    finally:
+        path.chmod(original)
+
+
+def test_runtime_rechecks_main_database_after_read(started, monkeypatch):
+    p = started
+    verify = migration.steps.verify_final
+
+    def drift(connection):
+        verify(connection)
+        p["db"].chmod(0o644)
+
+    monkeypatch.setattr(migration.steps, "verify_final", drift)
+    try:
+        with pytest.raises(gate.AdmissionError, match="startup DB identity"):
+            runtime._database(p["descriptor"])
+    finally:
+        p["db"].chmod(0o600)
+
+
+def test_runtime_checks_deadline_after_python_work_and_uses_one_snapshot(started, monkeypatch):
+    verify = migration.steps.verify_final
+    offset = [0.0]
+    monotonic = runtime.time.monotonic
+
+    def slow(connection):
+        assert connection.in_transaction and connection.execute("PRAGMA query_only").fetchone()[0] == 1
+        verify(connection)
+        offset[0] = 16.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.time, "monotonic", lambda: monotonic() + offset[0])
+        patch.setattr(migration.steps, "verify_final", slow)
+        with pytest.raises(gate.AdmissionError, match="startup database deadline"):
+            runtime._database(started["descriptor"])
+
+
 @pytest.mark.parametrize("suffix", ["wal", "shm"])
 def test_missing_sidecar_refuses_before_sqlite_can_create_it(started, monkeypatch, suffix):
     p = started
