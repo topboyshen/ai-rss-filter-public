@@ -433,3 +433,32 @@ def test_legacy_digest_encoding_preserves_scalar_type_and_byte_length(scalar, ta
     from db.event_migration import _digest_value
 
     assert _digest_value(scalar) == tag + len(payload).to_bytes(8, "big") + payload
+
+
+def test_init_db_reuses_indexed_validation_when_layout_present(database, monkeypatch):
+    """Startup must use the reviewed index plan when it is installed."""
+    import sqlite3
+
+    from db import startup_indexes
+
+    with sqlite3.connect(database.DB_PATH, isolation_level=None) as conn:
+        for statement in startup_indexes.INDEX_SQL:
+            conn.execute(statement)
+
+    seen = []
+    original_preflight = database._event_core_startup_preflight
+    original_verify = database.verify_event_core_backfill_state
+
+    def preflight(conn, *, indexed=False):
+        seen.append(("preflight", indexed))
+        return original_preflight(conn, indexed=indexed)
+
+    def verify(conn, *, indexed=False):
+        seen.append(("verify", indexed))
+        return original_verify(conn, indexed=indexed)
+
+    monkeypatch.setattr(database, "_event_core_startup_preflight", preflight)
+    monkeypatch.setattr(database, "verify_event_core_backfill_state", verify)
+    database.init_db()
+    assert ("preflight", True) in seen
+    assert ("verify", True) in seen
