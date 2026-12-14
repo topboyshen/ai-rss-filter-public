@@ -24,7 +24,6 @@
   "routes/event_radar_routes.py:_outcome_views": 123,
   "routes/security_history_routes.py:_chart_model": 131,
   "scripts/capture_release_diagnostics.py:collect": 197,
-  "scripts/repair_market_close.py:main": 141,
   "scripts/run_event_enrichment.py:_run_mapping_migration_batch": 146,
   "scripts/run_event_enrichment.py:_run_similarity_migration_batch": 127,
   "scripts/run_event_enrichment.py:main": 140,

@@ -239,6 +239,17 @@ def test_worker_dispatch_binds_script_scope_and_actual_ack(monkeypatch, name, tm
         reply = SimpleNamespace(returncode=0, stdout=deferred.encode())
         monkeypatch.setattr(schedule.subprocess, "run", lambda *args, **kwargs: reply)
         assert schedule.execute_job(name, BINDING, **opts) == "deferred"
+    if name in ("repair", "history"):
+        # Execute the reviewed script, including its maintenance check. A
+        # refused repair must not acknowledge or write a completion receipt.
+        marker = tmp_path / "maintenance"
+        marker.touch()
+        monkeypatch.setenv("AI_FILTER_MAINTENANCE_FILE", str(marker))
+        monkeypatch.setenv("MARKET_CLOSE_RESULT_DIR", str(tmp_path / "receipts"))
+        with pytest.raises(RuntimeError, match="task did not confirm success"):
+            exec(actual, {})
+        assert capsys.readouterr().out == ""
+        assert not (tmp_path / "receipts").exists()
     monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "preview")
     with pytest.raises(gate.AdmissionError, match="wrong controlled worker"):
         exec(calls[0], {})
