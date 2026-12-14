@@ -78,6 +78,185 @@ def test_midday_enable_reads_existing_attempts_and_day_rolls_over(dispatch, monk
     assert len(hits) == 2
 
 
+@pytest.mark.parametrize("price", [
+    {},
+    {"input_per_million": 2},
+    {"input_per_million": 0, "output_per_million": 0},
+    {"input_per_million": 1, "output_per_million": float("nan")},
+])
+def test_combined_limits_cannot_turn_unknown_prices_into_free_calls(dispatch, price):
+    call, hits, backend, _ = dispatch
+    cfg = {"cost_control": {"daily_call_limit": 3, "daily_token_limit": 1000, "daily_budget": 1},
+           "llm_pricing": {backend.model: price}}
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert not hits
+    with database.get_connection() as conn:
+        assert not conn.execute("SELECT 1 FROM llm_daily_budget").fetchone()
+        assert not conn.execute("SELECT 1 FROM llm_call_logs").fetchone()
+
+
+def test_empty_provider_price_does_not_inherit_an_unrelated_short_name(dispatch):
+    call, hits, backend, response = dispatch
+    backend.model = response.model = "provider/model"
+    cfg = {"cost_control": {"daily_budget": 1},
+           "llm_pricing": {"model": {"input_per_million": 1, "output_per_million": 2},
+                           "provider/model": {}}}
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert not hits
+    del cfg["llm_pricing"]["provider/model"]
+    call(cfg)
+    assert len(hits) == 1
+
+
+def test_declared_free_backend_still_requires_both_usage_limits(dispatch):
+    call, hits, backend, _ = dispatch
+    free = {"input_per_million": 0, "output_per_million": 0, "free": True}
+    control = {"daily_call_limit": 1, "daily_budget": 1}
+    cfg = {"cost_control": control, "llm_pricing": {backend.model: free}}
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    control["daily_token_limit"] = 1000
+    call(cfg)
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert len(hits) == 1
+    with database.get_connection() as conn:
+        assert tuple(conn.execute("SELECT calls,tokens,cost FROM llm_daily_budget").fetchone()) == (1, 10, 0)
+
+
+def test_incomplete_response_price_cannot_refund_reserved_money(dispatch):
+    call, hits, backend, response = dispatch
+    response.model = "unexpected-provider-model"
+    cfg = {"cost_control": {"daily_call_limit": 20, "daily_token_limit": 5000, "daily_budget": 1},
+           "llm_pricing": {backend.model: {"input_per_million": 1000, "output_per_million": 1000},
+                           response.model: {"input_per_million": 1}}}
+    call(cfg)
+    assert len(hits) == 1
+    with database.get_connection() as conn:
+        calls, tokens, charged = conn.execute("SELECT calls,tokens,cost FROM llm_daily_budget").fetchone()
+        estimate, verified = conn.execute("SELECT estimated_cost,cost_verified FROM llm_call_logs").fetchone()
+        assert (calls, tokens, verified) == (1, 10, 0)
+        assert 0 < estimate < 0.001
+        assert charged >= 0.020  # The original output reservation alone covers 20 tokens.
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_new_money_limit_does_not_bootstrap_unknown_costs_as_zero(dispatch, monkeypatch, legacy):
+    call, hits, backend, _ = dispatch
+    call({})
+    with database.get_connection() as conn:
+        if legacy:
+            conn.execute("UPDATE llm_call_logs SET cost_verified=NULL, estimated_cost=0, budget_day=timestamp/86400*86400")
+            conn.commit()
+        assert not conn.execute("SELECT 1 FROM llm_daily_budget").fetchone()
+    cfg = {"cost_control": {"daily_budget": 50, "daily_call_limit": 100, "daily_token_limit": 10000},
+           "llm_pricing": {backend.model: {"input_per_million": 1, "output_per_million": 2}}}
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert len(hits) == 1
+    next_day = llm_budget.time.time() + 86400
+    monkeypatch.setattr(llm_budget.time, "time", lambda: next_day)
+    call(cfg)
+    assert len(hits) == 2
+
+
+def test_verified_midday_costs_and_held_uncertain_responses_remain_accounted(dispatch):
+    call, hits, backend, response = dispatch
+    prices = {backend.model: {"input_per_million": 3, "output_per_million": 6}}
+    call({"llm_pricing": prices})
+    cfg = {"cost_control": {"daily_budget": 2, "daily_token_limit": 10000}, "llm_pricing": prices}
+    response.usage = None
+    call(cfg)
+    call(cfg)
+    with database.get_connection() as conn:
+        calls, tokens, cost = conn.execute("SELECT calls,tokens,cost FROM llm_daily_budget").fetchone()
+        assert len(hits) == calls == 3
+        assert tokens > 10 + 2 * 20
+        assert cost > (8 * 3 + 2 * 6 + 2 * 20 * 6) / 1_000_000
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("daily_call_limit", "daily_token_limit"),
+    ("daily_call_limit", "daily_budget"),
+    ("daily_token_limit", "daily_budget"),
+    ("daily_budget", "daily_call_limit"),
+])
+def test_unsettled_reservation_cannot_change_limit_types_before_rollover(first, second, monkeypatch):
+    database.init_db()
+    monkeypatch.setattr(llm_budget.time, "time", lambda: 172800)
+    request = {"model": "sample"}
+
+    def reserve(key, value=1000):
+        return llm_budget.reserve({"cost_control": {key: value}}, request, 10, lambda *_: 1.0)
+
+    assert reserve(first).day == 172800
+    assert reserve(first, 1200).day == 172800
+    with pytest.raises(llm_budget.BudgetUnavailable, match="dimensions changed") as caught:
+        reserve(second)
+    assert caught.value.retry_at == 259200
+    with database.get_connection() as conn:
+        assert not conn.execute("SELECT 1 FROM llm_call_logs").fetchone()
+        assert conn.execute("SELECT calls FROM llm_daily_budget").fetchone()[0] == 2
+    monkeypatch.setattr(llm_budget.time, "time", lambda: 259200)
+    assert reserve(second).day == 259200
+
+
+def test_old_daily_ledger_migration_preserves_balances_and_only_proves_call_count(dispatch):
+    call, hits, backend, _ = dispatch
+    day = int(llm_budget.time.time()) // 86400 * 86400
+    with database.get_connection() as conn:
+        conn.execute("DROP TABLE llm_daily_budget")
+        conn.execute("CREATE TABLE llm_daily_budget (day INTEGER PRIMARY KEY, calls INTEGER NOT NULL, "
+                     "tokens INTEGER NOT NULL, cost REAL NOT NULL)")
+        conn.execute("INSERT INTO llm_daily_budget VALUES(?,2,42,0.5)", (day,))
+        conn.commit()
+    database.init_db()
+    cfg = {"llm_pricing": {backend.model: {"input_per_million": 1, "output_per_million": 2}}}
+    for key in ("daily_token_limit", "daily_budget"):
+        with pytest.raises(RateLimitTimeoutException):
+            call({**cfg, "cost_control": {key: 10000}})
+    assert not hits
+    with database.get_connection() as conn:
+        assert tuple(conn.execute("SELECT * FROM llm_daily_budget").fetchone()) == (day, 2, 42, 0.5, None)
+    call({"cost_control": {"daily_call_limit": 3}})
+    assert len(hits) == 1
+    with database.get_connection() as conn:
+        row = conn.execute("SELECT calls,limit_dimensions FROM llm_daily_budget").fetchone()
+        assert tuple(row) == (3, "calls")
+
+
+def test_unknown_unreserved_call_after_limit_activation_cannot_bypass_the_ledger(dispatch):
+    call, hits, backend, _ = dispatch
+    cfg = {"cost_control": {"daily_budget": 100},
+           "llm_pricing": {backend.model: {"input_per_million": 1, "output_per_million": 2}}}
+    call(cfg)
+    call({})
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert len(hits) == 2
+
+
+def test_new_token_limit_requires_prior_unreserved_usage_to_be_complete(dispatch):
+    call, hits, _, response = dispatch
+    response.usage = None
+    call({})
+    with pytest.raises(RateLimitTimeoutException):
+        call({"cost_control": {"daily_token_limit": 10000}})
+    # Counting calls alone needs no token inference.
+    call({"cost_control": {"daily_call_limit": 2}})
+    assert len(hits) == 2
+
+
+@pytest.mark.parametrize("output", [None, True, 0, -1, 1.5])
+def test_nonpositive_or_noninteger_output_caps_are_not_enforceable(output):
+    database.init_db()
+    with pytest.raises(llm_budget.BudgetUnavailable, match="output cap"):
+        llm_budget.reserve({"cost_control": {"daily_token_limit": 1000}},
+                           {"model": "sample"}, output, lambda *_: 0.0)
+
+
 def test_price_and_backend_output_cap_are_checked_before_dispatch(dispatch):
     call, hits, backend, _ = dispatch
     cfg = {"cost_control": {"daily_budget": 0.001}, "llm_pricing": {

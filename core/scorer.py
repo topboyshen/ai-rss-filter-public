@@ -2265,7 +2265,7 @@ class Scorer:
         pricing = (cfg or {}).get("llm_pricing") or {}
         if not isinstance(pricing, dict):
             return 0.0, 0.0, False
-        price = pricing.get(model_name) or pricing.get(model_name.split("/")[-1])
+        price = pricing.get(model_name, pricing.get(model_name.split("/")[-1]))
         if not isinstance(price, dict):
             return 0.0, 0.0, False
         # The example config has two zero placeholders. Free service requires
@@ -2382,10 +2382,9 @@ class Scorer:
         reservation = None
         try:
             cap = request.get("max_completion_tokens", request.get("max_tokens"))
-            call_limit, token_limit, cost_limit = llm_budget.limits(cfg)
-            if cost_limit and not (call_limit and token_limit):
-                if not self._model_rates(request["model"], cfg)[2]:
-                    raise llm_budget.BudgetUnavailable("incomplete model price")
+            _, _, cost_limit = llm_budget.limits(cfg)
+            if cost_limit and not self._model_rates(request["model"], cfg)[2]:
+                raise llm_budget.BudgetUnavailable("incomplete model price")
             reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost)
             reserve_admitted_round()
             return reservation

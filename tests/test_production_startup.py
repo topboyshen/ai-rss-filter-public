@@ -329,6 +329,36 @@ def test_runtime_rechecks_main_database_after_read(started, monkeypatch):
         p["db"].chmod(0o600)
 
 
+@pytest.mark.parametrize("prepared", ["indexed"], indirect=True)
+def test_indexed_requery_and_runtime_each_recheck_relationships(started, monkeypatch):
+    from db import startup_indexes
+
+    p = started
+    inspected = []
+    original = startup_indexes._has_orphan
+
+    def observe(conn, table):
+        assert conn.in_transaction and conn.execute("PRAGMA query_only").fetchone()[0]
+        inspected.append(table)
+        return original(conn, table)
+
+    monkeypatch.setattr(startup_indexes, "_has_orphan", observe)
+    session = p["session"]
+    op = p["permit"]["operation_id"]
+    assert session.query_migration(op)["durable"]
+    runtime._database(p["descriptor"])
+    assert inspected == list(startup_indexes._CHILD_INDEX) * 2
+
+    conn = p["anchor"]
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("INSERT INTO event_identities VALUES('test','key','missing',1)")
+    conn.execute("PRAGMA foreign_keys=ON")
+    with pytest.raises(RuntimeError, match="foreign key postcondition"):
+        session.query_migration(op)
+    with pytest.raises(RuntimeError, match="foreign key postcondition"):
+        runtime._database(p["descriptor"])
+
+
 def test_runtime_checks_deadline_after_python_work_and_uses_one_snapshot(started, monkeypatch):
     verify = migration.steps.verify_final
     offset = [0.0]

@@ -17,6 +17,7 @@ from datetime import datetime, time as datetime_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from db import startup_indexes
 from db.event_core import (
     EVENT_CORE_BACKFILL_META_KEY,
     EVENT_CORE_SCHEMA_META_KEY,
@@ -125,9 +126,15 @@ def _outbox_dimensions_current(conn: sqlite3.Connection) -> bool:
 
 def _digest_value(value: object) -> bytes:
     """Encode one SQLite scalar without delimiter or type ambiguity."""
+    # Wide legacy rows often contain empty fields. Both encodings are
+    # constant. Never retain a cache of application text or large blobs.
     if value is None:
-        payload = b""
-        tag = b"N"
+        return b"N" + b"\x00" * 8
+    if type(value) is str:
+        if not value:
+            return b"T" + b"\x00" * 8
+        payload = value.encode("utf-8", "surrogatepass")
+        tag = b"T"
     elif isinstance(value, bytes):
         payload = value
         tag = b"B"
@@ -1199,7 +1206,7 @@ def _validate_stable_triggers(conn):
     return trigger_names
 
 
-def _validate_stable_frozen_mappings(conn, mapping_validation_marker, trigger_names):
+def _validate_stable_frozen_mappings(conn, mapping_validation_marker, trigger_names, *, indexed=False):
     frozen_mapping_rows = 0
     if mapping_validation_marker is not None:
         required_snapshot_triggers = {
@@ -1216,10 +1223,15 @@ def _validate_stable_frozen_mappings(conn, mapping_validation_marker, trigger_na
         frozen_mapping_rows = int(
             conn.execute("SELECT COUNT(*) FROM backtest_signal_securities").fetchone()[0]
         )
+        mapping_index = " INDEXED BY idx_startup_mappings" if indexed else ""
+        # Walk the child by the same composite key as the large mapping
+        # index. Reading by signal id alone causes scattered parent probes.
+        frozen_index = " INDEXED BY idx_startup_signal" if indexed else ""
+        signal_index = " INDEXED BY idx_startup_capture" if indexed else ""
         invalid_snapshot = conn.execute(
-            "SELECT frozen.ledger_signal_id FROM backtest_signal_securities AS frozen "
-            "LEFT JOIN backtest_signals AS signal ON signal.id = frozen.ledger_signal_id "
-            "LEFT JOIN event_securities AS mapping ON mapping.mapping_id = frozen.mapping_id "
+            f"SELECT frozen.ledger_signal_id FROM backtest_signal_securities AS frozen{frozen_index} "
+            f"LEFT JOIN backtest_signals AS signal{signal_index} ON signal.id = frozen.ledger_signal_id "
+            f"LEFT JOIN event_securities AS mapping{mapping_index} ON mapping.mapping_id = frozen.mapping_id "
             "AND mapping.event_id = frozen.event_id "
             "AND mapping.security_id = frozen.security_id "
             "AND mapping.revision = frozen.mapping_revision "
@@ -1235,13 +1247,14 @@ def _validate_stable_frozen_mappings(conn, mapping_validation_marker, trigger_na
     return frozen_mapping_rows
 
 
-def _validate_stable_news_and_ledger(conn):
+def _validate_stable_news_and_ledger(conn, *, indexed=False):
+    events = " INDEXED BY idx_startup_events" if indexed else ""
     news_rows = int(conn.execute("SELECT COUNT(*) FROM news_cache").fetchone()[0])
     ledger_rows = int(
         conn.execute("SELECT COUNT(*) FROM backtest_signals").fetchone()[0]
     )
     invalid_news = conn.execute(
-        "SELECT n.link FROM news_cache AS n LEFT JOIN events AS e "
+        f"SELECT 1 FROM news_cache AS n LEFT JOIN events AS e{events} "
         "ON e.event_id = n.event_id WHERE COALESCE(TRIM(n.event_id), '') = '' "
         "OR e.event_id IS NULL OR typeof(n.event_version) <> 'integer' "
         "OR n.event_version < 1 OR n.event_version > e.version LIMIT 1"
@@ -1249,7 +1262,7 @@ def _validate_stable_news_and_ledger(conn):
     if invalid_news is not None:
         raise RuntimeError("news_cache contains an invalid event reference/version")
     invalid_ledger = conn.execute(
-        "SELECT b.id FROM backtest_signals AS b LEFT JOIN events AS e "
+        f"SELECT 1 FROM backtest_signals AS b LEFT JOIN events AS e{events} "
         "ON e.event_id = b.event_id WHERE COALESCE(TRIM(b.event_id), '') = '' "
         "OR e.event_id IS NULL OR typeof(b.event_version) <> 'integer' "
         "OR b.event_version < 1 OR b.event_version > e.version LIMIT 1"
@@ -1358,15 +1371,35 @@ def _validate_stable_mapping_repairs(conn, score_marker_time):
     return repaired_mapping_ids
 
 
-def _validate_stable_ledger_mappings(conn, repaired_mapping_ids):
+def _validate_stable_ledger_mappings(conn, repaired_mapping_ids, *, indexed=False):
+    # The ordinary signal index orders probes into the much larger mapping
+    # index. Older databases can lack it before the market-ledgers step.
+    by_key = indexed and conn.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type='index' AND name='idx_backtest_signals_mapping' "
+        "AND sql='CREATE INDEX idx_backtest_signals_mapping ON backtest_signals(event_mapping_id)'"
+    ).fetchone() is not None
+    try:
+        return _scan_ledger_mappings(conn, repaired_mapping_ids, indexed=indexed, by_key=by_key)
+    except (RuntimeError, TypeError, ValueError, OverflowError):
+        if by_key:
+            # Only a failed row check needs the original first-error order.
+            # Never accept the first failure, even if the second scan returns.
+            _scan_ledger_mappings(conn, repaired_mapping_ids, indexed=indexed, by_key=False)
+        raise
+
+
+def _scan_ledger_mappings(conn, repaired_mapping_ids, *, indexed, by_key):
+    mappings = " INDEXED BY idx_startup_mappings" if indexed else ""
+    signals = " INDEXED BY idx_backtest_signals_mapping" if by_key else ""
+    order = "b.event_mapping_id, b.id" if by_key else "b.id"
     mapping_rows = conn.execute(
         "SELECT b.id, b.event_id, b.event_mapping_id, b.backtest_symbol, "
         "b.mapping_confidence, b.mapping_relevance, b.expected_gap, "
         "m.event_id, m.security_id, m.confidence, m.relevance, m.expected_gap "
-        "FROM backtest_signals AS b "
-        "LEFT JOIN event_securities AS m ON m.mapping_id = b.event_mapping_id "
+        f"FROM backtest_signals AS b{signals} "
+        f"LEFT JOIN event_securities AS m{mappings} ON m.mapping_id = b.event_mapping_id "
         "WHERE COALESCE(TRIM(b.event_mapping_id), '') <> '' "
-        "OR COALESCE(TRIM(b.backtest_symbol), '') <> '' ORDER BY b.id"
+        f"OR COALESCE(TRIM(b.backtest_symbol), '') <> '' ORDER BY {order}"
     )
     count = 0
     for row in mapping_rows:
@@ -1394,7 +1427,8 @@ def _validate_stable_ledger_mappings(conn, repaired_mapping_ids):
     return count
 
 
-def _validate_stable_current_series(conn):
+def _validate_stable_current_series(conn, *, indexed=False):
+    mappings = " INDEXED BY idx_startup_mappings" if indexed else ""
     duplicate_mapping = conn.execute(
         "SELECT 1 FROM event_securities WHERE is_current = 1 "
         "GROUP BY event_id, security_id, relation_type HAVING COUNT(*) > 1 LIMIT 1"
@@ -1402,7 +1436,7 @@ def _validate_stable_current_series(conn):
     if duplicate_mapping is not None:
         raise RuntimeError("event_securities contains duplicate current mappings")
     invalid_mapping_score = conn.execute(
-        "SELECT 1 FROM event_securities WHERE expected_gap IS NOT NULL AND ("
+        f"SELECT 1 FROM event_securities{mappings} WHERE expected_gap IS NOT NULL AND ("
         "typeof(expected_gap) NOT IN ('integer', 'real') "
         "OR expected_gap < -100 OR expected_gap > 100) LIMIT 1"
     ).fetchone()
@@ -1817,7 +1851,7 @@ def _validate_stable_outcome_prices(conn):
     return outcome_price_references
 
 
-def validate_stable_event_core(conn: sqlite3.Connection) -> dict[str, int]:
+def validate_stable_event_core(conn: sqlite3.Connection, *, indexed=False) -> dict[str, int]:
     """Read-only, full referential validation for a completed event migration."""
     if int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
         raise RuntimeError("foreign-key enforcement is required for validation")
@@ -1828,22 +1862,26 @@ def validate_stable_event_core(conn: sqlite3.Connection) -> dict[str, int]:
     _validate_stable_outbox_dimensions(conn)
     trigger_names = _validate_stable_triggers(conn)
     frozen_mapping_rows = _validate_stable_frozen_mappings(
-        conn, mapping_validation_marker, trigger_names,
+        conn, mapping_validation_marker, trigger_names, indexed=indexed,
     )
-    news_rows, ledger_rows = _validate_stable_news_and_ledger(conn)
+    news_rows, ledger_rows = _validate_stable_news_and_ledger(conn, indexed=indexed)
     repaired_mapping_ids = _validate_stable_mapping_repairs(conn, score_marker_time)
-    mapping_rows = _validate_stable_ledger_mappings(conn, repaired_mapping_ids)
-    _validate_stable_current_series(conn)
+    mapping_rows = _validate_stable_ledger_mappings(conn, repaired_mapping_ids, indexed=indexed)
+    _validate_stable_current_series(conn, indexed=indexed)
     future_price_rows = _validate_stable_current_prices(conn)
     outcome_price_references = _validate_stable_outcome_prices(conn)
 
-    verify_event_merge_chains(conn)
-    violations = sum(1 for _ in conn.execute("PRAGMA foreign_key_check"))
-    if violations:
-        raise RuntimeError(f"foreign_key_check failed with {violations} row(s)")
+    verify_event_merge_chains(conn, indexed=indexed)
+    if indexed and startup_indexes.available(conn):
+        if not startup_indexes.foreign_keys_ok(conn):
+            raise RuntimeError("foreign_key_check failed with at least one violation")
+    else:
+        violations = sum(1 for _ in conn.execute("PRAGMA foreign_key_check"))
+        if violations:
+            raise RuntimeError(f"foreign_key_check failed with {violations} row(s)")
     from db.integration_outbox import get_integration_outbox_state
 
-    unresolved_outbox = count_unresolved_event_core_outbox_references(conn)
+    unresolved_outbox = count_unresolved_event_core_outbox_references(conn, indexed=indexed)
     if unresolved_outbox:
         raise RuntimeError(
             "integration outbox contains "
@@ -1866,11 +1904,66 @@ def validate_stable_event_core(conn: sqlite3.Connection) -> dict[str, int]:
     }
 
 
+def _validate_completed_backfill(conn, marker, migrated_at, source_invariants, *, indexed):
+    """Check an existing migration under the same lock and source snapshot."""
+    score_marker = conn.execute(
+        "SELECT v FROM app_meta WHERE k = ?", (SCORE_DIMENSIONS_META_KEY,)
+    ).fetchone()
+    outbox_dimensions_current = _outbox_dimensions_current(conn)
+    upgraded_rows = 0
+    repaired_mappings = 0
+    if score_marker is None:
+        upgraded_rows, repaired_mappings = _upgrade_completed_score_dimensions(
+            conn,
+            migrated_at=migrated_at,
+        )
+    outbox_dimension_rows = 0
+    outbox_dimensions_upgraded = (
+        score_marker is None or not outbox_dimensions_current
+    )
+    if outbox_dimensions_upgraded:
+        from db.integration_outbox import backfill_outbox_mapping_dimensions
+
+        outbox_dimension_rows = backfill_outbox_mapping_dimensions(
+            conn,
+            force=True,
+        )
+    # ``force`` is a backwards-compatible spelling for validation.  A
+    # completed migration never replays event identity/history; the sole
+    # allowed write is a one-time additive dimension upgrade/resync.
+    # Keep the native check for any actual upgrade. Only the completed,
+    # unchanged path may run the indexed check, under SQLite's write ban.
+    with startup_indexes.validation_only(conn, enabled=indexed and not outbox_dimensions_upgraded):
+        verify_event_core_backfill_state(conn, indexed=indexed)
+        validation = validate_stable_event_core(conn, indexed=indexed)
+    if score_marker is None:
+        conn.execute(
+            "INSERT INTO app_meta (k, v) VALUES (?, ?)",
+            (SCORE_DIMENSIONS_META_KEY, str(migrated_at)),
+        )
+    _assert_source_invariants(conn, source_invariants)
+    return {
+        "already_complete": True,
+        "score_dimensions_upgraded": score_marker is None,
+        "score_dimension_rows": upgraded_rows,
+        "outbox_dimensions_upgraded": outbox_dimensions_upgraded,
+        "outbox_dimension_rows": outbox_dimension_rows,
+        "repaired_mapping_rows": repaired_mappings,
+        "news_rows": 0,
+        "ledger_rows": 0,
+        "mapping_rows": 0,
+        "legacy_maps": 0,
+        "completed_at": str(marker[0]),
+        **validation,
+    }
+
+
 def backfill_stable_event_core_in_transaction(
     conn: sqlite3.Connection,
     *,
     now: int | None = None,
     force: bool = False,
+    indexed: bool = False,
 ) -> dict[str, int | str | bool]:
     """Run the migration inside a caller-owned write transaction.
 
@@ -1896,53 +1989,9 @@ def backfill_stable_event_core_in_transaction(
     else:
         marker = None
     if marker is not None:
-        score_marker = conn.execute(
-            "SELECT v FROM app_meta WHERE k = ?", (SCORE_DIMENSIONS_META_KEY,)
-        ).fetchone()
-        outbox_dimensions_current = _outbox_dimensions_current(conn)
-        upgraded_rows = 0
-        repaired_mappings = 0
-        if score_marker is None:
-            upgraded_rows, repaired_mappings = _upgrade_completed_score_dimensions(
-                conn,
-                migrated_at=migrated_at,
-            )
-        outbox_dimension_rows = 0
-        outbox_dimensions_upgraded = (
-            score_marker is None or not outbox_dimensions_current
+        return _validate_completed_backfill(
+            conn, marker, migrated_at, source_invariants, indexed=indexed,
         )
-        if outbox_dimensions_upgraded:
-            from db.integration_outbox import backfill_outbox_mapping_dimensions
-
-            outbox_dimension_rows = backfill_outbox_mapping_dimensions(
-                conn,
-                force=True,
-            )
-        # ``force`` is a backwards-compatible spelling for validation.  A
-        # completed migration never replays event identity/history; the sole
-        # allowed write is a one-time additive dimension upgrade/resync.
-        verify_event_core_backfill_state(conn)
-        validation = validate_stable_event_core(conn)
-        if score_marker is None:
-            conn.execute(
-                "INSERT INTO app_meta (k, v) VALUES (?, ?)",
-                (SCORE_DIMENSIONS_META_KEY, str(migrated_at)),
-            )
-        _assert_source_invariants(conn, source_invariants)
-        return {
-            "already_complete": True,
-            "score_dimensions_upgraded": score_marker is None,
-            "score_dimension_rows": upgraded_rows,
-            "outbox_dimensions_upgraded": outbox_dimensions_upgraded,
-            "outbox_dimension_rows": outbox_dimension_rows,
-            "repaired_mapping_rows": repaired_mappings,
-            "news_rows": 0,
-            "ledger_rows": 0,
-            "mapping_rows": 0,
-            "legacy_maps": 0,
-            "completed_at": str(marker[0]),
-            **validation,
-        }
 
     # Run the legacy-membership preflight before any schema or data write.  The
     # public wrapper and maintenance CLI both invoke this entry point while an

@@ -264,6 +264,58 @@ class IndependentInventoryTests(unittest.TestCase):
         with self.sample() as value:
             self.assertIn("uncompleted_receipts", value["blockers"])
 
+    def test_publication_read_of_stopped_wal_database_does_not_create_sidecars(self):
+        connection = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        finally:
+            connection.close()
+        before = set(self.root.iterdir())
+        self.assertFalse(any(p.name.endswith(("-wal", "-shm")) for p in before))
+        counters = drain._publication(drain.Reader(5), self.db, self.spec["identities"]["database"])
+        self.assertEqual(counters["published"], 5)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_publication_reads_committed_wal_and_rejects_incomplete_storage(self):
+        connection = sqlite3.connect(self.db)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            connection.execute("UPDATE app_meta SET v='9' WHERE k=?", (drain.META_KEYS[0],))
+            connection.commit()
+            counters = drain._publication(drain.Reader(5), self.db, self.spec["identities"]["database"])
+            self.assertEqual(counters["input"], 9)
+        finally:
+            connection.close()
+        for suffix in ("-shm", "-wal", "-journal"):
+            sidecar = Path(str(self.db) + suffix)
+            self.write(sidecar, b"")
+            try:
+                with self.assertRaises(drain.InventoryError):
+                    drain._publication(drain.Reader(5), self.db, self.spec["identities"]["database"])
+            finally:
+                sidecar.unlink()
+
+    def test_sidecars_appearing_during_a_frozen_read_invalidate_the_result(self):
+        connect = sqlite3.connect
+
+        def changed(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            for suffix in ("-shm", "-wal"):
+                self.write(Path(str(self.db) + suffix), b"")
+            return connection
+
+        with mock.patch.object(drain.sqlite3, "connect", changed):
+            with self.assertRaisesRegex(drain.InventoryError, "database changed"):
+                drain._publication(drain.Reader(5), self.db, self.spec["identities"]["database"])
+
+    def test_inventory_rejects_linked_sidecars_without_opening_sqlite(self):
+        self.write(Path(str(self.db) + "-wal"), b"")
+        Path(str(self.db) + "-shm").symlink_to(self.db)
+        with mock.patch.object(drain.sqlite3, "connect", side_effect=AssertionError("opened unsafe storage")):
+            with self.assertRaisesRegex(drain.InventoryError, "unsafe SQLite sidecar"):
+                drain._publication(drain.Reader(5), self.db, self.spec["identities"]["database"])
+
     def test_publication_lag_blocks(self):
         with sqlite3.connect(self.db) as connection:
             connection.execute("UPDATE app_meta SET v='6' WHERE k=?", (drain.META_KEYS[0],))

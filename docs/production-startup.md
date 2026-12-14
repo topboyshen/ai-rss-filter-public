@@ -93,7 +93,16 @@ it must not nest a second owner for those same locks.
 The initial production authorization currently requires an existing WAL/SHM
 pair whose identities are retained by the maintenance read handle. Missing
 or half-present sidecars block authorization; the runner does not create them
-to satisfy the binding. Free disk is freshly checked against a fixed floor for
+to satisfy the binding. Check those identities before the first inventory
+connection, since SQLite can create both files even with `mode=ro`. Keep
+the handle live across the last writer's exit. On a later original-operation
+query under the freeze, a clean stopped database without either sidecar
+can be inspected using an immutable read. Do not use this mode on a live
+database, an incomplete pair or a database with a rollback journal.
+Recheck the files after reading. If the pair exists, use the WAL-aware
+reader so uncheckpointed commits are visible.
+
+Free disk is freshly checked against a fixed floor for
 new actions, not included as an immutable byte count in the inventory hash.
 Changes to unrelated disk usage cannot invalidate an exact outcome query.
 

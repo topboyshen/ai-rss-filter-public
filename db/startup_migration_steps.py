@@ -11,7 +11,7 @@ import json
 import time
 
 from db import database as db
-from db import event_migration, integration_outbox
+from db import event_migration, integration_outbox, startup_indexes
 
 STEP_IDS = ("base-tables", *(f"news-schema-{n}" for n in range(1, 8)),
             "event-core-backfill", "event-runtime", "market-ledgers",
@@ -51,7 +51,7 @@ def retained_outbox(conn):
     return {"rows": count, "columns": columns, "content_sha256": digest.hexdigest()}
 
 
-def _outbox_needs_repair(conn):
+def _outbox_needs_repair(conn, *, indexed=False):
     if not table_exists(conn, "integration_signal_outbox"):
         return False
     if conn.execute("SELECT 1 FROM integration_signal_outbox LIMIT 1").fetchone() is None:
@@ -61,8 +61,9 @@ def _outbox_needs_repair(conn):
     score_marker = conn.execute("SELECT v FROM app_meta WHERE k=?", (event_migration.SCORE_DIMENSIONS_META_KEY,)).fetchone()
     if score_marker is None or not str(score_marker[0]).isascii() or not str(score_marker[0]).isdigit() or int(score_marker[0]) <= 0:
         return True
+    hint = " INDEXED BY idx_startup_link" if indexed else ""
     return conn.execute(
-        "SELECT 1 FROM integration_signal_outbox AS o LEFT JOIN backtest_signals AS b ON b.id=o.ledger_signal_id "
+        f"SELECT 1 FROM integration_signal_outbox AS o LEFT JOIN backtest_signals AS b{hint} ON b.id=o.ledger_signal_id "
         "WHERE COALESCE(o.domain_event_id,'')='' OR o.event_version IS NULL OR o.event_version=0 "
         "OR (COALESCE(o.event_mapping_id,'')='' AND COALESCE(b.event_mapping_id,'')<>'') LIMIT 1"
     ).fetchone() is not None
@@ -73,7 +74,8 @@ def preflight(conn):
     # This forward plan knows only the existing 0..7 news migration markers.
     # Never let _news normalize an unknown future or malformed start to 7.
     _news_version(conn)
-    db._event_core_startup_preflight(conn)
+    indexed = startup_indexes.available(conn)
+    db._event_core_startup_preflight(conn, indexed=indexed)
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     ledger_present = "backtest_signals" in tables
     populated = ledger_present and conn.execute("SELECT 1 FROM backtest_signals LIMIT 1").fetchone() is not None
@@ -82,7 +84,7 @@ def preflight(conn):
         marker = conn.execute("SELECT v FROM app_meta WHERE k=?", (integration_outbox.BACKFILL_META,)).fetchone()
     require(not populated or (marker is not None and marker[0] == "1" and "integration_signal_outbox" in tables),
             "historical export backfill requires separate reviewed migration")
-    require(not _outbox_needs_repair(conn), "retained outbox mapping/reference repair requires separate reviewed migration")
+    require(not _outbox_needs_repair(conn, indexed=indexed), "retained outbox mapping/reference repair requires separate reviewed migration")
     # Missing backfill markers with existing event/compatibility data and
     # incompatible event schemas are refused by the read-only preflight above.
     # They need a separately reviewed legacy migration, not this startup plan.
@@ -155,10 +157,11 @@ def _operational_tables(conn):
 
 
 def verify_final(conn):
-    db.verify_event_core_schema(conn)
-    db.verify_event_core_backfill_state(conn)
+    indexed = startup_indexes.has_layout(conn)
+    require(startup_indexes.foreign_keys_ok(conn), "foreign key postcondition failed")
+    db.verify_event_core_schema(conn, indexed=indexed)
+    db.verify_event_core_backfill_state(conn, indexed=indexed)
     db.verify_integration_outbox_schema(conn)
-    require(conn.execute("PRAGMA foreign_key_check").fetchone() is None, "foreign key postcondition failed")
     row = conn.execute("SELECT v FROM app_meta WHERE k='schema_version'").fetchone()
     require(row is not None and row[0] == "7", "news schema marker differs")
     required = {"app_meta", "news_cache", "backtest_signals", "news_processing_logs", "llm_call_logs", "feed_health"}
@@ -175,7 +178,9 @@ def apply_step(conn, step_id, *, now):
     elif step_id.startswith("news-schema-"):
         _news(conn, int(step_id.rsplit("-", 1)[1]))
     elif step_id == "event-core-backfill":
-        result = event_migration.backfill_stable_event_core_in_transaction(conn, now=now, force=False)
+        result = event_migration.backfill_stable_event_core_in_transaction(
+            conn, now=now, force=False, indexed=startup_indexes.has_layout(conn),
+        )
     elif step_id == "event-runtime":
         result = _event_runtime(conn, now)
     elif step_id == "market-ledgers":
@@ -185,7 +190,10 @@ def apply_step(conn, step_id, *, now):
     elif step_id == "feed-health":
         db._sync_feed_health_from_config(conn.cursor())
     else:
-        verify_final(conn)
+        # The journal write follows validation. Do not release our IMMEDIATE
+        # transaction, open a second snapshot or allow any validator writes.
+        with startup_indexes.validation_only(conn, enabled=True):
+            verify_final(conn)
     require(conn.in_transaction and conn.execute("PRAGMA synchronous").fetchone()[0] == 2,
             "step escaped the controlling transaction or changed durability")
     return result or {}
