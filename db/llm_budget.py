@@ -1,8 +1,11 @@
 """UTC-day admission of physical SDK calls across processes sharing the SQLite DB."""
 import json
+import logging
 import math
 import time
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 
 class BudgetUnavailable(Exception):
@@ -11,6 +14,19 @@ class BudgetUnavailable(Exception):
     def __init__(self, message, retry_at=None):
         super().__init__(message)
         self.retry_at = retry_at
+
+
+def warning_threshold(cfg):
+    control = (cfg or {}).get("cost_control", {})
+    if not isinstance(control, dict):
+        raise BudgetUnavailable("invalid daily model budget")
+    value = control.get("warn_threshold", 0)
+    if value == 0:
+        return None
+    if (type(value) not in (int, float) or not math.isfinite(value)
+            or not 0 < value <= 1):
+        raise BudgetUnavailable("invalid daily model budget warning threshold")
+    return float(value)
 
 
 def limits(cfg):
@@ -23,7 +39,29 @@ def limits(cfg):
             or type(cost) not in (int, float) or cost < 0
             or (type(cost) is float and not math.isfinite(cost))):
         raise BudgetUnavailable("invalid daily model budget")
+    warning_threshold(cfg)
     return values
+
+
+def _warn_threshold(day, previous, totals, limits, threshold, *, bootstrap):
+    previous_values = (previous[0], previous[1], previous[2]) if previous is not None else (0, 0, 0)
+    crossed = []
+    for name, old, new, limit in zip(
+        ("calls", "tokens", "cost"), previous_values, totals, limits
+    ):
+        if not limit:
+            continue
+        old_ratio, new_ratio = old / limit, new / limit
+        if new_ratio >= threshold and (bootstrap or old_ratio < threshold):
+            crossed.append((name, old_ratio, new_ratio))
+    if crossed:
+        logger.warning(
+            "[LLM] daily model budget warning day=%s threshold=%.2f "
+            "calls=%d/%s tokens=%d/%s cost=%.4f/%s ratios=%s",
+            day, threshold, totals[0], limits[0] or "off",
+            totals[1], limits[1] or "off", totals[2], limits[2] or "off",
+            ",".join(f"{name}:{old:.2f}->{new:.2f}" for name, old, new in crossed),
+        )
 
 
 def status(cfg):
@@ -108,6 +146,12 @@ def reserve(cfg, request, output_cap, estimate_cost):
         totals = (row[0] + 1, row[1] + tokens, row[2] + cost)
         if any(limit and total > limit for limit, total in zip((call_limit, token_limit, cost_limit), totals)):
             raise BudgetUnavailable("daily model budget exhausted", day + 86400)
+        threshold = warning_threshold(cfg)
+        if threshold is not None:
+            _warn_threshold(
+                day, row, totals, (call_limit, token_limit, cost_limit), threshold,
+                bootstrap=previous is None,
+            )
         dimensions = _check_dimensions(day, previous, (call_limit, token_limit, cost_limit))
         _require_covered_history(conn, day, token_limit, cost_limit)
         conn.execute(

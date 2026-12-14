@@ -311,3 +311,36 @@ def test_invalid_limit_blocks_only_dispatch_and_preserves_dashboard(dispatch):
     stats = database.get_llm_cost_stats(cfg=bad, all_strategies=True)
     assert len(hits) == stats["calls"] == 1 and stats["budget_status"] == "invalid"
     assert "配置无效，已暂停派发" in _render_cost_card(stats)
+
+
+def test_warn_threshold_logs_once_when_daily_limit_crossed(dispatch, caplog):
+    call, hits, *_ = dispatch
+    cfg = {"cost_control": {"daily_call_limit": 5, "warn_threshold": 0.8}}
+    with caplog.at_level("WARNING", logger="db.llm_budget"):
+        for _ in range(3):
+            call(cfg)
+        assert not [r for r in caplog.records if "budget warning" in r.getMessage()]
+        call(cfg)
+        assert len([r for r in caplog.records if "budget warning" in r.getMessage()]) == 1
+        call(cfg)
+        assert len([r for r in caplog.records if "budget warning" in r.getMessage()]) == 1
+    assert len(hits) == 5
+
+
+def test_warn_threshold_warns_when_enabled_midday_above_threshold(dispatch, caplog):
+    call, hits, *_ = dispatch
+    for _ in range(4):
+        call({})
+    cfg = {"cost_control": {"daily_call_limit": 5, "warn_threshold": 0.8}}
+    with caplog.at_level("WARNING", logger="db.llm_budget"):
+        call(cfg)
+    assert len(hits) == 5
+    assert len([r for r in caplog.records if "budget warning" in r.getMessage()]) == 1
+
+
+def test_invalid_warn_threshold_is_rejected():
+    with pytest.raises(llm_budget.BudgetUnavailable):
+        llm_budget.limits({"cost_control": {"daily_call_limit": 5, "warn_threshold": 1.5}})
+    assert llm_budget.status(
+        {"cost_control": {"daily_call_limit": 5, "warn_threshold": "0.8"}}
+    ) == "invalid"
