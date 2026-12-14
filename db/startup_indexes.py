@@ -35,6 +35,13 @@ _INDEXES = {
     "idx_startup_ident": "event_identities(event_id)",
     "idx_startup_link": "backtest_signals(id,event_mapping_id)",
     "idx_startup_events": "events(event_id,version,first_seen_at,last_seen_at,available_at,merge_state,merged_into)",
+    # Cover the startup outbox-reference validation without reading the wide
+    # outbox rows, and let the one-time direction backfill find no-op scans.
+    "idx_startup_outbox": "integration_signal_outbox(domain_event_id,event_version,event_mapping_id)",
+    "idx_startup_news_direction": "news_cache(event_id) WHERE direction IS NULL OR direction = ''",
+    "idx_startup_backtest_refs": "backtest_signals(id,event_id,event_version,event_mapping_id)",
+    "idx_startup_news_neutral": "news_cache(direction,title) WHERE direction = '中性'",
+    "idx_startup_news_sources": "news_cache(link,feed_url,created_at)",
 }
 INDEX_SQL = tuple(f"CREATE INDEX {name} ON {keys}" for name, keys in _INDEXES.items())
 

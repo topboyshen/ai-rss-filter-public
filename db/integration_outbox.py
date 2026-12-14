@@ -340,11 +340,19 @@ def backfill_outbox_event_references(conn) -> int:
             conn.execute("SELECT COUNT(*) FROM integration_signal_outbox").fetchone()[0]
         )
 
+    if count_unresolved_outbox_event_references(conn) == 0:
+        return 0
+    backtest_index = ""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' "
+        "AND name='idx_startup_backtest_refs'"
+    ).fetchone():
+        backtest_index = ' INDEXED BY "idx_startup_backtest_refs"'
     rows = conn.execute(
         "SELECT o.seq, o.domain_event_id, o.event_version, o.event_mapping_id, "
         "b.event_id, b.event_version, b.event_mapping_id "
         "FROM integration_signal_outbox AS o "
-        "JOIN backtest_signals AS b ON b.id = o.ledger_signal_id "
+        f"JOIN backtest_signals AS b{backtest_index} ON b.id = o.ledger_signal_id "
         "WHERE COALESCE(o.domain_event_id, '') = '' "
         "OR o.event_version IS NULL OR o.event_version = 0 "
         "OR (COALESCE(o.event_mapping_id, '') = '' "

@@ -57,7 +57,11 @@ def db():
                 FOREIGN KEY(mapping_id,event_id,security_id,mapping_revision)
                 REFERENCES event_securities(mapping_id,event_id,security_id,revision) ON DELETE RESTRICT,
                 PRIMARY KEY(ledger_signal_id,mapping_id)) WITHOUT ROWID;
-            CREATE TABLE news_cache(event_id TEXT, event_version INTEGER);
+            CREATE TABLE news_cache(event_id TEXT, event_version INTEGER, direction TEXT, title TEXT,
+                link TEXT, feed_url TEXT, created_at INTEGER);
+            CREATE TABLE integration_signal_outbox(
+                seq INTEGER PRIMARY KEY, domain_event_id TEXT, event_version INTEGER,
+                event_mapping_id TEXT);
             CREATE TABLE event_mapping_dimension_repairs(
                 legacy_mapping_id TEXT REFERENCES event_securities(mapping_id) ON DELETE RESTRICT,
                 replacement_mapping_id TEXT REFERENCES event_securities(mapping_id) ON DELETE RESTRICT);
