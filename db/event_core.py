@@ -2382,15 +2382,20 @@ def reconcile_event_group_priorities(
     current_time = _now(now)
     with _atomic(conn):
         rows = conn.execute(
-            "WITH RECURSIVE event_group(root_id, member_id) AS ("
-            " SELECT event_id, event_id FROM events WHERE merge_state = 'active'"
+            # Walk only the merged rows up to their canonical root. Starting
+            # from every active event (165k here) made this idempotent startup
+            # pass dominate cold start; the merged set is ~18k rows.
+            "WITH RECURSIVE chain(member_id, current_id) AS ("
+            " SELECT event_id, merged_into FROM events WHERE merged_into IS NOT NULL"
             " UNION "
-            " SELECT parent.root_id, child.event_id FROM events AS child "
-            " JOIN event_group AS parent ON child.merged_into = parent.member_id"
+            " SELECT chain.member_id, parent.merged_into FROM chain"
+            " JOIN events AS parent ON parent.event_id = chain.current_id"
+            " WHERE parent.merged_into IS NOT NULL"
             ") SELECT root.event_id, MAX(member.priority), root.updated_at "
-            "FROM event_group AS grouped "
-            "JOIN events AS root ON root.event_id = grouped.root_id "
-            "JOIN events AS member ON member.event_id = grouped.member_id "
+            "FROM chain "
+            "JOIN events AS root ON root.event_id = chain.current_id "
+            "JOIN events AS member ON member.event_id = chain.member_id "
+            "WHERE root.merge_state = 'active' "
             "GROUP BY root.event_id "
             "HAVING MAX(member.priority) > root.priority"
         ).fetchall()

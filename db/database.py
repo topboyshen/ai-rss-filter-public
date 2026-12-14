@@ -74,6 +74,7 @@ from db.feed_config import (  # noqa: F401  re-exported public surface
     get_feed_config,
 )
 from db.score_quality import init_score_quality_storage
+from db import startup_indexes
 from db import telegram_outbox
 from db.event_report_indexes import init_event_report_indexes
 from db.request_logs import get_request_logs, log_request
@@ -536,7 +537,21 @@ def init_db() -> None:
             cursor = conn.cursor()
             # Inspect legacy completion before this initializer executes any
             # write-capable PRAGMA, DDL or data migration.
-            initialize_event_core_markers = _event_core_startup_preflight(conn)
+            # Use the reviewed indexed plan when the optional layout is
+            # present; native scans remain the fallback on the ordinary
+            # schema. The read transaction and query-only mode are the same
+            # conditions the offline migration uses for its fast path.
+            conn.execute("PRAGMA query_only=ON")
+            try:
+                conn.execute("BEGIN")
+                indexed = startup_indexes.available(conn)
+                initialize_event_core_markers = _event_core_startup_preflight(
+                    conn, indexed=indexed
+                )
+            finally:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+                conn.execute("PRAGMA query_only=OFF")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(_SQLITE_BUSY_TIMEOUT_PRAGMA)
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -590,7 +605,8 @@ def init_db() -> None:
                     "INSERT OR IGNORE INTO app_meta (k, v) VALUES (?, ?)",
                     (EVENT_CORE_BACKFILL_META_KEY, str(initialized_at)),
                 )
-            verify_event_core_backfill_state(conn)
+            with startup_indexes.validation_only(conn, enabled=indexed):
+                verify_event_core_backfill_state(conn, indexed=indexed)
             conn.commit()
             logger.info("Database initialized: %s", DB_PATH)
 
