@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 from modules.a_stock_data import fetch_tencent_daily_close_prices  # noqa: E402
 from modules.verified_close import fetch_sina_close_prices  # noqa: E402
 from db import database  # noqa: E402
-from services import event_outcomes  # noqa: E402
+from services import admission_fence, event_outcomes  # noqa: E402
 from workers.market_close_collector import _validated_record  # noqa: E402
 
 LOG = logging.getLogger("market_close_repair")
@@ -216,40 +216,26 @@ def _select_pairs(scope: str, trade_date: str) -> tuple[str, list[tuple[str, str
     return trade_date, pairs, pending
 
 
-def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    parser = argparse.ArgumentParser(description="Repair exact-date market closes")
-    parser.add_argument(
-        "--scope",
-        choices=("same-day", "history"),
-        default="same-day",
+def _maintenance_active() -> bool:
+    # Match the collector's marker precedence. A dangling link still blocks.
+    path = Path(
+        os.environ.get("AI_FILTER_MAINTENANCE_FILE")
+        or os.environ.get("HEALTH_MAINTENANCE_FILE")
+        or "/var/lib/ai-filter-health/maintenance"
     )
-    args = parser.parse_args([] if argv is None else argv)
-    started_at = int(time.time())
-    kind = "history" if args.scope == "history" else "repair"
-    payload = {
-        "kind": kind,
-        "scope": args.scope,
-        "status": "error",
-        "started_at": started_at,
-        "written": 0,
-        "exit_code": 1,
-    }
-    if DB.resolve() != Path(database.DB_PATH).resolve():
-        LOG.error(
-            "[Repair] read/write database paths differ; refusing split-database repair"
-        )
-        payload["detail"] = "split database paths"
-        _persist_result(payload)
-        return 1
-    deadline = time.monotonic() + REQUEST_BUDGET_SECONDS
-    now = datetime.now(TZ)
-    trade_date = _expected_trade_date(now)
-    selected_date, pairs, pending = _select_pairs(args.scope, trade_date)
-    payload["trade_date"] = selected_date
-    payload["due_total"] = pending["total"]
-    payload["truncated"] = bool(pending["truncated"])
-    failed = bool(pending["truncated"]) if args.scope == "same-day" else False
+    if not path.is_absolute():
+        raise ValueError("maintenance marker path must be absolute")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _write_pairs(
+    pairs: list[tuple[str, str]], *, scope: str, now: datetime, deadline: float
+) -> tuple[int, int, bool]:
+    failed = False
     unresolved = 0
     written = 0
     for symbol, exact_date in pairs:
@@ -267,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
             # Keep the frozen endpoint visible; never turn missing data green.
             LOG.error("[Repair] unresolved exact-date price %s/%s", symbol, exact_date)
             unresolved += 1
-            if args.scope == "same-day":
+            if scope == "same-day":
                 failed = True
             continue
         try:
@@ -280,6 +266,57 @@ def main(argv: list[str] | None = None) -> int:
             continue
         written += len(recs)
         LOG.info("[Repair] wrote %s/%s", symbol, exact_date)
+    return written, unresolved, failed
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    parser = argparse.ArgumentParser(description="Repair exact-date market closes")
+    parser.add_argument(
+        "--scope",
+        choices=("same-day", "history"),
+        default="same-day",
+    )
+    args = parser.parse_args([] if argv is None else argv)
+    if _maintenance_active():
+        LOG.warning("[Repair] maintenance active, repair refused")
+        return 1
+    # Direct timers enter here. A controlled worker already holds the
+    # scheduled job's intake lease, which the nested call reuses.
+    with admission_fence.admission("market_close_repair", kind="intake"):
+        return _repair(args.scope)
+
+
+def _repair(scope: str) -> int:
+    started_at = int(time.time())
+    kind = "history" if scope == "history" else "repair"
+    payload = {
+        "kind": kind,
+        "scope": scope,
+        "status": "error",
+        "started_at": started_at,
+        "written": 0,
+        "exit_code": 1,
+    }
+    if DB.resolve() != Path(database.DB_PATH).resolve():
+        LOG.error(
+            "[Repair] read/write database paths differ; refusing split-database repair"
+        )
+        payload["detail"] = "split database paths"
+        _persist_result(payload)
+        return 1
+    deadline = time.monotonic() + REQUEST_BUDGET_SECONDS
+    now = datetime.now(TZ)
+    trade_date = _expected_trade_date(now)
+    selected_date, pairs, pending = _select_pairs(scope, trade_date)
+    payload["trade_date"] = selected_date
+    payload["due_total"] = pending["total"]
+    payload["truncated"] = bool(pending["truncated"])
+    written, unresolved, failed = _write_pairs(
+        pairs, scope=scope, now=now, deadline=deadline
+    )
+    if scope == "same-day" and pending["truncated"]:
+        failed = True
     if written:
         dates = [trade_date]
         if selected_date != trade_date:
@@ -296,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
             LOG.error("[Repair] outcome materialization failed: %s", str(exc)[:200])
             failed = True
     remaining_kwargs = {"limit": MAX_PENDING_PAIRS}
-    if args.scope == "same-day":
+    if scope == "same-day":
         still = _missing(trade_date)
         if still:
             LOG.error("[Repair] required closes still missing %s", ",".join(still))
@@ -309,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
         remaining_target,
         **remaining_kwargs,
     )
-    if args.scope == "same-day" and (remaining["total"] or remaining["truncated"]):
+    if scope == "same-day" and (remaining["total"] or remaining["truncated"]):
         LOG.error(
             "[Repair] pending prices remain total=%d truncated=%s selected=%s",
             remaining["total"],
@@ -317,12 +354,12 @@ def main(argv: list[str] | None = None) -> int:
             ",".join(f"{p['symbol']}/{p['trade_date']}" for p in remaining["pairs"]),
         )
         failed = True
-    if pending["truncated"] and args.scope == "same-day":
+    if pending["truncated"] and scope == "same-day":
         LOG.error(
             "[Repair] pending demand exceeded this run's %d-pair limit",
             MAX_PENDING_PAIRS,
         )
-    if args.scope == "history" and (remaining["total"] or remaining["truncated"] or unresolved):
+    if scope == "history" and (remaining["total"] or remaining["truncated"] or unresolved):
         LOG.info(
             "[Repair] historical pending remain total=%d truncated=%s unresolved=%d",
             remaining["total"],
@@ -330,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
             unresolved,
         )
     status = "incomplete" if failed or remaining["total"] or remaining["truncated"] or unresolved else "complete"
-    if args.scope == "history" and not failed:
+    if scope == "history" and not failed:
         # Remaining historical demand is reported, not a same-day outage.
         exit_code = 0
     else:
@@ -354,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         LOG.error("[Repair] result file write failed: %s", str(exc)[:200])
         return 1
     LOG.info(
-        "[Repair] wrote=%d status=%s scope=%s", written, status, args.scope
+        "[Repair] wrote=%d status=%s scope=%s", written, status, scope
     )
     return exit_code
 

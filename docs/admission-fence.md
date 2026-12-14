@@ -26,6 +26,14 @@ worker lease 必须跨 claim → executor/future → 最终 finish/archive 的�
 
 固定锁顺序须一致：应用活动共享锁在原 refresh/spool 等锁之前；控制器先有发布锁，再活动独占屏障，再核 refresh/spool。元数据锁只覆盖短状态事务，不能一边持元数据锁一边等待业务 lease 完成。出现锁竞争、同步失败、未知活动或身份冲突即不确认，不放宽旧发布门禁。
 
+## 宿主机收盘修复
+
+当天修复和历史修复都可能写入收盘价、事件结果和任务回执。盘点时分别检查直接运行的定时服务、临时收盘采集容器和常驻进程。不能只查看正在运行的容器。
+
+- `scripts/repair_market_close.py` 在选取任务前检查维护标记。标记优先使用 `AI_FILTER_MAINTENANCE_FILE`，其次使用 `HEALTH_MAINTENANCE_FILE`，默认路径为 `/var/lib/ai-filter-health/maintenance`。存在标记或悬空链接时返回非零，不发请求、不写库、不覆盖回执。相对路径或检查错误也会阻止启动。
+- 直接启动并配置 `enforced` 时，脚本使用 `market_close_repair` 入口。从选择报价到写完回执，全程持有同一个 intake lease。受控 worker 复用外层 `scheduled_repair` 或 `scheduled_history` 的 lease。维护中拒绝的任务不会收到成功确认。
+- 维护标记只在启动时检查。默认 `disabled` 保持原有准入设置。宿主机和容器可能看不到同一标记或同一屏障。切换前须确认实际脚本版本、解释器、运行身份、数据路径、标记和准入绑定，停止旧定时入口并等待所有在途任务退出，再持锁复查。保留旧脚本的系统也需要单独停写。
+
 ## 必须覆盖与不得宣称覆盖的入口
 
 本次入口核查包括签名 webhook（含会恢复落盘的 receipt 查询）、自然/手动 refresh、冷 `/filter` / `/filter/multi`、`briefing` / `briefing-card` 的 LLM 或推送路径、已注册反馈和管理写接口、worker 的持久队列、内部快照任务及行情/Quant 轮询，以及 Compose 显式维护 profile。仅 GET/HEAD 的 `/health`、`/dashboard/events`、`/dashboard/events/daily`、`/dashboard/events/weekly` 按精确已审 endpoint/rule 免准入；其他看似缓存的页面也可能写库，不豁免。健康心跳不代表业务入口开放，也不执行评分/业务数据库变更。

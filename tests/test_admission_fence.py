@@ -497,3 +497,69 @@ def test_identity_binding_and_wait_bounds_are_strict(installed):
         with pytest.raises(fence.AdmissionClosed):
             installed.freeze("3" * 64, 2, "bound", wait_seconds=value)
     assert fence.source_sha256() == hashlib.sha256(Path(fence.__file__).read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("scope", ["same-day", "history"])
+def test_direct_market_repair_rejects_closed_intake(installed, monkeypatch, tmp_path, scope):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    from scripts import repair_market_close as repair
+
+    environment(monkeypatch, installed)
+    monkeypatch.setenv("AI_FILTER_MAINTENANCE_FILE", str(tmp_path / "absent"))
+    monkeypatch.setenv("MARKET_CLOSE_RESULT_DIR", str(tmp_path / "results"))
+    monkeypatch.setattr(repair, "_select_pairs", lambda *_: pytest.fail("must not select work"))
+    monkeypatch.setattr(repair, "_persist_result", lambda *_: pytest.fail("must not write a result"))
+    monkeypatch.setattr(repair, "DB", Path(repair.database.DB_PATH))
+    installed.stop_new("2" * 64, 1, "stopping")
+    with pytest.raises(fence.AdmissionClosed):
+        repair.main(["--scope", scope])
+    installed.freeze("3" * 64, 2, "frozen")
+    with pytest.raises(fence.AdmissionClosed):
+        repair.main(["--scope", scope])
+    assert installed.snapshot()["intake_count"] == 0
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.parametrize("scope", ["same-day", "history"])
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_market_repair_holds_one_intake_through_result(installed, monkeypatch, tmp_path, scope, scheduled):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    from scripts import repair_market_close as repair
+
+    environment(monkeypatch, installed)
+    monkeypatch.setenv("AI_FILTER_MAINTENANCE_FILE", str(tmp_path / "absent"))
+    monkeypatch.setattr(repair, "DB", Path(repair.database.DB_PATH))
+    monkeypatch.setattr(repair, "_expected_trade_date", lambda _: "2026-08-20")
+    monkeypatch.setattr(repair, "_missing", lambda _: [])
+    monkeypatch.setattr(repair, "_fetch", lambda *a, **k: [{"close_price": 1.0}])
+    pending = {"pairs": [], "total": 0, "truncated": False}
+    monkeypatch.setattr(repair.event_outcomes, "get_pending_quote_requirements", lambda *a, **k: pending)
+    observed = []
+
+    def check(stage):
+        state = installed.snapshot()
+        assert state["active"] == state["intake_count"] == 1
+        observed.append(stage)
+
+    def select(actual_scope, day):
+        assert actual_scope == scope
+        check("read")
+        return day, [("sh600405", day)], dict(pending, total=1)
+
+    monkeypatch.setattr(repair, "_select_pairs", select)
+    monkeypatch.setattr(repair.database, "store_future_prices", lambda _: check("write"))
+    monkeypatch.setattr(
+        repair.event_outcomes, "materialize_event_outcomes",
+        lambda *_a, **_k: check("outcomes") or {"materialized": 1},
+    )
+    monkeypatch.setattr(repair, "_persist_result", lambda _: check("receipt"))
+    if scheduled:
+        name = "scheduled_history" if scope == "history" else "scheduled_repair"
+        with fence.admission(name, "intake"):
+            assert repair.main(["--scope", scope]) == 0
+            assert installed.snapshot()["active"] == 1
+    else:
+        assert repair.main(["--scope", scope]) == 0
+    assert observed == ["read", "write", "outcomes", "receipt"]
+    result = installed.snapshot()
+    assert result["active"] == result["uncertain"] == 0 and result["intake_count"] == 1

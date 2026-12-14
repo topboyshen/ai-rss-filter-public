@@ -19,6 +19,7 @@ SPEC.loader.exec_module(repair)
 
 @pytest.fixture(autouse=True)
 def _isolate_market_close_result_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_FILTER_MAINTENANCE_FILE", str(tmp_path / "maintenance"))
     monkeypatch.setenv("MARKET_CLOSE_RESULT_DIR", str(tmp_path / "market_close"))
 
 
@@ -472,3 +473,42 @@ def test_history_unresolved_does_not_fail_the_job(monkeypatch, tmp_path):
     assert payload["status"] == "incomplete"
     assert payload["unresolved"] == 1
     assert payload["exit_code"] == 0
+
+
+@pytest.mark.parametrize("scope", ["same-day", "history"])
+@pytest.mark.parametrize("marker", ["file", "symlink", "fallback"])
+def test_maintenance_stops_direct_repair_before_intake(tmp_path, monkeypatch, scope, marker):
+    path = tmp_path / "maintenance"
+    monkeypatch.setenv("AI_FILTER_ADMISSION_MODE", "disabled")
+    if marker == "symlink":
+        path.symlink_to(tmp_path / "missing")
+    else:
+        path.touch()
+    if marker == "fallback":
+        monkeypatch.setenv("AI_FILTER_MAINTENANCE_FILE", "")
+        monkeypatch.setenv("HEALTH_MAINTENANCE_FILE", str(path))
+    written, materialized, requests = _main_environment(monkeypatch, [("sh600405", "2026-08-20")])
+    assert repair.main(["--scope", scope]) != 0
+    assert not written and not materialized and not requests
+    assert not (tmp_path / "market_close").exists()
+
+
+def test_maintenance_check_fails_closed_on_ambiguous_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_FILTER_MAINTENANCE_FILE", "relative")
+    with pytest.raises(ValueError, match="absolute"):
+        repair.main()
+    blocked = tmp_path / "file"
+    blocked.touch()
+    monkeypatch.setenv("AI_FILTER_MAINTENANCE_FILE", str(blocked / "maintenance"))
+    with pytest.raises(NotADirectoryError):
+        repair.main(["--scope", "history"])
+    assert not (tmp_path / "market_close").exists()
+
+
+def test_direct_repair_requires_valid_enforced_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_FILTER_ADMISSION_MODE", "enforced")
+    monkeypatch.setenv("AI_FILTER_ADMISSION_ROOT", str(tmp_path / "missing"))
+    monkeypatch.delenv("AI_FILTER_ADMISSION_BINDING", raising=False)
+    with pytest.raises(repair.admission_fence.AdmissionError, match="binding"):
+        repair.main()
+    assert not (tmp_path / "market_close").exists()
