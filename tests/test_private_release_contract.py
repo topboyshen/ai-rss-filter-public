@@ -32,7 +32,10 @@ def fixture(tmp_path):
     repo.mkdir()
     (repo / "config.yaml").write_text("public_base_url: https://example.invalid\n")
     (repo / "docker-compose.yml").write_text("services: {}\n")
-    for command in (["init", "-q"], ["add", "."], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "fixture"]):
+    # Keep the real Git repository and every generated record, independent
+    # of host Git templates, sample hooks or template ignore rules.
+    for command in (["init", "-q", "--template="], ["add", "."],
+                    ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "fixture"]):
         subprocess.run(["git", "-C", str(repo), *command], check=True, capture_output=True)
     directory = tmp_path / "private"
     directory.mkdir(mode=0o700)
@@ -161,6 +164,21 @@ def fake_docker(monkeypatch, contract, records, *, probe=None, image_defaults=No
 
     monkeypatch.setattr(private, "run", run)
     return calls
+
+
+def test_fixture_ignores_local_git_templates(tmp_path, monkeypatch, request):
+    # A host template can add sample hooks or extra files to every retained
+    # fixture. Use a harmless marker to test this without installing any hook.
+    template = tmp_path / "template"
+    template.mkdir()
+    (template / "host-marker").write_text("host template")
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(template))
+    repo = request.getfixturevalue("fixture")["root"]
+    assert not (repo / ".git/host-marker").exists()
+    assert subprocess.check_output(["git", "-C", str(repo), "ls-files"]).splitlines() == [
+        b"config.yaml", b"docker-compose.yml",
+    ]
+    assert private.source_identity(repo)["source_sha"]
 
 
 def test_sealed_contract_keeps_public_source_and_private_runtime_distinct(fixture):
