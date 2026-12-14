@@ -282,11 +282,32 @@ def _journal(reader, path):
     return states, locks
 
 
-def _publication(reader, path, expected):
+def _frozen_storage(path, expected):
     info = Path(path).lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
             and info.st_nlink == 1 and _identity(info) == expected, "database identity mismatch")
-    connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", timeout=0, uri=True)
+    files = {"main": Reader._signature(info)}
+    for suffix in ("-journal", "-wal", "-shm"):
+        try:
+            sidecar = Path(str(path) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        require(suffix != "-journal", "rollback journal present during frozen inventory")
+        require(stat.S_ISREG(sidecar.st_mode) and sidecar.st_nlink == 1 and sidecar.st_uid == info.st_uid,
+                "unsafe SQLite sidecar")
+        # Opening SQLite can refresh the WAL ctime (ownership) and
+        # shared-memory read marks. Still bind WAL length and mtime.
+        files[suffix] = Reader._signature(sidecar)[:6 if suffix == "-shm" else 7]
+    require(("-wal" in files) == ("-shm" in files), "incomplete SQLite sidecars")
+    return files
+
+
+def _publication(reader, path, expected):
+    before = _frozen_storage(path, expected)
+    # Only under the caller's freeze, with all committed bytes in the main
+    # file. A normal read-only WAL connection could create the absent pair.
+    options = "?mode=ro" if "-wal" in before else "?mode=ro&immutable=1"
+    connection = sqlite3.connect(Path(path).resolve().as_uri() + options, timeout=0, uri=True)
     try:
         connection.execute("PRAGMA query_only=ON")
         sql_deadline = min(reader.deadline, time.monotonic() + 3)
@@ -298,11 +319,11 @@ def _publication(reader, path, expected):
         for key, value in rows:
             require(isinstance(value, str) and value.isascii() and value.isdecimal(), "invalid publication counter")
             values[key] = int(value)
-        require(_identity(Path(path).lstat()) == expected, "database changed identity")
-        return {"input": values[META_KEYS[0]], "published": values[META_KEYS[1]],
-                "published_at": values[META_KEYS[2]], "read_only": True}
     finally:
         connection.close()
+    require(_frozen_storage(path, expected) == before, "database changed during publication inventory")
+    return {"input": values[META_KEYS[0]], "published": values[META_KEYS[1]],
+            "published_at": values[META_KEYS[2]], "read_only": True}
 
 
 def sender_blockers(sender):

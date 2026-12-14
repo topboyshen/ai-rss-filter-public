@@ -386,7 +386,7 @@ def _add_column(cursor, table: str, column: str, definition: str) -> None:
             raise
 
 
-def _event_core_startup_preflight(conn: sqlite3.Connection) -> bool:
+def _event_core_startup_preflight(conn: sqlite3.Connection, *, indexed=False) -> bool:
     """Return whether a database without event data may receive initial markers.
 
     The check runs before any write-capable PRAGMA or schema helper.  Only a
@@ -434,8 +434,8 @@ def _event_core_startup_preflight(conn: sqlite3.Connection) -> bool:
         # A recorded migration must already satisfy both the exact event schema
         # and compatibility boundary.  Checking both here keeps corrupt/partial
         # databases untouched by startup PRAGMAs or DDL.
-        verify_event_core_schema(conn)
-        verify_event_core_backfill_state(conn)
+        verify_event_core_schema(conn, indexed=indexed)
+        verify_event_core_backfill_state(conn, indexed=indexed)
         return False
 
     event_related_names = set(EVENT_CORE_TABLE_NAMES).union(
@@ -2265,6 +2265,9 @@ def _init_llm_call_logs(cursor) -> None:
     cursor.execute("""CREATE TABLE IF NOT EXISTS llm_daily_budget (
         day INTEGER PRIMARY KEY, calls INTEGER NOT NULL, tokens INTEGER NOT NULL, cost REAL NOT NULL
     )""")
+    # A previous writer may have reserved only a call. Do not infer which
+    # limits it covered from a zero balance or from available response logs.
+    _add_column(cursor, "llm_daily_budget", "limit_dimensions", "TEXT")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS llm_call_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5422,7 +5425,7 @@ def _configured_pricing_known(model_name: str) -> bool:
         return False
     if not isinstance(pricing, dict):
         return False
-    price = pricing.get(model_name) or pricing.get(model_name.split("/")[-1])
+    price = pricing.get(model_name, pricing.get(model_name.split("/")[-1]))
     return (
         isinstance(price, dict)
         and "input_per_million" in price
@@ -5511,6 +5514,7 @@ def log_llm_call(
                     estimated_cost, prompt_tokens, completion_tokens,
                     total_tokens, bounded_usage_status, success, pricing_known,
                 )
+                verified = cost_known is True and bounded_usage_status == "complete" and recorded_cost is not None
                 cursor = conn.execute(
                     "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
                     "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
@@ -5527,8 +5531,7 @@ def log_llm_call(
                         bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
                         str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
                         budget_reservation.day if budget_reservation else None,
-                        int(cost_known is True and bounded_usage_status == "complete"
-                            and recorded_cost is not None),
+                        int(verified),
                     ),
                 )
                 stage = "budget"
@@ -5537,7 +5540,7 @@ def log_llm_call(
                 # webhook, digest, band, and preference extraction). Per-feed
                 # request_logs retain their own ContextVar-scoped count.
                 account_llm_budget(conn, timestamp, budget_reservation, bounded_usage_status,
-                                   int(total_tokens or 0), float(estimated_cost or 0))
+                                   int(total_tokens or 0), float(estimated_cost or 0), cost_verified=verified)
                 stage = "stats"
                 conn.execute(
                     "UPDATE api_stats SET api_calls_made=api_calls_made+1, "

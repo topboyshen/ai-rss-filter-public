@@ -17,7 +17,7 @@ import stat
 import time
 from urllib.parse import quote
 
-from db import startup_migration_steps as steps
+from db import startup_indexes, startup_migration_steps as steps
 from services import admission_fence as gate, controlled_startup as isolation
 
 SCHEMA = "production-migration-v1"
@@ -45,6 +45,7 @@ def database_identity(path):
     path = Path(path)
     result = {"file": file_identity(path), "directory": file_identity(path.parent, directory=True)}
     gate._require(path.stat().st_size <= MAX_DB_BYTES, "migration database exceeds bound")
+    gate._require(not gate._present(Path(str(path) + "-journal")), "rollback journal present during migration")
     for suffix in ("-wal", "-shm"):
         sidecar = Path(str(path) + suffix)
         result[suffix[1:]] = file_identity(sidecar) if gate._present(sidecar) else None
@@ -66,13 +67,16 @@ def schema_fingerprint(conn):
     return gate._hash([list(row) for row in rows])
 
 
-def database_fingerprint(conn):
+def _metadata_fingerprint(conn):
     metadata = []
     if steps.table_exists(conn, "app_meta"):
         metadata = conn.execute("SELECT k,v FROM app_meta ORDER BY k").fetchmany(4097)
         gate._require(len(metadata) <= 4096, "migration metadata inventory exceeded")
-    return {"schema_sha256": schema_fingerprint(conn), "app_meta_sha256": gate._hash([list(row) for row in metadata]),
-            "retained_outbox": steps.retained_outbox(conn)}
+    return {"schema_sha256": schema_fingerprint(conn), "app_meta_sha256": gate._hash([list(row) for row in metadata])}
+
+
+def database_fingerprint(conn):
+    return {**_metadata_fingerprint(conn), "retained_outbox": steps.retained_outbox(conn)}
 
 
 def migration_code_sha256():
@@ -286,15 +290,19 @@ def _read_source(conn, permit):
     This is an early refusal only. The actual target checks must still run.
     """
     conn.execute("BEGIN")
-    gate._require(database_fingerprint(conn) == permit["before"] and not steps.table_exists(conn, JOURNAL),
+    metadata = _metadata_fingerprint(conn)
+    gate._require(not steps.table_exists(conn, JOURNAL) and all(permit["before"][k] == v for k, v in metadata.items()),
                   "migration source changed or was already attempted")
     deadline = min(conn.inspection_deadline, time.monotonic() + steps.STARTUP_READ_SECONDS)
     conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
     try:
-        preflight = steps.preflight(conn)
+        # Walk the parent indexes in order before scattered outbox lookups.
+        gate._require(startup_indexes.foreign_keys_ok(conn), "source foreign key violation before migration")
         gate._require(time.monotonic() <= deadline, "startup read budget exceeded")
-        gate._require(conn.execute("PRAGMA foreign_key_check").fetchone() is None,
-                      "source foreign key violation before migration")
+        preflight = steps.preflight(conn)
+        # This read-only transaction just inspected every original in order.
+        gate._require({**metadata, "retained_outbox": preflight["outbox"]} == permit["before"],
+                      "migration source changed or was already attempted")
     except Exception as exc:
         if time.monotonic() > deadline:
             raise gate.AdmissionError("startup read budget exceeded") from exc
@@ -307,10 +315,15 @@ def _step_authorizer(conn):
     def authorize(action, arg1, arg2, _database, _source):
         if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
             return sqlite3.SQLITE_DENY
-        if conn.controlled_step and (action == sqlite3.SQLITE_TRANSACTION or
-                (action == sqlite3.SQLITE_PRAGMA and arg2 is not None
-                 and arg1.lower() in {"synchronous", "journal_mode", "max_page_count"})):
-            return sqlite3.SQLITE_DENY
+        if conn.controlled_step:
+            if action == sqlite3.SQLITE_TRANSACTION:
+                return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_PRAGMA:
+                # query_only blocks data changes, but not COMMIT or a checkpoint.
+                if arg1.lower() == "wal_checkpoint" or (
+                    arg2 is not None and arg1.lower() in {"synchronous", "journal_mode", "max_page_count"}
+                ):
+                    return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
     conn.set_authorizer(authorize)
 
@@ -366,8 +379,19 @@ class LockedMigration:
     def _disk_budget(self):
         # Include retained WAL/SHM: a small main file is not a disk-size proof
         # while a transaction is writing its new pages into WAL.
-        total = sum(path.stat().st_size for path in
-                    (self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")) if gate._present(path))
+        # Called every 1,000 VM instructions on an active operation. A
+        # single lstat per required file gives both its identity and size.
+        # Missing storage cannot count as a zero-byte contribution.
+        database = self.permit["database"]
+        total = 0
+        for key, suffix in (("file", ""), ("wal", "-wal"), ("shm", "-shm")):
+            expected = database[key]
+            info = os.lstat(str(self.path) + suffix)
+            gate._require(expected is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                          and info.st_dev == expected["device"] and info.st_ino == expected["inode"]
+                          and info.st_uid == expected["uid"] and stat.S_IMODE(info.st_mode) == expected["mode"],
+                          "migration database identity changed during disk check")
+            total += info.st_size
         gate._require(total <= self.permit["max_database_bytes"], "migration database/WAL byte budget exceeded")
         free = os.statvfs(self.path.parent)
         spool_free = os.statvfs(self.permit["inventory"]["spool"])
@@ -493,10 +517,14 @@ class LockedMigration:
         conn.set_progress_handler(progress, 1000)
         conn.execute("BEGIN IMMEDIATE")
         try:
-            before = database_fingerprint(conn)
             if number:
-                gate._require(len(_journal_rows(conn, self.permit)) == number, "previous migration step not confirmed")
+                rows = _journal_rows(conn, self.permit)
+                gate._require(len(rows) == number, "previous migration step not confirmed")
+                # _journal_rows compared this value with a fresh fingerprint
+                # under the current BEGIN IMMEDIATE, before the step ran.
+                before = rows[-1]["after"]
             else:
+                before = database_fingerprint(conn)
                 gate._require(before == self.permit["before"], "migration precondition changed before transaction")
                 conn.execute(f"CREATE TABLE {JOURNAL}(operation_id TEXT NOT NULL,step_number INTEGER PRIMARY KEY,record TEXT NOT NULL)")
             conn.controlled_step = True
@@ -580,9 +608,19 @@ def locked_session(root, permit, *, release_lock=None):
             # Hold an existing SQLite read handle while the independently
             # verified storage and PostgreSQL locks remain live. We never
             # create a missing DB/WAL/SHM just to make authorization pass.
-            _same_database(session.path, permit["database"], initial=not gate._present(session.root))
+            attempted = gate._present(session.root / "migration.intent.json")
+            current = _same_database(session.path, permit["database"], initial=not attempted)
+            if not attempted:
+                # A mode=ro inventory connection could otherwise create a
+                # missing pair before authorize() gets to reject the source.
+                gate._require(current["wal"] is not None and current["shm"] is not None,
+                              "production migration requires retained existing WAL and SHM identities")
             anchor = _connection(session.path, readonly=True)
             stack.callback(anchor.close)
+            if not attempted:
+                gate._require(anchor.execute("PRAGMA journal_mode").fetchone()[0] == "wal",
+                              "migration requires existing WAL mode")
+                _same_database(session.path, permit["database"], initial=True)
             _retain_inventory(session, stack)
             session.check()
             yield session

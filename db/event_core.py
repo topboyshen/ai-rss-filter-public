@@ -1682,9 +1682,10 @@ def _verify_schema(conn: sqlite3.Connection) -> None:
     _verify_named_schema_objects(conn, "trigger", _REQUIRED_TRIGGER_SQL)
 
 
-def _observation_times_are_valid(conn: sqlite3.Connection) -> bool:
+def _observation_times_are_valid(conn: sqlite3.Connection, *, indexed=False) -> bool:
+    hint = " INDEXED BY idx_startup_events" if indexed else ""
     row = conn.execute(
-        "SELECT 1 FROM events WHERE "
+        f"SELECT 1 FROM events{hint} WHERE "
         "first_seen_at IS NULL OR typeof(first_seen_at) <> 'integer' OR first_seen_at < 0 "
         "OR last_seen_at IS NULL OR typeof(last_seen_at) <> 'integer' "
         "OR last_seen_at < first_seen_at "
@@ -2059,10 +2060,10 @@ def init_event_core_schema(conn: sqlite3.Connection) -> None:
             raise EventCoreSchemaError("event observation timestamp validation failed")
 
 
-def verify_event_core_schema(conn: sqlite3.Connection) -> None:
+def verify_event_core_schema(conn: sqlite3.Connection, *, indexed=False) -> None:
     """Verify the exact event-core contract without mutating the database."""
     _verify_schema(conn)
-    if not _observation_times_are_valid(conn):
+    if not _observation_times_are_valid(conn, indexed=indexed):
         raise EventCoreSchemaError("event observation timestamp validation failed")
 
 
@@ -2138,7 +2139,7 @@ def verify_integration_outbox_schema(conn: sqlite3.Connection) -> None:
 
 
 def count_unresolved_event_core_outbox_references(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection, *, indexed=False,
 ) -> int:
     """Count retained Outbox rows that violate the stable-event reference contract."""
     if conn.execute(
@@ -2167,10 +2168,12 @@ def count_unresolved_event_core_outbox_references(
         return int(
             conn.execute("SELECT COUNT(*) FROM integration_signal_outbox").fetchone()[0]
         )
+    events = " INDEXED BY idx_startup_events" if indexed else ""
+    mappings = " INDEXED BY idx_startup_refs" if indexed else ""
     unresolved = conn.execute(
         "SELECT COUNT(*) FROM integration_signal_outbox AS outbox "
-        "LEFT JOIN events AS event ON event.event_id = outbox.domain_event_id "
-        "LEFT JOIN event_securities AS mapping "
+        f"LEFT JOIN events AS event{events} ON event.event_id = outbox.domain_event_id "
+        f"LEFT JOIN event_securities AS mapping{mappings} "
         "ON mapping.mapping_id = outbox.event_mapping_id "
         "AND mapping.event_id = outbox.domain_event_id "
         "WHERE event.event_id IS NULL "
@@ -2182,7 +2185,7 @@ def count_unresolved_event_core_outbox_references(
     return int(unresolved[0] or 0)
 
 
-def verify_event_core_backfill_state(conn: sqlite3.Connection) -> None:
+def verify_event_core_backfill_state(conn: sqlite3.Connection, *, indexed=False) -> None:
     """Verify legacy-table event references and migration markers read-only.
 
     This intentionally checks only the small compatibility boundary used on
@@ -2226,10 +2229,11 @@ def verify_event_core_backfill_state(conn: sqlite3.Connection) -> None:
                 "event-core backfill marker must be a positive integer"
             )
 
+        events = " INDEXED BY idx_startup_events" if indexed else ""
         for table in ("news_cache", "backtest_signals"):
             invalid = conn.execute(
                 f'SELECT COUNT(*) FROM "{table}" AS source '
-                "LEFT JOIN events AS event ON event.event_id = source.event_id "
+                f"LEFT JOIN events AS event{events} ON event.event_id = source.event_id "
                 "WHERE source.event_id IS NULL "
                 "OR TRIM(CAST(source.event_id AS TEXT)) = '' "
                 "OR event.event_id IS NULL "
@@ -2243,7 +2247,7 @@ def verify_event_core_backfill_state(conn: sqlite3.Connection) -> None:
                 raise EventCoreSchemaError(
                     f"{table} contains {invalid_count} invalid event reference(s)"
                 )
-        unresolved_outbox = count_unresolved_event_core_outbox_references(conn)
+        unresolved_outbox = count_unresolved_event_core_outbox_references(conn, indexed=indexed)
         if unresolved_outbox:
             raise EventCoreSchemaError(
                 "integration_signal_outbox contains "
@@ -2301,16 +2305,26 @@ def canonical_event_id(
     raise EventCoreConflictError("event merge chain exceeds maximum depth")
 
 
-def verify_event_merge_chains(conn: sqlite3.Connection) -> None:
-    """Check every event in key order without re-querying each active root."""
-    rows = conn.execute(
-        "SELECT event_id, merge_state, merged_into FROM events ORDER BY event_id"
-    )
-    for event_id, state, target in rows:
-        # Apply the same input checks as canonical_event_id. For a
-        # normalized active primary key the row already is its own root.
+def verify_event_merge_chains(conn: sqlite3.Connection, *, indexed=False) -> None:
+    """Check every event in key order and preserve resolver error precedence."""
+    sql = "SELECT event_id, merge_state, merged_into FROM events ORDER BY event_id"
+    if indexed:
+        sql = (
+            "SELECT e.event_id, e.merge_state, e.merged_into, p.event_id, p.merge_state, p.merged_into "
+            "FROM events AS e INDEXED BY idx_startup_events "
+            "LEFT JOIN events AS p INDEXED BY idx_startup_events ON p.event_id = e.merged_into "
+            "ORDER BY e.event_id"
+        )
+    for row in conn.execute(sql):
+        event_id, state, target = row[:3]
         current = _text(str(event_id), "event_id", required=True, max_length=36)
         if current == event_id and state == "active" and target is None:
+            continue
+        # The covering index can resolve exactly one edge ending in a valid
+        # root. Ambiguous types, unnormalized keys, self-links and longer
+        # chains still go through the depth and cycle checks in the resolver.
+        if (indexed and current == event_id and state == "merged" and isinstance(target, str)
+                and target and target != current and row[3:] == (target, "active", None)):
             continue
         canonical_event_id(conn, str(event_id))
 

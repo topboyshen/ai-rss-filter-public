@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import os
+from pathlib import Path
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.config import config as holder
-from db import database, startup_migration_steps as steps
+from db import database, startup_indexes, startup_migration_steps as steps
 from scripts import independent_drain_inventory as inventory
 from services import admission_fence as gate, controlled_startup as isolation
 from services import production_migration as migration
@@ -47,7 +48,7 @@ def write(path, raw):
     return path
 
 
-def target_schema(directory, monkeypatch):
+def target_schema(directory, monkeypatch, indexes):
     target = directory / "review-target.db"
     with monkeypatch.context() as patch:
         patch.setattr(database, "DB_PATH", str(target))
@@ -55,6 +56,8 @@ def target_schema(directory, monkeypatch):
     target.chmod(0o600)
     conn = migration._connection(target)
     try:
+        for statement in indexes:
+            conn.execute(statement)
         for step in steps.STEP_IDS:
             conn.execute("BEGIN IMMEDIATE")
             steps.apply_step(conn, step, now=1)
@@ -65,7 +68,7 @@ def target_schema(directory, monkeypatch):
 
 
 @pytest.fixture
-def prepared(tmp_path, monkeypatch):
+def prepared(tmp_path, monkeypatch, request):
     monkeypatch.setattr(gate, "_boot_identity", lambda: "b" * 64)
     # The sealed release loader has separate filesystem regression coverage;
     # native integration uses the actual clean-source seal and actual PG lock.
@@ -79,10 +82,13 @@ def prepared(tmp_path, monkeypatch):
     old_umask = os.umask(0o077)
     try:
         database.init_db()
-        expected_schema = target_schema(directory, monkeypatch)
+        indexes = startup_indexes.INDEX_SQL if getattr(request, 'param', None) == 'indexed' else ()
+        expected_schema = target_schema(directory, monkeypatch, indexes)
     finally:
         os.umask(old_umask)
     conn = migration._connection(db)
+    for statement in indexes:
+        conn.execute(statement)
     conn.executemany("INSERT OR REPLACE INTO app_meta(k,v) VALUES(?,?)", zip(inventory.META_KEYS, ("5", "5", "100")))
     cfg = write(directory / "config.yaml", b"synthetic_runtime: true\n")
     binding = {"revision": "a" * 40, "image_id": "sha256:" + "b" * 64, "strategy": "synthetic",
@@ -145,6 +151,231 @@ def set_compatibility(permit):
     permit["compatibility_sha256"] = gate._hash(permit["compatibility"])
 
 
+def test_retained_originals_are_hashed_once_per_read_or_write_boundary(prepared, monkeypatch):
+    p = prepared
+    original = steps.retained_outbox
+    reads = []
+
+    def audited(conn):
+        assert conn.in_transaction
+        reads.append(conn.execute("PRAGMA query_only").fetchone()[0])
+        return original(conn)
+
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        monkeypatch.setattr(steps, "retained_outbox", audited)
+        session.authorize()
+        session.migrate()
+        # Source authorization and final recheck use distinct snapshots.
+        # Each write transaction needs fresh before and after hashes.
+        assert reads == [1, 1] + [0, 0] * len(steps.STEP_IDS) + [1]
+        session.query_migration(p["permit"]["operation_id"])
+        assert reads[-2:] == [1, 1]
+
+
+def _complete_dimension_upgrade(p):
+    # init_db creates the event marker, but the explicit score-dimension
+    # upgrade still needs a real write. Run it before binding the source.
+    conn = p["anchor"]
+    conn.execute("BEGIN IMMEDIATE")
+    trace = []
+    conn.set_trace_callback(trace.append)
+    try:
+        first = steps.apply_step(conn, "event-core-backfill", now=1)
+        assert first["already_complete"] and first["score_dimensions_upgraded"]
+        assert "PRAGMA foreign_key_check" in trace and "PRAGMA query_only=ON" not in trace
+        conn.execute("COMMIT")
+    finally:
+        conn.set_trace_callback(None)
+        if conn.in_transaction:
+            conn.rollback()
+    assert steps.event_migration._outbox_dimensions_current(conn)
+    p["permit"]["before"] = migration.database_fingerprint(conn)
+    set_compatibility(p["permit"])
+
+
+@pytest.mark.parametrize("prepared", ["indexed"], indirect=True)
+def test_completed_validation_blocks_writes_and_checks_all_keys_under_the_same_lock(prepared, monkeypatch):
+    p = prepared
+    _complete_dimension_upgrade(p)
+    seen = []
+    original = steps.apply_step
+    check = startup_indexes.foreign_keys_ok
+    verified = []
+
+    def foreign_keys(conn):
+        if getattr(conn, "controlled_step", False):
+            assert conn.in_transaction and startup_indexes.available(conn)
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.execute("INSERT INTO app_meta VALUES('illegal','write')")
+            for statement in ("COMMIT", "ROLLBACK", "PRAGMA wal_checkpoint", "PRAGMA wal_checkpoint(TRUNCATE)"):
+                with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                    conn.execute(statement)
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                p["anchor"].execute("BEGIN IMMEDIATE")
+            verified.append(id(conn))
+        return check(conn)
+
+    def audit(conn, step_id, **kwargs):
+        if step_id not in ("event-core-backfill", "final-verification"):
+            return original(conn, step_id, **kwargs)
+        assert startup_indexes.has_layout(conn) and not startup_indexes.available(conn)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            result = original(conn, step_id, **kwargs)
+        finally:
+            conn.set_trace_callback(None)
+        start = statements.index("PRAGMA query_only=ON")
+        stop = statements.index("PRAGMA query_only=OFF")
+        for table in startup_indexes._CHILD_INDEX:
+            assert any(f'FROM main."{table}" AS c' in sql and "NOT EXISTS" in sql
+                       for sql in statements[start:stop])
+        assert conn.in_transaction and not conn.execute("PRAGMA query_only").fetchone()[0]
+        assert verified[-1] == id(conn)
+        seen.append(step_id)
+        return result
+
+    monkeypatch.setattr(startup_indexes, "foreign_keys_ok", foreign_keys)
+    monkeypatch.setattr(steps, "apply_step", audit)
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        assert session.migrate()["durable"]
+    assert seen == ["event-core-backfill", "final-verification"]
+    assert len(verified) == 2 and len(set(verified)) == 1
+
+
+@pytest.mark.parametrize("prepared", ["indexed"], indirect=True)
+def test_dimension_resync_still_checks_native_foreign_keys(prepared):
+    _complete_dimension_upgrade(prepared)
+    conn = prepared["anchor"]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DELETE FROM app_meta WHERE k=?", (steps.event_migration.MAPPING_DIMENSIONS_BACKFILL_META,))
+        trace = []
+        conn.set_trace_callback(trace.append)
+        result = steps.apply_step(conn, "event-core-backfill", now=1)
+        assert result["already_complete"] and result["outbox_dimensions_upgraded"]
+        assert not result["score_dimensions_upgraded"]
+        assert "PRAGMA foreign_key_check" in trace
+        assert "PRAGMA query_only=ON" not in trace
+    finally:
+        conn.set_trace_callback(None)
+        conn.rollback()
+
+
+@pytest.mark.parametrize("prepared", ["indexed"], indirect=True)
+@pytest.mark.parametrize("target,committed", [("event-core-backfill", 8), ("final-verification", 13)])
+def test_orphan_after_previous_step_cannot_be_marked_complete(prepared, monkeypatch, target, committed):
+    p = prepared
+    _complete_dimension_upgrade(p)
+    other = p["anchor"]
+    run = migration.LockedMigration._execute_step
+
+    def inject(self, conn, number, step, authority):
+        if step == target:
+            other.execute("PRAGMA foreign_keys=OFF")
+            other.execute("INSERT INTO event_identities VALUES('test','key','missing',1)")
+            other.execute("PRAGMA foreign_keys=ON")
+            assert other.execute("PRAGMA foreign_key_check").fetchone() is not None
+        return run(self, conn, number, step, authority)
+
+    monkeypatch.setattr(migration.LockedMigration, "_execute_step", inject)
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        with pytest.raises(RuntimeError, match="foreign[_ ]key"):
+            session.migrate()
+        receipt = session.query_migration(p["permit"]["operation_id"])
+        assert not receipt["durable"] and len(receipt["completed_steps"]) == committed
+    assert not (p["root"] / "migration.json").exists()
+
+
+def test_retained_fingerprint_change_on_second_source_read_blocks_intent(prepared, monkeypatch):
+    p = prepared
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        original = steps.retained_outbox
+        with monkeypatch.context() as patch:
+            patch.setattr(steps, "retained_outbox", lambda conn: {**original(conn), "content_sha256": "0" * 64})
+            with pytest.raises(gate.AdmissionError, match="source changed"):
+                session.migrate()
+        assert not (p["root"] / "migration.intent.json").exists()
+        assert not steps.table_exists(p["anchor"], migration.JOURNAL)
+
+
+def test_new_transaction_rechecks_committed_state_before_applying_next_step(prepared, monkeypatch):
+    p = prepared
+    confirmed = []
+    original = isolation._confirm_database
+
+    def change_metadata(path):
+        original(path)
+        confirmed.append(path)
+        p["anchor"].execute("INSERT INTO app_meta(k,v) VALUES('unexpected-new-row','1')")
+
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        monkeypatch.setattr(isolation, "_confirm_database", change_metadata)
+        with pytest.raises(gate.AdmissionError, match="committed postcondition drift"):
+            session.migrate()
+        assert len(confirmed) == 1
+        assert p["anchor"].execute(f"SELECT COUNT(*) FROM {migration.JOURNAL}").fetchone()[0] == 1
+        with pytest.raises(gate.AdmissionError, match="committed postcondition drift"):
+            session.query_migration(p["permit"]["operation_id"])
+
+
+def test_missing_pair_is_rejected_before_inventory_opens_sqlite(prepared, monkeypatch):
+    p = prepared
+    p["anchor"].close()
+    expected = p["permit"]["database"] = migration.database_identity(p["db"])
+    assert expected["wal"] is expected["shm"] is None
+    monkeypatch.setattr(inventory, "_publication", lambda *a: pytest.fail("opened unanchored database"))
+    with pytest.raises(gate.AdmissionError, match="retained existing WAL and SHM"):
+        with migration.locked_session(p["root"], p["permit"]) as session:
+            session.authorize()
+    assert not p["root"].exists()
+    assert migration.database_identity(p["db"]) == expected
+
+
+def test_rollback_journal_blocks_before_any_migration_database_connection(prepared, monkeypatch):
+    p = prepared
+    marker = write(Path(str(p["db"]) + "-journal"), b"unknown state")
+    monkeypatch.setattr(migration, "_connection", lambda *_a, **_kw: pytest.fail("opened before rollback check"))
+    try:
+        with pytest.raises(gate.AdmissionError, match="rollback journal"):
+            with migration.locked_session(p["root"], p["permit"]):
+                pytest.fail("rollback journal admitted")
+        assert marker.read_bytes() == b"unknown state"
+    finally:
+        marker.unlink()
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
+def test_progress_rejects_missing_retained_storage(prepared, suffix):
+    p = prepared
+    probe = migration.LockedMigration(p["root"], p["permit"])
+    probe._disk_budget()
+    original = Path(str(p["db"]) + suffix)
+    hidden = original.with_name("hidden")
+    original.rename(hidden)
+    try:
+        with pytest.raises((gate.AdmissionError, FileNotFoundError)):
+            probe._disk_budget()
+    finally:
+        hidden.rename(original)
+
+
+def test_maintenance_connection_really_retains_original_pair_after_writer_exit(prepared):
+    p = prepared
+    expected = p["permit"]["database"]
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        p["anchor"].close()
+        assert migration.database_identity(p["db"]) == expected
+        session.authorize()
+        assert session.migrate()["durable"]
+        assert migration.database_identity(p["db"]) == expected
+        assert session.query_migration(p["permit"]["operation_id"])["durable"]
+
+
 def test_drift_after_authorization_cannot_create_migration_intent(prepared):
     p = prepared
     path = next((p["directory"] / "spool" / "receipts").glob("*.json"))
@@ -162,6 +393,22 @@ def test_drift_after_authorization_cannot_create_migration_intent(prepared):
         assert not steps.table_exists(p["anchor"], migration.JOURNAL)
         assert migration.database_fingerprint(p["anchor"]) == p["permit"]["before"]
         assert path.read_bytes() == changed
+
+
+@pytest.mark.parametrize("prepared", ["indexed"], indirect=True)
+def test_indexed_pre_intent_scan_detects_new_orphan_after_authorization(prepared):
+    p = prepared
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        conn = p["anchor"]
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("INSERT INTO event_identities VALUES('test','key','missing',1)")
+        conn.execute("PRAGMA foreign_keys=ON")
+        assert migration.database_fingerprint(conn) == p["permit"]["before"]
+        with pytest.raises(gate.AdmissionError, match="foreign key violation"):
+            session.migrate()
+        assert not (p["root"] / "migration.intent.json").exists()
+        assert not steps.table_exists(conn, migration.JOURNAL)
 
 
 def test_orphan_is_refused_before_authorization_even_outside_event_tables(prepared):
@@ -358,6 +605,19 @@ def test_committed_ack_loss_can_be_queried_after_free_space_changes(prepared, mo
     monkeypatch.setattr(steps, "apply_step", lambda *_a, **_k: pytest.fail("recovery repeated migration"))
     with migration.locked_session(p["root"], p["permit"]) as restarted:
         assert restarted.query_migration(p["permit"]["operation_id"])["status"] == "migration_completed"
+
+
+def test_completed_operation_can_be_queried_after_last_writer_without_creating_sidecars(prepared):
+    p = prepared
+    with migration.locked_session(p["root"], p["permit"]) as session:
+        session.authorize()
+        receipt = session.migrate()
+    p["anchor"].close()
+    stopped = migration.database_identity(p["db"])
+    assert stopped["wal"] is stopped["shm"] is None
+    with migration.locked_session(p["root"], p["permit"]) as recovered:
+        assert recovered.query_migration(p["permit"]["operation_id"]) == receipt
+    assert migration.database_identity(p["db"]) == stopped
 
 
 def test_wrong_operation_query_cannot_refresh_or_replace_authority(prepared):

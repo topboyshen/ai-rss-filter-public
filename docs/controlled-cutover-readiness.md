@@ -71,6 +71,18 @@ and reconnection of read-only consumers in an isolated drill. A read-only
 mount may be unable to open a WAL database with no retained sidecars. Never
 create empty sidecars manually or change permissions beneath running services.
 
+### Optional indexed layout for large databases
+
+The default layout still uses SQLite's full `PRAGMA foreign_key_check`.
+For a large source, evaluate the [offline index plan](startup-indexes.md)
+on a disposable restore. The indexed read path checks all references in the
+same transaction and budget. It requires the complete reviewed index set.
+Neither startup nor the 14-step migration installs it. Only already
+completed, unchanged backfills and the final read-only verification can use
+that scan within a fixed migration transaction. Mutating backfills keep the
+native check. Compare both validators and run full native integrity checks
+before provisioning, after provisioning and on the migrated restore.
+
 ## Bind the last inventory to the migration intent
 
 Run the quiescent precheck in the intended job environment. Its

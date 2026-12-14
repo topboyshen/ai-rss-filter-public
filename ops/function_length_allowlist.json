@@ -16,7 +16,6 @@
   "db/event_core.py:resolve_or_create_event": 134,
   "db/event_core.py:upsert_event_evidence": 163,
   "db/event_mapping_gate.py:require_event_mapping_write_authorized": 126,
-  "db/event_migration.py:backfill_stable_event_core_in_transaction": 145,
   "db/integration_outbox.py:enqueue_signal_revision": 220,
   "db/integration_outbox.py:init_integration_signal_outbox": 124,
   "modules/a_stock_data.py:fetch_historical_daily_prices": 123,
