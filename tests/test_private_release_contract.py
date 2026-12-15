@@ -295,6 +295,14 @@ def test_private_yaml_rejects_example_or_inline_secrets(fixture, body):
         seal(fixture)
 
 
+def test_private_yaml_allows_numeric_cost_limits(fixture):
+    body = b"threshold:\n  pass: 7\ncost_control:\n  daily_call_limit: 4000\n  daily_token_limit: 6000000\n  daily_budget: 0\n  warn_threshold: 0.8\nstrategies: fixture\nscoring_strategy_version: fixture\n"
+    save(fixture["config"], body)
+    fixture["review_data"]["runtime_config_sha256"] = private.sha(body)
+    reseal_inputs(fixture)
+    assert seal(fixture).is_file()
+
+
 @pytest.mark.parametrize("change", ["literal_secret", "env_file", "build", "config_rw", "config_missing", "interpolation", "source_mount", "floating"])
 def test_unsafe_manifest_is_rejected(fixture, change):
     service = fixture["manifest_data"]["services"]["ai-filter-api"]
