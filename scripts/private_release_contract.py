@@ -240,7 +240,11 @@ def environment_values(data):
 def reject_inline_credentials(value):
     if isinstance(value, dict):
         for key, child in value.items():
-            if SENSITIVE.search(str(key)) and not str(key).lower().endswith("_file"):
+            name = str(key)
+            # Numeric cost limits are configuration, not credentials. The
+            # generic token-key rule would otherwise reject the documented
+            # cost_control.daily_token_limit integer.
+            if SENSITIVE.search(name) and not name.lower().endswith("_file") and name.lower() != "daily_token_limit":
                 reference = isinstance(child, str) and re.fullmatch(r"\$\{[A-Z][A-Z0-9_]*\}", child)
                 require(child in (None, "") or type(child) is bool or reference,
                         "runtime YAML must use secret references")
