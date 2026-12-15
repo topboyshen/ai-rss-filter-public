@@ -210,8 +210,60 @@ def _public_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _stage_revision_sentence(title: str) -> str | None:
+    """Planned wording of one done-stage sentence, or None when it is not one."""
+    if (daily._PENDING_RE.search(title) or any(mark in title for mark in ("?", "？"))
+            or len(title) >= 1000 or title.endswith(("…", "..."))):
+        return None
+    earlier, count = re.subn(r"已(签约|签署|开工|投产)", r"拟\1", title)
+    if count != 1:
+        return None
+    return earlier
+
+
+def _unconfirmed_stage_revision(state: dict[str, Any]) -> dict[str, Any] | None:
+    """A later stage sentence whose other words do not match the old plan.
+
+    Amount, party, and the remaining text stay on their own source. This does
+    not confirm the plan. A newer pending sentence, or a non-stage update,
+    keeps the pending-language claim.
+    """
+    if state.get("block") != "pending" or not state.get("fresh"):
+        return None
+    latest = max(state["fresh"], key=daily._ingest_order)
+    planned = _stage_revision_sentence(str(latest["claim_text"]))
+    if planned is None:
+        return None
+    unresolved = [
+        row for row in state["fresh"]
+        if daily._PENDING_RE.search(row["claim_text"]) and row["observed_at"] < latest["observed_at"]
+    ]
+    if not unresolved or all(row["claim_text"] == planned for row in unresolved):
+        return None
+    return latest
+
+
+def _revision_change(state: dict[str, Any]) -> str | None:
+    """Quote the old plan and the later sentence. Do not call the plan confirmed."""
+    revision = _unconfirmed_stage_revision(state)
+    if revision is None:
+        return None
+    seen: list[str] = []
+    for row in sorted(state["fresh"], key=daily._ingest_order):
+        text = str(row["claim_text"])
+        if (daily._PENDING_RE.search(text) and row["observed_at"] < revision["observed_at"]
+                and text not in seen):
+            seen.append(text)
+    if not seen:
+        return None
+    return f"此前原文为：{'；'.join(seen)}。随后原文为：{revision['claim_text']}"
+
+
 def _primary_observation(state: dict[str, Any]) -> dict[str, Any]:
     """Bind the compact headline, change and source to the same fresh claim."""
+    revision = _unconfirmed_stage_revision(state)
+    if revision is not None:
+        return revision
     if state["block"] == "correction":
         candidates = state["denials"] or state["corrections"]
     elif state["block"] == "pending":
@@ -283,6 +335,10 @@ def _build_home_event_digest(conn: sqlite3.Connection, now: int, checkpoint: Cal
         for item in block["entries"]:
             if item["event_id"] in completed_plans:
                 item["change"] = f"此前报道为计划，随后原文更新为：{completed_plans[item['event_id']]}"
+            else:
+                revised = _revision_change(candidates[item["event_id"]][1])
+                if revised:
+                    item["change"] = revised
             if candidates[item["event_id"]][1]["background_corrections"]:
                 item["background_note"] = "此前已有否认／更正，新增报道不代表推翻"
     checkpoint("project")
