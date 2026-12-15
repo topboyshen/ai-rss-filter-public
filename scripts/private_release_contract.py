@@ -237,21 +237,25 @@ def environment_values(data):
     return values
 
 
-def reject_inline_credentials(value):
+def reject_inline_credentials(value, path=()):
     if isinstance(value, dict):
         for key, child in value.items():
             name = str(key)
-            # Numeric cost limits are configuration, not credentials. The
-            # generic token-key rule would otherwise reject the documented
-            # cost_control.daily_token_limit integer.
-            if SENSITIVE.search(name) and not name.lower().endswith("_file") and name.lower() != "daily_token_limit":
+            child_path = path + (name,)
+            # The documented numeric cost_control.daily_token_limit is cost
+            # configuration, not a credential. Only that exact numeric field
+            # bypasses the generic token-key rule.
+            numeric_cost_limit = (child_path == ("cost_control", "daily_token_limit")
+                                  and isinstance(child, (int, float))
+                                  and not isinstance(child, bool))
+            if SENSITIVE.search(name) and not name.lower().endswith("_file") and not numeric_cost_limit:
                 reference = isinstance(child, str) and re.fullmatch(r"\$\{[A-Z][A-Z0-9_]*\}", child)
                 require(child in (None, "") or type(child) is bool or reference,
                         "runtime YAML must use secret references")
-            reject_inline_credentials(child)
+            reject_inline_credentials(child, child_path)
     elif isinstance(value, list):
-        for child in value:
-            reject_inline_credentials(child)
+        for index, child in enumerate(value):
+            reject_inline_credentials(child, path + (index,))
     elif isinstance(value, str):
         require("example.invalid" not in value and not re.search(r"://[^/@\s]+:[^/@\s]+@", value),
                 "placeholder or embedded URL credential in private input")

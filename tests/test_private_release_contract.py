@@ -303,6 +303,23 @@ def test_private_yaml_allows_numeric_cost_limits(fixture):
     assert seal(fixture).is_file()
 
 
+@pytest.mark.parametrize("body", [
+    b"cost_control:\n  daily_token_limit: private-secret",
+    b"cost_control:\n  daily_token_limit: '6000000'",
+    b"other:\n  daily_token_limit: 6000000",
+    b"cost_control:\n  nested:\n    daily_token_limit: 6000000",
+    b"cost_control:\n  api_token: private-secret",
+    b"llm:\n  access_token: private-secret",
+    b"security:\n  bot_token: private-secret",
+])
+def test_private_yaml_rejects_non_numeric_or_misplaced_token_keys(fixture, body):
+    save(fixture["config"], body)
+    fixture["review_data"]["runtime_config_sha256"] = private.sha(body)
+    reseal_inputs(fixture)
+    with pytest.raises(private.ContractError, match="secret references"):
+        seal(fixture)
+
+
 @pytest.mark.parametrize("change", ["literal_secret", "env_file", "build", "config_rw", "config_missing", "interpolation", "source_mount", "floating"])
 def test_unsafe_manifest_is_rejected(fixture, change):
     service = fixture["manifest_data"]["services"]["ai-filter-api"]
