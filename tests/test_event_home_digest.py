@@ -387,3 +387,64 @@ def test_completed_plan_binds_matching_latest_claim_and_preserves_other_pending_
     _evidence(database, event, "https://news.example/second", "甲公司储能项目拟签约，金额3亿元", at=_ts(5, 11))
     item, = home.load_home_event_digest(now=_ts(5, 12))["highlights"]
     assert item["block"] == "pending" and item["sources"][0]["url"].endswith("/second")
+
+
+OLD_PLAN = "甲公司储能项目拟签约，金额21.20亿元"
+NEW_CONTRACT = "甲公司储能项目已签约，金额22.20亿元"
+NEW_CONTRACT_URL = "https://news.example/signed-2220"
+
+
+def test_divergent_amount_keeps_two_claims_and_binds_the_later_source(database, monkeypatch, tmp_path):
+    """A later signed amount is not confirmation of the earlier plan.
+
+    The home card shows the later sentence and its own link. The change line
+    keeps the earlier sentence. Daily classification stays pending.
+    """
+    event = _seed(database, "amount-shift", OLD_PLAN, hour=9)
+    _evidence(database, event, NEW_CONTRACT_URL, NEW_CONTRACT, at=_ts(5, 11))
+    now = _ts(5, 12)
+    item, = home.load_home_event_digest(now=now)["highlights"]
+    assert item["title"] == NEW_CONTRACT
+    assert item["sources"][0]["url"] == NEW_CONTRACT_URL
+    assert item["block"] == "pending"
+    assert OLD_PLAN in item["change"] and NEW_CONTRACT in item["change"]
+    assert "已确认" not in item["change"]
+    assert "此前报道为计划" not in item["change"]
+    assert "amount-shift" not in item["sources"][0]["url"]
+
+    report = daily.load_daily_report("2026-10-05", now=now)
+    assert event in {entry["event_id"] for entry in _block(report, "pending")["entries"]}
+    assert event not in {entry["event_id"] for entry in _block(report, "advanced")["entries"]}
+
+    monkeypatch.setattr(home.time, "time", lambda: now)
+    from flask import Flask
+    from routes.event_radar_routes import event_radar_bp
+    from services import dashboard_snapshots as snapshots
+
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    app.register_blueprint(event_radar_bp)
+    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
+    monkeypatch.setenv("AI_FILTER_ROLE", "all")
+    live = app.test_client().get("/event-radar-card?limit=8")
+    snap_dir = tmp_path / "snapshots"
+    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
+    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(snap_dir))
+    monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:sidebar-stage")
+    monkeypatch.setenv("AI_FILTER_ROLE", "worker")
+    built = snapshots._build_one_dashboard_snapshot("event_radar", snapshot_dir=snap_dir)
+    monkeypatch.setenv("AI_FILTER_ROLE", "web")
+    web = app.test_client().get("/event-radar-card?limit=8")
+    assert live.status_code == 200 and web.status_code == 200
+    assert web.headers["X-Card-Snapshot-State"] == "ready"
+
+    def bound(html: str) -> None:
+        assert NEW_CONTRACT in html and NEW_CONTRACT_URL in html
+        assert OLD_PLAN in html
+        assert "amount-shift" not in html
+        assert "已确认" not in html
+        assert "此前报道为计划" not in html
+
+    bound(live.get_data(as_text=True))
+    bound(built["html"])
+    bound(web.get_data(as_text=True))
