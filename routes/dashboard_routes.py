@@ -1447,14 +1447,9 @@ def briefing():
         content, mimetype = _render_briefing_content(empty_result, format_type, hours, min_score, limit)
         return Response(content, mimetype=mimetype)
 
-    articles_info = briefing_service.articles_from_rows(rows)
-    enriched_articles = dedupe_articles([
-        enrich_article_analysis(article, trusted_only=True)
-        for article in articles_info
-    ])
     aggregation, refresh_state = briefing_service.select_briefing_result(
         rows,
-        articles_info,
+        None,
         hours=hours,
         min_score=min_score,
         limit=limit,
@@ -1463,14 +1458,27 @@ def briefing():
     )
     aggregation["period_hours"] = hours
     aggregation["min_score"] = min_score
-    if normalize_briefing_policy(_cfg())["enabled"]:
-        aggregation.setdefault("article_count", min(limit, len(articles_info)))
-        aggregation.setdefault("candidate_count", len(enriched_articles))
-        # A cache hit owns its own article-ID snapshot.  Never rebind ``a1``
-        # etc. to a newer rolling query while the stable TTL entry is visible.
-        aggregation.setdefault("articles", enriched_articles[:limit])
+    assembly_enabled = normalize_briefing_policy(_cfg())["enabled"]
+    if assembly_enabled:
+        needed = ("article_count", "candidate_count", "articles")
+        if any(field not in aggregation for field in needed):
+            articles_info = briefing_service.articles_from_rows(rows)
+            enriched_articles = dedupe_articles([
+                enrich_article_analysis(article, trusted_only=True)
+                for article in articles_info
+            ])
+            aggregation.setdefault("article_count", min(limit, len(articles_info)))
+            aggregation.setdefault("candidate_count", len(enriched_articles))
+            # A cache hit owns its own article-ID snapshot.  Never rebind ``a1``
+            # etc. to a newer rolling query while the stable TTL entry is visible.
+            aggregation.setdefault("articles", enriched_articles[:limit])
     else:
         # Pre-PR-2 response contract used the current query snapshot.
+        articles_info = briefing_service.articles_from_rows(rows)
+        enriched_articles = dedupe_articles([
+            enrich_article_analysis(article, trusted_only=True)
+            for article in articles_info
+        ])
         aggregation["article_count"] = len(articles_info)
         aggregation["articles"] = enriched_articles
     aggregation.setdefault("generated_at", beijing_now().isoformat())
