@@ -507,22 +507,256 @@ index 0000000..193ab89
 +	}
 +}
 diff --git a/internal/config/options.go b/internal/config/options.go
-index 5ba94d4..0524ac9 100644
+index 5ba94d4..f0ec04c 100644
 --- a/internal/config/options.go
 +++ b/internal/config/options.go
-@@ -68,0 +69,4 @@ func NewConfigOptions() *configOptions {
+@@ -68,0 +69,11 @@ func NewConfigOptions() *configOptions {
 +			"HANDOFF_ENABLED":       {rawValue: "0", valueType: boolType},
 +			"HANDOFF_MANIFEST":      {valueType: stringType},
 +			"HANDOFF_CONTROL_ADDR":  {valueType: stringType},
 +			"HANDOFF_CONTROL_TOKEN": {valueType: stringType, secret: true},
++			"WEBHOOK_OUTBOX_MAX_ROWS": {
++				valueType: intType, parsedIntValue: DefaultWebhookOutboxRows,
++				validator: validateWebhookRows,
++			},
++			"WEBHOOK_OUTBOX_CAPACITY_GATE": {
++				valueType: stringType, validator: validateCapacityGate,
++			},
 diff --git a/internal/config/parser.go b/internal/config/parser.go
-index 9859e41..0d5122e 100644
+index 9859e41..5fc646e 100644
 --- a/internal/config/parser.go
 +++ b/internal/config/parser.go
-@@ -54,0 +55,3 @@ func (c *configOptions) Validate() error {
+@@ -54,0 +55,6 @@ func (c *configOptions) Validate() error {
++	if c.WebhookCapacityEnabled() && !c.HasWebhookOutbox() {
++		return errors.New("webhook capacity controls require WEBHOOK_OUTBOX")
++	}
 +	if err := c.validateHandoff(); err != nil {
 +		return err
 +	}
+@@ -153 +159,5 @@ func (cp *configParser) parseLines(lines []string) error {
+-		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
++		key = strings.TrimSpace(key)
++		if (key == "WEBHOOK_OUTBOX_MAX_ROWS" || key == "WEBHOOK_OUTBOX_CAPACITY_GATE") && value != strings.TrimSpace(value) {
++			return fmt.Errorf("unexpected whitespace for key %s", key)
++		}
++		value = strings.TrimSpace(value)
+diff --git a/internal/config/webhook_capacity.go b/internal/config/webhook_capacity.go
+new file mode 100644
+index 0000000..f1cf713
+--- /dev/null
++++ b/internal/config/webhook_capacity.go
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: Apache-2.0
++package config
++
++import (
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++)
++
++const DefaultWebhookOutboxRows = 5000
++const MaxWebhookOutboxRows = 49152
++
++func validateWebhookRows(value string) error {
++	n, err := strconv.Atoi(value)
++	if err != nil || strconv.Itoa(n) != value || n < DefaultWebhookOutboxRows || n > MaxWebhookOutboxRows {
++		return errors.New("expected a decimal integer in [5000,49152]")
++	}
++	return nil
++}
++
++func validateCapacityGate(value string) error {
++	if !filepath.IsAbs(value) || filepath.Clean(value) != value || value == "/" || strings.ContainsAny(value, "\x00\r\n") {
++		return errors.New("expected a clean absolute file path")
++	}
++	return nil
++}
++
++// Explicit capacity settings opt in to early backpressure. With neither set
++// the original 5000-row transactional limit and consumer behavior are unchanged.
++func (c *configOptions) WebhookCapacityEnabled() bool {
++	return c != nil && (c.options["WEBHOOK_OUTBOX_MAX_ROWS"].rawValue != "" ||
++		c.options["WEBHOOK_OUTBOX_CAPACITY_GATE"].parsedStringValue != "")
++}
++
++func (c *configOptions) WebhookOutboxMaxRows() int64 {
++	if c == nil {
++		return DefaultWebhookOutboxRows
++	}
++	return int64(c.options["WEBHOOK_OUTBOX_MAX_ROWS"].parsedIntValue)
++}
++
++// WebhookCapacity checks a local, read-only directory mount on every admission.
++// The host replaces the file atomically. A grant is never cached. No certificate
++// is issued for old work, which may still finish after a new gate is installed.
++func (c *configOptions) WebhookCapacity() (produce, claim bool) {
++	if c == nil {
++		return true, true
++	}
++	path := c.options["WEBHOOK_OUTBOX_CAPACITY_GATE"].parsedStringValue
++	if path == "" {
++		return true, true
++	}
++	before, err := os.Lstat(path)
++	if err != nil || !before.Mode().IsRegular() || before.Mode().Perm()&0022 != 0 || before.Size() > 64 {
++		return false, false
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return false, false
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil || !os.SameFile(before, info) {
++		return false, false
++	}
++	data, err := io.ReadAll(io.LimitReader(file, 65))
++	if err != nil || int64(len(data)) != before.Size() {
++		return false, false
++	}
++	return capacityGrant(string(data), time.Now().Unix())
++}
++
++func capacityGrant(line string, now int64) (produce, claim bool) {
++	fields := strings.Split(line, " ")
++	if len(fields) != 3 || fields[0] != "v1" {
++		return false, false
++	}
++	ts, err := strconv.ParseInt(fields[1], 10, 64)
++	if err != nil || ts < now-90 || ts > now || strconv.FormatInt(ts, 10) != fields[1] {
++		return false, false
++	}
++	switch fields[2] {
++	case "open\n":
++		return true, true
++	case "drain\n":
++		return false, true
++	default:
++		return false, false
++	}
++}
+diff --git a/internal/config/webhook_capacity_test.go b/internal/config/webhook_capacity_test.go
+new file mode 100644
+index 0000000..b35da70
+--- /dev/null
++++ b/internal/config/webhook_capacity_test.go
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: Apache-2.0
++package config
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestWebhookCapacityConfiguration(t *testing.T) {
++	defaults := NewConfigOptions()
++	if defaults.WebhookOutboxMaxRows() != 5000 || defaults.WebhookCapacityEnabled() {
++		t.Fatal("default quota changed")
++	}
++	if open, claim := defaults.WebhookCapacity(); !open || !claim {
++		t.Fatal("default gate must be disabled")
++	}
++	for _, bad := range []string{"", " 5000", "5000 ", "4999", "-5000", "+5000", "05000", "49153", "abc", "99999999999999999999999999"} {
++		if NewConfigParser().parseLines([]string{"WEBHOOK_OUTBOX_MAX_ROWS=" + bad}) == nil {
++			t.Errorf("accepted invalid rows %q", bad)
++		}
++	}
++	for _, bad := range []string{"", "relative", "/", "/run/../gate", " /run/gate"} {
++		if NewConfigParser().parseLines([]string{"WEBHOOK_OUTBOX_CAPACITY_GATE=" + bad}) == nil {
++			t.Errorf("accepted invalid path %q", bad)
++		}
++	}
++	for _, n := range []int64{5000, 32768, 49152} {
++		p := NewConfigParser()
++		if err := p.parseLines([]string{fmt.Sprintf("WEBHOOK_OUTBOX_MAX_ROWS=%d", n)}); err != nil {
++			t.Fatal(err)
++		}
++		if p.options.Validate() == nil {
++			t.Fatal("capacity without outbox accepted")
++		}
++		if err := p.parseLines([]string{"WEBHOOK_OUTBOX=1", "WEBHOOK_OUTBOX_CONTRACT=audit"}); err != nil {
++			t.Fatal(err)
++		}
++		if err := p.options.Validate(); err != nil || !p.options.WebhookCapacityEnabled() || p.options.WebhookOutboxMaxRows() != n || p.options.HasHandoff() {
++			t.Fatal("outbox-only configuration", n, err)
++		}
++	}
++}
++
++func TestCapacityGrantsAreFiniteAndExact(t *testing.T) {
++	for _, tc := range []struct {
++		line        string
++		open, claim bool
++	}{
++		{"v1 1000 open\n", true, true}, {"v1 910 drain\n", false, true}, {"v1 909 open\n", false, false},
++		{"v1 1001 open\n", false, false}, {"v1 1000 closed\n", false, false},
++		{"v1 1000 open", false, false}, {"v2 1000 open\n", false, false},
++		{"v1 1000 open\nextra\n", false, false}, {"v1 +1000 open\n", false, false},
++		{"v1 1000  open\n", false, false}, {"v1 01000 open\n", false, false},
++	} {
++		if open, claim := capacityGrant(tc.line, 1000); open != tc.open || claim != tc.claim {
++			t.Errorf("grant %q returned %t %t", tc.line, open, claim)
++		}
++	}
++}
++
++func TestCapacityGateRereadsAtomicReplacement(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "gate")
++	p := NewConfigParser()
++	if err := p.parseLines([]string{"WEBHOOK_OUTBOX_CAPACITY_GATE=" + path}); err != nil {
++		t.Fatal(err)
++	}
++	check := func(o, c bool) {
++		t.Helper()
++		if open, claim := p.options.WebhookCapacity(); open != o || claim != c {
++			t.Fatalf("got %t %t, want %t %t", open, claim, o, c)
++		}
++	}
++	check(false, false)
++	replace := func(data string) {
++		t.Helper()
++		if err := os.WriteFile(path+".new", []byte(data), 0644); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Rename(path+".new", path); err != nil {
++			t.Fatal(err)
++		}
++	}
++	now := time.Now().Unix()
++	replace(fmt.Sprintf("v1 %d open\n", now))
++	check(true, true)
++	replace(fmt.Sprintf("v1 %d drain\n", now))
++	check(false, true)
++	replace(fmt.Sprintf("v1 %d open\n", now-100))
++	check(false, false)
++	replace(strings.Repeat("x", 65))
++	check(false, false)
++	replace(fmt.Sprintf("v1 %d open\n", now))
++	if err := os.Chmod(path, 0666); err != nil {
++		t.Fatal(err)
++	}
++	check(false, false)
++	if err := os.Chmod(path, 0644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(path, path+".target"); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(path+".target", path); err != nil {
++		t.Fatal(err)
++	}
++	check(false, false)
++}
 diff --git a/internal/database/handoff.go b/internal/database/handoff.go
 new file mode 100644
 index 0000000..7ffc62b
@@ -4406,10 +4640,10 @@ index 4ce7e43..b9e88a2 100644
 +	return handoffAdmission(store, rootMux)
 diff --git a/internal/integration/handoff.go b/internal/integration/handoff.go
 new file mode 100644
-index 0000000..73d5293
+index 0000000..4604823
 --- /dev/null
 +++ b/internal/integration/handoff.go
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,108 @@
 +// SPDX-License-Identifier: Apache-2.0
 +package integration
 +
@@ -4452,6 +4686,11 @@ index 0000000..73d5293
 +// successful caller response means preservation, not receiver/scoring success.
 +func StartSaveEntry(store *storage.Storage, entry *model.Entry, settings *model.Integration) error {
 +	if !config.Opts.HasHandoff() {
++		if settings != nil && settings.WebhookEnabled {
++			if err := store.CheckWebhookProduction(); err != nil {
++				return err
++			}
++		}
 +		go SendEntry(entry, settings)
 +		return nil
 +	}
@@ -4902,7 +5141,7 @@ index 873994a..514668b 100644
 +		return errors.New("untracked legacy webhook refused while durable handoff is enabled")
 +	}
 diff --git a/internal/reader/handler/handler.go b/internal/reader/handler/handler.go
-index 09ae115..c942514 100644
+index 09ae115..8d81175 100644
 --- a/internal/reader/handler/handler.go
 +++ b/internal/reader/handler/handler.go
 @@ -12,0 +13 @@ import (
@@ -4923,7 +5162,7 @@ index 09ae115..c942514 100644
 +	if lease != nil {
 +		defer handoff.FinishOnReturn(lease)
 +	}
-@@ -196,0 +212,23 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
+@@ -196,0 +212,26 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 +	lease, err := store.BeginHandoff("direct_refresh")
 +	if err != nil {
 +		return locale.NewLocalizedErrorWrapper(err, "error.database_error", err)
@@ -4947,17 +5186,50 @@ index 09ae115..c942514 100644
 +			}
 +		}()
 +	}
-@@ -359 +397,3 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
++	if err := store.CheckWebhookProduction(); err != nil {
++		return locale.NewLocalizedErrorWrapper(err, "error.database_error", err)
++	}
+@@ -341,0 +383,4 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
++			// Capacity is not a feed parse failure. Preserve the feed retry budget.
++			if errors.Is(storeErr, storage.ErrWebhookCapacity) {
++				return localizedError
++			}
+@@ -359 +404,3 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 -			go integration.PushEntries(originalFeed, newEntries, userIntegrations)
 +			if err := integration.StartPushEntries(originalFeed, newEntries, userIntegrations, nil); err != nil {
 +				return locale.NewLocalizedErrorWrapper(err, "error.database_error", err)
 +			}
+diff --git a/internal/storage/entry.go b/internal/storage/entry.go
+index 200f726..2830b46 100644
+--- a/internal/storage/entry.go
++++ b/internal/storage/entry.go
+@@ -81 +81,6 @@ func (s *Storage) UpdateEntryTitleAndContent(entry *model.Entry) error {
+-func (s *Storage) createEntry(tx entryTransaction, entry *model.Entry) error {
++func (s *Storage) createEntry(tx entryTransaction, entry *model.Entry, withOutbox bool) error {
++	if !withOutbox {
++		if err := checkUnmeteredEntry(tx); err != nil {
++			return err
++		}
++	}
+@@ -266 +271 @@ func (s *Storage) InsertEntryForFeed(userID, feedID int64, entry *model.Entry) (
+-		if err := s.createEntry(tx, entry); err != nil {
++		if err := s.createEntry(tx, entry, false); err != nil {
+@@ -342 +347 @@ func (s *Storage) RefreshFeedEntriesWithOutbox(userID, feedID int64, entries mod
+-			err = s.createEntry(tx, entry)
++			err = s.createEntry(tx, entry, prepare != nil)
+diff --git a/internal/storage/feed.go b/internal/storage/feed.go
+index de93a3e..aced471 100644
+--- a/internal/storage/feed.go
++++ b/internal/storage/feed.go
+@@ -312 +312 @@ func (s *Storage) CreateFeed(feed *model.Feed) error {
+-			if err := s.createEntry(tx, entry); err != nil {
++			if err := s.createEntry(tx, entry, false); err != nil {
 diff --git a/internal/storage/handoff.go b/internal/storage/handoff.go
 new file mode 100644
-index 0000000..274765b
+index 0000000..8f38aac
 --- /dev/null
 +++ b/internal/storage/handoff.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,104 @@
 +// SPDX-License-Identifier: Apache-2.0
 +package storage
 +
@@ -4976,6 +5248,16 @@ index 0000000..274765b
 +func (s *Storage) ConfigureHandoff(db *sql.DB) { s.handoffDB = db }
 +
 +func (s *Storage) BeginHandoff(source string) (*handoff.Lease, error) {
++	switch source {
++	case "scheduler", "create_feed_discovery", "create_feed", "manual_save":
++		if err := s.CheckWebhookProduction(); err != nil {
++			return nil, err
++		}
++	case "direct_refresh", "queued_refresh":
++		if open, _ := config.Opts.WebhookCapacity(); !open {
++			return nil, ErrWebhookCapacity
++		}
++	}
 +	if !config.Opts.HasHandoff() {
 +		return nil, nil
 +	}
@@ -5054,10 +5336,10 @@ index 0000000..274765b
 +}
 diff --git a/internal/storage/legacy_handoff.go b/internal/storage/legacy_handoff.go
 new file mode 100644
-index 0000000..ca7853b
+index 0000000..227bb48
 --- /dev/null
 +++ b/internal/storage/legacy_handoff.go
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,78 @@
 +// SPDX-License-Identifier: Apache-2.0
 +package storage
 +
@@ -5126,14 +5408,8 @@ index 0000000..ca7853b
 +	if !errors.Is(err, sql.ErrNoRows) {
 +		return err
 +	}
-+	var count, size int64
-+	err = tx.QueryRow(`SELECT count(*),COALESCE(sum(octet_length(body)+octet_length(target_url)+octet_length(contract)+1024),0)
-+ FROM (SELECT body,target_url,contract FROM webhook_outbox UNION ALL SELECT body,target_url,contract FROM webhook_legacy_originals) originals`).Scan(&count, &size)
-+	if err != nil {
++	if err := checkLockedWebhookQuota(tx, item); err != nil {
 +		return err
-+	}
-+	if count >= WebhookOutboxMaxRows || size+int64(len(item.Body)+len(item.URL)+len(item.Contract)+1024) > WebhookOutboxMaxBytes {
-+		return errors.New("legacy preservation: shared capacity exhausted")
 +	}
 +	_, err = tx.Exec(`INSERT INTO webhook_legacy_originals(delivery_id,body_sha256,event_type,user_id,feed_id,entry_id,target_url,signature,contract,body)
 + VALUES($1,$2,'save_entry',$3,$4,$5,$6,$7,$8,$9)`, item.DeliveryID, item.BodySHA256, userID, feedID, entryID, item.URL, item.Signature, item.Contract, item.Body)
@@ -5371,22 +5647,309 @@ index ffae969..ed7c521 100644
 @@ -19 +20 @@ func NewStorage(db *sql.DB) *Storage {
 -	return &Storage{db}
 +	return &Storage{db: db}
+diff --git a/internal/storage/webhook_capacity.go b/internal/storage/webhook_capacity.go
+new file mode 100644
+index 0000000..1ccd1f7
+--- /dev/null
++++ b/internal/storage/webhook_capacity.go
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: Apache-2.0
++package storage
++
++import (
++	"context"
++	"errors"
++	"time"
++
++	"miniflux.app/v2/internal/config"
++	"miniflux.app/v2/internal/model"
++)
++
++var ErrWebhookCapacity = errors.New("outbox: production paused by capacity gate")
++
++const webhookQuotaSQL = `SELECT count(*),COALESCE(sum(charge),0) FROM (
++ SELECT octet_length(body)+octet_length(target_url)+octet_length(contract)+1024 AS charge FROM webhook_outbox
++ UNION ALL SELECT octet_length(body)+octet_length(target_url)+octet_length(contract)+1024 AS charge FROM webhook_legacy_originals) AS originals`
++
++// Check the projected charge in the same transaction as the original insert.
++// Both original tables use the same transaction-scoped advisory lock. A nil
++// item is an early producer check, never permission to insert an original.
++func checkWebhookCapacity(count, size int64, item *model.DurableWebhook) error {
++	rows, capacity := config.Opts.WebhookOutboxMaxRows(), int64(WebhookOutboxMaxBytes)
++	if config.Opts.WebhookCapacityEnabled() {
++		rows, capacity = rows*9/10, capacity*9/10
++		if open, _ := config.Opts.WebhookCapacity(); !open {
++			return ErrWebhookCapacity
++		}
++	}
++	if count >= rows || size >= capacity {
++		return ErrWebhookCapacity
++	}
++	if item != nil && size+int64(len(item.Body)+len(item.URL)+len(item.Contract)+1024) > capacity {
++		return ErrWebhookCapacity
++	}
++	return nil
++}
++
++// Reject scheduler and queued/manual refreshes before network I/O. This hint
++// cannot authorize a commit; the locked check below is always authoritative.
++func (s *Storage) CheckWebhookProduction() error {
++	if !config.Opts.WebhookCapacityEnabled() {
++		return nil
++	}
++	if open, _ := config.Opts.WebhookCapacity(); !open {
++		return ErrWebhookCapacity
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	var count, size int64
++	if err := s.db.QueryRowContext(ctx, webhookQuotaSQL).Scan(&count, &size); err != nil {
++		return err
++	}
++	return checkWebhookCapacity(count, size, nil)
++}
++
++// New entries without an outbox (manual insertion or initial subscription)
++// must also stop. They consume no original bytes and grant no sender credit.
++func checkUnmeteredEntry(tx entryTransaction) error {
++	if !config.Opts.WebhookCapacityEnabled() {
++		return nil
++	}
++	if open, _ := config.Opts.WebhookCapacity(); !open {
++		return ErrWebhookCapacity
++	}
++	var locked bool
++	if err := tx.QueryRow(`SELECT pg_try_advisory_xact_lock(19500622)`).Scan(&locked); err != nil {
++		return err
++	}
++	if !locked {
++		return ErrWebhookOutboxBusy
++	}
++	return checkLockedWebhookQuota(tx, nil)
++}
++
++func checkLockedWebhookQuota(tx entryTransaction, item *model.DurableWebhook) error {
++	var count, size int64
++	if err := tx.QueryRow(webhookQuotaSQL).Scan(&count, &size); err != nil {
++		return err
++	}
++	return checkWebhookCapacity(count, size, item)
++}
+diff --git a/internal/storage/webhook_capacity_test.go b/internal/storage/webhook_capacity_test.go
+new file mode 100644
+index 0000000..877d3d0
+--- /dev/null
++++ b/internal/storage/webhook_capacity_test.go
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: Apache-2.0
++package storage
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"miniflux.app/v2/internal/config"
++	"miniflux.app/v2/internal/model"
++)
++
++func capacityTestGate(t *testing.T) func(string) {
++	t.Helper()
++	dir := t.TempDir()
++	file := filepath.Join(dir, "gate")
++	cfg := filepath.Join(dir, "config")
++	if err := os.WriteFile(cfg, []byte("WEBHOOK_OUTBOX=1\nWEBHOOK_OUTBOX_CONTRACT=audit\nWEBHOOK_OUTBOX_MAX_ROWS=49152\nHANDOFF_ENABLED=0\nWEBHOOK_OUTBOX_CAPACITY_GATE="+file+"\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	opts, err := config.NewConfigParser().ParseFile(cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := opts.Validate(); err != nil || opts.HasHandoff() {
++		t.Fatal("invalid capacity-only configuration", err)
++	}
++	old := config.Opts
++	config.Opts = opts
++	t.Cleanup(func() { config.Opts = old })
++	return func(mode string) {
++		t.Helper()
++		now := time.Now().Unix()
++		if mode == "stale" {
++			mode = "open"
++			now -= 120
++		}
++		if err := os.WriteFile(file+".new", []byte(fmt.Sprintf("v1 %d %s\n", now, mode)), 0644); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Rename(file+".new", file); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestCapacityGateDisabledHandoffStopsWritesBeforeCommit(t *testing.T) {
++	gate := capacityTestGate(t)
++	for _, mode := range []string{"missing", "closed", "drain", "stale", "invalid"} {
++		if mode != "missing" {
++			gate(mode)
++		}
++		t.Run(mode, func(t *testing.T) {
++			state := &outboxTestState{}
++			store := flowStore(t, state)
++			for _, source := range []string{"scheduler", "direct_refresh", "queued_refresh", "manual_save", "create_feed", "create_feed_discovery"} {
++				if _, err := store.BeginHandoff(source); !errors.Is(err, ErrWebhookCapacity) {
++					t.Fatalf("accepted %s: %v", source, err)
++				}
++			}
++			if _, err := store.BeginHandoff("cleanup"); err != nil {
++				t.Fatal("cleanup blocked", err)
++			}
++			rows, err := store.RefreshFeedEntriesWithOutbox(1, 2, model.Entries{flowEntry()}, false, flowPrepare)
++			if !errors.Is(err, ErrWebhookCapacity) || rows != nil || !strings.HasSuffix(strings.Join(state.events, ","), "quota_lock,rollback") {
++				t.Fatal("entry was not rolled back", err, state.events)
++			}
++			if mode != "drain" {
++				state.events = nil
++				claim, err := store.ClaimWebhook(context.Background())
++				if err != nil || claim != nil || len(state.events) != 0 {
++					t.Fatal("claim touched DB while closed", err, state.events)
++				}
++			}
++		})
++	}
++}
++
++func TestCapacityProjectedChargeAt90Percent(t *testing.T) {
++	gate := capacityTestGate(t)
++	gate("open")
++	item := &model.DurableWebhook{Body: []byte("abc"), URL: "url", Contract: "xyz"}
++	const rows = 49152 * 9 / 10
++	const size = WebhookOutboxMaxBytes * 9 / 10
++	if err := checkWebhookCapacity(rows-1, size-1024-9, item); err != nil {
++		t.Fatal("exact boundary", err)
++	}
++	if checkWebhookCapacity(rows, 0, item) == nil || checkWebhookCapacity(rows-1, size-1024-8, item) == nil ||
++		checkWebhookCapacity(rows, 0, nil) == nil || checkWebhookCapacity(49152, 0, item) == nil {
++		t.Fatal("quota bypass")
++	}
++}
++
++func TestPostgresCapacityStopPreservesAttemptsAndCleanup(t *testing.T) {
++	store, _, prepare := realOutboxStore(t)
++	gate := capacityTestGate(t)
++	ctx := context.Background()
++	gate("open")
++	if _, err := store.RefreshFeedEntriesWithOutbox(1, 1, model.Entries{realEntry("a"), realEntry("b")}, false, prepare); err != nil {
++		t.Fatal(err)
++	}
++	// Stop after a refresh began and before the original insert.
++	blocked := func(e *model.Entry) (*model.DurableWebhook, error) { gate("closed"); return prepare(e) }
++	if _, err := store.RefreshFeedEntriesWithOutbox(1, 1, model.Entries{realEntry("c")}, false, blocked); !errors.Is(err, ErrWebhookCapacity) {
++		t.Fatal("gate change ignored", err)
++	}
++	if _, err := store.InsertEntryForFeed(1, 1, realEntry("manual")); !errors.Is(err, ErrWebhookCapacity) {
++		t.Fatal("manual gate", err)
++	}
++	if err := store.PreserveLegacyWebhook(legacyOriginal(7), 1, 1, 7); !errors.Is(err, ErrWebhookCapacity) {
++		t.Fatal("legacy gate", err)
++	}
++	if ready, err := store.HasWebhookOutboxWork(ctx, true); err != nil || ready {
++		t.Fatal("closed polling", ready, err)
++	}
++	if _, err := store.db.Exec(`INSERT INTO webhook_outbox(delivery_id,body_sha256,user_id,feed_id,entry_id,target_url,signature,contract,body,state,acked_at)
++    SELECT encode(sha256('old'::bytea),'hex'),encode(sha256('old'::bytea),'hex'),1,1,-1,'https://receiver.invalid',repeat('a',64),'audit','old'::bytea,'acked',now()-interval '8 days'`); err != nil {
++		t.Fatal(err)
++	}
++	if ready, err := store.HasWebhookOutboxWork(ctx, true); err != nil || !ready {
++		t.Fatal("cleanup suppressed", ready, err)
++	}
++	if err := store.CleanupWebhookReceipts(ctx); err != nil {
++		t.Fatal(err)
++	}
++	gate("drain")
++	claim, err := store.ClaimWebhook(ctx)
++	if err != nil || claim == nil {
++		t.Fatal("drain blocked", err)
++	}
++	gate("stale")
++	if err := store.FinishWebhook(ctx, claim, true, false); err != nil {
++		t.Fatal("cannot finish an admitted delivery", err)
++	}
++	if claim, err := store.ClaimWebhook(ctx); err != nil || claim != nil {
++		t.Fatal("stale allowed claim", err)
++	}
++	if e, o := realCounts(t, store); e != 2 || o != 2 || legacyCount(t, store) != 0 {
++		t.Fatal("atomicity or cleanup", e, o)
++	}
++	var attempts, acked, pending int
++	if err := store.db.QueryRow(`SELECT sum(attempts),count(*) FILTER (WHERE state='acked'),count(*) FILTER (WHERE state='pending') FROM webhook_outbox`).Scan(&attempts, &acked, &pending); err != nil || attempts != 1 || acked != 1 || pending != 1 {
++		t.Fatal("wrong post-stop inventory", err, attempts, acked, pending)
++	}
++}
++
++func TestPostgresCapacityExpandedLimitIncludesLegacyOriginals(t *testing.T) {
++	store, _, prepare := realOutboxStore(t)
++	gate := capacityTestGate(t)
++	gate("open")
++	if _, err := store.db.Exec(`INSERT INTO webhook_outbox(delivery_id,body_sha256,user_id,feed_id,entry_id,target_url,signature,contract,body)
++        SELECT encode(sha256(i::text::bytea),'hex'),encode(sha256(i::text::bytea),'hex'),1,1,-i,'https://receiver.invalid',repeat('a',64),'audit',i::text::bytea FROM generate_series(1,44234) i`); err != nil {
++		t.Fatal(err)
++	}
++	if err := store.PreserveLegacyWebhook(legacyOriginal(7), 1, 1, 7); err != nil {
++		t.Fatal("expanded legacy limit", err)
++	}
++	if _, err := store.RefreshFeedEntriesWithOutbox(1, 1, model.Entries{realEntry("last")}, false, prepare); err != nil {
++		t.Fatal("expanded entry limit", err)
++	}
++	if _, err := store.BeginHandoff("scheduler"); !errors.Is(err, ErrWebhookCapacity) {
++		t.Fatal("preflight", err)
++	}
++	if _, err := store.RefreshFeedEntriesWithOutbox(1, 1, model.Entries{realEntry("blocked")}, false, prepare); !errors.Is(err, ErrWebhookCapacity) {
++		t.Fatal("entry limit", err)
++	}
++	if err := store.PreserveLegacyWebhook(legacyOriginal(8), 1, 1, 8); !errors.Is(err, ErrWebhookCapacity) {
++		t.Fatal("legacy limit", err)
++	}
++	if e, o := realCounts(t, store); e != 1 || o != 44235 || legacyCount(t, store) != 1 {
++		t.Fatal("shared quota", e, o)
++	}
++}
 diff --git a/internal/storage/webhook_outbox.go b/internal/storage/webhook_outbox.go
-index 7fd5d78..83eb530 100644
+index 7fd5d78..cd17b16 100644
 --- a/internal/storage/webhook_outbox.go
 +++ b/internal/storage/webhook_outbox.go
-@@ -86 +86,4 @@ func (s *Storage) enqueueWebhook(tx entryTransaction, item *model.DurableWebhook
+@@ -10,0 +11 @@ import (
++	"miniflux.app/v2/internal/config"
+@@ -15 +16 @@ import (
+-const WebhookOutboxMaxRows = 5000
++const WebhookOutboxMaxRows = config.DefaultWebhookOutboxRows
+@@ -85,2 +86 @@ func (s *Storage) enqueueWebhook(tx entryTransaction, item *model.DurableWebhook
+-	var count, size int64
 -	if err := tx.QueryRow(`SELECT count(*),COALESCE(sum(octet_length(body)+octet_length(target_url)+octet_length(contract)+1024),0) FROM webhook_outbox`).Scan(&count, &size); err != nil {
-+	quotaSQL := `SELECT count(*),COALESCE(sum(charge),0) FROM (
-+		 SELECT octet_length(body)+octet_length(target_url)+octet_length(contract)+1024 AS charge FROM webhook_outbox
-+		 UNION ALL SELECT octet_length(body)+octet_length(target_url)+octet_length(contract)+1024 AS charge FROM webhook_legacy_originals) AS originals`
-+	if err := tx.QueryRow(quotaSQL).Scan(&count, &size); err != nil {
-@@ -96,0 +100,14 @@ func (s *Storage) enqueueWebhook(tx entryTransaction, item *model.DurableWebhook
++	if err := checkLockedWebhookQuota(tx, item); err != nil {
+@@ -89,3 +88,0 @@ func (s *Storage) enqueueWebhook(tx entryTransaction, item *model.DurableWebhook
+-	if count >= WebhookOutboxMaxRows || size+int64(len(item.Body)+len(item.URL)+len(item.Contract)+1024) > WebhookOutboxMaxBytes {
+-		return errors.New("outbox: capacity exceeded; new entry transaction rolled back")
+-	}
+@@ -96,0 +94,22 @@ func (s *Storage) enqueueWebhook(tx entryTransaction, item *model.DurableWebhook
 +// HasWebhookOutboxWork is only a read-only polling hint, NEVER a drain proof.
 +// A missed concurrent insert is checked next tick. Actual claim and cleanup
 +// still require admission, so an empty poll does not exhaust retained leases.
 +func (s *Storage) HasWebhookOutboxWork(ctx context.Context, includeCleanup bool) (bool, error) {
 +	var exists bool
++	if _, claim := config.Opts.WebhookCapacity(); !claim {
++		if !includeCleanup {
++			return false, nil
++		}
++		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM webhook_outbox
++          WHERE state='acked' AND acked_at<now()-interval '7 days')`).Scan(&exists)
++		return exists, err
++	}
 +	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM webhook_outbox WHERE
 +	 (state IN ('pending','inflight') AND (lease_until IS NULL OR lease_until<now())
 +	  AND (attempts>=20 OR created_at<now()-interval '7 days'))
@@ -5396,6 +5959,15 @@ index 7fd5d78..83eb530 100644
 +	return exists, err
 +}
 +
+@@ -99,0 +119,3 @@ func (s *Storage) ClaimWebhook(ctx context.Context) (*model.WebhookOutboxClaim,
++	if _, claim := config.Opts.WebhookCapacity(); !claim {
++		return nil, nil
++	}
+@@ -135,0 +158,4 @@ func (s *Storage) ClaimWebhook(ctx context.Context) (*model.WebhookOutboxClaim,
++	// A slow claim must roll back the attempt if permission expired while waiting.
++	if _, allowed := config.Opts.WebhookCapacity(); !allowed {
++		return nil, nil
++	}
 diff --git a/internal/ui/category_refresh.go b/internal/ui/category_refresh.go
 index 5387f15..c899a53 100644
 --- a/internal/ui/category_refresh.go
