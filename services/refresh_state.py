@@ -1,9 +1,76 @@
-"""Refresh readiness predicates shared by the writer and read models."""
+"""Refresh readiness predicates and shared refresh-status state."""
 
 from __future__ import annotations
 
 import json
+import logging
+import threading
 import time
+
+logger = logging.getLogger(__name__)
+
+_REFRESH_STATUS_KEY = "refresh-status"
+_REFRESH_STATUS_TTL_SECONDS = 3600
+
+# Process-local refresh ownership. The cross-process status is mirrored in the
+# shared cache with the same TTL and best-effort exception handling.
+_refresh_state_lock = threading.Lock()
+_refresh_running = False
+
+
+def is_refresh_job_running() -> bool:
+    with _refresh_state_lock:
+        local_running = _refresh_running
+    if local_running:
+        return True
+    try:
+        from services.shared_cache import get_shared_json
+
+        shared = get_shared_json(_REFRESH_STATUS_KEY)
+        return bool(shared and shared.get("running") is True)
+    except Exception as e:
+        # 读不到共享状态时按「未运行」处理（保守、只影响展示与监控），
+        # 但必须留痕，否则缓存故障会伪装成正常的空闲状态。
+        logger.warning(
+            "[refresh] shared refresh status unreadable: %s", str(e)[:160]
+        )
+        return False
+
+
+def set_refresh_running(val: bool) -> None:
+    global _refresh_running
+    with _refresh_state_lock:
+        _refresh_running = val
+    try:
+        from services.shared_cache import set_shared_json
+
+        set_shared_json(
+            _REFRESH_STATUS_KEY,
+            {"running": bool(val), "updated_at": time.time()},
+            _REFRESH_STATUS_TTL_SECONDS,
+        )
+    except Exception:
+        logger.debug("Could not update shared refresh status", exc_info=True)
+
+
+def try_acquire_refresh_lock() -> bool:
+    """原子尝试获取 refresh 锁，返回是否成功。"""
+    global _refresh_running
+    with _refresh_state_lock:
+        if _refresh_running:
+            return False
+        _refresh_running = True
+    try:
+        from services.shared_cache import set_shared_json
+
+        set_shared_json(
+            _REFRESH_STATUS_KEY,
+            {"running": True, "updated_at": time.time()},
+            _REFRESH_STATUS_TTL_SECONDS,
+        )
+    except Exception:
+        logger.debug("Could not update shared refresh status", exc_info=True)
+    return True
 
 
 def rss_overflow_sampling_enabled(config: dict | None) -> bool:

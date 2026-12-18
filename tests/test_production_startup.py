@@ -172,10 +172,10 @@ def test_replacement_requires_dead_owner_and_exact_original_then_only_once(start
 def test_worker_entry_returns_closed_without_starting_business(started, monkeypatch):
     import worker_main
     started["process"]["pid"] = 1
-    from routes import shared
+    import core.config as config_module
     from services import shared_cache
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
-    monkeypatch.setattr(shared, "_security_cfg", lambda: {"api_key": "synthetic"})
+    monkeypatch.setattr(config_module, "security_cfg", lambda: {"api_key": "synthetic"})
     monkeypatch.setattr(shared_cache, "redis_ping", lambda: pytest.fail("closed worker touched Redis"))
     monkeypatch.setattr(worker_main, "_bootstrap_dashboard_publication", lambda: pytest.fail("closed worker bootstrapped"))
     monkeypatch.setattr(worker_main, "_retry_pending_dashboard_publication", lambda: pytest.fail("closed worker retried"))

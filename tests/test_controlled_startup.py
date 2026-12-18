@@ -294,8 +294,9 @@ def test_production_cli_rejected_before_reading_any_input(tmp_path):
 def run_worker_frozen(monkeypatch):
     """Exercise real worker main; only external Redis/threads are synthetic."""
     from types import SimpleNamespace
+    import core.config as config_module
+    import db.database as database_module
     import worker_main
-    import routes.shared as shared
     from services import webhook_queue as webhook
     from services import market_quotes
     import services.shared_cache as cache
@@ -309,8 +310,8 @@ def run_worker_frozen(monkeypatch):
             return None
     live = SimpleNamespace(is_alive=lambda: True)
     observations = []
-    monkeypatch.setattr(shared, "init_db", lambda: pytest.fail("worker reran initializer"))
-    monkeypatch.setattr(shared, "_security_cfg", lambda: {"api_key": "synthetic-key"})
+    monkeypatch.setattr(database_module, "init_db", lambda: pytest.fail("worker reran initializer"))
+    monkeypatch.setattr(config_module, "security_cfg", lambda: {"api_key": "synthetic-key"})
     monkeypatch.setattr(cache, "process_role", lambda: "worker")
     monkeypatch.setattr(cache, "redis_enabled", lambda: True)
     monkeypatch.setattr(cache, "redis_ping", lambda: True)

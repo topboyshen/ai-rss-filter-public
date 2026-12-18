@@ -61,16 +61,16 @@ def initial_delay_seconds() -> int:
 
 
 def _refresh_running() -> bool:
-    from routes.shared import is_refresh_job_running
+    from services.refresh_state import is_refresh_job_running
 
     return is_refresh_job_running()
 
 
 def _resolve_cfg():
+    from core.config import cfg
     from core.user_feedback import resolve_scoring_contract
-    from routes.shared import _cfg
 
-    return resolve_scoring_contract(_cfg(), register_snapshot=False)
+    return resolve_scoring_contract(cfg(), register_snapshot=False)
 
 
 def _run_batch(cfg):
@@ -116,11 +116,11 @@ def _drain_article_notifications(cfg):
 
 
 def _retry_article_notifications():
-    from routes.shared import _cfg
+    from core.config import cfg
 
-    cfg = _cfg()
-    if cfg.get("telegram", {}).get("enabled"):
-        _drain_article_notifications(cfg)
+    current = cfg()
+    if current.get("telegram", {}).get("enabled"):
+        _drain_article_notifications(current)
 
 
 def _loop(stop: threading.Event, *, run_once_fn=None) -> None:

@@ -7,7 +7,7 @@ import pytest
 
 from db import database
 from routes import feed_routes, shared
-from services import shared_cache
+from services import refresh_state, shared_cache
 
 FEED = "https://subscription.example.invalid/rss"
 ARTICLE = "https://subscription.example.invalid/articles/synthetic"
@@ -22,7 +22,7 @@ def subscription(isolate_ai_filter_db, monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", reject_network)
     monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
     monkeypatch.setattr(shared_cache, "_REDIS_URL", "")
-    monkeypatch.setattr(shared, "_refresh_running", False)
+    monkeypatch.setattr(refresh_state, "_refresh_running", False)
     monkeypatch.setattr(feed_routes, "validate_target_url", lambda *_: (True, ""))
     cfg = {
         "threshold": {"pass": 7.0},
