@@ -24,7 +24,7 @@ from services.webhook_tasks import (
     _BATCH_DEADLINE_PROGRESS, _DELIVERY_CONTRACT_CHANGED, _SCORE_TRANSPORT_RETRY, _WEBHOOK_PARTIAL,
     _is_sqlite_locked, _SQLITE_LOCKED, _ScoreBudgetRetry, _SCORE_BUDGET_RETRY,
 )
-from services.webhook_receipts import ReceiptError, ReceiptStore, public_record
+from services.webhook_receipts import ReceiptConflict, ReceiptError, ReceiptStore, public_record
 from services import webhook_receipts as receipt_storage
 from services.admission_fence import (
     AdmissionClosed, admission, current_kind, guarded, reserve_lease,
@@ -619,6 +619,16 @@ def _public_delivery(directory: Path, record: dict) -> dict:
     return result
 
 
+def archive_completed_receipts(*, batch_size: int = 32) -> dict:
+    """Archive a single bounded batch. Failures must reach the scheduler."""
+    from services import webhook_receipt_archive as archive
+
+    if not archive.enabled():
+        return {"enabled": False, "archived": 0}
+    with _locked_spool() as directory:
+        return archive.archive_locked(_receipt_store(directory), batch_size)
+
+
 def lookup_delivery_receipt(body: bytes) -> dict | None:
     """Look up a signed delivery by its original bytes under the spool lock."""
     with _locked_spool() as directory:
@@ -635,11 +645,30 @@ def _persist_webhook_delivery(task: dict, body: bytes) -> tuple[str, dict]:
     return result
 
 
+def _legacy_published_at_projection(old_task: dict, new_task: dict) -> bool:
+    """Only allow the known historical drift: old tasks omitted published_at."""
+    if not (isinstance(old_task, dict) and isinstance(new_task, dict)
+            and set(old_task) == set(new_task) == {"feed_url", "entries"}
+            and old_task.get("feed_url") == new_task.get("feed_url")):
+        return False
+    old_entries, new_entries = old_task.get("entries"), new_task.get("entries")
+    if not (isinstance(old_entries, list) and isinstance(new_entries, list)
+            and len(old_entries) == len(new_entries) and old_entries):
+        return False
+    for old, new in zip(old_entries, new_entries):
+        if not (isinstance(old, dict) and isinstance(new, dict)
+                and set(old) == {"title", "url", "content"}
+                and set(new) == {"title", "url", "content", "published_at"}
+                and all(old[key] == new[key] for key in old)):
+            return False
+    return True
+
+
 @guarded("persist_delivery_locked", kind="inherit")
 def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[str, dict]:
     """Shared durable path; caller holds the real admission AND spool locks."""
-    digest = _task_digest(task)
     store = _receipt_store(directory)
+    digest = _task_digest(task)
     existing, usage = store.find_task_with_usage(digest)
     if existing:
         receipt, _ = store.accept(body, task, strategy=existing["accepted_strategy"], revision=existing["accepted_revision"])
@@ -659,6 +688,23 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
         return "duplicate", _public_delivery(directory, receipt)
     if digest in _load_receipts_unlocked(directory):
         raise ValueError("legacy completion cannot prove durable delivery")
+    # Exact original-body replay of a historical receipt must return its
+    # durable duplicate even when the stored task predates published_at
+    # persistence. Other normalization conflicts remain fail-closed.
+    delivery_id = hashlib.sha256(body).hexdigest()
+    previous = store.load(delivery_id)
+    if previous is not None:
+        expected_body = base64.b64encode(body).decode("ascii")
+        if previous["raw_body_b64"] != expected_body:
+            raise ReceiptConflict("duplicate delivery raw body mismatch")
+        if _task_digest(task) != previous["task_digest"]:
+            try:
+                normalized = webhook_tasks.normalize_webhook_delivery(body)
+            except Exception as exc:
+                raise ReceiptConflict("duplicate delivery identity mismatch") from exc
+            if normalized != task or not _legacy_published_at_projection(previous["task"], task):
+                raise ReceiptConflict("duplicate delivery identity mismatch")
+        return "duplicate", _public_delivery(directory, previous)
     if _active_task_count_unlocked(directory) >= _webhook_spool_max_tasks:
         raise OSError("delivery queue is full")
     envelope = _new_spool_envelope(task, digest)
