@@ -1936,6 +1936,74 @@ def check_web_ingress(settings: Settings, _now: int) -> CheckResult:
         return CheckResult("web_ingress", False, type(exc).__name__)
 
 
+def check_handoff_capacity(_settings: Settings, now: int) -> CheckResult:
+    """Read the aggregate interlock heartbeat. Never authorize or operate the gate."""
+    name = "handoff_capacity"
+    path = Path("/var/lib/ai-filter-capacity/private/status.json")
+    try:
+        if not _is_private_file(path) or path.stat().st_size > 65536:
+            raise ValueError()
+        record = json.loads(path.read_bytes())
+        level = record["level"]
+        reasons = record["reasons"]
+        held_approved = record["held_approved"]
+        held_new = record["held_new"]
+        quarantine_ok = record["held_quarantine_ok"]
+        quarantine_sha = record["held_quarantine_sha256"]
+        if (type(record["sampled_at"]) is not int or not -30 <= now - record["sampled_at"] <= 90
+                or level not in ("STOP", "CRIT", "WARN", "OK")
+                or record["gate"] not in ("open", "closed", "drain")
+                or not isinstance(reasons, list) or len(reasons) > 32
+                or not all(isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9_]{1,48}", item) for item in reasons)
+                or type(held_approved) is not int or held_approved < 0
+                or type(held_new) is not int or held_new < 0
+                or type(quarantine_ok) is not bool
+                or not isinstance(quarantine_sha, str)
+                or (quarantine_sha and not re.fullmatch(r"[0-9a-f]{64}", quarantine_sha))):
+            raise ValueError()
+        if quarantine_ok and (not quarantine_sha or held_new != 0):
+            raise ValueError()
+        detail = " ".join([level, record["gate"],
+                           f"held_approved={held_approved}", f"held_new={held_new}", *reasons])
+        return CheckResult(name, level == "OK", detail, warning=level == "WARN")
+    except (OSError, KeyError, TypeError, ValueError):
+        return CheckResult(name, False, "capacity heartbeat missing, invalid or stale")
+
+
+def check_restore_gate(_settings: Settings, now: int) -> CheckResult:
+    """Read the staged-recovery controller state. Never operates feeds or gates."""
+    name = "restore_gate"
+    path = Path("/var/lib/ai-filter-restore/state.json")
+    try:
+        if not _is_private_file(path) or path.stat().st_size > 262144:
+            raise ValueError()
+        record = json.loads(path.read_bytes())
+        if record.get("schema") != "ai-filter-staged-restore-v1":
+            raise ValueError()
+        status = record["status"]
+        stage = record["stage"]
+        if type(stage) is not int or not 1 <= stage <= 4:
+            raise ValueError()
+        if status == "stopped":
+            reason = record["stop_reason"]
+            if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", reason):
+                raise ValueError()
+            return CheckResult(name, False, f"restore stopped stage={stage} reason={reason}")
+        if status == "complete":
+            return CheckResult(name, True, f"restore complete stage={stage}")
+        if status != "observing":
+            raise ValueError()
+        last_check = record["last_check_at"]
+        feeds = record["enabled_feeds"]
+        if (type(last_check) is not int or not -30 <= now - last_check <= 120
+                or not isinstance(feeds, list) or not 1 <= len(feeds) <= 4096
+                or not all(type(item) is int and 1 <= item <= 10**9 for item in feeds)):
+            raise ValueError()
+        return CheckResult(name, True, f"restore observing stage={stage} feeds={len(feeds)}")
+    except (OSError, KeyError, TypeError, ValueError):
+        return CheckResult(name, False, "restore gate heartbeat missing, invalid or stale")
+
+
 CHECKS: tuple[Callable[[Settings, int], CheckResult], ...] = (
     check_metrics,
     check_notification_transport,
@@ -1993,6 +2061,10 @@ def evaluate(settings: Settings, now: int) -> list[CheckResult]:
                 result.evidence_present,
             )
         )
+    if Path(__file__).name == "ai-filter-ops-check" and Path("/etc/ai-filter/handoff-capacity.json").exists():
+        results.append(check_handoff_capacity(settings, now))
+    if Path(__file__).name == "ai-filter-ops-check" and Path("/etc/ai-filter/staged-restore.json").exists():
+        results.append(check_restore_gate(settings, now))
     return results
 
 

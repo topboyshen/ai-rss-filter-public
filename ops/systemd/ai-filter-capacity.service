@@ -1,0 +1,27 @@
+[Unit]
+Description=AI Filter webhook capacity and producer interlock
+After=docker.service
+Wants=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3.11 -I -B /usr/local/libexec/ai-filter/handoff_capacity.py --watch
+Restart=always
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ai-filter-capacity
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+MemoryMax=192M
+CPUQuota=30%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

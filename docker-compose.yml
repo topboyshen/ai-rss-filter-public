@@ -97,6 +97,7 @@ services:
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       REDIS_URL: redis://redis:6379/0
       WEBHOOK_SPOOL_DIR: /app/data/webhook_spool
+      WEBHOOK_RECEIPT_ARCHIVE: "1"
       JIN10_SOURCE_URL: http://rsshub:1200/jin10
       # Rate limiting is process-local; keep one Web process unless its state
       # is moved to Redis.
@@ -213,6 +214,7 @@ services:
       AI_FILTER_SESSION_SECRET: ""
       REDIS_URL: redis://redis:6379/0
       WEBHOOK_SPOOL_DIR: /app/data/webhook_spool
+      WEBHOOK_RECEIPT_ARCHIVE: "1"
       AI_FILTER_REFRESH_LOCK: /app/data/.refresh-execution.lock
       # Read-only Quant context crosses only the host-side private tunnel.
       # The Bearer credential is a worker-only Docker secret, never .env.
