@@ -110,6 +110,20 @@ def test_disabled_config_silences_everything():
 def test_settings_merge_ignores_unknown_keys():
     s = cva.settings({"call_volume_alerts": {"ratio": 2.0, "bogus": 1}})
     assert s["ratio"] == 2.0 and "bogus" not in s
+    assert cva.settings({"call_volume_alerts": {"volume_alert_enabled": False}})["volume_alert_enabled"] is False
+
+
+def test_volume_alert_can_be_paused_while_other_alerts_stay_active():
+    counts = week(100, 1000)
+    first = (TARGET - 24 * 7) * H
+    paused = opts(volume_alert_enabled=False)
+    active = opts(volume_alert_enabled=True)
+    assert cva.evaluate(rows_for(counts), first, NOW, active)["volume_alert"] is True
+    result = cva.evaluate(rows_for(counts), first, NOW, paused, dlq_new=1)
+    assert result["volume_alert"] is False
+    assert result["dlq_new_alert"] is True
+    assert cva.evaluate(rows_for(counts), first, NOW, {**paused, "max_cost_per_hour": 0.5})["cost_alert"] is True
+    assert cva.evaluate(rows_for(counts), first, NOW, {**paused, "max_tokens_per_hour": 50_000})["token_alert"] is True
 
 
 # --- dead letters -----------------------------------------------------------
@@ -195,6 +209,13 @@ def test_collect_reads_llm_call_logs_through_the_timestamp_index(db, tmp_path):
             "EXPLAIN QUERY PLAN SELECT timestamp / 3600 AS h, COUNT(*) FROM llm_call_logs "
             "WHERE timestamp >= ? AND timestamp < ? GROUP BY h", (0, 1)))
     assert "USING INDEX" in plan or "USING COVERING INDEX" in plan
+
+
+def test_collect_volume_alert_pause_config_plumbing(db, tmp_path):
+    _insert(db, week(20, 61))
+    result = cva.collect({"call_volume_alerts": {"volume_alert_enabled": False}},
+                         now=NOW, connect=db.get_connection, dead_letter_dir=tmp_path / "dl")
+    assert result["volume_alert"] is False and result["baseline"] == 20.0
 
 
 def test_prometheus_lines_export_alert_gauges(db, tmp_path):

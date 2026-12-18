@@ -18,7 +18,10 @@ records one row per physical model request) feeds three signals:
   letters cannot keep the alarm permanently on.
 
 Configuration (all optional) lives under ``call_volume_alerts`` in the config;
-it is not part of the scoring strategy fingerprint.
+it is not part of the scoring strategy fingerprint. ``enabled`` gates every
+alert; ``volume_alert_enabled`` (default true) only gates call-volume alerts so
+operators can suppress expected volume shifts during a planned budget hiatus or
+controlled intake pause while keeping cost, token, and new-dead-letter alerts.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from services.worker_health import _spool_dir, dead_letter_kind
 HOUR = 3600
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
+    "volume_alert_enabled": True,
     "ratio": 1.5,
     "min_calls": 20,
     "baseline_days": 7,
@@ -114,6 +118,7 @@ def evaluate(
     ratio = float(opts["ratio"])
     volume_alert = bool(
         opts.get("enabled", True)
+        and opts.get("volume_alert_enabled", True)
         and baseline is not None
         and observed >= float(opts["min_calls"])
         and observed > ratio * baseline
