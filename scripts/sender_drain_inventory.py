@@ -17,8 +17,8 @@ from services.sender_drain_contract import (IDENTITY_KEYS, MAX_BODY_BYTES, MAX_M
 IDENTITY_SQL = capacity.PG_IDENTITY_SQL + """, 'handoff_state'::regclass::oid::bigint,
  'handoff_operations'::regclass::oid::bigint, 'handoff_leases'::regclass::oid::bigint,
  (SELECT CASE version COLLATE "C" WHEN '134' THEN 134 WHEN '135' THEN 135 ELSE NULL END FROM schema_version), current_user, session_user"""
-ROWS_SQL = """SELECT delivery_id,body_sha256,body,target_url,signature,contract,user_id,feed_id,entry_id,state,attempts
- FROM webhook_outbox WHERE state IN ('pending','inflight') ORDER BY delivery_id LIMIT 5001"""
+ROWS_SQL = f"""SELECT delivery_id,body_sha256,body,target_url,signature,contract,user_id,feed_id,entry_id,state,attempts
+ FROM webhook_outbox WHERE state IN ('pending','inflight') ORDER BY delivery_id LIMIT {capacity.SENDER_ROWS + 1}"""
 
 
 def stable_inventory(value):
@@ -153,6 +153,9 @@ def freeze_bundle(connect, dsn, expected, binding, receipt, window, root, *, tra
             budget = _read_gate(cursor, receipt)
             cursor.execute(capacity.PG_SAMPLE_SQL)
             summary = {**capacity._postgres_counts(cursor.fetchall()), "database_identity": actual, "read_only_transaction": True}
+            # A larger ACK inventory never grants more first-pass drain leases.
+            required = 2 * (summary["states"]["pending"] + summary["states"]["inflight"])
+            require(required <= budget["remaining"], "insufficient worst-case first-pass lease capacity; abort window")
             cursor.execute(ROWS_SQL)
             entries = []
             for values in cursor:
