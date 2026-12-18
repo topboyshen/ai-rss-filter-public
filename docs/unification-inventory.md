@@ -3,7 +3,7 @@
 公开版从经过审查的源码快照开始，和历史仓库没有共同的 Git 祖先。
 本清单按功能核对旧主线、未合并实验和部署候选。文件名变化不能单独证明功能缺失。
 源码整合、发布验证和线上切换分别记录。
-[历史实验参考资料](archive/legacy-experiments/README.md)保留评分影子队列、回放告警和一财探针的脱敏源码。
+[历史实验索引](archive/legacy-experiments/README.md)只保留固定提交 `1740aeb0d8465c514bd3e1c8976ad39e508be8fb` 的说明；原目录中的评分影子队列、回放告警和一财探针脱敏文本已于 2026-12-19 退役并从主线移除。
 
 ## 旧主线与实验
 
@@ -13,9 +13,9 @@
 | 未来价格与报告分页 | 价格修订和当前指针在 `db/database.py`，回测读取在 `db/backtest_queries.py`。`tests/test_event_report_paging.py` 共用日报和周报用例，检查排序、跨页遗漏和非法页码。 |
 | 评分提示、首次拒收与投递 | `core/prompts.py` 负责解析提示。`services/first_rejection_retention.py` 保留首次拒收证据。`tests/test_webhook_receipt_fresh_read.py` 回归回执读取。旧的单次 CI 诊断和上传实验不随应用发布。 |
 | 标题提及与历史更正 | `services/news_mentions.py` 处理标题提及。更正工具在 `ops/correct_event_mapping.py`。公开测试使用合成清单，实际更正审批留在受控环境。 |
-| 评分影子实验 | `core/scoring_v3/` 仅保留离线规则引擎。用合成响应验证评分契约、阈值和复核规则。未接入线上模型、影子队列或结果表。 |
+| 评分影子实验 | 离线评分 V3 引擎已于 2026-12-19 退役；最后可运行版本为提交 `1740aeb0d8465c514bd3e1c8976ad39e508be8fb`（当时 24 项引擎测试通过）。现行评分主链、策略指纹和结果表不受影响。 |
 | 事件回放观测实验 | `services/event_replay_observability.py` 提供只读快照，分别统计映射与相似关系的积压量、最早等待时间及账本覆盖情况。读取失败时标记不可用。历史实验的页面和告警未整体移入。 |
-| 已移除的工具 | 旧分类器样例、未注册的反馈路由和一次性 PostgreSQL 迁移脚本已从公开主线移除。人工反馈逻辑见 `core/user_feedback.py`。 |
+| 已移除的工具 | 旧分类器样例、未注册的反馈路由、一次性 PostgreSQL 迁移脚本，以及 RSSHub 旧镜像复现、兼容 HTTP 和 Miniflux 身份迁移的离线诊断脚本（`repro_rsshub_36kr.py`、`check_rsshub_compat_http.py`、`check_miniflux_rsshub_identity.py`）均已从公开主线移除；诊断脚本最后版本为提交 `1740aeb0d8465c514bd3e1c8976ad39e508be8fb`。现行兼容性由 `deploy/rsshub-compat/`、`tests/test_rsshub_compat_build.py`、`tests/test_unification_yicai.py` 与 `tests/test_webhook_shared_section_links.py` 等验证。人工反馈逻辑见 `core/user_feedback.py`。 |
 
 ## 部署候选带入的检查
 
