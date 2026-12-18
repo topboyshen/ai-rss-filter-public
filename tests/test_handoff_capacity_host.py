@@ -128,9 +128,9 @@ class CapacityTests(unittest.TestCase):
             def report(values):
                 base = sample(**values)
                 return dict(base, **monitor.evaluate(base, 5000), requested="open")
-            first = monitor.publish(dict(report({"held": 1}), sampled_at=100))
+            monitor.publish(dict(report({"held": 1}), sampled_at=100))
             self.assertEqual((Path(d) / "gate").read_bytes(), b"v1 100 closed\n")
-            second = monitor.publish(dict(report({}), sampled_at=101))
+            monitor.publish(dict(report({}), sampled_at=101))
             self.assertEqual((Path(d) / "gate").read_bytes(), b"v1 101 drain\n")
             self.assertEqual((Path(d) / "gate").stat().st_mode & 0o777, 0o644)
             with patch.object(checks, "Path", return_value=Path(d) / "status.json"):

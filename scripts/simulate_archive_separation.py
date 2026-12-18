@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 
 EXAMPLE_COMPRESSED_BODY_BYTES = 4953
 EXAMPLE_MONOLITHIC_DB_BYTES = 6727

@@ -9,17 +9,14 @@ The deployed plan and its real feed grouping stay in the site configuration.
 from __future__ import annotations
 
 import argparse
-import base64
 import calendar
 import datetime
-import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.request
@@ -558,14 +555,12 @@ def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
         state["stop_latch_sha256"] = hashlib.sha256(data).hexdigest()
         CAP_LATCH.unlink()
     scheduler_changed = False
-    gate_changed = False
     try:
         activate_scheduler(state)
         scheduler_changed = True
         config = read_json_private(CAP_CONFIG, 65536)
         config["mode"] = "open"
         atomic_json(CAP_CONFIG, config, 0o600)
-        gate_changed = True
         try:
             status = wait_gate_open(time.time())
         except Exception:
