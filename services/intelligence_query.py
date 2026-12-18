@@ -523,16 +523,7 @@ def query_summary_tuples(
     noise_filter: Optional[Callable[[dict], bool]] = None,
 ) -> list[tuple]:
     return [
-        (
-            item.link,
-            item.title,
-            item.raw_title,
-            item.score,
-            item.tag,
-            item.logic,
-            item.summary,
-            item.created_at,
-        )
+        item.as_feed_tuple()
         for item in query_intelligence_items(
             cfg,
             view="high_score",

@@ -370,11 +370,9 @@ class TestBriefingRoutes:
             "http://rsshub:1200/jin10",
         )
         article = briefing._briefing_article_from_row(row)
-        assert article["feed_url"] == "http://rsshub:1200/jin10"
-        article_tuple = briefing._briefing_tuple_from_article(article)
-        assert article_tuple[0] == row[0]
-        assert article_tuple[2:8] == row[2:8]
-        assert article_tuple[8] == row[8]
+        assert (article["link"], article["raw_title"], article["score"],
+                article["tag"], article["logic"], article["summary"],
+                article["created_at"], article["feed_url"]) == (row[0], *row[2:9])
         assert briefing._is_briefing_noise(row[:8]) is False
 
     def test_briefing_theme_uses_configurable_rules(self):

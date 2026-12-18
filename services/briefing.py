@@ -735,23 +735,6 @@ def _run_briefing_refresh_admitted(task):
     )
 
 
-def _briefing_tuple_from_article(article):
-    return (
-        article.get("link", ""),
-        article.get("title", ""),
-        article.get("raw_title", ""),
-        article.get("score"),
-        article.get("tag", ""),
-        article.get("logic", ""),
-        article.get("summary", ""),
-        article.get("created_at"),
-        article.get("feed_url", ""),
-        normalize_direction(article.get("direction", ""), text=article.get("title", "")),
-        article.get("event_id", ""),
-        int(article.get("event_version") or 0),
-    )
-
-
 def render_briefing_card(*, hours, min_score, limit, feed_url, use_llm) -> tuple[str, str]:
     rows = get_briefing_articles(
         min_score=min_score,

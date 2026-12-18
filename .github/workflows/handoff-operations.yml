@@ -8,6 +8,7 @@ on:
     branches: [master]
     paths: &watched_paths
       - 'services/webhook_receipts.py'
+      - 'services/webhook_receipt_archive.py'
       - 'services/webhook_queue.py'
       - 'services/webhook_tasks.py'
       - 'services/briefing.py'
@@ -28,8 +29,11 @@ on:
       - 'scripts/verify_handoff_operations_native.py'
       - 'scripts/production_handoff_adapter.py'
       - 'scripts/observe_handoff_capacity.py'
+      - 'services/sender_capacity.py'
       - 'tests/test_production_handoff_adapter.py'
       - 'tests/test_handoff_capacity_observer.py'
+      - 'tests/test_sender_capacity.py'
+      - 'tests/test_webhook_receipt_archive.py'
       - 'tests/test_durable_handoff_cutover.py'
       - 'tests/test_webhook_receipt_trial_plan.py'
       - 'tests/test_handoff_operations_native.py'
