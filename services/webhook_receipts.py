@@ -1,6 +1,6 @@
 """Strict webhook receipts. Every call requires the existing spool flock.
 
-There is deliberately no second lock and no automatic eviction. The caller
+The archive and online records share the same lock. The caller
 owns normalization, authentication and queue transitions. A visible JSON file
 is not a successful receipt until its file and namespace barriers complete.
 """
@@ -462,9 +462,23 @@ class ReceiptStore:
         self.max_records = max_records
         self.max_bytes = max_bytes
         self.partial_context = partial_context
+        self._cold = None
+
+    def _archive(self):
+        for name in (".receipt-archive-v1", "receipt-archive"):
+            try:
+                (self.spool / name).lstat()
+            except FileNotFoundError:
+                continue
+            # The read-only capacity sampler loads this file standalone.
+            from services.webhook_receipt_archive import existing
+            return existing(self)
+        return None
 
     def _directories(self, create=False):
         _private_directory(self.spool)
+        # Reconcile committed partial removals before reading online records.
+        self._cold = self._archive()
         for path in (self.directory, self.tasks):
             try:
                 _private_directory(path)
@@ -553,11 +567,21 @@ class ReceiptStore:
             self._barrier(path)
         return record
 
+    def _delivery(self, delivery_id):
+        record = self._record(delivery_id)
+        if self._cold is not None:
+            cold = self._cold.lookup(delivery=delivery_id)
+            if cold is not None:
+                if record is not None or self._alias_intent(delivery_id) is not None:
+                    raise ReceiptConflict("ambiguous archived delivery")
+                return cold
+        return record
+
     def load(self, delivery_id):
         _identifier(delivery_id)
         if not self._directories():
-            return None
-        record = self._record(delivery_id)
+            return self._cold.lookup(delivery=delivery_id) if self._cold else None
+        record = self._delivery(delivery_id)
         if record is None and self._alias_intent(delivery_id) is not None:
             raise ReceiptConflict("alias acceptance intent has no confirmed receipt")
         if record is not None:
@@ -773,9 +797,16 @@ class ReceiptStore:
         The usage snapshot is valid only until the next receipt mutation or unlock.
         """
         _identifier(task_digest)
-        if not self._directories():
-            return None, None
+        hot = self._directories()
         path = self.tasks / (task_digest + ".json")
+        if self._cold is not None:
+            primary = self._cold.lookup(digest=task_digest)
+            if primary is not None:
+                if hot and (path.exists() or path.is_symlink()):
+                    raise ReceiptConflict("ambiguous archived task")
+                return primary, None
+        if not hot:
+            return None, None
         try:
             index = _decode(_read(path))
         except FileNotFoundError:
@@ -832,7 +863,7 @@ class ReceiptStore:
         except (TypeError, ValueError) as exc:
             raise ReceiptCorrupt("invalid normalized task") from exc
         self._directories(create=True)
-        previous = self._record(delivery_id)
+        previous = self._delivery(delivery_id)
         pending = self.directory / (delivery_id + ".json.pending")
         if previous is None and (pending.exists() or pending.is_symlink()):
             previous = _validate(_decode(_read(pending)), delivery_id)
@@ -858,6 +889,8 @@ class ReceiptStore:
                                      accepted_at=time.time() if accepted_at is None else accepted_at,
                                      primary=primary)
             if primary:
+                if self._cold is not None and self._cold.lookup(digest=task_digest) is not None:
+                    return self._cold.add_alias(record, primary), True
                 record = self._prepare_alias(record)
             else:
                 self._reserve(record, usage=usage)

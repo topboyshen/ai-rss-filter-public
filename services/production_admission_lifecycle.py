@@ -10,7 +10,7 @@ import hashlib
 from pathlib import Path
 import time
 
-from services import admission_fence as gate, production_activation as activation
+from services import admission_fence as gate, production_activation as activation, sender_capacity
 
 SCHEMA = "production-admission-continuation-v1"
 MAX_AUTHORITY_SECONDS = 30 * 86400
@@ -24,13 +24,15 @@ POLICY_KEYS = {"schema", "operation_id", "approved_by", "not_before", "expires_a
 def source_sha256():
     root = Path(__file__).resolve().parents[1]
     names = ("services/production_admission_lifecycle.py", "services/admission_fence.py",
+             "services/sender_capacity.py", "services/sender_drain_contract.py",
              "services/production_activation.py", "services/production_activation_control.py",
              "scripts/production_sender_driver.py", "scripts/sender_drain_inventory.py",
              "scripts/sender_host_loopback_pg.py",
              "scripts/retained_gateway_configuration.py", "scripts/retained_gateway_custody.py",
              "scripts/retained_gateway_diagnostics.py",
              "scripts/observe_handoff_capacity.py", "scripts/production_admission_supervisor.py", "scripts/production_admission_watchdog.py", "scripts/sender_namespace_http.py")
-    return gate._hash({name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names})
+    sources = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+    return gate._hash({"sources": sources, "sender_max_rows": sender_capacity.SENDER_ROWS})
 
 
 def validate_policy(policy):
@@ -46,7 +48,7 @@ def validate_policy(policy):
                   and 60 <= policy["renew_before_seconds"] <= policy["lease_seconds"] // 2
                   and 1 <= policy["max_renewals"] <= MAX_RENEWALS, "finite continuation window required")
     gate._require(1 <= policy["receiver_stop_records"] < gate.MAX_ADMISSIONS
-                  and 1 <= policy["sender_stop_records"] < 5000
+                  and 1 <= policy["sender_stop_records"] < sender_capacity.SENDER_ROWS
                   and all(1 <= policy[key] <= gate.MAX_BYTES - 1024**2
                           for key in ("receiver_stop_bytes", "sender_stop_bytes"))
                   and policy["minimum_free_bytes"] >= 64 * 1024**2, "conservative original capacity required")
@@ -112,6 +114,8 @@ def _proof(session, sender, *, active=False):
 
 def _capacity(session, sample, policy):
     from scripts import observe_handoff_capacity as capacity
+    gate._require(capacity.SENDER_ROWS == sender_capacity.SENDER_ROWS == sender_capacity.configured_rows(),
+                  "sender capacity changed since startup")
     spec = session.permit["inventory"]
     receiver = capacity.sample_receiver(Path(spec["spool"]), spec["identities"]["spool"])
     gate._require(receiver["records"] < policy["receiver_stop_records"]

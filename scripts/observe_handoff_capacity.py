@@ -32,9 +32,10 @@ def _module(name, path):
 ROOT = Path(__file__).resolve().parents[1]
 receipt = _module("capacity_receipt_format", ROOT / "services/webhook_receipts.py")
 journal_module = _module("capacity_private_journal", ROOT / "scripts/durable_handoff_cutover.py")
+limits = _module("capacity_sender_limits", ROOT / "services/sender_capacity.py")
 RECEIVER_ROWS = 4096
-SENDER_ROWS = 5000
-CAPACITY_BYTES = 256 * 1024 * 1024
+SENDER_ROWS = limits.SENDER_ROWS
+CAPACITY_BYTES = limits.CAPACITY_BYTES
 MAX_CHECKS = 48
 MAX_SCAN_FILES = 3 * RECEIVER_ROWS + 8
 MAX_SCAN_BYTES = CAPACITY_BYTES
@@ -205,21 +206,22 @@ PG_OUTBOX_IDENTITY_SQL = """SELECT current_database(), current_schema(),
  (SELECT system_identifier::text FROM pg_control_system()),
  pg_postmaster_start_time()::text, 'webhook_outbox'::regclass::oid::bigint"""
 PG_IDENTITY_SQL = PG_OUTBOX_IDENTITY_SQL + ", 'webhook_legacy_originals'::regclass::oid::bigint"
-PG_OUTBOX_SAMPLE_SQL = """SELECT state,count(*),
+# Scan one row beyond the hard limit to detect overflow even for a single table.
+PG_OUTBOX_SAMPLE_SQL = f"""SELECT state,count(*),
  coalesce(sum(octet_length(body)+octet_length(target_url)+octet_length(contract)+1024),0),
  coalesce(max(attempts),0),
  count(*) FILTER (WHERE state='acked' AND acked_at IS NULL),
  count(*) FILTER (WHERE state='acked' AND acked_at<=transaction_timestamp()-interval '7 days'),
  count(*) FILTER (WHERE state<>'acked' AND created_at<=transaction_timestamp()-interval '7 days')
  FROM (SELECT state,body,target_url,contract,attempts,acked_at,created_at
-       FROM webhook_outbox LIMIT 5001) bounded GROUP BY state"""
-PG_SAMPLE_SQL = """SELECT 'outbox'::text, * FROM (""" + PG_OUTBOX_SAMPLE_SQL + """) outbox
+       FROM webhook_outbox LIMIT {SENDER_ROWS + 1}) bounded GROUP BY state"""
+PG_SAMPLE_SQL = """SELECT 'outbox'::text, * FROM (""" + PG_OUTBOX_SAMPLE_SQL + f""") outbox
  UNION ALL SELECT 'legacy',state,count(*),
  coalesce(sum(octet_length(body)+octet_length(target_url)+octet_length(contract)+1024),0),
  0::bigint,0::bigint,0::bigint,
  count(*) FILTER (WHERE created_at<=transaction_timestamp()-interval '7 days')
  FROM (SELECT state,body,target_url,contract,created_at
-       FROM webhook_legacy_originals LIMIT 5001) bounded GROUP BY state"""
+       FROM webhook_legacy_originals LIMIT {SENDER_ROWS + 1}) bounded GROUP BY state"""
 
 
 def sample_postgres(connect, dsn, expected, *, seconds=3):

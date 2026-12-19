@@ -1,0 +1,20 @@
+{
+  "limits": {
+    "budget_calls": 1000,
+    "budget_tokens": 1000000,
+    "budget_warn_ratio": 0.8,
+    "outbox_pending_abort": 30,
+    "outbox_pending_consecutive": 2,
+    "queue_active_abort": 20,
+    "queue_active_consecutive": 2,
+    "sustained_503_count": 3,
+    "sustained_503_window_s": 60
+  },
+  "schema": "ai-filter-staged-restore-v1",
+  "stages": [
+    {"feeds": [101, 102], "observe_seconds": 300, "stage": 1},
+    {"feeds": [101, 102, 103], "observe_seconds": 600, "stage": 2},
+    {"feeds": [101, 102, 103, 104, 105], "observe_seconds": 900, "stage": 3},
+    {"feeds": [101, 102, 103, 104, 105, 106], "observe_seconds": 1200, "stage": 4}
+  ]
+}

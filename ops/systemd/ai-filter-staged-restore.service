@@ -1,0 +1,26 @@
+[Unit]
+Description=AI Filter staged capacity-safe feed restoration controller
+After=docker.service ai-filter-capacity.service
+Wants=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3.11 -I -B /usr/local/libexec/ai-filter/staged_restore.py --watch
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ai-filter-restore /var/lib/ai-filter-capacity /etc/ai-filter
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryMax=128M
+CPUQuota=30%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

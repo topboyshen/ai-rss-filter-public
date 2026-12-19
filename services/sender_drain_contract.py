@@ -16,10 +16,12 @@ import re
 import stat
 import time
 
+from services import sender_capacity
+
 MAX_MANIFEST_BYTES = 8 * 1024**2
 MAX_BODY_BYTES = 1024**2
-MAX_ROWS = 5000
-MAX_BYTES = 256 * 1024**2
+MAX_ROWS = sender_capacity.SENDER_ROWS
+MAX_BYTES = sender_capacity.CAPACITY_BYTES
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 IDENTITY_KEYS = ("database", "schema", "system_identifier", "postmaster_started_at", "table_oid", "legacy_table_oid",
                  "state_table_oid", "operations_table_oid", "leases_table_oid", "schema_version", "current_user", "session_user")
@@ -55,7 +57,10 @@ def private_directory(path):
 
 
 def source_sha256():
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    # Plans and original bundles must not cross a capacity configuration change.
+    return digest({"contract": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                   "limits": hashlib.sha256(Path(sender_capacity.__file__).read_bytes()).hexdigest(),
+                   "max_rows": MAX_ROWS})
 
 
 def validate_binding(value):
