@@ -11,10 +11,11 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
 
 describe("parseRetryAfter", () => {
   const now = Date.parse("2026-12-19T07:00:00Z")
-  it("parses delta seconds and HTTP dates with a cap", () => {
+  it("parses delta seconds and HTTP dates without a one-hour cap", () => {
     expect(parseRetryAfter("20", now)).toBe(20)
     expect(parseRetryAfter("0", now)).toBe(0)
-    expect(parseRetryAfter("99999", now)).toBe(3600)
+    expect(parseRetryAfter("7200", now)).toBe(7200)
+    expect(parseRetryAfter("99999", now)).toBe(99999)
     expect(parseRetryAfter(new Date(now + 45_000).toUTCString(), now)).toBe(45)
     expect(parseRetryAfter("nonsense", now)).toBeNull()
     expect(parseRetryAfter(null, now)).toBeNull()

@@ -72,6 +72,13 @@ test("快讯首载失败仍清理重复、空值和未知参数", async ({ page 
   await expect.poll(() => page.url()).toContain("/news")
 })
 
+test("快讯尾斜杠路径在首载失败时仍清理重复、空值和未知参数", async ({ page }) => {
+  await page.goto("/news/?scenario=unavailable&x=A&x=B&score=8")
+  await expect(page.getByTestId("initial-state")).toContainText("本版内容暂时不可用")
+  await expect.poll(() => page.url()).toBe("http://127.0.0.1:4173/news?score=8")
+  await expect.poll(() => page.url()).not.toContain("x=")
+})
+
 test("全部不可用 503：全页降级并可重试恢复", async ({ page }) => {
   await openReadyToday(page)
   await selectScenario(page, "unavailable")

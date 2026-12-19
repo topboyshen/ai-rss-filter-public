@@ -94,7 +94,7 @@ _JIN10_HISTORICAL_LINK = "https://www.jin10.com/"
 def _public_url(value: object) -> str:
     from services.public_content import public_article_url
 
-    return public_article_url(value, normalize_scheme=True)
+    return public_article_url(value, normalize_scheme=True, reject_whitespace=True)
 
 
 def _news_public_link(value: object) -> str:

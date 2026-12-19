@@ -40,6 +40,8 @@ const POSITIVE_FIXTURES = [
   "unavailable-503.json",
   "updated.json",
   "backend-event-changes.json",
+  "backend-home-ready.json",
+  "backend-home-partial.json",
 ]
 
 const NEGATIVE_FIXTURES = [
@@ -51,6 +53,7 @@ const NEGATIVE_FIXTURES = [
   "corrupt-highlights-overflow.json",
   "corrupt-no-evidence.json",
   "corrupt-extra-field.json",
+  "backend-home-invalid-space-url.json",
 ]
 
 describe("home v1 contract schema and runtime validator", () => {

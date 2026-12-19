@@ -50,14 +50,21 @@ def sensitive_query_key(key: str) -> bool:
     )
 
 
-def public_article_url(value: object, *, normalize_scheme: bool = False) -> str:
+def public_article_url(
+    value: object, *, normalize_scheme: bool = False, reject_whitespace: bool = False,
+) -> str:
     """Return one safe public article URL or an empty string.
 
     Rejects private address literals, local hostnames, URL credentials and
     sensitive query/fragment parameters.  Safe query identities remain intact.
+    JSON boundaries additionally reject literal Unicode whitespace so stored
+    URLs always satisfy the frontend contract; percent-encoded values such as
+    ``Annual%20Report.pdf`` remain valid.
     """
     url = _safe_external_url(value)
     if not url:
+        return ""
+    if reject_whitespace and any(char.isspace() or char == "\ufeff" for char in url):
         return ""
     try:
         parsed = urlsplit(url)
@@ -94,7 +101,7 @@ def is_public_json_url(value: object) -> bool:
     """Contract form: lower-case http(s) URL that passes the strict public rule."""
     if not isinstance(value, str) or not value.startswith(("http://", "https://")):
         return False
-    return public_article_url(value) == value
+    return public_article_url(value, reject_whitespace=True) == value
 
 
 def public_source_name(value: object) -> str:

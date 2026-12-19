@@ -61,18 +61,25 @@ function canonicalQueryString(query: Record<string, unknown>): string {
 }
 
 watch(
-  [() => route.query, items, () => state.snapshot],
+  [() => route.path, () => route.query, items, () => state.snapshot],
   () => {
-    if (route.path !== "/news") return
+    if (route.name !== "news") return
     const raw = route.query as Record<string, unknown>
     if (needsNewsQueryRewrite(raw)) {
-      void router.replace({ path: "/news", query: filterToQuery(sanitizeNewsQuery(raw)) })
+      void router.replace({ name: "news", query: filterToQuery(sanitizeNewsQuery(raw)) })
+      return
+    }
+    if (route.path !== "/news") {
+      void router.replace({
+        name: "news",
+        query: filterToQuery(state.snapshot ? filter.value : parseNewsQuery(raw)),
+      })
       return
     }
     if (!state.snapshot) return
     const canonical = filterToQuery(filter.value)
     if (canonicalQueryString(raw) !== canonicalQueryString(canonical)) {
-      void router.replace({ path: "/news", query: canonical })
+      void router.replace({ name: "news", query: canonical })
     }
   },
   { immediate: true },
