@@ -48,10 +48,14 @@ jobs:
       - name: Unit tests
         run: npm run test:unit
 
-      - name: Build and bundle budget
+      - name: API release build, verification and bundle budget
         run: |
-          npm run build
+          npm run build:api
+          npm run verify:release-build
           npm run check:bundle
+
+      - name: Mock build for browser regression
+        run: npm run build
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium firefox webkit

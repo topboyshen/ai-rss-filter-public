@@ -12,6 +12,8 @@ import { useHomeFeed } from "@/composables/homeFeed"
 import { formatCollectedTime, formatEditionStamp, formatScore } from "@/lib/format"
 import { rememberFocus } from "@/composables/routeMemory"
 import { groupNewsBySection, hasStaleModule, sectionLabel, statusLabel } from "@/lib/status"
+import { MOCK_MODE } from "@/lib/config"
+import { externalEventDetailUrl } from "@/lib/events"
 
 const feed = useHomeFeed()
 const state = feed.state
@@ -32,8 +34,9 @@ const lead = computed(() => newsItems.value[0] ?? null)
 const rest = computed(() => newsItems.value.slice(1))
 const restGroups = computed(() => groupNewsBySection(rest.value, 1))
 const leadEventLink = computed(() =>
-  lead.value?.event_id ? { path: "/events", query: { id: lead.value.event_id, tab: "overview" } } : null,
+  MOCK_MODE && lead.value?.event_id ? { path: "/events", query: { id: lead.value.event_id, tab: "overview" } } : null,
 )
+const leadExternalEventUrl = computed(() => externalEventDetailUrl(lead.value?.event_id))
 </script>
 
 <template>
@@ -62,6 +65,14 @@ const leadEventLink = computed(() =>
               @click="rememberFocus('lead-link')"
             >{{ lead.title }}</RouterLink>
             <a
+              v-else-if="leadExternalEventUrl"
+              id="lead-link"
+              :href="leadExternalEventUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="hover:underline hover:underline-offset-4"
+            >{{ lead.title }}<span aria-hidden="true"> ↗</span><span class="sr-only">（原公开事件页面，在新窗口打开）</span></a>
+            <a
               v-else
               id="lead-link"
               :href="lead.url"
@@ -89,6 +100,15 @@ const leadEventLink = computed(() =>
               data-testid="lead-event"
               @click="rememberFocus('lead-event-link')"
             >站内事件 →</RouterLink>
+            <a
+              v-else-if="leadExternalEventUrl"
+              id="lead-event-link"
+              :href="leadExternalEventUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="link touch-target inline-flex items-center gap-1 text-[13px] font-semibold"
+              data-testid="lead-event"
+            >事件详情 ↗<span class="sr-only">（原公开事件页面，在新窗口打开）</span></a>
           </div>
           <ReasonDetails :reason="lead.reason" :uncertainty="lead.uncertainty" test-id="lead-reason" />
         </article>

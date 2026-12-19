@@ -15,6 +15,7 @@
 | [新闻首页与 Glance 阅读布局](../ops/GLANCE-READING.md) | 读者与站点维护者 | 新闻优先、手机布局、四页外观及配套安装／验收边界 |
 | [首页今日事件变化](../ops/HOME-EVENT-CHANGES.md) | 读者与站点维护者 | 日报有限投影、采集缺口、日周报入口及独立 Glance 配置候选 |
 | [首页只读接口与公开 JSON 投影](home-api.md) | 读者、前端与后端开发者 | `GET /api/v1/home`、独立开关、版本化 JSON 产物、降级与 ETag 缓存边界 |
+| [新版公开阅读端灰度样例](../deploy/frontend/README.md) | 前端与发布人员 | 正式 API 构建、nginx 路由与 CSP、运行时 `config.js`、灰度覆盖与静态发布回退 |
 | [模型质量与数据契约](model-quality.md) | 读者、策略与审计开发者 | 评分解释、历史后验、版本隔离和研究门槛 |
 | [保守处理记录](neutral-records.md) | 读者与排查人员 | 登录入口、已记录原因、当前契约及有界只读查询 |
 | [新闻处理与模型调用关联](news-processing-trace.md) | 评分与成本排查人员 | 新闻执行、既有调用日志与最终处理结果的关联及未知用量边界 |

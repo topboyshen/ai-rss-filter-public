@@ -45,7 +45,7 @@ watch(
     <main id="main" class="flex-1 pb-10" tabindex="-1">
       <RouterView />
     </main>
-    <AppFooter />
+    <AppFooter v-if="feed.state.snapshot || feed.state.error" />
   </div>
   <SourceDialog v-if="mock" />
   <UpdateBanner />
