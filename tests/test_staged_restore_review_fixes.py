@@ -290,7 +290,7 @@ def test_stop_intent_persists_and_reconcile_avoids_duplicate_mutations(tmp_path,
     assert intent["target_feeds"] == [101, 102, 103]
     assert not latch.exists() and json.loads(cap_config.read_text())["mode"] == "open"
     assert enabled["ids"] == [101, 102, 103]
-    assert open_calls == ["open"] and schedule_calls == [("scheduler", 2)]
+    assert open_calls == ["closed", "open"] and schedule_calls == [("scheduler", 2)]
 
     # On restart, reconcile the actual state without opening/enabling again.
     enabled_before = list(enabled["ids"])
@@ -304,7 +304,7 @@ def test_stop_intent_persists_and_reconcile_avoids_duplicate_mutations(tmp_path,
     assert reconciled["last_resume_operation_id"] == intent["operation_id"]
     assert "resume_intent" not in reconciled and len(reconciled["resumes"]) == 1
     assert reconciled["stage_started_at"] == 1100 and reconciled["stage_observed_seconds"] == 0
-    assert open_calls == ["open"]  # no second config open request
+    assert open_calls == ["closed", "open"]  # reconcile made no config open write
 
 
 @pytest.mark.parametrize("boundary", [
@@ -963,3 +963,203 @@ def test_restart_takeover_rejects_sender_gate_drift(tmp_path, monkeypatch, case)
     assert reconciled["enabled_feeds"] == [] or c["delivery"]["enabled_feeds"] == []
     assert json.loads(c["CAP_CONFIG"].read_text())["mode"] == "closed"
     assert restore.CAP_LATCH.exists()
+
+
+def _rebuild_env(tmp_path, monkeypatch, *, config_mode="open", pending=0,
+                  sender_case="correct", fault=None):
+    from ops import handoff_capacity as capacity
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    state_path = state_dir / "state.json"
+    plan_path = tmp_path / "plan.json"
+    restore.atomic(plan_path, (json.dumps(plan()) + "\n").encode(), 0o600)
+    p = plan()
+    paths = {
+        "STATE_DIR": state_dir, "STATE_PATH": state_path,
+        "ALERT_PATH": state_dir / "stopped.json", "CAP_CONFIG": tmp_path / "cap-config.json",
+        "CAP_LATCH": tmp_path / "STOP", "CAP_GATE": tmp_path / "gate",
+        "CAP_STATUS": tmp_path / "status.json", "MINIFLUX_COMPOSE": tmp_path / "compose.yml",
+    }
+    for name, value in paths.items():
+        monkeypatch.setattr(restore, name, value)
+    matches = {"STATE": tmp_path, "PRIVATE": tmp_path, "CONFIG": paths["CAP_CONFIG"]}
+    for name, value in matches.items():
+        monkeypatch.setattr(capacity, name, value)
+    clock = {"now": 1000}
+    monkeypatch.setattr(restore.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(restore.time, "sleep", lambda seconds: None)
+    _private_json(paths["CAP_CONFIG"], {"mode": config_mode})
+    _private_json(paths["CAP_LATCH"], {"time": 1000, "reasons": ["operator_review"], "actor": "staged_restore"})
+    def report(stamp):
+        return {"sampled_at": stamp, "level": "OK", "gate": "open", "reasons": [],
+                "requested": "open", "proposed": "open", "held": 7, "held_approved": 7,
+                "held_new": 0, "held_quarantine_ok": True, "held_quarantine_sha256": "a" * 64,
+                "archive_failures": 0, "active": 0, "pending": 0, "inflight": 0}
+    capacity.publish(report(1000))
+    s = state()
+    s.update(status="stopped", stage=3, enabled_feeds=[], stop_reason="capacity_stop",
+             stopped_at=999, approved_plan_sha256=hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+             approved_held=7, approved_held_count=7, quarantine_sha256="a" * 64,
+             stages_plan=p["stages"], limits=p["limits"], history=[{"stage": 1}])
+    _private_json(state_path, s)
+    outbox = {"enabled_feeds": [], "states": {"acked": 2, **({"pending": pending} if pending else {})},
+              "held": 7, "pending_inflight": pending, "max_active_attempts": 0, "total_feeds": 6}
+    events, publishes, inspects, feed_calls = [], [], [], []
+    def observe():
+        return {**outbox, "states": dict(outbox["states"]), "enabled_feeds": list(outbox["enabled_feeds"])}
+    def set_feeds(ids, allowed):
+        feed_calls.append(list(ids))
+        outbox["enabled_feeds"] = sorted(ids)
+        return outbox["enabled_feeds"]
+    monkeypatch.setattr(restore, "collect_outbox_observation", observe)
+    monkeypatch.setattr(restore, "set_feeds", set_feeds)
+    monkeypatch.setattr(restore, "read_budget", lambda *a: {"ok": True, "ratio": 0.01})
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    sender = {"running": False, "id": "c" * 64}
+    def snapshot(tag):
+        gate_text = paths["CAP_GATE"].read_text().strip() if paths["CAP_GATE"].exists() else None
+        config_mode_now = json.loads(paths["CAP_CONFIG"].read_text())["mode"] if paths["CAP_CONFIG"].exists() else None
+        publishes.append({"tag": tag, "gate": gate_text, "config": config_mode_now,
+                          "latch": paths["CAP_LATCH"].exists()})
+    def fake_docker(args, **kwargs):
+        assert args[:2] == ["inspect", restore.SENDER]
+        events.append(("inspect", sender["running"]))
+        inspects.append(sender["running"])
+        base_env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
+        if sender_case == "correct":
+            env, mounts = base_env, [{"Type": "bind", "Source": str(tmp_path),
+                                      "Destination": "/run/ai-filter-capacity", "RW": False}]
+        elif sender_case == "unconfigured":
+            env, mounts = [], []
+        elif sender_case == "wrong_mount":
+            env, mounts = base_env, [{"Type": "bind", "Source": str(tmp_path / "elsewhere"),
+                                      "Destination": "/run/ai-filter-capacity", "RW": False}]
+        elif sender_case == "rw_mount":
+            env, mounts = base_env, [{"Type": "bind", "Source": str(tmp_path),
+                                      "Destination": "/run/ai-filter-capacity", "RW": True}]
+        else:
+            env, mounts = base_env, [{"Type": "bind", "Source": str(paths["CAP_GATE"]),
+                                      "Destination": "/run/ai-filter-capacity/gate", "RW": False}]
+        return json.dumps([{"Id": sender["id"], "State": {"Running": sender["running"]},
+                            "Config": {"Env": env}, "Mounts": mounts}])
+    monkeypatch.setattr(restore, "docker_output", fake_docker)
+    def fake_system(args, **kwargs):
+        events.append(("compose", tuple(args)))
+        if tuple(args[:3]) == ("compose", "-f", str(paths["MINIFLUX_COMPOSE"])) and "up" in args and "--no-start" in args:
+            if fault == "create_timeout":
+                capacity.publish(report(1001))
+                snapshot("compose_create")
+                raise subprocess.TimeoutExpired(args, 120)
+            capacity.publish(report(1001))
+            snapshot("compose_create")
+            sender["running"] = False
+        elif tuple(args[:4]) == ("compose", "-f", str(paths["MINIFLUX_COMPOSE"]), "start"):
+            capacity.publish(report(1001))
+            snapshot("compose_start")
+            if fault == "start_fail":
+                return subprocess.CompletedProcess([], 1, stdout=b"")
+            sender["running"] = True
+        elif "up" in args:
+            events.append(("compose_rollback",))
+        return subprocess.CompletedProcess([], 0, stdout=b"")
+    monkeypatch.setattr(restore, "run_system", fake_system)
+    def health(url, timeout=3):
+        events.append(("health",))
+        if fault == "health_fail":
+            raise OSError("health failed")
+        return 200
+    monkeypatch.setattr(restore, "healthcheck_status", health)
+    def wait_gate(now):
+        events.append(("wait_gate",))
+        snapshot("wait_before_open")
+        if fault == "wait_timeout":
+            raise RuntimeError("capacity gate did not open")
+        clock["now"] = 1002
+        capacity.publish(report(1002))
+        snapshot("monitor_open")
+        return restore.read_json_private(paths["CAP_STATUS"], 65536)
+    monkeypatch.setattr(restore, "wait_gate_open", wait_gate)
+    return {"paths": paths, "plan": p, "plan_path": plan_path, "clock": clock,
+            "outbox": outbox, "events": events, "publishes": publishes, "inspects": inspects,
+            "feed_calls": feed_calls, "sender": sender}
+
+
+@pytest.mark.parametrize("initial_mode,pending", [("closed", 1), ("open", 0), ("open", 1)])
+def test_rebuild_keeps_gate_closed_during_compose_capacity_publish(tmp_path, monkeypatch,
+                                                                  initial_mode, pending):
+    env = _rebuild_env(tmp_path, monkeypatch, config_mode=initial_mode, pending=pending,
+                       sender_case="unconfigured")
+    with pytest.raises(ValueError, match="sender capacity gate"):
+        restore._resume_restore_impl(plan(), now=1000, plan_path=env["plan_path"])
+    assert env["publishes"], "capacity publish during compose was not exercised"
+    assert all(item["gate"] and item["gate"].endswith(" closed") for item in env["publishes"])
+    assert all(item["latch"] for item in env["publishes"])
+    assert all(item["config"] == "closed" for item in env["publishes"])
+    assert not any(item[0] == "compose" and "start" in item[1] for item in env["events"])
+    assert env["inspects"] and all(value is False for value in env["inspects"])
+    assert env["sender"]["running"] is False
+    assert env["outbox"]["states"].get("pending", 0) == pending and env["outbox"]["states"]["acked"] == 2
+    assert env["outbox"]["enabled_feeds"] == [] and all(ids == [] for ids in env["feed_calls"])
+    saved = restore.read_json_private(env["paths"]["STATE_PATH"], 524288)
+    assert saved["status"] in {"stopped", restore.STOP_UNCONFIRMED}
+    assert json.loads(env["paths"]["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert env["paths"]["CAP_GATE"].read_text().endswith(" closed\n")
+    assert env["paths"]["CAP_LATCH"].exists()
+
+
+@pytest.mark.parametrize("case", ["unconfigured", "wrong_mount", "rw_mount", "file_mount"])
+def test_rebuilt_sender_gate_rejected_before_any_start_or_feed_enable(tmp_path, monkeypatch, case):
+    env = _rebuild_env(tmp_path, monkeypatch, config_mode="open", pending=1, sender_case=case)
+    with pytest.raises(ValueError, match="sender capacity gate"):
+        restore._resume_restore_impl(plan(), now=1000, plan_path=env["plan_path"])
+    assert env["inspects"] and all(value is False for value in env["inspects"])
+    assert env["sender"]["running"] is False
+    assert not any(item[0] == "compose" and "start" in item[1] for item in env["events"])
+    assert all(item["gate"].endswith(" closed") for item in env["publishes"])
+    assert all(ids == [] for ids in env["feed_calls"])
+    assert env["outbox"]["states"].get("pending") == 1
+    assert json.loads(env["paths"]["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert env["paths"]["CAP_LATCH"].exists()
+
+
+def test_rebuilt_sender_gate_verified_before_controlled_unlock_and_open(tmp_path, monkeypatch):
+    env = _rebuild_env(tmp_path, monkeypatch, config_mode="open", pending=1, sender_case="correct")
+    result = restore._resume_restore_impl(plan(), now=1000, plan_path=env["plan_path"])
+    assert result["status"] == "observing"
+    assert result["enabled_feeds"] == sorted(plan()["stages"][2]["feeds"])
+    assert result["stage_awaiting_first_sample"] is True
+    assert result["stage_observed_seconds"] == 0
+    events = env["events"]
+    inspect_false = events.index(("inspect", False))
+    start = next(i for i, item in enumerate(events)
+                 if item[0] == "compose" and "start" in item[1])
+    assert inspect_false < start
+    assert env["inspects"].count(False) == 1 and env["inspects"].count(True) >= 2
+    assert all(item["gate"].endswith(" closed") for item in env["publishes"]
+               if item["tag"] in {"compose_create", "compose_start"})
+    wait_snapshot = next(item for item in env["publishes"] if item["tag"] == "wait_before_open")
+    assert wait_snapshot["gate"].endswith(" closed") and wait_snapshot["config"] == "open"
+    assert wait_snapshot["latch"] is False
+    open_snapshot = next(item for item in env["publishes"] if item["tag"] == "monitor_open")
+    assert open_snapshot["gate"].endswith(" open")
+    assert env["paths"]["CAP_GATE"].read_text().endswith(" open\n")
+    assert not env["paths"]["CAP_LATCH"].exists()
+    assert env["outbox"]["states"].get("pending") == 1 and env["outbox"]["states"]["acked"] == 2
+    assert env["feed_calls"][-1] == sorted(plan()["stages"][2]["feeds"])
+
+
+@pytest.mark.parametrize("fault", ["create_timeout", "start_fail", "health_fail", "wait_timeout"])
+def test_rebuild_fault_interruption_keeps_controls_closed_and_pending_intact(tmp_path, monkeypatch, fault):
+    env = _rebuild_env(tmp_path, monkeypatch, config_mode="open", pending=1,
+                       sender_case="correct", fault=fault)
+    with pytest.raises(Exception):
+        restore._resume_restore_impl(plan(), now=1000, plan_path=env["plan_path"])
+    assert all(item["gate"].endswith(" closed") for item in env["publishes"])
+    assert json.loads(env["paths"]["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert env["paths"]["CAP_GATE"].read_text().endswith(" closed\n")
+    assert env["paths"]["CAP_LATCH"].exists()
+    assert all(ids == [] for ids in env["feed_calls"])
+    assert env["outbox"]["states"].get("pending") == 1 and env["outbox"]["states"]["acked"] == 2
+    saved = restore.read_json_private(env["paths"]["STATE_PATH"], 524288)
+    assert saved["status"] in {"stopped", restore.STOP_UNCONFIRMED}
+    assert saved["status"] != "observing"

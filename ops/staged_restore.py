@@ -766,8 +766,14 @@ def _sender_capacity_gate(now):
         configured = (isinstance(path, str) and path.startswith("/") and path != "/"
                       and "\x00" not in path and "\n" not in path and "\r" not in path
                       and str(Path(path)) == path)
+        meta = {
+            "container_id": info.get("Id") if isinstance(info.get("Id"), str) and info.get("Id") else None,
+            "running": (info.get("State", {}).get("Running")
+                        if isinstance(info.get("State"), dict)
+                        and type(info.get("State", {}).get("Running")) is bool else None),
+        }
         if not configured:
-            return {**unsafe, "read": True, "configured": False, "error": "sender_gate_unconfigured"}
+            return {**unsafe, **meta, "read": True, "configured": False, "error": "sender_gate_unconfigured"}
         mounts = info.get("Mounts")
         require(isinstance(mounts, list) and all(isinstance(item, dict) for item in mounts),
                 "sender mounts invalid")
@@ -796,16 +802,73 @@ def _sender_capacity_gate(now):
         return {"read": True, "valid": True, "configured": True,
                 "gate_path": path, "destination": destination, "source": source,
                 "mapped_host_path": mapped, "read_only": True,
-                "sender_produce": False, "sender_claim": False, "error": None}
+                "sender_produce": False, "sender_claim": False, "error": None, **meta}
     except Exception as exc:
         return {**unsafe, "error": type(exc).__name__}
 
 
-def _require_sender_gate(now):
+def _require_sender_gate(now, *, expected_running=None, expected_id=None):
     sender = _sender_capacity_gate(now)
     require(sender.get("valid") is True and sender.get("configured") is True,
             "sender capacity gate not verified after Miniflux recreate")
+    if expected_running is False and sender.get("running") is True:
+        raise ValueError("sender container running before gate verification")
+    if expected_running is True and sender.get("running") is False:
+        raise ValueError("sender container not running after start")
+    if expected_id is not None and sender.get("container_id") != expected_id:
+        raise ValueError("sender container identity changed after start")
     return sender
+
+
+def _verify_rebuild_protection(now):
+    """Under the shared capacity gate lock, prove controls are safely closed."""
+    with gate_lock():
+        config = _safe_read_config_mode()
+        latch = _safe_read_latch()
+        gate = _read_gate_record(now)
+        require(config.get("confirmed") is True and latch.get("confirmed") is True
+                and gate.get("read") is True and gate.get("valid") is True
+                and gate.get("mode") == "closed",
+                "restore rebuild protection not closed")
+    return True
+
+
+def _prepare_rebuild_protection(reason, now):
+    """Establish closed config/latch/gate under the shared lock before rebuild."""
+    with gate_lock():
+        _writes, errors = _write_stop_controls(reason, now)
+        require(not errors, "restore rebuild protection write failed")
+        config = _safe_read_config_mode()
+        latch = _safe_read_latch()
+        gate = _read_gate_record(now)
+        require(config.get("confirmed") is True and latch.get("confirmed") is True
+                and gate.get("valid") is True and gate.get("mode") == "closed",
+                "restore rebuild protection not confirmed")
+    return True
+
+
+def _release_rebuild_protection(now):
+    """After sender verification, atomically open config and remove the STOP latch.
+
+    The gate file itself stays closed until the capacity monitor publishes a fresh
+    open decision; a crash before or after this step leaves a safe state.
+    """
+    with gate_lock():
+        config_check = _safe_read_config_mode()
+        latch_check = _safe_read_latch()
+        gate_check = _read_gate_record(now)
+        require(config_check.get("confirmed") is True and latch_check.get("confirmed") is True
+                and gate_check.get("valid") is True and gate_check.get("mode") == "closed",
+                "restore rebuild protection missing before release")
+        config = read_json_private(CAP_CONFIG, 65536)
+        require(isinstance(config, dict), "capacity config invalid")
+        config["mode"] = "open"
+        atomic_json(CAP_CONFIG, config, 0o600)
+        try:
+            CAP_LATCH.unlink()
+        except FileNotFoundError:
+            pass
+    return True
 
 
 def _stop_delivery_observation():
@@ -1110,8 +1173,8 @@ def abort(state, reason, now, metric=None):
     return final_confirmed
 
 
-def activate_scheduler(state, *, compose_path=MINIFLUX_COMPOSE):
-    compose_path = Path(compose_path)
+def activate_scheduler(state, *, compose_path=None):
+    compose_path = Path(MINIFLUX_COMPOSE if compose_path is None else compose_path)
     if compose_path.exists():
         info = compose_path.lstat()
         require(not compose_path.is_symlink() and info.st_uid == os.getuid()
@@ -1130,10 +1193,28 @@ def activate_scheduler(state, *, compose_path=MINIFLUX_COMPOSE):
         if changed != before:
             atomic(compose_path, changed.encode(), 0o644)
         state["compose_sha256_after"] = hashlib.sha256(changed.encode()).hexdigest()
-    result = run_system(["compose", "-f", str(compose_path), "up", "-d", "--no-deps", "miniflux"],
+    _create_verify_start_sender(compose_path, check_health=True)
+    return
+
+
+def _create_verify_start_sender(compose_path, *, check_health):
+    """Create stopped, verify its real gate config, start same id, re-verify."""
+    result = run_system(["compose", "-f", str(compose_path), "up", "--no-start",
+                         "--force-recreate", "--no-deps", "miniflux"],
                         capture_output=True, timeout=120)
     if result.returncode != 0:
         raise RuntimeError("miniflux recreate failed")
+    check_now = int(time.time())
+    pre = _require_sender_gate(check_now, expected_running=False)
+    _verify_rebuild_protection(int(time.time()))
+    start_result = run_system(["compose", "-f", str(compose_path), "start", "miniflux"],
+                              capture_output=True, timeout=120)
+    if start_result.returncode != 0:
+        raise RuntimeError("miniflux start failed")
+    _require_sender_gate(int(time.time()), expected_running=True,
+                         expected_id=pre.get("container_id"))
+    if not check_health:
+        return
     for _ in range(30):
         try:
             if healthcheck_status("http://172.17.0.1:8888/healthcheck", timeout=3) == 200:
@@ -1262,26 +1343,21 @@ def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
     _reset_observation_timing(state, now)
     backup_latch = STATE_DIR / "backup" / f"STOP.{now}.before"
     backup_latch.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    latch_existed = CAP_LATCH.exists()
+    latch_existed = CAP_LATCH.exists() or CAP_LATCH.is_symlink()
     if latch_existed:
         data = private_file_bytes(CAP_LATCH, 65536)
         atomic(backup_latch, data, 0o600)
         state["stop_latch_backup"] = str(backup_latch)
         state["stop_latch_sha256"] = hashlib.sha256(data).hexdigest()
-        CAP_LATCH.unlink()
     scheduler_changed = False
     try:
+        _prepare_rebuild_protection("start_rebuild", now)
         activate_scheduler(state)
         scheduler_changed = True
         check_now = int(time.time())
         _require_sender_gate(check_now)
-        config = read_json_private(CAP_CONFIG, 65536)
-        config["mode"] = "open"
-        atomic_json(CAP_CONFIG, config, 0o600)
-        try:
-            status = wait_gate_open(time.time())
-        except Exception:
-            raise
+        _release_rebuild_protection(check_now)
+        status = wait_gate_open(time.time())
         require(status.get("held_approved") == state["approved_held_count"]
                 and status.get("held_new") == 0, "held changed during activation")
         enabled = set_feeds(plan["stages"][0]["feeds"], plan["stages"][-1]["feeds"])
@@ -1304,8 +1380,7 @@ def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
                 compose = Path(state.get("compose_backup", MINIFLUX_COMPOSE))
                 if compose.exists():
                     atomic(MINIFLUX_COMPOSE, private_file_bytes(compose, 262144), 0o644)
-                run_system(["compose", "-f", str(MINIFLUX_COMPOSE),
-                            "up", "-d", "--no-deps", "miniflux"], capture_output=True, timeout=120)
+                _create_verify_start_sender(Path(MINIFLUX_COMPOSE), check_health=False)
             except Exception:
                 pass
         if latch_existed:
@@ -1395,22 +1470,20 @@ def _resume_restore_impl(plan, now=None, *, plan_path=PLAN_PATH):
     atomic_json(STATE_PATH, state)
     backup_latch = STATE_DIR / "backup" / f"STOP.{now}.before_resume"
     backup_latch.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    latch_existed = CAP_LATCH.exists()
+    latch_existed = CAP_LATCH.exists() or CAP_LATCH.is_symlink()
     if latch_existed:
         data = private_file_bytes(CAP_LATCH, 65536)
         atomic(backup_latch, data, 0o600)
         state["resume_latch_backup"] = str(backup_latch)
         state["resume_latch_sha256"] = hashlib.sha256(data).hexdigest()
-        CAP_LATCH.unlink()
     scheduler_changed = False
     try:
+        _prepare_rebuild_protection("resume_rebuild", now)
         activate_scheduler(state)
         scheduler_changed = True
         check_now = int(time.time())
         _require_sender_gate(check_now)
-        config = read_json_private(CAP_CONFIG, 65536)
-        config["mode"] = "open"
-        atomic_json(CAP_CONFIG, config, 0o600)
+        _release_rebuild_protection(check_now)
         status = wait_gate_open(time.time())
         require(status.get("held_quarantine_ok") is True
                 and status.get("held_new") == 0
@@ -1446,8 +1519,7 @@ def _resume_restore_impl(plan, now=None, *, plan_path=PLAN_PATH):
                 compose = Path(state.get("compose_backup", MINIFLUX_COMPOSE))
                 if compose.exists():
                     atomic(MINIFLUX_COMPOSE, private_file_bytes(compose, 262144), 0o644)
-                run_system(["compose", "-f", str(MINIFLUX_COMPOSE),
-                            "up", "-d", "--no-deps", "miniflux"], capture_output=True, timeout=120)
+                _create_verify_start_sender(Path(MINIFLUX_COMPOSE), check_health=False)
             except Exception:
                 pass
         state["resume_intent"] = {**intent, "phase": "failed", "failed_at": now}

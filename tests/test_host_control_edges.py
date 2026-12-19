@@ -151,37 +151,63 @@ def test_activate_scheduler_updates_compose_and_checks_health(tmp_path, monkeypa
     compose = tmp_path / "docker-compose.yml"
     compose.write_text('services:\n  miniflux:\n    environment:\n      DISABLE_SCHEDULER_SERVICE: "1"\n')
     compose.chmod(0o644)
-    monkeypatch.setattr(restore, "STATE_DIR", state_dir)
-    monkeypatch.setattr(restore, "MINIFLUX_COMPOSE", compose)
-    monkeypatch.setattr(restore.subprocess, "run",
-                        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=b""))
-
-    class Response:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(restore.urllib.request, "urlopen", lambda *a, **kw: Response())
+    cap_config, cap_latch, cap_gate = (tmp_path / n for n in ("cap.json", "STOP", "gate"))
+    restore.atomic_json(cap_config, {"mode": "closed"}, 0o600)
+    restore.atomic(cap_latch, b'{"time":1,"reasons":["operator_review"]}', 0o600)
+    restore.atomic(cap_gate, b"v1 0 closed\n", 0o644)
+    for name, value in {"STATE_DIR": state_dir, "MINIFLUX_COMPOSE": compose,
+                        "CAP_CONFIG": cap_config, "CAP_LATCH": cap_latch, "CAP_GATE": cap_gate}.items():
+        monkeypatch.setattr(restore, name, value)
+    sender = {"running": False}
+    def inspect(args, **kw):
+        assert args[:2] == ["inspect", restore.SENDER]
+        return json.dumps([{
+            "Id": "a" * 64, "State": {"Running": sender["running"]},
+            "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
+            "Mounts": [{"Type": "bind", "Source": str(tmp_path),
+                        "Destination": "/run/ai-filter-capacity", "RW": False}]}])
+    monkeypatch.setattr(restore, "docker_output", inspect)
+    calls = []
+    def system(args, **kw):
+        calls.append(tuple(args))
+        if args[:2] == ["compose", "-f"] and "up" in args:
+            sender["running"] = False
+        if args[:2] == ["compose", "-f"] and "start" in args:
+            sender["running"] = True
+        return subprocess.CompletedProcess([], 0, stdout=b"")
+    monkeypatch.setattr(restore, "run_system", system)
+    monkeypatch.setattr(restore, "healthcheck_status", lambda *a, **kw: 200)
     state = {}
     restore.activate_scheduler(state, compose_path=compose)
     assert 'DISABLE_SCHEDULER_SERVICE: "0"' in compose.read_text()
     assert state["compose_backup"] and Path(state["compose_backup"]).exists()
     assert state["compose_sha256_before"] != state["compose_sha256_after"]
+    assert calls[0][:4] == ("compose", "-f", str(compose), "up")
+    assert "--no-start" in calls[0] and "--force-recreate" in calls[0]
+    assert calls[1][:4] == ("compose", "-f", str(compose), "start")
+    assert sender["running"] is True
 
-    # Missing compose file skips backup and still recreates.
+    # Missing compose file skips backup but still creates, verifies and starts.
+    sender["running"] = False
     restore.activate_scheduler({}, compose_path=tmp_path / "absent.yml")
-    # Recreate failure and health failure are explicit errors.
-    monkeypatch.setattr(restore.subprocess, "run",
-                        lambda *a, **kw: subprocess.CompletedProcess([], 1, stdout=b""))
+
+    # Recreate failure, start failure and health failure are explicit errors.
+    sender["running"] = False
+    monkeypatch.setattr(restore, "run_system", lambda *a, **kw: subprocess.CompletedProcess([], 1, stdout=b""))
     with pytest.raises(RuntimeError, match="miniflux recreate failed"):
         restore.activate_scheduler({}, compose_path=tmp_path / "absent.yml")
-    monkeypatch.setattr(restore.subprocess, "run",
-                        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=b""))
-    monkeypatch.setattr(restore.urllib.request, "urlopen",
+    sender["running"] = False
+    def fail_start(args, **kw):
+        if "start" in args:
+            return subprocess.CompletedProcess([], 1, stdout=b"")
+        sender["running"] = False
+        return subprocess.CompletedProcess([], 0, stdout=b"")
+    monkeypatch.setattr(restore, "run_system", fail_start)
+    with pytest.raises(RuntimeError, match="miniflux start failed"):
+        restore.activate_scheduler({}, compose_path=tmp_path / "absent.yml")
+    sender["running"] = False
+    monkeypatch.setattr(restore, "run_system", system)
+    monkeypatch.setattr(restore, "healthcheck_status",
                         lambda *a, **kw: (_ for _ in ()).throw(OSError()))
     monkeypatch.setattr(restore.time, "sleep", lambda _s: None)
     with pytest.raises(RuntimeError, match="miniflux health failed"):
