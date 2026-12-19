@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-12-18T15:29:53+08:00",
+  "modules": {
+    "news": {
+      "state": "ready",
+      "generated_at": "2026-12-18T15:29:45+08:00",
+      "ingestion_state": "complete",
+      "data": null
+    },
+    "briefing": {
+      "state": "ready",
+      "generated_at": "2026-12-18T15:29:40+08:00",
+      "ingestion_state": null,
+      "data": {
+        "period_hours": 24,
+        "themes": [
+          {
+            "theme_display_name": "储能项目进展",
+            "importance": 8.3,
+            "direction": "中性",
+            "source_confirmation": "两条报道分别涉及试产和招标，转载关系未核验。",
+            "articles": [
+              {
+                "title": "澄川材料披露储能新线试产进度，量产时间仍待确认",
+                "url": "https://news.example.invalid/trial",
+                "source": "示例市产业通讯",
+                "first_seen_at": "2026-12-18T15:12:00+08:00"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "event_changes": {
+      "state": "ready",
+      "generated_at": "2026-12-18T15:29:53+08:00",
+      "ingestion_state": "complete",
+      "data": {
+        "report_date": "2026-12-18",
+        "week": "2026-12-14",
+        "cutoff": "2026-12-18T15:29:50+08:00",
+        "data_state": "ok",
+        "highlights": [
+          {
+            "event_id": "11111111-1111-4111-8111-111111111111",
+            "title": "澄川材料披露储能新线试产进度，量产时间仍待确认",
+            "block": "new",
+            "correction_kind": "",
+            "change": "首次出现（此前 7 天内无同标题记录）",
+            "priority": 8.7,
+            "latest_at": "2026-12-18T15:12:00+08:00",
+            "companies": [
+              "澄川材料"
+            ],
+            "sources": [
+              {
+                "url": "https://news.example.invalid/trial",
+                "publisher": "news.example.invalid"
+              }
+            ]
+          }
+        ],
+        "corrections": [
+          {
+            "event_id": "22222222-2222-4222-8222-222222222222",
+            "title": "示例市否认储能示范项目已暂停招标",
+            "block": "correction",
+            "correction_kind": "denial",
+            "change": "今日出现否认/更正：示例市否认储能示范项目已暂停招标",
+            "priority": 7.6,
+            "latest_at": "2026-12-18T14:36:00+08:00",
+            "companies": [],
+            "sources": [
+              {
+                "url": "https://news.example.invalid/clarification",
+                "publisher": "news.example.invalid"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

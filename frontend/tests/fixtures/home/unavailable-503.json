@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "as_of": null,
+  "modules": {
+    "news": {
+      "state": "unavailable",
+      "generated_at": null,
+      "ingestion_state": null,
+      "data": null
+    },
+    "briefing": {
+      "state": "unavailable",
+      "generated_at": null,
+      "ingestion_state": null,
+      "data": null
+    },
+    "event_changes": {
+      "state": "unavailable",
+      "generated_at": null,
+      "ingestion_state": null,
+      "data": null
+    }
+  }
+}
