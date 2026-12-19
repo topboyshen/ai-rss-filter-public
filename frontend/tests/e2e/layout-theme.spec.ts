@@ -56,6 +56,10 @@ test("快讯：清空筛选恢复默认顺序，排序不改变入选集合，�
   await expect.poll(() => page.url()).not.toContain("score=")
   await expect.poll(() => page.url()).not.toContain("sort=")
   await expect.poll(() => page.url()).not.toContain("source=")
+
+  await page.goto("/news/?x=A&x=B&score=8")
+  await expect(page.getByTestId("filter-counts")).toContainText("匹配 2 条")
+  await expect.poll(() => page.url()).toBe("http://127.0.0.1:4173/news?score=8")
 })
 
 test("研究入口未配置时隐藏导航，直达页面显示清晰空态", async ({ page }) => {

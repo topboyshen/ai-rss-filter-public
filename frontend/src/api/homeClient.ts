@@ -21,11 +21,11 @@ export function parseRetryAfter(value: string | null, now: number = Date.now()):
   const trimmed = value.trim()
   if (/^\d+$/.test(trimmed)) {
     const seconds = Number(trimmed)
-    return Number.isFinite(seconds) ? Math.min(Math.max(seconds, 0), 3600) : null
+    return Number.isFinite(seconds) ? Math.max(seconds, 0) : null
   }
   const date = Date.parse(trimmed)
   if (Number.isNaN(date)) return null
-  return Math.min(Math.max(Math.round((date - now) / 1000), 0), 3600)
+  return Math.max(Math.round((date - now) / 1000), 0)
 }
 
 function abortError(): Error {

@@ -33,7 +33,6 @@ export interface HomeFeedConfig {
   /** Scheduled refresh interval and minimum spacing between normal requests. */
   minIntervalMs?: number
   maxBackoffMs?: number
-  maxRetryAfterMs?: number
   now?: () => number
 }
 
@@ -47,69 +46,81 @@ function errorName(error: unknown): string | null {
   return error instanceof Error ? error.name : typeof error === "object" && error !== null && "name" in error ? String((error as { name: unknown }).name) : null
 }
 
-function sameData(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right)
-}
-
 function parseTime(value: string | null | undefined): number {
   if (!value) return 0
   const stamp = Date.parse(value)
   return Number.isNaN(stamp) ? 0 : stamp
 }
 
+interface StoredModule {
+  data: unknown | null
+  generatedAt: string | null
+  contentKey: string | null
+}
+
+interface PendingModule {
+  data: unknown
+  generatedAt: string | null
+  contentKey: string
+}
+
+interface DisplayedEdition {
+  asOf: string | null
+  modules: Record<ModuleKey, StoredModule>
+}
+
+interface PendingEdition {
+  asOf: string | null
+  modules: Partial<Record<ModuleKey, PendingModule>>
+}
+
+const EVENT_STATUS_FIELDS = ["data_state", "data_state_label", "stale"] as const
+
 /**
- * Combine confirmed content with the latest server status.
- *
- * Content that is held as pending keeps the confirmed module untouched. A
- * module that became unavailable keeps its last confirmed data for display,
- * marked unavailable, so the reader immediately sees the degradation without
- * losing the retained text.
+ * Content identity ignores pure clock and status fields. Event cutoff and
+ * data-state labels move with every publish; they are not new body text.
  */
-export function mergeDisplayResponse(
-  latest: HomeResponse,
-  content: HomeResponse,
-  pendingKeys: ReadonlySet<ModuleKey>,
-): HomeResponse {
-  const merged = {} as Record<ModuleKey, HomeModule<unknown>>
+function eventContent(data: unknown): unknown {
+  if (!data || typeof data !== "object") return data
+  const content = { ...(data as Record<string, unknown>) }
+  for (const field of ["cutoff", "data_state", "data_state_label", "stale"]) delete content[field]
+  return content
+}
+
+function moduleContent(key: ModuleKey, data: unknown): unknown {
+  return key === "event_changes" ? eventContent(data) : data
+}
+
+function moduleContentKey(key: ModuleKey, data: unknown): string | null {
+  if (data === null || data === undefined) return null
+  return JSON.stringify(moduleContent(key, data))
+}
+
+function eventDataWithLatestStatus(displayedData: unknown, latestData: unknown): unknown {
+  if (!displayedData || typeof displayedData !== "object" || !latestData || typeof latestData !== "object") {
+    return displayedData
+  }
+  const base = displayedData as Record<string, unknown>
+  const latest = latestData as Record<string, unknown>
+  const merged: Record<string, unknown> = { ...base }
+  for (const field of EVENT_STATUS_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(latest, field)) merged[field] = latest[field]
+    else delete merged[field]
+  }
+  return merged
+}
+
+function displayedFromResponse(response: HomeResponse): DisplayedEdition {
+  const modules = {} as Record<ModuleKey, StoredModule>
   for (const key of MODULE_KEYS) {
-    const incoming = latest.modules[key]
-    const confirmed = content.modules[key]
-    if (pendingKeys.has(key)) {
-      merged[key] = { ...confirmed }
-      continue
-    }
-    const unchangedReady =
-      pendingKeys.size > 0 &&
-      incoming.state === "ready" &&
-      incoming.state === confirmed.state &&
-      sameData(incoming.data, confirmed.data) &&
-      incoming.ingestion_state === confirmed.ingestion_state
-    if (unchangedReady) {
-      merged[key] = { ...confirmed }
-      continue
-    }
-    if (incoming.state === "unavailable") {
-      const retained = confirmed.data !== null
-      merged[key] = {
-        state: incoming.state,
-        generated_at: retained ? confirmed.generated_at : incoming.generated_at,
-        ingestion_state: incoming.ingestion_state,
-        data: retained ? confirmed.data : null,
-      }
-    } else {
-      merged[key] = {
-        state: incoming.state,
-        generated_at: incoming.generated_at ?? confirmed.generated_at,
-        ingestion_state: incoming.ingestion_state,
-        data: confirmed.data !== null ? confirmed.data : incoming.data,
-      }
+    const source = response.modules[key]
+    modules[key] = {
+      data: source.data,
+      generatedAt: source.generated_at,
+      contentKey: moduleContentKey(key, source.data),
     }
   }
-  return {
-    schema_version: 1,
-    as_of: pendingKeys.size > 0 ? content.as_of : (latest.as_of ?? content.as_of),
-    modules: merged as unknown as HomeModules,
-  }
+  return { asOf: response.as_of, modules }
 }
 
 /**
@@ -120,15 +131,17 @@ export function mergeDisplayResponse(
  *   and never earlier than a server-provided retry time.
  * - Hidden pages stop polling. Visible again resumes with dedupe.
  * - Failures respect Retry-After or use capped exponential backoff.
- * - Only genuinely new ready content is held as pending until confirmed.
- *   Module invalidation, staleness and ingestion notices apply immediately.
+ * - Each module keeps its displayed body and that body's time, the latest
+ *   server status, and an acceptable pending body separately.
+ * - Only content changes (not clock/status-only refreshes) are held as pending.
+ *   Status changes and invalidation apply immediately, and pending modules are
+ *   revalidated before they can be applied.
  */
 export class HomeFeedController {
   readonly state: HomeFeedState
   private readonly source: HomeSource
   private readonly minIntervalMs: number
   private readonly maxBackoffMs: number
-  private readonly maxRetryAfterMs: number
   private readonly now: () => number
   private timer: ReturnType<typeof setTimeout> | null = null
   private inflight: Promise<boolean> | null = null
@@ -138,12 +151,14 @@ export class HomeFeedController {
   private visible = true
   private lastAttemptAt: number | null = null
   private failureCount = 0
+  private displayed: DisplayedEdition | null = null
+  private latest: HomeResponse | null = null
+  private pendingEdition: PendingEdition | null = null
 
   constructor(config: HomeFeedConfig) {
     this.source = config.source
     this.minIntervalMs = config.minIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS
     this.maxBackoffMs = config.maxBackoffMs ?? 300_000
-    this.maxRetryAfterMs = config.maxRetryAfterMs ?? 3_600_000
     this.now = config.now ?? Date.now
     this.state = reactive<HomeFeedState>({
       snapshot: null,
@@ -233,29 +248,46 @@ export class HomeFeedController {
   }
 
   applyPending(): boolean {
-    const pending = this.state.pending
-    if (!pending || !this.state.snapshot) {
+    if (!this.displayed || !this.latest || !this.pendingEdition) {
+      this.pendingEdition = null
       this.state.pending = null
       return false
     }
-    const previous = this.state.snapshot.response
-    const source: HomeResponse = {
-      schema_version: 1,
-      as_of: pending.response.as_of,
-      modules: {
-        news: pending.response.modules.news.data !== null ? pending.response.modules.news : previous.modules.news,
-        briefing: pending.response.modules.briefing.data !== null ? pending.response.modules.briefing : previous.modules.briefing,
-        event_changes: pending.response.modules.event_changes.data !== null ? pending.response.modules.event_changes : previous.modules.event_changes,
-      },
+    const pendingModules = this.pendingEdition.modules
+    const validKeys: ModuleKey[] = []
+    for (const key of MODULE_KEYS) {
+      const pending = pendingModules[key]
+      if (!pending) continue
+      const latest = this.latest.modules[key]
+      if (latest.state !== "ready" || latest.data === null) continue
+      if (moduleContentKey(key, latest.data) !== pending.contentKey) continue
+      validKeys.push(key)
     }
-    const merged = mergeDisplayResponse(pending.response, source, new Set())
-    const snapshot: HomeSnapshot = {
-      response: merged,
-      receivedAt: this.now(),
-      key: snapshotKey(merged),
-    }
-    this.state.snapshot = snapshot
+    const pendingAsOf = this.pendingEdition.asOf
+    this.pendingEdition = null
     this.state.pending = null
+    if (validKeys.length === 0) return false
+    for (const key of validKeys) {
+      const pending = pendingModules[key]!
+      this.displayed.modules[key] = {
+        data: pending.data,
+        generatedAt: pending.generatedAt,
+        contentKey: pending.contentKey,
+      }
+    }
+    // Refresh unchanged modules from the same edition so the applied snapshot
+    // is one coherent response (the pending preview matches this result).
+    for (const key of MODULE_KEYS) {
+      if (validKeys.includes(key)) continue
+      const latest = this.latest.modules[key]
+      const stored = this.displayed.modules[key]
+      if (latest.state !== "ready" || latest.data === null || stored.data === null) continue
+      if (moduleContentKey(key, latest.data) !== stored.contentKey) continue
+      stored.data = latest.data
+      stored.generatedAt = latest.generated_at
+    }
+    this.displayed.asOf = pendingAsOf ?? this.displayed.asOf
+    this.syncPublicState(this.now(), true)
     return true
   }
 
@@ -265,6 +297,9 @@ export class HomeFeedController {
     this.controller = null
     this.inflight = null
     this.clearTimer()
+    this.displayed = null
+    this.latest = null
+    this.pendingEdition = null
     this.state.loading = false
     this.state.snapshot = null
     this.state.pending = null
@@ -291,23 +326,103 @@ export class HomeFeedController {
     void this.refresh()
   }
 
-  private pendingKeysFor(incoming: HomeResponse, current: HomeResponse): Set<ModuleKey> {
-    const keys = new Set<ModuleKey>()
-    for (const key of MODULE_KEYS) {
-      const next = incoming.modules[key]
-      const shown = current.modules[key]
-      if (next.state !== "ready" || next.data === null) continue
-      if (shown.data === null) continue
-      if (sameData(next.data, shown.data)) continue
-      const nextTime = parseTime(next.generated_at)
-      const shownTime = parseTime(shown.generated_at)
-      if (nextTime > 0 && shownTime > 0 && nextTime < shownTime) continue
-      keys.add(key)
-    }
-    return keys
+  private hasPending(): boolean {
+    return this.pendingEdition !== null && Object.keys(this.pendingEdition.modules).length > 0
   }
 
-  private isRegression(incoming: HomeResponse, current: HomeResponse): boolean {
+  private clearPending(): void {
+    this.pendingEdition = null
+    this.state.pending = null
+  }
+
+  private buildDisplayResponse(): HomeResponse | null {
+    if (!this.displayed || !this.latest) return null
+    const modules = {} as Record<ModuleKey, HomeModule<unknown>>
+    for (const key of MODULE_KEYS) {
+      const stored = this.displayed.modules[key]
+      const status = this.latest.modules[key]
+      let data = stored.data
+      if (data === null && status.data !== null) data = status.data
+      if (key === "event_changes" && data !== null && status.data !== null) {
+        data = eventDataWithLatestStatus(data, status.data)
+      }
+      modules[key] = {
+        state: status.state,
+        generated_at: stored.data !== null ? stored.generatedAt : status.generated_at,
+        ingestion_state: status.ingestion_state,
+        data,
+      }
+    }
+    return {
+      schema_version: 1,
+      as_of: this.displayed.asOf ?? this.latest.as_of ?? null,
+      modules: modules as unknown as HomeModules,
+    }
+  }
+
+  private buildPendingResponse(): HomeResponse | null {
+    if (!this.displayed || !this.latest || !this.hasPending()) return null
+    const pendingEdition = this.pendingEdition!
+    const modules = {} as Record<ModuleKey, HomeModule<unknown>>
+    for (const key of MODULE_KEYS) {
+      const stored = this.displayed.modules[key]
+      const status = this.latest.modules[key]
+      const pending = pendingEdition.modules[key]
+      let data: unknown
+      let generatedAt: string | null
+      if (pending) {
+        data = pending.data
+        generatedAt = pending.generatedAt
+      } else if (
+        status.state === "ready" &&
+        status.data !== null &&
+        stored.data !== null &&
+        moduleContentKey(key, status.data) === stored.contentKey
+      ) {
+        data = status.data
+        generatedAt = status.generated_at
+      } else {
+        data = stored.data
+        generatedAt = stored.data !== null ? stored.generatedAt : status.generated_at
+      }
+      if (key === "event_changes" && data !== null && status.data !== null) {
+        data = eventDataWithLatestStatus(data, status.data)
+      }
+      modules[key] = {
+        state: status.state,
+        generated_at: generatedAt,
+        ingestion_state: status.ingestion_state,
+        data,
+      }
+    }
+    return {
+      schema_version: 1,
+      as_of: pendingEdition.asOf ?? this.displayed.asOf ?? this.latest.as_of ?? null,
+      modules: modules as unknown as HomeModules,
+    }
+  }
+
+  private syncPublicState(now: number, refreshReceivedAt: boolean): void {
+    const response = this.buildDisplayResponse()
+    if (!response) {
+      this.state.snapshot = null
+      this.state.pending = null
+      return
+    }
+    this.state.snapshot = {
+      response,
+      receivedAt: refreshReceivedAt || !this.state.snapshot ? now : this.state.snapshot.receivedAt,
+      key: snapshotKey(response),
+    }
+    const pendingResponse = this.buildPendingResponse()
+    this.state.pending = pendingResponse
+      ? { response: pendingResponse, receivedAt: now, key: snapshotKey(pendingResponse) }
+      : null
+  }
+
+  private isRegression(incoming: HomeResponse): boolean {
+    const current = this.buildDisplayResponse()
+    if (!current) return false
     const incomingAsOf = parseTime(incoming.as_of)
     const currentAsOf = parseTime(current.as_of)
     if (!incomingAsOf || !currentAsOf || incomingAsOf >= currentAsOf) return false
@@ -327,45 +442,67 @@ export class HomeFeedController {
     switch (result.kind) {
       case "ok": {
         if (allModulesUnavailable(result.response)) {
+          this.clearPending()
           this.recordFailure("unavailable", 200, null, now)
           return false
         }
-        const incoming: HomeSnapshot = {
-          response: result.response,
-          receivedAt: now,
-          key: snapshotKey(result.response),
-        }
+        const incoming = result.response
         this.failureCount = 0
         this.state.error = null
-        const current = this.state.snapshot
-        if (!current) {
-          this.state.snapshot = incoming
-          this.state.pending = null
+        if (!this.displayed || !this.latest) {
+          this.displayed = displayedFromResponse(incoming)
+          this.latest = incoming
+          this.pendingEdition = null
+          this.syncPublicState(now, true)
           return true
         }
-        if (current.key === incoming.key) {
-          current.receivedAt = now
-          return true
+        const hadPending = this.hasPending()
+        if (!hadPending && this.isRegression(incoming)) return true
+        const nextPending: Partial<Record<ModuleKey, PendingModule>> = {}
+        for (const key of MODULE_KEYS) {
+          const next = incoming.modules[key]
+          const shown = this.displayed.modules[key]
+          if (next.state !== "ready" || next.data === null) continue
+          const nextKey = moduleContentKey(key, next.data)!
+          if (shown.data === null) continue
+          if (nextKey === shown.contentKey) continue
+          const nextTime = parseTime(next.generated_at)
+          const shownTime = parseTime(shown.generatedAt)
+          if (nextTime > 0 && shownTime > 0 && nextTime < shownTime) continue
+          nextPending[key] = {
+            data: next.data,
+            generatedAt: next.generated_at,
+            contentKey: nextKey,
+          }
         }
-        if (this.isRegression(result.response, current.response)) return true
-        const pendingKeys = this.pendingKeysFor(result.response, current.response)
-        if (pendingKeys.size > 0) {
-          this.state.pending = incoming
-          const display = mergeDisplayResponse(result.response, current.response, pendingKeys)
-          this.state.snapshot = { response: display, receivedAt: now, key: snapshotKey(display) }
-          return true
+        for (const key of MODULE_KEYS) {
+          const next = incoming.modules[key]
+          const shown = this.displayed.modules[key]
+          if (shown.data === null && next.state === "ready" && next.data !== null) {
+            shown.data = next.data
+            shown.generatedAt = next.generated_at
+            shown.contentKey = moduleContentKey(key, next.data)
+          }
         }
-        // No genuinely new ready content: withdraw any stale pending version.
-        this.state.pending = null
-        const display = mergeDisplayResponse(
-          result.response,
-          current.response,
-          new Set<ModuleKey>(),
-        )
-        this.state.snapshot = { response: display, receivedAt: now, key: snapshotKey(display) }
+        this.latest = incoming
+        const hasNextPending = Object.keys(nextPending).length > 0
+        this.pendingEdition = hasNextPending ? { asOf: incoming.as_of, modules: nextPending } : null
+        if (!hadPending && !hasNextPending) {
+          for (const key of MODULE_KEYS) {
+            const next = incoming.modules[key]
+            const shown = this.displayed.modules[key]
+            if (next.state !== "ready" || next.data === null || shown.data === null) continue
+            if (moduleContentKey(key, next.data) !== shown.contentKey) continue
+            shown.data = next.data
+            shown.generatedAt = next.generated_at
+          }
+          this.displayed.asOf = incoming.as_of ?? this.displayed.asOf
+        }
+        this.syncPublicState(now, true)
         return true
       }
       case "unavailable":
+        this.clearPending()
         this.recordFailure("unavailable", result.status, result.retryAfterSeconds, now)
         return false
       case "rate_limited":
@@ -394,7 +531,9 @@ export class HomeFeedController {
     this.failureCount += 1
     let retryAt: number
     if (retryAfterSeconds !== null) {
-      const ms = Math.min(Math.max(retryAfterSeconds * 1000, 1000), this.maxRetryAfterMs)
+      // Server-provided earliest retry time is independent of the local
+      // exponential backoff cap; manual retries respect the same wait.
+      const ms = Math.max(retryAfterSeconds * 1000, 1000)
       retryAt = now + ms
     } else {
       const backoff = Math.min(this.maxBackoffMs, this.minIntervalMs * 2 ** (this.failureCount - 1))
