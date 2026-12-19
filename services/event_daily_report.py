@@ -1011,7 +1011,7 @@ def _published_label(item: dict[str, Any]) -> str:
 
 def _source_views(
     items: list[dict[str, Any]], history: list[dict[str, Any]],
-    *, primary_source_id: str = "",
+    *, primary_source_id: str = "", include_observed_at: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """One row per link, corrections first, then newest.
 
@@ -1048,7 +1048,7 @@ def _source_views(
                     and _normalized_key(row["claim_text"]) != item_key):
                 previous_claim = row["claim_text"]
                 break
-        views.append({
+        view = {
             "url": _safe_external_url(item["source_uri"]),
             "source_name": item["source_name"],
             "claim_text": item["claim_text"],
@@ -1058,8 +1058,10 @@ def _source_views(
             "same_link_previous": previous_claim,
             "published_label": _published_label(item),
             "observed_label": f"入库 {_clock_label(item['observed_at'])}",
-            "observed_at": int(item["observed_at"]),
-        })
+        }
+        if include_observed_at:
+            view["observed_at"] = int(item["observed_at"])
+        views.append(view)
     return views, max(0, len(chosen) - MAX_SOURCES_PER_ITEM)
 
 
@@ -1230,9 +1232,11 @@ def _association_view(group: dict[str, Any], known_names: frozenset[str]) -> dic
 def _item_view(
     group: dict[str, Any], state: dict[str, Any], known_names: frozenset[str],
     *, period_label: str = "今日", primary_source_id: str = "",
+    include_source_observed_at: bool = False,
 ) -> dict[str, Any]:
     sources, more = _source_views(
         group["today"], state["history"], primary_source_id=primary_source_id,
+        include_observed_at=include_source_observed_at,
     )
     publisher_summary = _publisher_summary(chain(group["today"], state["history"]))
     identified, _unknown = publisher_summary
@@ -1663,6 +1667,7 @@ def _materialize_daily_blocks(
     members: dict[str, set[str]],
     cutoff: int,
     *, primary_source_ids: dict[str, str] | None = None,
+    include_source_observed_at: bool = False,
 ) -> None:
     """Load sources and associations only for cards on the selected page."""
     known_names = _attach_visible_associations(conn, blocks, candidates, members, cutoff)
@@ -1673,6 +1678,7 @@ def _materialize_daily_blocks(
             views.append(_item_view(
                 group, state, known_names,
                 primary_source_id=(primary_source_ids or {}).get(item["event_id"], ""),
+                include_source_observed_at=include_source_observed_at,
             ))
         block["entries"] = views
 
