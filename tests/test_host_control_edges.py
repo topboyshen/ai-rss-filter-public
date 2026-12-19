@@ -121,22 +121,54 @@ def test_set_feeds_close_gate_and_wait_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(restore, "CAP_CONFIG", cap_config)
     monkeypatch.setattr(restore, "CAP_LATCH", cap_latch)
     monkeypatch.setattr(restore, "CAP_GATE", cap_gate)
-    restore.close_gate("test_reason")
+    report = restore.close_gate("test_reason", 200)
+    assert report["confirmed"] is True
     assert json.loads(cap_config.read_text())["mode"] == "closed"
     assert json.loads(cap_latch.read_text())["reasons"] == ["test_reason"]
-    assert cap_gate.read_text().endswith(" closed\n")
+    assert cap_gate.read_text() == "v1 200 closed\n"
     missing = tmp_path / "missing" / "x"
     monkeypatch.setattr(restore, "CAP_CONFIG", missing)
     monkeypatch.setattr(restore, "CAP_LATCH", missing / "STOP")
     monkeypatch.setattr(restore, "CAP_GATE", missing / "gate")
-    restore.close_gate("ignored")  # All three best-effort writes swallow errors.
+    failed = restore.close_gate("ignored", 200)
+    assert failed["confirmed"] is False
+    assert failed["states"]["config"] in {"failed", "unknown"}
+    assert "config" in failed["errors"]
 
     status = tmp_path / "status.json"
-    restore.atomic_json(status, {"gate": "open", "level": "WARN"}, 0o600)
+    now = int(time.time())
+    restore.atomic_json(status, {"gate": "open", "level": "WARN", "sampled_at": now}, 0o600)
+    restore.atomic(restore.CAP_GATE, f"v1 {now} open\n".encode(), 0o644)
     monkeypatch.setattr(restore, "CAP_STATUS", status)
-    assert restore.wait_gate_open(time.time() + 5, timeout=5)["level"] == "WARN"
+    assert restore.wait_gate_open(now + 5, timeout=5)["level"] == "WARN"
     with pytest.raises(RuntimeError, match="did not open"):
         restore.wait_gate_open(0, timeout=0)
+
+
+
+def _sender_payload(cap_gate, *, running=True, cid="a" * 64):
+    return [{
+        "Id": cid, "Name": "/miniflux-miniflux-1",
+        "State": {"Running": running, "Status": "running" if running else "created"},
+        "Config": {
+            "Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"],
+            "Labels": {"com.docker.compose.project": "miniflux",
+                       "com.docker.compose.service": "miniflux",
+                       "com.docker.compose.container-number": "1",
+                       "com.docker.compose.oneoff": "False"},
+        },
+        "Mounts": [{"Type": "bind", "Source": str(Path(cap_gate).parent),
+                    "Destination": "/run/ai-filter-capacity", "RW": False}],
+    }]
+
+
+def _sender_docker(cap_gate, *, running=True, cid="a" * 64):
+    def fake(args, **kwargs):
+        if args and args[0] == "ps":
+            return cid + "\n"
+        assert args[:2] in (["inspect", restore.SENDER], ["inspect", cid])
+        return json.dumps(_sender_payload(cap_gate, running=running, cid=cid))
+    return fake
 
 
 def test_activate_scheduler_updates_compose_and_checks_health(tmp_path, monkeypatch):
@@ -145,37 +177,62 @@ def test_activate_scheduler_updates_compose_and_checks_health(tmp_path, monkeypa
     compose = tmp_path / "docker-compose.yml"
     compose.write_text('services:\n  miniflux:\n    environment:\n      DISABLE_SCHEDULER_SERVICE: "1"\n')
     compose.chmod(0o644)
-    monkeypatch.setattr(restore, "STATE_DIR", state_dir)
-    monkeypatch.setattr(restore, "MINIFLUX_COMPOSE", compose)
-    monkeypatch.setattr(restore.subprocess, "run",
-                        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=b""))
-
-    class Response:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(restore.urllib.request, "urlopen", lambda *a, **kw: Response())
+    cap_config, cap_latch, cap_gate = (tmp_path / n for n in ("cap.json", "STOP", "gate"))
+    restore.atomic_json(cap_config, {"mode": "closed"}, 0o600)
+    restore.atomic(cap_latch, b'{"time":1,"reasons":["operator_review"]}', 0o600)
+    restore.atomic(cap_gate, b"v1 0 closed\n", 0o644)
+    for name, value in {"STATE_DIR": state_dir, "MINIFLUX_COMPOSE": compose,
+                        "CAP_CONFIG": cap_config, "CAP_LATCH": cap_latch, "CAP_GATE": cap_gate}.items():
+        monkeypatch.setattr(restore, name, value)
+    sender = {"running": False}
+    def inspect(args, **kw):
+        if args[0] == "ps":
+            return "a" * 64 + "\n"
+        assert args[:2] in (["inspect", restore.SENDER], ["inspect", "a" * 64])
+        return json.dumps(_sender_payload(cap_gate, running=sender["running"]))
+    monkeypatch.setattr(restore, "docker_output", inspect)
+    calls = []
+    def system(args, **kw):
+        calls.append(tuple(args))
+        if args[:2] == ["compose", "-f"] and "up" in args:
+            sender["running"] = False
+        if args[:1] == ["start"]:
+            sender["running"] = True
+        return subprocess.CompletedProcess([], 0, stdout=b"")
+    monkeypatch.setattr(restore, "run_system", system)
+    monkeypatch.setattr(restore, "healthcheck_status", lambda *a, **kw: 200)
     state = {}
     restore.activate_scheduler(state, compose_path=compose)
     assert 'DISABLE_SCHEDULER_SERVICE: "0"' in compose.read_text()
     assert state["compose_backup"] and Path(state["compose_backup"]).exists()
     assert state["compose_sha256_before"] != state["compose_sha256_after"]
+    assert calls[0][:4] == ("compose", "-f", str(compose), "up")
+    assert "--no-start" in calls[0] and "--force-recreate" in calls[0]
+    assert calls[1] == ("start", "a" * 64)
+    assert sender["running"] is True
+    assert state["sender_container_id"] == "a" * 64
 
-    # Missing compose file skips backup and still recreates.
+    # Missing compose file skips backup but still creates, verifies and starts.
+    sender["running"] = False
     restore.activate_scheduler({}, compose_path=tmp_path / "absent.yml")
-    # Recreate failure and health failure are explicit errors.
-    monkeypatch.setattr(restore.subprocess, "run",
-                        lambda *a, **kw: subprocess.CompletedProcess([], 1, stdout=b""))
+
+    # Recreate failure, start failure and health failure are explicit errors.
+    sender["running"] = False
+    monkeypatch.setattr(restore, "run_system", lambda *a, **kw: subprocess.CompletedProcess([], 1, stdout=b""))
     with pytest.raises(RuntimeError, match="miniflux recreate failed"):
         restore.activate_scheduler({}, compose_path=tmp_path / "absent.yml")
-    monkeypatch.setattr(restore.subprocess, "run",
-                        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=b""))
-    monkeypatch.setattr(restore.urllib.request, "urlopen",
+    sender["running"] = False
+    def fail_start(args, **kw):
+        if args[:1] == ["start"]:
+            return subprocess.CompletedProcess([], 1, stdout=b"")
+        sender["running"] = False
+        return subprocess.CompletedProcess([], 0, stdout=b"")
+    monkeypatch.setattr(restore, "run_system", fail_start)
+    with pytest.raises(RuntimeError, match="miniflux start failed"):
+        restore.activate_scheduler({}, compose_path=tmp_path / "absent.yml")
+    sender["running"] = False
+    monkeypatch.setattr(restore, "run_system", system)
+    monkeypatch.setattr(restore, "healthcheck_status",
                         lambda *a, **kw: (_ for _ in ()).throw(OSError()))
     monkeypatch.setattr(restore.time, "sleep", lambda _s: None)
     with pytest.raises(RuntimeError, match="miniflux health failed"):
@@ -197,14 +254,17 @@ def _prepare_restore_paths(tmp_path, monkeypatch, status=None, latch_content=b'{
         restore.atomic(latch, latch_content, 0o600)
     alert = state_dir / "stopped.json"
     compose = tmp_path / "compose.yml"
+    cap_gate = tmp_path / "gate"
     monkeypatch.setattr(restore, "STATE_DIR", state_dir)
     monkeypatch.setattr(restore, "STATE_PATH", state_path)
     monkeypatch.setattr(restore, "ALERT_PATH", alert)
     monkeypatch.setattr(restore, "CAP_CONFIG", cap_config)
     monkeypatch.setattr(restore, "CAP_LATCH", latch)
-    monkeypatch.setattr(restore, "CAP_GATE", tmp_path / "gate")
+    monkeypatch.setattr(restore, "CAP_GATE", cap_gate)
     monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
     monkeypatch.setattr(restore, "MINIFLUX_COMPOSE", compose)
+    monkeypatch.setattr(restore, "docker_output", _sender_docker(cap_gate))
+    restore._write_watch_heartbeat("test-session")
     return state_dir, state_path, plan_path, cap_config, cap_status_path, latch, alert
 
 
@@ -254,7 +314,15 @@ def test_advance_stage_failure_and_abort_logs_set_feeds_error(tmp_path, monkeypa
     monkeypatch.setattr(restore, "CAP_CONFIG", tmp_path / "cap.json")
     monkeypatch.setattr(restore, "CAP_LATCH", tmp_path / "STOP")
     monkeypatch.setattr(restore, "CAP_GATE", tmp_path / "gate")
-    monkeypatch.setattr(restore, "close_gate", lambda reason: None)
+    cap_status_path = tmp_path / "cap-status.json"
+    restore.atomic_json(cap_status_path, {"sampled_at": 400, "level": "STOP", "gate": "closed",
+                                          "reasons": ["operator_review"], "latched": True,
+                                          "held_new": 0}, 0o600)
+    monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
+    monkeypatch.setattr(restore, "docker_output", _sender_docker(tmp_path / "gate"))
+    monkeypatch.setattr(restore, "collect_outbox_observation",
+                        lambda: {"states": {"pending": 0, "inflight": 0, "acked": 1},
+                                 "held": 7, "pending_inflight": 0, "enabled_feeds": [101, 102]})
     monkeypatch.setattr(restore, "set_feeds", lambda ids, allowed: (_ for _ in ()).throw(RuntimeError("feed fail")))
     state = {
         "schema": restore.SCHEMA, "status": "observing", "stage": 1,
@@ -263,7 +331,8 @@ def test_advance_stage_failure_and_abort_logs_set_feeds_error(tmp_path, monkeypa
         "stage_peaks": {}, "consecutive": {}, "recent_503": [], "samples": 0,
         "last_check_at": 100, "last_log_check_at": 99, "history": [],
     }
-    assert restore.advance_stage(plan(), state, 400) == "stopped"
+    assert restore.advance_stage(plan(), state, 400) == restore.STOP_UNCONFIRMED
+    assert state["status"] == restore.STOP_UNCONFIRMED
     assert state["stop_reason"] == "feed_enable_failed"
     assert "abort disable_feeds_failed reason=feed_enable_failed" in (state_dir / "restore.log").read_text()
 
@@ -309,36 +378,44 @@ def test_watch_terminal_waiting_advance_and_main(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(restore, "CAP_LATCH", tmp_path / "STOP")
     monkeypatch.setattr(restore, "CAP_GATE", tmp_path / "gate")
     monkeypatch.setattr(restore, "ALERT_PATH", state_dir / "stopped.json")
+    monkeypatch.setattr(restore.time, "sleep", lambda _s: None)
 
-    class StopLoop(Exception):
-        pass
+    def once():
+        times = iter([100])
+        try:
+            return restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
+        except StopIteration:
+            return 0
 
-    monkeypatch.setattr(restore.time, "sleep", lambda _s: (_ for _ in ()).throw(StopLoop()))
-    with pytest.raises(StopLoop):
-        restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100)
-
+    assert once() == 0  # no state yet: supervisor stays alive
     state_path.write_text("{bad json", encoding="utf-8")
-    with pytest.raises(StopLoop):
-        restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100)
-
+    assert once() == 0
     restore.atomic_json(state_path, {"status": "complete"}, 0o600)
-    assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100) == 0
+    assert once() == 0
     restore.atomic_json(state_path, {"status": "bogus"}, 0o600)
-    assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100) == 0
+    assert once() == 0
 
     observing = {
         "schema": restore.SCHEMA, "status": "observing", "stage": 1,
         "approved_held_count": 7, "limits": dict(restore.DEFAULT_LIMITS),
         "enabled_feeds": [101, 102], "stage_started_at": 0, "stage_samples": 0,
+        "stage_observed_seconds": 300, "last_observation_at": 1000,
+        "observation_anchor_at": 1000,
         "stage_peaks": {}, "consecutive": {}, "recent_503": [], "samples": 0,
         "last_check_at": 0, "last_log_check_at": -1, "history": [],
     }
     restore.atomic_json(state_path, observing, 0o600)
-    monkeypatch.setattr(restore, "collect_metrics", lambda state, now: {"capacity": {}, "outbox": {}, "budget": {}})
+    monkeypatch.setattr(restore, "collect_metrics", lambda state, now: {
+        "capacity": {"level": "OK", "gate": "open", "reasons": [], "sampled_at": 1000},
+        "outbox": {"enabled_feeds": [101, 102], "held": 7, "states": {}, "pending_inflight": 0,
+                   "max_active_attempts": 0},
+        "budget": {"ok": True, "ratio": 0.1, "within_limits": True}})
     monkeypatch.setattr(restore, "update_observation", lambda plan, state, metric, now: None)
     calls = []
     monkeypatch.setattr(restore, "advance_stage", lambda plan, state, now: calls.append(now) or "complete")
-    assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 1000) == 0
+    times = iter([1000])
+    with pytest.raises(StopIteration):
+        restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
     assert calls == [1000]
 
     monkeypatch.setattr(restore, "load_plan", lambda: plan())
@@ -359,8 +436,6 @@ def test_watch_terminal_waiting_advance_and_main(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(restore, "watch", lambda p: 0)
     monkeypatch.setattr(sys, "argv", ["staged_restore.py", "--watch"])
     assert restore.main() == 0
-
-
 def _receipt_header(delivery_id, task_digest, reserved=1024, padding=100):
     line = (f'{{"_reserved_bytes":{reserved},"delivery_id":"{delivery_id}",'
             f'"task_digest":"{task_digest}","primary_delivery_id":"{delivery_id}",\n').encode()

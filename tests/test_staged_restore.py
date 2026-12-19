@@ -149,6 +149,9 @@ def test_advance_stage_and_complete_with_feed_changes():
         state_file = Path(d) / "state.json"
         s = state()
         s["stage_started_at"] = 100
+        s["stage_observed_seconds"] = 300
+        s["observation_anchor_at"] = 400
+        s["last_observation_at"] = 400
         with patch.object(restore, "STATE_DIR", Path(d)), patch.object(restore, "STATE_PATH", state_file), \
                 patch.object(restore, "set_feeds", side_effect=lambda ids, allowed: sorted(ids)):
             assert restore.advance_stage(plan(), s, 400) == "observing"
@@ -163,20 +166,53 @@ def test_advance_stage_and_complete_with_feed_changes():
 
 def test_abort_closes_gate_latch_and_disables_feeds():
     with tempfile.TemporaryDirectory() as d:
-        state_file = Path(d) / "state.json"
-        alert_file = Path(d) / "stopped.json"
+        root = Path(d)
+        state_file = root / "state.json"
+        alert_file = root / "stopped.json"
+        cap_config, latch, gate, status = (root / n for n in ("cfg.json", "STOP", "gate", "status.json"))
+        restore.atomic_json(cap_config, {"mode": "open"}, 0o600)
+        restore.atomic_json(status, {"sampled_at": 200, "level": "STOP", "gate": "closed",
+                                     "reasons": ["operator_review"], "latched": True,
+                                     "held_new": 0}, 0o600)
+        enabled = {"ids": [101, 102]}
+        def observe():
+            return {"states": {"acked": 2}, "held": 7, "pending_inflight": 0,
+                    "max_active_attempts": 0, "enabled_feeds": list(enabled["ids"])}
+        def set_feeds(ids, allowed):
+            enabled["ids"] = sorted(ids)
+            return enabled["ids"]
         s = state()
-        calls = []
-        with patch.object(restore, "STATE_DIR", Path(d)), patch.object(restore, "STATE_PATH", state_file), \
+        def inspect_sender(args, **kwargs):
+            if args[0] == "ps":
+                return "a" * 64 + "\n"
+            return json.dumps([{
+                "Id": "a" * 64, "Name": "/miniflux-miniflux-1",
+                "State": {"Running": True, "Status": "running"},
+                "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"],
+                           "Labels": {"com.docker.compose.project": "miniflux",
+                                      "com.docker.compose.service": "miniflux",
+                                      "com.docker.compose.container-number": "1",
+                                      "com.docker.compose.oneoff": "False"}},
+                "Mounts": [{"Type": "bind", "Source": str(root),
+                            "Destination": "/run/ai-filter-capacity", "RW": False}]}])
+        with patch.object(restore, "STATE_DIR", root), patch.object(restore, "STATE_PATH", state_file), \
                 patch.object(restore, "ALERT_PATH", alert_file), \
-                patch.object(restore, "close_gate", side_effect=lambda r: calls.append(("close", r))), \
-                patch.object(restore, "set_feeds", side_effect=lambda ids, allowed: calls.append(("feeds", ids))):
-            restore.abort(s, "new_held", 200, metric())
-        assert calls == [("close", "new_held"), ("feeds", [])]
+                patch.object(restore, "CAP_CONFIG", cap_config), patch.object(restore, "CAP_LATCH", latch), \
+                patch.object(restore, "CAP_GATE", gate), patch.object(restore, "CAP_STATUS", status), \
+                patch.object(restore, "docker_output", side_effect=inspect_sender), \
+                patch.object(restore, "collect_outbox_observation", side_effect=observe), \
+                patch.object(restore, "set_feeds", side_effect=set_feeds):
+            assert restore.abort(s, "new_held", 200, metric()) is True
+        assert json.loads(cap_config.read_text())["mode"] == "closed"
+        assert json.loads(latch.read_text())["reasons"] == ["new_held"]
+        assert gate.read_text() == "v1 200 closed\n"
+        assert enabled["ids"] == []
         saved = json.loads(state_file.read_text())
         assert saved["status"] == "stopped" and saved["stop_reason"] == "new_held"
+        assert saved["stop"]["blocking"]["new_intake_blocked"] is True
+        assert saved["stop"]["blocking"]["claims_blocked"] is True
         alert = json.loads(alert_file.read_text())
-        assert alert["reason"] == "new_held" and alert["stage"] == 1
+        assert alert["reason"] == "new_held" and alert["stage"] == 1 and alert["confirmed"] is True
 
 
 def test_capacity_sample_error_classification():
@@ -206,7 +242,9 @@ def test_watch_tolerates_one_sample_error_and_extends_stage_window():
 
         def fake_abort(st, reason, n, m=None):
             events.append(("abort", reason))
+            st["status"] = "stopped"
             restore.atomic_json(state_path, st, 0o600)
+            return True
 
         with patch.object(restore, "STATE_DIR", Path(d)), \
                 patch.object(restore, "STATE_PATH", state_path), \
@@ -215,7 +253,8 @@ def test_watch_tolerates_one_sample_error_and_extends_stage_window():
                 patch.object(restore, "abort", side_effect=fake_abort), \
                 patch.object(restore, "log", side_effect=lambda msg: events.append(("log", msg))), \
                 patch.object(restore.time, "sleep", return_value=None):
-            assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times)) == 0
+            with pytest.raises(StopIteration):
+                restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
         assert events[-1] == ("abort", "test_stop")
         logs = [msg for kind, msg in events if kind == "log"]
         assert any("CAPACITY_SAMPLE_UNAVAILABLE stage=1 errors=1" in msg for msg in logs)
@@ -237,7 +276,9 @@ def test_watch_two_consecutive_sample_errors_abort_without_latch_misdiagnosis():
 
         def fake_abort(st, reason, n, m=None):
             events.append(("abort", reason))
+            st["status"] = "stopped"
             restore.atomic_json(state_path, st, 0o600)
+            return True
 
         with patch.object(restore, "STATE_DIR", Path(d)), \
                 patch.object(restore, "STATE_PATH", state_path), \
@@ -245,7 +286,8 @@ def test_watch_two_consecutive_sample_errors_abort_without_latch_misdiagnosis():
                 patch.object(restore, "abort", side_effect=fake_abort), \
                 patch.object(restore, "log", side_effect=lambda msg: events.append(("log", msg))), \
                 patch.object(restore.time, "sleep", return_value=None):
-            assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times)) == 0
+            with pytest.raises(StopIteration):
+                restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
         assert ("abort", "capacity_observation_failed") in events
         saved = json.loads(state_path.read_text())
         assert saved["capacity_observation_errors"] == 2
@@ -286,6 +328,7 @@ def test_resume_refuses_dirty_held_and_keeps_latch():
                 patch.object(restore, "CAP_LATCH", latch), \
                 patch.object(restore, "collect_outbox_observation", return_value={"held": 7, "enabled_feeds": []}), \
                 patch.object(restore, "read_budget", return_value={"ok": True, "ratio": 0.1}):
+            restore._write_watch_heartbeat("test-session")
             with pytest.raises(ValueError, match="quarantine not clean"):
                 restore.resume_restore(plan(), now=1000, plan_path=plan_path)
         assert latch.exists()
@@ -311,6 +354,7 @@ def test_resume_restarts_stage_window_and_preserves_history():
         restore.atomic_json(state_path, s, 0o600)
         cap_status = root / "cap-status.json"
         cap_config = root / "cap-config.json"
+        cap_gate = root / "gate"
         latch = root / "STOP"
         cap = {"level": "STOP", "gate": "closed", "reasons": ["operator_review"],
                "latched": True, "sampled_at": 1000, "held": 7, "held_approved": 7,
@@ -320,23 +364,55 @@ def test_resume_restarts_stage_window_and_preserves_history():
         restore.atomic_json(cap_config, {"mode": "closed"}, 0o600)
         restore.atomic(latch, b'{"time": 1}', 0o600)
         calls = []
+        enabled = {"ids": []}
+        def outbox():
+            return {"held": 7, "enabled_feeds": list(enabled["ids"]), "states": {},
+                    "pending_inflight": 0, "max_active_attempts": 0}
+        def feeds(ids, allowed):
+            calls.append(("feeds", list(ids)))
+            enabled["ids"] = sorted(ids)
+            return enabled["ids"]
+        def wait_gate(timeout):
+            calls.append(("wait",))
+            cap_open = {**cap, "level": "OK", "gate": "open", "latched": False,
+                        "reasons": [], "sampled_at": 1000}
+            restore.atomic_json(cap_status, cap_open, 0o600)
+            restore.atomic(cap_gate, b"v1 1000 open\n", 0o644)
+            return cap_open
+        def sender_inspect(args, **kwargs):
+            if args[0] == "ps":
+                return "a" * 64 + "\n"
+            return json.dumps([{
+                "Id": "a" * 64, "Name": "/miniflux-miniflux-1",
+                "State": {"Running": True, "Status": "running"},
+                "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"],
+                           "Labels": {"com.docker.compose.project": "miniflux",
+                                      "com.docker.compose.service": "miniflux",
+                                      "com.docker.compose.container-number": "1",
+                                      "com.docker.compose.oneoff": "False"}},
+                "Mounts": [{"Type": "bind", "Source": str(root),
+                            "Destination": "/run/ai-filter-capacity", "RW": False}]}])
         with patch.object(restore, "STATE_DIR", state_dir), \
                 patch.object(restore, "STATE_PATH", state_path), \
                 patch.object(restore, "CAP_STATUS", cap_status), \
                 patch.object(restore, "CAP_CONFIG", cap_config), \
                 patch.object(restore, "CAP_LATCH", latch), \
-                patch.object(restore, "collect_outbox_observation", return_value={"held": 7, "enabled_feeds": []}), \
+                patch.object(restore, "CAP_GATE", cap_gate), \
+                patch.object(restore.time, "time", return_value=1000), \
+                patch.object(restore, "collect_outbox_observation", side_effect=outbox), \
                 patch.object(restore, "read_budget", return_value={"ok": True, "ratio": 0.1}), \
                 patch.object(restore, "activate_scheduler", side_effect=lambda st: calls.append(("scheduler", st["stage"]))), \
-                patch.object(restore, "wait_gate_open", side_effect=lambda timeout: (calls.append(("wait",)), cap)[1]), \
-                patch.object(restore, "set_feeds", side_effect=lambda ids, allowed: (calls.append(("feeds", list(ids))), sorted(ids))[1]), \
+                patch.object(restore, "docker_output", side_effect=sender_inspect), \
+                patch.object(restore, "wait_gate_open", side_effect=wait_gate), \
+                patch.object(restore, "set_feeds", side_effect=feeds), \
                 patch.object(restore, "log", side_effect=lambda msg: calls.append(("log", msg))):
+            restore._write_watch_heartbeat("test-session")
             result = restore.resume_restore(plan(), now=1000, plan_path=plan_path)
         assert not latch.exists()
         assert json.loads(cap_config.read_text())["mode"] == "open"
         assert calls[0] == ("scheduler", 2)
         assert calls[1] == ("wait",)
-        assert calls[2] == ("feeds", [101, 102, 103])
+        assert ("feeds", [101, 102, 103]) in calls
         assert any(kind == "log" and msg.startswith("STAGE_RESUME stage=2") for kind, *rest in calls for msg in rest)
         assert result["status"] == "observing" and result["stage"] == 2
         assert result["enabled_feeds"] == [101, 102, 103]
@@ -462,7 +538,9 @@ def test_watch_budget_observation_error_aborts_immediately():
             events.append(reason)
             st["status"] = "stopped"
             restore.atomic_json(state_path, st, 0o600)
+            return True
 
+        times = iter([100])
         with patch.object(restore, "STATE_DIR", Path(d)), \
                 patch.object(restore, "STATE_PATH", state_path), \
                 patch.object(restore, "collect_metrics",
@@ -470,6 +548,7 @@ def test_watch_budget_observation_error_aborts_immediately():
                 patch.object(restore, "abort", side_effect=fake_abort), \
                 patch.object(restore, "log", side_effect=lambda msg: None), \
                 patch.object(restore.time, "sleep", return_value=None):
-            assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100) == 0
+            with pytest.raises(StopIteration):
+                restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
         assert events == ["budget_anomaly"]
         assert json.loads(state_path.read_text())["status"] == "stopped"

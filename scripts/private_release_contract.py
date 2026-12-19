@@ -435,6 +435,32 @@ def validate_config_definitions(manifest, config_directory):
         private_file(path, sealed=True)
 
 
+
+def require_production_workbench_off(manifest, apps):
+    """Reviewed application services must map one-to-one to explicit off web/worker roles."""
+    services = manifest.get("services")
+    require(isinstance(services, dict), "missing services")
+    app_names = set(apps)
+    roles = {}
+    for name, service in services.items():
+        environment = service.get("environment") or {}
+        if "AI_FILTER_ROLE" in environment:
+            require(name in app_names and not service.get("profiles"),
+                    "production workbench role must belong to a non-profile application service")
+    for name in sorted(app_names):
+        service = services[name]
+        if service.get("profiles"):
+            continue
+        environment = service.get("environment") or {}
+        role = environment.get("AI_FILTER_ROLE")
+        require(isinstance(role, str) and role in {"web", "worker"} and role not in roles,
+                "production application roles must be exactly web and worker")
+        require(environment.get("AI_FILTER_EVENT_WORKBENCH") == "off",
+                "production workbench must be explicitly off in both roles")
+        roles[role] = name
+    require(set(roles) == {"web", "worker"}, "production workbench must be explicitly off in both roles")
+
+
 def validate_manifest(manifest, review, env_values, runtime_path, config_directory=None):
     require(isinstance(manifest, dict) and set(manifest) <= {
         "name", "services", "volumes", "networks", "secrets", "configs"}, "unsupported manifest field")
@@ -543,6 +569,7 @@ def validate_manifest(manifest, review, env_values, runtime_path, config_directo
     for definition in manifest.get("configs", {}).values():
         if "content" in definition:
             require("$" not in definition["content"].replace("$$", ""), "unescaped embedded config interpolation")
+    require_production_workbench_off(manifest, apps)
     return sorted(apps), sorted(secret_refs, key=lambda item: item["path"])
 
 

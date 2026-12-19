@@ -556,3 +556,28 @@ def test_workbench_omitted_corrections_retain_period_and_login(browser, monkeypa
     assert _get(client, link.replace("after-5", "after-6")).status_code == 400
     monkeypatch.setenv("AI_FILTER_EVENT_WORKBENCH", "off")
     assert _get(client, link).status_code == 400
+
+
+def test_event_workbench_missing_env_defaults_off_and_closes_new_routes(browser, monkeypatch):
+    client, _auth, database = browser
+    monkeypatch.delenv("AI_FILTER_EVENT_WORKBENCH", raising=False)
+    name = "乙公司公告完成资产交割"
+    _event(database, name, day=30, month=9)
+    root_page = _get(client, "/dashboard/events")
+    assert root_page.status_code == 200
+    html = root_page.get_data(as_text=True)
+    assert "统一事件雷达" in html
+    assert 'href="/dashboard/events/today"' not in html
+    assert 'href="/dashboard/events/tracking"' not in html
+    explicit_legacy_view = _get(client, "/dashboard/events?view=workbench")
+    assert explicit_legacy_view.status_code == 200
+    assert 'data-testid="workbench-summary"' not in explicit_legacy_view.get_data(as_text=True)
+    today = _get(client, "/dashboard/events/today")
+    assert today.status_code == 302 and today.location == "/dashboard/events"
+    tracking = _get(client, "/dashboard/events/tracking")
+    assert tracking.status_code == 404
+    follow = client.post(
+        "/dashboard/events/tracking/follow", base_url=BASE,
+        headers={"X-API-Key": KEY}, data={"event_id": "x"},
+    )
+    assert follow.status_code == 404

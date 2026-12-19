@@ -99,3 +99,68 @@ def pytest_report_teststatus(report, config):
 def pytest_unconfigure(config):
     """Remove the collection-safe database only after all fixture teardown."""
     shutil.rmtree(_TEST_SESSION_DB_DIR, ignore_errors=True)
+
+@pytest.fixture(autouse=True)
+def isolate_restore_and_capacity_paths(monkeypatch):
+    """Never let controller or capacity unit tests use host production paths or Docker."""
+    try:
+        from ops import staged_restore as restore
+    except Exception:
+        restore = None
+    try:
+        from ops import handoff_capacity as capacity
+    except Exception:
+        capacity = None
+    root = Path(tempfile.mkdtemp(prefix="ai-filter-isolated-paths-"))
+    undeclared_host_calls = []
+    if restore is not None and hasattr(restore, "run_system"):
+        real_subprocess_run = restore.subprocess.run
+        real_urlopen = restore.urllib.request.urlopen
+        real_run_system = restore.run_system
+        real_healthcheck = restore.healthcheck_status
+        def guarded_run_system(args, **kwargs):
+            current = restore.subprocess.run
+            if current is not real_subprocess_run:
+                return real_run_system(args, **kwargs)
+            undeclared_host_calls.append(("docker", tuple(args), sorted(kwargs)))
+            raise AssertionError("undeclared host Docker command in controller unit test")
+        def guarded_healthcheck(url, timeout=3):
+            current = restore.urllib.request.urlopen
+            if current is not real_urlopen:
+                return real_healthcheck(url, timeout=timeout)
+            undeclared_host_calls.append(("healthcheck", str(url)))
+            raise AssertionError("undeclared host healthcheck in controller unit test")
+        monkeypatch.setattr(restore, "run_system", guarded_run_system)
+        monkeypatch.setattr(restore, "healthcheck_status", guarded_healthcheck)
+    if restore is not None:
+        state_dir = root / "restore-state"
+        state_dir.mkdir(mode=0o700)
+        for name, value in {
+            "STATE_DIR": state_dir,
+            "STATE_PATH": state_dir / "state.json",
+            "ALERT_PATH": state_dir / "stopped.json",
+            "PLAN_PATH": root / "restore-plan.json",
+            "CAP_CONFIG": root / "handoff-capacity-config.json",
+            "CAP_STATUS": root / "handoff-capacity-status.json",
+            "CAP_LATCH": root / "STOP",
+            "CAP_GATE": root / "capacity-gate",
+            "MINIFLUX_COMPOSE": root / "miniflux-compose.yml",
+            "CACHE_DB": root / "cache.db",
+        }.items():
+            if hasattr(restore, name):
+                monkeypatch.setattr(restore, name, value)
+    if capacity is not None:
+        capacity_dir = root / "capacity-state"
+        capacity_dir.mkdir(mode=0o700)
+        capacity_private = capacity_dir / "private"
+        capacity_private.mkdir(mode=0o700)
+        monkeypatch.setattr(capacity, "STATE", capacity_dir)
+        monkeypatch.setattr(capacity, "PRIVATE", capacity_private)
+        monkeypatch.setattr(capacity, "CONFIG", root / "handoff-capacity-config.json")
+        if hasattr(capacity, "SPOOL"):
+            spool = root / "capacity-spool"
+            spool.mkdir(mode=0o700)
+            monkeypatch.setattr(capacity, "SPOOL", spool)
+    yield
+    assert undeclared_host_calls == [], (
+        "undeclared host calls reached during unit test: " + repr(undeclared_host_calls[:8]))

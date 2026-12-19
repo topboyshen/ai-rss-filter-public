@@ -99,15 +99,20 @@ def inspect_journal(directory: Path, target_limit: int) -> dict:
     }
 
 
-def _inventory_files(directory: Path, children=(), *, limit=2 * receipts.MAX_RECORDS + 2):
+def _inventory_files(directory: Path, children=(), *, limit=2 * receipts.MAX_RECORDS + 2,
+                     allow_archive=False):
     if not os.path.lexists(directory):
         return
     before = _stamp(directory)
+    archive_names = {inventory.ARCHIVE_DIRECTORY, inventory.ARCHIVE_MARKER}
     for count, path in enumerate(directory.iterdir(), 1):
         if count > limit + len(children):
             raise ValueError("unexpected inventory size")
         if path.name in children:
             _stamp(path)
+            continue
+        if allow_archive and path.name in archive_names:
+            yield path
             continue
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError("unexpected inventory entry")
@@ -129,15 +134,18 @@ def _receipt_files(directory, children, counts):
         yield path.stem, receipts._read(path)
 
 
-def _inspect_receipts(directory: Path, counts: dict) -> None:
+def _inspect_receipts(directory: Path, counts: dict):
     """Read immutable files directly. ReceiptStore.load can recover pending writes."""
     primary_by_task, aliases, intents = {}, [], {}
+    delivery_ids, task_digests = set(), set()
     for delivery, raw in _receipt_files(directory, ("tasks", "alias-intents"), counts):
         record = receipts._validate(receipts._decode(raw), delivery)
         counts["receipts"] += 1
         if counts["receipts"] > receipts.MAX_RECORDS or "_reserved_bytes" not in record:
             raise ValueError("invalid receipt inventory")
         task, primary = record["task_digest"], record["primary_delivery_id"]
+        delivery_ids.add(delivery)
+        task_digests.add(task)
         if primary == delivery:
             if task in primary_by_task:
                 raise ValueError("multiple primary receipts")
@@ -161,9 +169,10 @@ def _inspect_receipts(directory: Path, counts: dict) -> None:
             raise ValueError("invalid receipt index")
     if intents or primary_by_task:
         raise ValueError("incomplete receipt inventory")
+    return delivery_ids, task_digests
 
 
-def inspect_spool(directory: Path) -> dict:
+def inspect_spool(directory: Path, *, archive_watermark=None) -> dict:
     """Block all work, including old envelopes with no receipt or strategy."""
     if directory.absolute() != directory.resolve(strict=True):
         raise ValueError("use the physical spool directory")
@@ -173,15 +182,35 @@ def inspect_spool(directory: Path) -> dict:
                             "receipts", "receipt_bytes", "accepted"), 0)
     queues = {"inflight": "inflight", "dead-letter": "dead_letter",
               ".quarantine": "quarantined", "quarantine": "quarantined"}
-    for path in _inventory_files(directory, (*queues, "receipts")):
+    archive_names = {inventory.ARCHIVE_DIRECTORY, inventory.ARCHIVE_MARKER}
+    pending_digests = set()
+    for path in _inventory_files(directory, (*queues, "receipts"), allow_archive=True):
+        if path.name in archive_names:
+            continue
         if path.name not in {".lock", ".completed-digests"}:
             counts["pending" if path.suffix == ".json" else "unconfirmed"] += 1
+            if path.suffix == ".json":
+                pending_digests.add(path.stem)
     for name, key in queues.items():
         counts[key] += sum(1 for _ in _inventory_files(directory / name))
-    _inspect_receipts(directory / "receipts", counts)
+    delivery_ids, task_digests = _inspect_receipts(directory / "receipts", counts)
+    reader = inventory.Reader(5)
+    try:
+        archive = inventory._archive(reader, directory, watermark=archive_watermark)
+        reader.verify_unchanged()
+    except inventory.InventoryError as exc:
+        raise ValueError("receipt archive inventory invalid") from exc
+    archive_ids = getattr(reader, "archive_ids", {})
+    if archive_ids and (
+        archive_ids.get("delivery_ids", set()) & delivery_ids
+        or archive_ids.get("task_digests", set()) & (task_digests | pending_digests)
+    ):
+        raise ValueError("receipt archive conflicts with hot storage")
     blockers = [f"spool_{key}" for key in (
         "pending", "inflight", "dead_letter", "quarantined", "unconfirmed", "accepted",
     ) if counts[key]]
+    if archive.get("cleanup_pending"):
+        blockers.append("archive_cleanup_pending")
     if _stamp(directory) != before:
         blockers.append("spool_inventory_changed")
     return {"ok": not blockers, "blockers": blockers, **counts}
@@ -192,13 +221,17 @@ def main(argv=None) -> int:
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--spool-directory", type=Path, help="also require an idle physical WEBHOOK_SPOOL_DIR")
     parser.add_argument("--target-limit", type=int, default=store.MAX_RECORDS)
+    parser.add_argument("--archive-watermark", type=Path)
     args = parser.parse_args(argv)
     try:
         result = inspect_journal(args.directory, args.target_limit)
         if args.spool_directory is not None:
             if args.directory.samefile(args.spool_directory):
                 raise ValueError("journal and spool must be distinct")
-            result["spool"] = inspect_spool(args.spool_directory)
+            watermark = None
+            if args.archive_watermark is not None:
+                watermark = json.loads(args.archive_watermark.read_bytes())
+            result["spool"] = inspect_spool(args.spool_directory, archive_watermark=watermark)
             result["blockers"].extend(result["spool"]["blockers"])
             result["ok"] = not result["blockers"]
     except (OSError, ValueError, RuntimeError, TypeError, OverflowError, receipts.ReceiptError) as exc:

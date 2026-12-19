@@ -310,3 +310,49 @@ def test_native_manifest_seals_and_reloads_with_actual_private_contract(tmp_path
     finally:
         if (directory / "sealed").exists():
             (directory / "sealed").chmod(0o700)
+
+
+def _role_containers(manifest):
+    records = []
+    for index, (name, service) in enumerate(manifest["services"].items()):
+        records.append({
+            "Id": str(index) * 64, "State": {"Running": True},
+            "Config": {"Labels": {"com.docker.compose.project": manifest["name"],
+                                  "com.docker.compose.service": name},
+                       "Env": [key + "=" + str(value)
+                               for key, value in service["environment"].items()]},
+        })
+    return records
+
+
+def test_native_synthetic_manifest_declares_exact_off_web_and_worker_roles():
+    manifest = native.synthetic_app_manifest(
+        "synthetic-project", "/tmp/synthetic-data", native.private.RUNTIME, native.private.IMAGE,
+        "${LLM_API_KEY:?}", "synthetic-network", "synthetic-volume")
+    assert set(manifest["services"]) == {"ai-filter-api", "ai-filter-worker"}
+    assert manifest["services"]["ai-filter-api"]["environment"]["AI_FILTER_ROLE"] == "web"
+    assert manifest["services"]["ai-filter-worker"]["environment"]["AI_FILTER_ROLE"] == "worker"
+    assert all(service["environment"]["AI_FILTER_EVENT_WORKBENCH"] == "off"
+               and service["environment"]["AI_FILTER_CONFIG_PATH"] == "/app/config.yaml"
+               for service in manifest["services"].values())
+    containers = _role_containers(manifest)
+    assert set(native.verify_synthetic_roles(manifest, containers)) == {"ai-filter-api", "ai-filter-worker"}
+    # Missing, duplicate, profile/non-app, invalid role and off-less workbench are refused.
+    for mutate in (
+        lambda m, c: (m["services"].pop("ai-filter-worker"), c.pop()),
+        lambda m, c: c[1]["Config"]["Env"].__setitem__(
+            c[1]["Config"]["Env"].index("AI_FILTER_ROLE=worker"), "AI_FILTER_ROLE=web"),
+        lambda m, c: c[0]["Config"]["Env"].__setitem__(
+            c[0]["Config"]["Env"].index("AI_FILTER_ROLE=web"), "AI_FILTER_ROLE=admin"),
+        lambda m, c: c[1]["Config"]["Env"].__setitem__(
+            c[1]["Config"]["Env"].index("AI_FILTER_EVENT_WORKBENCH=off"),
+            "AI_FILTER_EVENT_WORKBENCH=on"),
+        lambda m, c: c.append({"Id": "f" * 64, "State": {"Running": True},
+                               "Config": {"Labels": {"com.docker.compose.service": "extra"},
+                                          "Env": ["AI_FILTER_ROLE=web"]}}),
+    ):
+        bad_manifest = json.loads(json.dumps(manifest))
+        bad_containers = _role_containers(bad_manifest)
+        mutate(bad_manifest, bad_containers)
+        with pytest.raises(native.private.ContractError):
+            native.verify_synthetic_roles(bad_manifest, bad_containers)

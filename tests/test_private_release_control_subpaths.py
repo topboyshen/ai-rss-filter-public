@@ -199,3 +199,18 @@ def test_retained_data_bind_cannot_expose_readonly_input_alias(legacy, protected
     record = {"Mounts": [{"Type": "bind", "Source": str(p["data"]), "Destination": "/app/data", "RW": True}]}
     with pytest.raises(gate.AdmissionError, match="writable alias"):
         startup._protect_readonly_inputs(record, grants, Path(p["mapping"]["state"]["source"]), config)
+
+
+@pytest.mark.parametrize("role", ["web", "worker"])
+@pytest.mark.parametrize("mode", [None, "", "preview", "on", "OFF", "off "])
+def test_private_contract_rejects_missing_or_non_off_workbench(legacy, role, mode):
+    p = legacy
+    name = "ai-filter-api" if role == "web" else "ai-filter-worker"
+    environment = p["manifest_data"]["services"][name]["environment"]
+    if mode is None:
+        environment.pop("AI_FILTER_EVENT_WORKBENCH", None)
+    else:
+        environment["AI_FILTER_EVENT_WORKBENCH"] = mode
+    reseal_inputs(p)
+    with pytest.raises(private.ContractError, match="workbench must be explicitly off"):
+        seal(p)

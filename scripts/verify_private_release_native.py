@@ -7,7 +7,6 @@ release.sh deploy. Main CI exercises the unchanged formal gate independently.
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -234,6 +233,52 @@ def build_candidate(root, workspace, source, image, contract, contract_sha, repo
     return digest
 
 
+APP_ROLES = (("ai-filter-api", "web"), ("ai-filter-worker", "worker"))
+
+
+def synthetic_app_manifest(project, data, config_source, image, llm_value, network, volume):
+    services = {}
+    for name, role in APP_ROLES:
+        services[name] = {
+            "image": image, "command": ["python", "-c", "import time; time.sleep(600)"],
+            "mem_limit": "384m", "pids_limit": 64, "user": f"{os.geteuid()}:{os.getegid()}",
+            "environment": {"AI_FILTER_CONFIG_PATH": "/app/config.yaml", "AI_FILTER_ROLE": role,
+                            "AI_FILTER_EVENT_WORKBENCH": "off", "LLM_API_KEY": llm_value},
+            "volumes": [{"type": "bind", "source": str(data), "target": "/app/data",
+                         "bind": {"create_host_path": False}},
+                        {"type": "bind", "source": config_source, "target": "/app/config.yaml",
+                         "read_only": True},
+                        {"type": "volume", "source": "persistent",
+                         "target": "/app/data/synthetic-persistent"}],
+            "networks": ["existing"], "healthcheck": {"disable": True},
+        }
+    return {"name": project, "services": services,
+            "networks": {"existing": {"external": True, "name": network}},
+            "volumes": {"persistent": {"external": True, "name": volume}}}
+
+
+def verify_synthetic_roles(manifest, containers):
+    running = {}
+    roles = {}
+    for container in containers:
+        labels = container["Config"]["Labels"]
+        if labels.get("com.docker.compose.oneoff", "False").lower() == "true":
+            continue
+        name = labels.get("com.docker.compose.service")
+        private.require(name in manifest["services"] and name not in running,
+                        "unexpected or duplicate synthetic role container")
+        environment = dict(item.split("=", 1) for item in container["Config"]["Env"])
+        private.require(container.get("State", {}).get("Running") is True
+                        and environment.get("AI_FILTER_ROLE") == manifest["services"][name]["environment"]["AI_FILTER_ROLE"]
+                        and environment.get("AI_FILTER_EVENT_WORKBENCH") == "off",
+                        "application role identity mismatch")
+        roles[environment["AI_FILTER_ROLE"]] = name
+        running[name] = container
+    private.require(roles == {"web": "ai-filter-api", "worker": "ai-filter-worker"},
+                    "both web and worker application roles must be running")
+    return running
+
+
 def execute(root, output):
     source = private.source_identity(root)
     report = {"schema": "private-release-native-v1", "source_sha": source["source_sha"],
@@ -264,29 +309,18 @@ def execute(root, output):
                                 "from core import config; config.CONFIG_PATH=" + repr(str(config))
                                 + "; print(config.load_config()['scoring_strategy_version'])"],
                                env={"PATH": os.environ["PATH"], "PYTHONPATH": str(root)}).decode().strip()
-        service = {"image": private.IMAGE, "command": ["python", "-c", "import time; time.sleep(600)"],
-                   "mem_limit": "384m", "pids_limit": 64, "user": f"{os.geteuid()}:{os.getegid()}",
-                   "environment": {"AI_FILTER_CONFIG_PATH": "/app/config.yaml", "LLM_API_KEY": "${LLM_API_KEY:?}"},
-                   "volumes": [{"type": "bind", "source": str(data), "target": "/app/data", "bind": {"create_host_path": False}},
-                               {"type": "bind", "source": private.RUNTIME, "target": "/app/config.yaml", "read_only": True},
-                               {"type": "volume", "source": "persistent", "target": "/app/data/synthetic-persistent"}],
-                   "networks": ["existing"], "healthcheck": {"disable": True}}
-        manifest = {"name": project, "services": {"ai-filter-api": service},
-                    "networks": {"existing": {"external": True, "name": network}},
-                    "volumes": {"persistent": {"external": True, "name": volume}}}
+        manifest = synthetic_app_manifest(project, data, private.RUNTIME, private.IMAGE,
+                                          "${LLM_API_KEY:?}", network, volume)
         manifest_path = workspace / "manifest.json"
         save(manifest_path, manifest)
         # Establish a genuine existing synthetic project before the review.
-        # Its old Python container only sleeps; no application/model is started.
+        # Its old Python containers only sleep; no application/model is started.
         advance_stage(report_path, report, "create_synthetic_resources")
         private.run(["docker", "network", "create", "--internal", network])
         private.run(["docker", "volume", "create", volume])
-        previous = deepcopy(manifest)
-        previous_service = previous["services"]["ai-filter-api"]
         base_image = next(line.split()[1] for line in (root / "Dockerfile").read_text().splitlines() if line.startswith("FROM "))
-        previous_service["image"] = base_image
-        previous_service["volumes"][1]["source"] = str(config)
-        previous_service["environment"]["LLM_API_KEY"] = "synthetic-never-sent-to-a-model"
+        previous = synthetic_app_manifest(project, data, str(config), base_image,
+                                          "synthetic-never-sent-to-a-model", network, volume)
         previous_path = workspace / "previous.json"
         save(previous_path, previous)
         advance_stage(report_path, report, "pull_previous_fixed_image")
@@ -302,9 +336,10 @@ def execute(root, output):
                   "input_manifest_sha256": private.sha(manifest_path.read_bytes()),
                   "environment_sha256": private.sha(environment.read_bytes()),
                   "strategy": strategy, "project": project, "project_directory": str(project_dir),
-                  "health_services": ["ai-filter-api"], "existing_topology": existing,
-                  "service_mapping": {"ai-filter-api": ["ai-filter-api"]},
-                  "topology": {"ai-filter-api": {"mounts": service["volumes"], "networks": ["existing"], "ports": []}}}
+                  "health_services": list(manifest["services"]), "existing_topology": existing,
+                  "service_mapping": {name: [name] for name in manifest["services"]},
+                  "topology": {name: {"mounts": service["volumes"], "networks": ["existing"], "ports": []}
+                               for name, service in manifest["services"].items()}}
         review_path = workspace / "review.json"
         save(review_path, review)
         advance_stage(report_path, report, "seal_private_inputs")
@@ -312,7 +347,8 @@ def execute(root, output):
         advance_stage(report_path, report, "check_private_seal")
         contract, deployment, contract_sha = private.load(sealed, root, require_fresh=True)
         advance_stage(report_path, report, "prove_config_reader_identity")
-        verify_config_reader_identity(base_image, sealed.parent / "runtime.yaml", service["user"])
+        verify_config_reader_identity(base_image, sealed.parent / "runtime.yaml",
+                                      manifest["services"]["ai-filter-api"]["user"])
         report["checks"].append("mismatched_uid_denied_reviewed_uid_reads_private_config")
         advance_stage(report_path, report, "build_and_check_candidate_image")
         digest = build_candidate(root, workspace, source, image, contract, contract_sha, report)
@@ -327,10 +363,16 @@ def execute(root, output):
         private.verify_runtime(contract, deployment, sealed.parent, digest)
         report["checks"].append("actual_project_existing_volume_network_mount_hash_strategy")
         advance_stage(report_path, report, "prove_read_only_mount")
-        container = private.inspect_project(contract)[0]["Id"]
-        write = subprocess.run(["docker", "exec", container, "python", "-c", "open('/app/config.yaml','ab').write(b'changed')"], capture_output=True, check=False)
-        private.require(write.returncode != 0, "runtime config unexpectedly writable")
+        containers = verify_synthetic_roles(manifest, private.inspect_project(contract))
+        private.require(set(containers) == set(manifest["services"]) and len(containers) == 2,
+                        "both application role containers must be verified")
+        for container in containers.values():
+            write = subprocess.run(["docker", "exec", container["Id"], "python", "-c",
+                                    "open('/app/config.yaml','ab').write(b'changed')"],
+                                   capture_output=True, check=False)
+            private.require(write.returncode != 0, "runtime config unexpectedly writable")
         report["checks"].append("runtime_bind_is_read_only")
+        report["checks"].append("web_and_worker_roles_both_verified")
         advance_stage(report_path, report, "reject_wrong_image")
         try:
             private.verify_runtime(contract, deployment, sealed.parent, "sha256:" + "0" * 64)

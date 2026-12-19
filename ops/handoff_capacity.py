@@ -5,6 +5,7 @@ database writes or automatic reopening of a stopped producer occur here.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -405,9 +406,57 @@ def atomic(path, content, mode=0o600):
         Path(name).unlink(missing_ok=True)
 
 
-def write_gate(mode, stamp):
+GATE_LINE = re.compile(rb"v1 (0|[1-9][0-9]*) (open|closed|drain)\n")
+
+
+@contextmanager
+def gate_lock():
+    path = STATE / ".gate.lock"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o077 == 0)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _existing_gate():
+    try:
+        path = STATE / "gate"
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o022 == 0 and 0 < info.st_size <= 64)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            raw = os.read(fd, 65)
+        finally:
+            os.close(fd)
+        match = GATE_LINE.fullmatch(raw)
+        if match is None:
+            return None, None
+        return match.group(2).decode("ascii"), int(match.group(1))
+    except Exception:
+        return None, None
+
+
+def _write_gate_locked(mode, stamp):
     require(mode in ("closed", "drain", "open"))
     atomic(STATE / "gate", f"v1 {stamp} {mode}\n".encode(), 0o644)
+
+
+def write_gate(mode, stamp):
+    with gate_lock():
+        _write_gate_locked(mode, stamp)
 
 
 def archive_batch(config):
@@ -459,20 +508,37 @@ def cycle(config, now, previous):
 
 
 def publish(report, *, latch_on_stop=True):
-    stamp = report["sampled_at"]
-    latch = PRIVATE / "STOP"
-    if report["level"] == "STOP" and latch_on_stop and not latch.exists():
-        atomic(latch, json.dumps(dict(time=stamp, reasons=report["reasons"])).encode())
-    mode = min((report["requested"], report["proposed"]), key=("closed", "drain", "open").index)
-    if latch.exists() or latch.is_symlink():
-        if mode == "open":
-            mode = "drain"
-        if report["level"] != "STOP":
-            report.update(level="STOP")
-            report["reasons"].append("operator_review")
-    report.update(gate=mode, latched=latch.exists())
-    atomic(PRIVATE / "status.json", (json.dumps(report, sort_keys=True) + "\n").encode())
-    write_gate(mode, stamp)
+    with gate_lock():
+        stamp = int(report["sampled_at"])
+        latch = PRIVATE / "STOP"
+        latch_present = latch.exists() or latch.is_symlink()
+        if report["level"] == "STOP" and latch_on_stop and not latch_present:
+            atomic(latch, json.dumps(dict(time=stamp, reasons=report["reasons"])).encode())
+            latch_present = True
+        try:
+            config = json.loads(CONFIG.read_bytes())
+            config_mode = config.get("mode") if isinstance(config, dict) else None
+        except Exception:
+            config_mode = None
+        existing_mode, existing_stamp = _existing_gate()
+        mode = min((report["requested"], report["proposed"]), key=("closed", "drain", "open").index)
+        level = report["level"]
+        reasons = list(report.get("reasons") or [])
+        skip_write = False
+        if latch_present or config_mode == "closed":
+            mode = "closed"
+            if latch_present and level != "STOP":
+                level = "STOP"
+            if latch_present and "operator_review" not in reasons:
+                reasons.append("operator_review")
+        elif (existing_mode == "closed" and existing_stamp is not None
+              and stamp <= existing_stamp):
+            mode = "closed"
+            skip_write = True
+        report.update(level=level, reasons=reasons, gate=mode, latched=latch_present)
+        atomic(PRIVATE / "status.json", (json.dumps(report, sort_keys=True) + "\n").encode())
+        if not skip_write:
+            _write_gate_locked(mode, stamp)
 
 
 def watch():
