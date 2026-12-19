@@ -4,12 +4,15 @@ import { flushPromises, mount } from "@vue/test-utils"
 import { afterEach, describe, expect, it } from "vitest"
 import TodayPage from "@/pages/TodayPage.vue"
 import NewsRow from "@/components/NewsRow.vue"
+import FeedNotices from "@/components/FeedNotices.vue"
+import UpdateBanner from "@/components/UpdateBanner.vue"
 import { HomeFeedController, setSharedHomeFeed } from "@/composables/homeFeed"
-import type { HomeSource } from "@/api/homeClient"
+import type { HomeFetchResult, HomeSource } from "@/api/homeClient"
 import {
   fallbackOnlyHomeResponse,
   fourSectionHomeResponse,
   readyHomeResponse,
+  updatedHomeResponse,
 } from "@/api/synthetic/homeFixtures"
 import type { HomeResponse } from "@/api/types"
 
@@ -113,5 +116,51 @@ describe("TodayPage retained state and event links", () => {
     })
     expect(row.find('[data-testid="news-event-0"]').exists()).toBe(false)
     expect(row.find("#news-link-idx-0").exists()).toBe(true)
+  })
+
+  it("keeps edition, warning, update button and scroll position coherent across pending arrival and invalidation", async () => {
+    const current = readyHomeResponse()
+    const next = updatedHomeResponse()
+    next.modules.news.ingestion_state = "incomplete"
+    next.modules.event_changes.data!.data_state = "truncated"
+    next.modules.event_changes.data!.data_state_label = "证据不足：当日证据超过读取上限"
+    next.modules.event_changes.data!.stale = true
+    const withdrawn = updatedHomeResponse()
+    withdrawn.modules.news.state = "stale"
+    withdrawn.modules.event_changes.state = "stale"
+    const steps: HomeFetchResult[] = [
+      { kind: "ok", response: current, receivedAt: 1 },
+      { kind: "ok", response: next, receivedAt: 2 },
+      { kind: "ok", response: withdrawn, receivedAt: 3 },
+    ]
+    const source: HomeSource = { fetchHome: async () => steps.shift() ?? { kind: "aborted" } }
+    const feed = new HomeFeedController({ source })
+    setSharedHomeFeed(feed)
+    const page = mountToday()
+    const notices = mount(FeedNotices)
+    const banner = mount(UpdateBanner)
+    await feed.refresh({ force: true })
+    await flushPromises()
+    expect(page.get('[data-testid="edition-stamp"]').text()).toContain("15:29")
+    expect(page.text()).toContain("澄川材料披露储能新线试产进度")
+    expect(page.text()).not.toContain("松野电气完成配电改造项目首批设备交付")
+    Object.defineProperty(window, "scrollY", { configurable: true, writable: true, value: 240 })
+
+    await feed.refresh({ force: true })
+    await flushPromises()
+    expect(page.get('[data-testid="edition-stamp"]').text()).toContain("15:29")
+    expect(notices.get('[data-testid="notice-ingestion-incomplete"]').text()).toContain("最近采集不完整")
+    expect(banner.get('[data-testid="update-notice"]').text()).toContain("有 1 条新快讯")
+    expect(banner.get('[data-testid="apply-update"]').text()).toContain("查看新版")
+    expect(window.scrollY).toBe(240)
+    expect(page.text()).not.toContain("松野电气完成配电改造项目首批设备交付")
+
+    await feed.refresh({ force: true })
+    await flushPromises()
+    expect(page.get('[data-testid="edition-stamp"]').text()).toContain("15:29")
+    expect(page.text()).not.toContain("松野电气完成配电改造项目首批设备交付")
+    expect(notices.text()).toContain("快讯数据已过期")
+    expect(banner.find('[data-testid="update-notice"]').exists()).toBe(false)
+    expect(window.scrollY).toBe(240)
   })
 })

@@ -4,6 +4,7 @@ import type { HomeFetchResult, HomeSource } from "@/api/homeClient"
 import type { HomeResponse } from "@/api/types"
 import {
   allUnavailableResponse,
+  emptyHomeResponse,
   readyHomeResponse,
   staleHomeResponse,
   updatedHomeResponse,
@@ -209,6 +210,29 @@ describe("HomeFeedController", () => {
     expect(source.calls).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(1)
     expect(source.calls).toHaveLength(2)
+  })
+
+  it("honours a server Retry-After longer than one hour for auto and manual retries", async () => {
+    const source = new ScriptedSource([
+      { kind: "rate_limited", status: 429, retryAfterSeconds: 7200 },
+      ok(readyHomeResponse()),
+    ])
+    const feed = makeFeed(source)
+    feed.start()
+    await flush()
+    const first = source.calls[0]!
+    expect(feed.state.error?.retryAt).toBe(first + 7_200_000)
+    expect(feed.state.nextRefreshAt).toBe(first + 7_200_000)
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(source.calls).toHaveLength(1)
+    expect(await feed.retryNow()).toBe(false)
+    await vi.advanceTimersByTimeAsync(3_599_999)
+    expect(source.calls).toHaveLength(1)
+    expect(await feed.retryNow()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(source.calls).toHaveLength(2)
+    await flush()
+    expect(feed.state.snapshot).not.toBeNull()
   })
 
   it("manual retry respects a server rate-limit wait and repeated clicks dedupe", async () => {
@@ -461,13 +485,21 @@ describe("HomeFeedController", () => {
     await flush()
     expect(feed.state.pending?.key).toBe(snapshotKey(newer))
     expect(feed.state.snapshot?.key).toBe(snapshotKey(current))
+    expect(feed.state.snapshot!.response.as_of).toBe(current.as_of)
+    expect(feed.state.snapshot!.response.modules.news.generated_at).toBe(current.modules.news.generated_at)
 
     await vi.advanceTimersByTimeAsync(30_000)
     await flush()
     expect(feed.state.pending).toBeNull()
-    expect(feed.state.snapshot!.response.modules.news.state).toBe("stale")
-    expect(feed.state.snapshot!.response.modules.news.data).toEqual(current.modules.news.data)
-    expect(buildStatusNotices(feed.state.snapshot!.response, {
+    const shown = feed.state.snapshot!.response
+    expect(shown.modules.news.state).toBe("stale")
+    expect(shown.modules.news.data).toEqual(current.modules.news.data)
+    expect(shown.modules.news.generated_at).toBe(current.modules.news.generated_at)
+    expect(shown.modules.briefing.generated_at).toBe(current.modules.briefing.generated_at)
+    expect(shown.modules.event_changes.generated_at).toBe(current.modules.event_changes.generated_at)
+    expect(shown.as_of).toBe(current.as_of)
+    expect(feed.applyPending()).toBe(false)
+    expect(buildStatusNotices(shown, {
       now: new Date("2026-12-19T00:05:00+08:00"),
     }).some((notice) => notice.id.startsWith("stale"))).toBe(true)
 
@@ -475,6 +507,148 @@ describe("HomeFeedController", () => {
     await flush()
     expect(feed.state.pending).toBeNull()
     expect(feed.state.snapshot!.response.modules.news.state).toBe("ready")
+    expect(feed.state.snapshot!.response.modules.news.data).toEqual(current.modules.news.data)
+    expect(feed.state.snapshot!.response.as_of).toBe(current.as_of)
+  })
+
+  it("does not offer a new version when only event cutoff and timestamps advance", async () => {
+    const emptyCurrent = emptyHomeResponse()
+    const emptyNext = emptyHomeResponse()
+    emptyNext.as_of = "2026-12-18T15:35:00+08:00"
+    emptyNext.modules.event_changes.generated_at = emptyNext.as_of
+    emptyNext.modules.event_changes.data!.cutoff = "2026-12-18T15:34:59+08:00"
+    const emptyFeed = makeFeed(new ScriptedSource([ok(emptyCurrent), ok(emptyNext), ok(emptyNext)]))
+    emptyFeed.start()
+    await flush()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(emptyFeed.state.pending).toBeNull()
+    expect(emptyFeed.state.snapshot!.response.as_of).toBe(emptyNext.as_of)
+    expect(emptyFeed.state.snapshot!.response.modules.event_changes.data!.cutoff)
+      .toBe("2026-12-18T15:34:59+08:00")
+    expect(emptyFeed.state.snapshot!.response.modules.event_changes.generated_at).toBe(emptyNext.as_of)
+    expect(emptyFeed.applyPending()).toBe(false)
+
+    const eventCurrent = readyHomeResponse()
+    const eventNext = readyHomeResponse()
+    eventNext.as_of = "2026-12-18T15:40:00+08:00"
+    eventNext.modules.event_changes.generated_at = eventNext.as_of
+    eventNext.modules.event_changes.data!.cutoff = "2026-12-18T15:39:59+08:00"
+    const feed = makeFeed(new ScriptedSource([ok(eventCurrent), ok(eventNext)]))
+    feed.start()
+    await flush()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.pending).toBeNull()
+    expect(feed.state.snapshot!.response.as_of).toBe(eventNext.as_of)
+    expect(feed.state.snapshot!.response.modules.event_changes.data!.cutoff)
+      .toBe("2026-12-18T15:39:59+08:00")
+    expect(feed.state.snapshot!.response.modules.event_changes.generated_at).toBe(eventNext.as_of)
+    expect(feed.state.snapshot!.response.modules.news.data).toEqual(eventCurrent.modules.news.data)
+  })
+
+  it("shows ingestion, event data-state and stale status immediately while holding new body text", async () => {
+    const current = readyHomeResponse()
+    const next = updatedHomeResponse()
+    next.modules.news.ingestion_state = "incomplete"
+    next.modules.event_changes.data!.data_state = "truncated"
+    next.modules.event_changes.data!.data_state_label = "证据不足：当日证据超过读取上限"
+    next.modules.event_changes.data!.stale = true
+    const feed = makeFeed(new ScriptedSource([ok(current), ok(next), ok(next)]))
+    feed.start()
+    await flush()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.pending).not.toBeNull()
+    const held = feed.state.snapshot!.response
+    expect(held.as_of).toBe(current.as_of)
+    expect(held.modules.news.data).toEqual(current.modules.news.data)
+    expect(held.modules.news.generated_at).toBe(current.modules.news.generated_at)
+    expect(held.modules.news.ingestion_state).toBe("incomplete")
+    expect(held.modules.event_changes.data!.data_state).toBe("truncated")
+    expect(held.modules.event_changes.data!.data_state_label).toContain("证据不足")
+    expect(held.modules.event_changes.data!.stale).toBe(true)
+    expect(statusLabel(held)).toBe("部分采集")
+    expect(buildStatusNotices(held).find((notice) => notice.id === "ingestion-incomplete")?.text)
+      .toContain("最近采集不完整")
+    expect(pendingNotice(feed.state.snapshot!, feed.state.pending!)).toBe("有 1 条新快讯，阅读位置已保留。")
+
+    expect(feed.applyPending()).toBe(true)
+    const applied = feed.state.snapshot!.response
+    expect(feed.state.pending).toBeNull()
+    expect(applied.modules.news.data).toEqual(next.modules.news.data)
+    expect(applied.modules.news.generated_at).toBe(next.modules.news.generated_at)
+    expect(applied.modules.news.ingestion_state).toBe("incomplete")
+    expect(applied.modules.event_changes.data!.data_state).toBe("truncated")
+    expect(applied.modules.event_changes.data!.stale).toBe(true)
+  })
+
+  it("removes an invalidated pending update on 503 all-unavailable and recovers on valid content", async () => {
+    const current = readyHomeResponse()
+    const newer = updatedHomeResponse()
+    const recovered = readyHomeResponse()
+    recovered.as_of = "2026-12-18T15:45:00+08:00"
+    recovered.modules.briefing.generated_at = "2026-12-18T15:44:55+08:00"
+    const feed = makeFeed(new ScriptedSource([
+      ok(current),
+      ok(newer),
+      { kind: "unavailable", status: 503, response: allUnavailableResponse(), retryAfterSeconds: 30 },
+      ok(recovered),
+    ]))
+    feed.start()
+    await flush()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.pending).not.toBeNull()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.error?.kind).toBe("unavailable")
+    expect(feed.state.pending).toBeNull()
+    expect(feed.applyPending()).toBe(false)
+    expect(feed.state.snapshot!.response.modules.news.data).toEqual(current.modules.news.data)
+    expect(feed.state.snapshot!.response.as_of).toBe(current.as_of)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.error).toBeNull()
+    expect(feed.state.snapshot!.response.as_of).toBe(recovered.as_of)
+    expect(feed.state.snapshot!.response.modules.news.data).toEqual(current.modules.news.data)
+  })
+
+  it("clears pending when the server explicitly returns the displayed body", async () => {
+    const current = readyHomeResponse()
+    const source = new ScriptedSource([ok(current), ok(updatedHomeResponse()), ok(readyHomeResponse())])
+    const feed = makeFeed(source)
+    feed.start()
+    await flush()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.pending).not.toBeNull()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.pending).toBeNull()
+    expect(feed.applyPending()).toBe(false)
+    expect(feed.state.snapshot!.key).toBe(snapshotKey(current))
+  })
+
+  it("keeps a valid pending update across a temporary network failure", async () => {
+    const current = readyHomeResponse()
+    const source = new ScriptedSource([
+      ok(current),
+      ok(updatedHomeResponse()),
+      { kind: "network", message: "offline" },
+    ])
+    const feed = makeFeed(source)
+    feed.start()
+    await flush()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.pending).not.toBeNull()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.error?.kind).toBe("network")
+    expect(feed.state.pending).not.toBeNull()
+    expect(feed.state.snapshot!.response.as_of).toBe(current.as_of)
     expect(feed.state.snapshot!.response.modules.news.data).toEqual(current.modules.news.data)
   })
 
