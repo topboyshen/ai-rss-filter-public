@@ -16,7 +16,9 @@
     "lint": "eslint .",
     "test:unit": "vitest run",
     "test:e2e": "playwright test",
-    "check:bundle": "node scripts/check-bundle-size.mjs"
+    "check:bundle": "node scripts/check-bundle-size.mjs",
+    "build:api": "vue-tsc --noEmit && vite build --mode api && node scripts/write-build-info.mjs",
+    "verify:release-build": "node scripts/check-release-build.mjs"
   },
   "dependencies": {
     "vue": "3.5.48",

@@ -1,6 +1,6 @@
 import { createHttpHomeSource, type HomeSource } from "./homeClient"
 import type { RadarSource } from "./radar"
-import { SyntheticHomeSource, SyntheticRadarSource } from "./synthetic/syntheticSources"
+import { SyntheticHomeSource, SyntheticRadarSource } from "@/api/synthetic/syntheticSources"
 import { isMockDataSource } from "@/lib/config"
 
 export function resolveHomeSource(): HomeSource {

@@ -6,6 +6,8 @@ import ReasonDetails from "./ReasonDetails.vue"
 import { collectedTimeParts, formatScore } from "@/lib/format"
 import { sectionLabel } from "@/lib/status"
 import { rememberFocus } from "@/composables/routeMemory"
+import { MOCK_MODE } from "@/lib/config"
+import { externalEventDetailUrl } from "@/lib/events"
 
 const props = defineProps<{
   item: NewsItem
@@ -18,8 +20,9 @@ const key = computed(() => props.item.event_id ?? `idx-${props.index}`)
 const linkId = computed(() => `news-link-${key.value}`)
 const eventLinkId = computed(() => `news-event-link-${key.value}`)
 const eventLink = computed(() =>
-  props.item.event_id ? { path: "/events", query: { id: props.item.event_id, tab: "overview" } } : null,
+  MOCK_MODE && props.item.event_id ? { path: "/events", query: { id: props.item.event_id, tab: "overview" } } : null,
 )
+const externalEventUrl = computed(() => externalEventDetailUrl(props.item.event_id))
 const timeParts = computed(() =>
   collectedTimeParts(props.item.first_seen_at, props.referenceIso, { forceDate: props.forceDate }),
 )
@@ -44,6 +47,14 @@ const timeParts = computed(() =>
           class="hover:underline hover:underline-offset-4"
           @click="rememberFocus(linkId)"
         >{{ item.title }}</RouterLink>
+        <a
+          v-else-if="externalEventUrl"
+          :id="linkId"
+          :href="externalEventUrl"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="hover:underline hover:underline-offset-4"
+        >{{ item.title }}<span aria-hidden="true"> ↗</span><span class="sr-only">（原公开事件页面，在新窗口打开）</span></a>
         <a
           v-else
           :id="linkId"
@@ -72,6 +83,15 @@ const timeParts = computed(() =>
           :data-testid="`news-event-${index}`"
           @click="rememberFocus(eventLinkId)"
         >站内事件 →</RouterLink>
+        <a
+          v-else-if="externalEventUrl"
+          :id="eventLinkId"
+          :href="externalEventUrl"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="link touch-target inline-flex items-center gap-1 text-[13px] font-semibold"
+          :data-testid="`news-event-${index}`"
+        >事件详情 ↗</a>
       </div>
       <ReasonDetails
         :reason="item.reason"

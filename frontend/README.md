@@ -1,8 +1,9 @@
-# AI Filter 公开阅读端（Batch 01 阅读原型）
+# AI Filter 公开阅读端（Batch 03 集成版）
 
-Vue 3 + TypeScript + Vite + Vue Router + Tailwind CSS 的独立 SPA。Batch 01 只包含离线阅读原型：
-今日 `/`、快讯 `/news`、事件 `/events`（合成数据演示详情）、研究 `/research`（配置外部入口或显示空态）。
-仓库只包含离线合成数据与通用实现，不包含生产配置、订阅地址、账号凭据或现场记录。
+Vue 3 + TypeScript + Vite + Vue Router + Tailwind CSS 的独立 SPA。阅读原型覆盖今日 `/`、快讯 `/news`、
+事件 `/events`、研究 `/research`；正式 API 构建（`build:api`）只调用同源 `GET /api/v1/home`，
+移除全部模拟数据、样稿栏与合成事件详情，并把事件操作链接到原公开事件服务。仓库只包含通用实现、
+部署样例、离线合成数据与合成测试，不包含生产配置、订阅地址、账号凭据或现场记录。
 
 ## 环境与版本
 
@@ -17,15 +18,18 @@ npm ci
 npm run typecheck
 npm run lint
 npm run test:unit
-npm run build
-npm run check:bundle
+npm run build:api             # 正式 API 构建（关闭 mock/样稿/合成场景）
+npm run verify:release-build  # 检查 dist 无合成标记且脚本同源
+npm run check:bundle          # 首屏 JS gzip 预算（含 /config.js 与 /theme-init.js）
+npm run build                 # mock 构建，用于浏览器回归
 npx playwright install chromium firefox webkit   # 仅首次；测试环境需能启动浏览器
 npm run test:e2e
 npm run preview                                  # http://127.0.0.1:4173
 ```
 
-`npm run build` 生成 `dist/` 与 `dist/build-info.json`（提交 SHA、分支、Node 版本、
-`package-lock.json` SHA-256、产物清单与聚合摘要）。
+`npm run build:api` / `npm run build` 均生成 `dist/` 与 `dist/build-info.json`（提交 SHA、分支、Node 版本、
+`package-lock.json` SHA-256、产物清单与聚合摘要）。正式构建在 `vite --mode api` 下把合成数据源、模拟会话、
+样稿组件和站内事件页替换为无操作桩或外链页，并用 `__AI_FILTER_MOCK__` 编译期常量移除 mock 分支。
 
 ## 目录
 
@@ -36,15 +40,20 @@ frontend/
     api/                契约类型、运行时校验、HTTP 客户端、合成数据源
     components/         展示组件（页头、简报、事件变化、原文对话框等）
     composables/        共享首页数据流、主题、路由位置记忆、事件详情加载
-    lib/                格式化、筛选、状态文案、公开配置
-    pages/              今日 / 快讯 / 事件 / 研究 / 404
+    lib/                格式化、筛选、状态文案、公开配置、外部事件链接
+    pages/              今日 / 快讯 / 事件（或外链页）/ 研究 / 404
     router/             路由表
     styles/main.css     Tailwind 4 入口与浅色/深色语义变量
-  tests/unit/           Vitest：契约、筛选、轮询、竞态、对比度等
+    stubs/              正式构建使用的无操作/空数据桩
+  public/config.js      同源运行时配置默认文件（部署时可覆盖）
+  tests/unit/           Vitest：契约、筛选、轮询、竞态、对比度、外部链接等
   tests/e2e/            Playwright：桌面与手机阅读流程、异常、布局
   tests/fixtures/home/  合成契约正反例 JSON
-  scripts/              构建信息、首屏 JS 体积检查
+  scripts/              构建信息、首屏 JS 体积检查、正式构建检查
 ```
+
+部署样例（nginx 路由/CSP、灰度 Compose 覆盖、runtime `config.js`、静态发布与回退脚本）位于仓库根目录
+[`deploy/frontend/`](../deploy/frontend/README.md)。
 
 ## 合成数据与模拟场景
 
@@ -66,17 +75,22 @@ frontend/
 | 限流 429 / 数据损坏 / 断网 | 保留已显示内容并标注「本地留存内容」 |
 | 有新版本（直达） | `/?scenario=update` 首次加载基线，约 0.7 秒后模拟收到新版 |
 
-`VITE_DATA_SOURCE=api` 会启用同源 `GET /api/v1/home` 客户端；模拟状态栏与合成入口只在 mock 模式挂载，
-正式构建清除模拟开关与联调在 Batch 03 完成。Batch 01 的默认交付与验收使用 mock 模式。
+`VITE_DATA_SOURCE=api`（或 `vite --mode api` / `npm run build:api`）会启用同源 `GET /api/v1/home`
+客户端并关闭 mock 模式；顶部「交互样稿」状态栏与合成数据源只在 mock 模式挂载，正式构建中由
+`verify:release-build` 检查不残留合成/样稿标记。Playwright 回归与 `npm run preview` 使用 mock 构建。
 
 ## 公开入口配置
 
 不配置时不显示对应入口，不生成死链接：
 
 - `VITE_RESEARCH_URL` 或运行时 `window.__AI_FILTER_CONFIG__.researchUrl`：研究外部入口。
-- `window.__AI_FILTER_CONFIG__.eventsExternalUrl`：保留字段（Batch 03 接入既有公开事件深链时使用）。
+- `VITE_EVENTS_EXTERNAL_URL` 或运行时 `window.__AI_FILTER_CONFIG__.eventsExternalUrl`：原公开事件站点根地址。
+  正式 API 构建导航「事件」、今日头条/快讯标题与「事件详情」按钮指向列表
+  `/dashboard/events` 或详情 `/dashboard/events?event_id=…&tab=overview#event-detail`，不改写旧
+  `daily` / `weekly` 路径；未配置时隐藏事件操作并显示明确空态。
 - `window.__AI_FILTER_CONFIG__.footerLinks`：`[{ label, href }]`，用于保留现有备案链接，位于文档流末尾。
   链接只接受 `http(s)`，无配置时不渲染占位链接。
+- `/config.js` 是同源外部脚本，在 `index.html` 中先于主题初始化加载；默认文件不包含任何地址或密钥。
 
 ## 关键行为
 
@@ -92,8 +106,10 @@ frontend/
   手动重试尊重限流等待；隐藏暂停；仅新增可读正文进入待确认版本，模块失效/过期/采集状态立即提示。
 - 无障碍：跳过正文链接、可见焦点、44px 手机触控目标、减少动效、320px 无横向溢出；颜色对比度由单元测试检查。
 
-## 已知范围（Batch 01）
+## 已知范围（Batch 03）
 
-- 事件详情使用合成演示数据，不是真实雷达 API；真实 `/api/v1/radar` 在 Batch 04。
-- 尚未接入真实首页只读数据、旧 HTML/JSON 双输出或既有公开事件/研究入口（Batch 02–03）。
-- 私有 feed URL、账号凭据与生产配置未进入本目录；公共契约说明见 `contracts/`。合成截图仅作内部审核附件，不随源码提交宿主证据。
+- 正式 API 构建读取同源 `GET /api/v1/home`，不包含后端、生产数据库或生产配置；接口契约见
+  [`docs/home-api.md`](../docs/home-api.md) 与 `contracts/`。
+- mock 模式的事件详情仍使用合成演示数据，不是真实雷达 API；正式 API 构建将事件入口链接到既有公开事件站点。
+- 部署样例与灰度 Compose 覆盖只用于隔离环境演示，不代表生产部署已经执行；不得直接套用到生产。
+- 私有 feed URL、账号凭据与生产配置未进入本目录。合成截图仅作内部审核附件，不随源码提交宿主证据。

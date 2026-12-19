@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { useRoute } from "vue-router"
 import ThemeToggle from "./ThemeToggle.vue"
-import { publicConfig } from "@/lib/config"
+import { MOCK_MODE, publicConfig } from "@/lib/config"
+import { externalEventsListUrl } from "@/lib/events"
+
+const mockMode = MOCK_MODE
+const eventsExternalUrl = externalEventsListUrl()
 
 const route = useRoute()
 
@@ -37,11 +41,23 @@ function isActive(path: string): boolean {
         :class="{ 'nav-current': isActive('/news') }"
       >快讯</RouterLink>
       <RouterLink
+        v-if="mockMode"
         to="/events"
         class="nav-link touch-target relative grid min-w-[42px] place-items-center px-0.5 text-[15px] font-semibold lg:min-h-12"
         :aria-current="isActive('/events') ? 'page' : undefined"
         :class="{ 'nav-current': isActive('/events') }"
       >事件</RouterLink>
+      <a
+        v-else-if="eventsExternalUrl"
+        :href="eventsExternalUrl"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="nav-link touch-target relative grid min-w-[42px] place-items-center px-0.5 text-[15px] font-semibold lg:min-h-12"
+        data-testid="nav-events-external"
+      >
+        事件<span aria-hidden="true" class="ml-0.5 text-[0.8em]">↗</span>
+        <span class="sr-only">（原公开事件站点，在新窗口打开）</span>
+      </a>
       <a
         v-if="publicConfig.researchUrl"
         :href="publicConfig.researchUrl"
