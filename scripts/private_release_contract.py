@@ -436,19 +436,22 @@ def validate_config_definitions(manifest, config_directory):
 
 
 
-def require_production_workbench_off(manifest):
-    """Production web and worker roles must both set the workbench explicitly off."""
-    services = manifest.get("services") if isinstance(manifest, dict) else None
+def require_production_workbench_off(manifest, apps):
+    """Reviewed application services must map one-to-one to explicit off web/worker roles."""
+    services = manifest.get("services")
     require(isinstance(services, dict), "missing services")
-    declarations = []
-    for name, service in services.items():
-        environment = service.get("environment") if isinstance(service, dict) else None
-        if isinstance(environment, dict) and "AI_FILTER_ROLE" in environment:
-            declarations.append((name, environment))
-    if not declarations:
-        return
+    app_names = set(apps)
     roles = {}
-    for name, environment in declarations:
+    for name, service in services.items():
+        environment = service.get("environment") or {}
+        if "AI_FILTER_ROLE" in environment:
+            require(name in app_names and not service.get("profiles"),
+                    "production workbench role must belong to a non-profile application service")
+    for name in sorted(app_names):
+        service = services[name]
+        if service.get("profiles"):
+            continue
+        environment = service.get("environment") or {}
         role = environment.get("AI_FILTER_ROLE")
         require(isinstance(role, str) and role in {"web", "worker"} and role not in roles,
                 "production application roles must be exactly web and worker")
@@ -566,7 +569,7 @@ def validate_manifest(manifest, review, env_values, runtime_path, config_directo
     for definition in manifest.get("configs", {}).values():
         if "content" in definition:
             require("$" not in definition["content"].replace("$$", ""), "unescaped embedded config interpolation")
-    require_production_workbench_off(manifest)
+    require_production_workbench_off(manifest, apps)
     return sorted(apps), sorted(secret_refs, key=lambda item: item["path"])
 
 

@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import argparse
 import calendar
+from contextlib import contextmanager
 import datetime
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -70,6 +73,7 @@ DEFAULT_LIMITS = {
 HEX64 = re.compile(r"[0-9a-f]{64}")
 SAFE_REASON = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 HTTP_503 = re.compile(r'" 503(?:\s|$)')
+GATE_LINE = re.compile(rb"v1 (0|[1-9][0-9]*) (open|closed|drain)\n")
 
 
 class ObservationError(RuntimeError):
@@ -408,17 +412,23 @@ def update_observation(plan, state, metric, now):
 
 
 def _ensure_observation_timing(state, now):
-    """Initialize durable observation accounting without crediting old gaps."""
+    """Initialize durable timing; legacy states never derive credit from wall clock."""
+    now = int(now)
     started = int(state.get("stage_started_at", now))
     if "stage_wall_started_at" not in state:
         state["stage_wall_started_at"] = started
     if "stage_observed_seconds" not in state:
-        samples = state.get("samples", 0)
         last = int(state.get("last_check_at", started))
-        state["stage_observed_seconds"] = max(0, last - started) if samples else 0
-    if "last_observation_at" not in state:
-        samples = state.get("samples", 0)
-        state["last_observation_at"] = int(state.get("last_check_at", started)) if samples else started
+        state["stage_observed_seconds"] = 0
+        state["stage_unverified_seconds"] = max(0, last - started) if state.get("samples", 0) else 0
+        state["stage_timing_evidence"] = "legacy_unverified" if state.get("samples", 0) else "initialized"
+        state["timing_migrated_at"] = now
+        state["last_observation_at"] = last if state.get("samples", 0) else started
+    else:
+        state.setdefault("stage_unverified_seconds", 0)
+        state.setdefault("stage_timing_evidence", "verified_since_reset")
+        state.setdefault("last_observation_at", started)
+    state.setdefault("observation_anchor_at", int(state["last_observation_at"]))
     state.setdefault("stage_total_gap_seconds", 0)
     state.setdefault("stage_max_gap_seconds", 0)
     state.setdefault("stage_gaps", [])
@@ -443,11 +453,17 @@ def _record_gap(state, seconds, kind, started_at=None):
 
 
 def _reset_observation_timing(state, now):
+    now = int(now)
     state.update({
-        "stage_started_at": int(now),
-        "stage_wall_started_at": int(now),
+        "stage_started_at": now,
+        "stage_wall_started_at": now,
         "stage_observed_seconds": 0,
-        "last_observation_at": int(now),
+        "stage_unverified_seconds": 0,
+        "stage_timing_evidence": "verified_since_reset",
+        "timing_migrated_at": now,
+        "last_observation_at": now,
+        "observation_anchor_at": now,
+        "last_valid_sample_at": now,
         "stage_total_gap_seconds": 0,
         "stage_max_gap_seconds": 0,
         "stage_gaps": [],
@@ -459,92 +475,107 @@ def _reset_observation_timing(state, now):
 
 
 def _bind_watch_session(state, now, session_id):
+    now = int(now)
     _ensure_observation_timing(state, now)
     previous = state.get("watch_instance")
     if previous is not None and previous != session_id:
         state["watch_restarts"] = int(state.get("watch_restarts", 0)) + 1
         if state.get("stage_gap_started_at") is None:
-            last = int(state.get("last_observation_at", now))
-            gap = max(0, int(now) - last)
-            _record_gap(state, gap, "watch_restart", started_at=last)
-            state["last_observation_at"] = int(now)
-            state["stage_started_at"] = int(now) - int(state["stage_observed_seconds"])
+            anchor = int(state.get("observation_anchor_at", now))
+            if now < anchor:
+                state["stage_clock_anomalies"] = int(state.get("stage_clock_anomalies", 0)) + 1
+            else:
+                _record_gap(state, now - anchor, "watch_restart", started_at=anchor)
+                state["observation_anchor_at"] = now
+                state["last_observation_at"] = now
+                state["stage_started_at"] = now - int(state["stage_observed_seconds"])
     state["watch_instance"] = session_id
     return state
 
 
 def _pause_observation(state, now):
     """Account elapsed valid time up to an unavailable sample, then pause."""
+    now = int(now)
     _ensure_observation_timing(state, now)
     if state.get("stage_gap_started_at") is None:
-        last = int(state.get("last_observation_at", now))
-        delta = int(now) - last
+        anchor = int(state.get("observation_anchor_at", now))
         observed = int(state.get("stage_observed_seconds", 0))
-        if delta < 0:
+        if now < anchor:
             state["stage_clock_anomalies"] = int(state.get("stage_clock_anomalies", 0)) + 1
-        elif delta >= MAX_OBSERVATION_STEP_SECONDS:
-            _record_gap(state, delta, "gap_before_sample_error", started_at=last)
+            state["stage_gap_started_at"] = now
         else:
-            observed += delta
-        state["stage_observed_seconds"] = observed
-        state["last_observation_at"] = int(now)
-        state["stage_started_at"] = int(now) - observed
-        state["stage_gap_started_at"] = int(now)
-    state["last_check_at"] = int(now)
+            delta = now - anchor
+            if delta >= MAX_OBSERVATION_STEP_SECONDS:
+                _record_gap(state, delta, "gap_before_sample_error", started_at=anchor)
+            else:
+                observed += delta
+            state["stage_observed_seconds"] = observed
+            state["observation_anchor_at"] = now
+            state["last_observation_at"] = now
+            state["stage_started_at"] = now - observed
+            state["stage_gap_started_at"] = now
+    state["last_check_at"] = max(int(state.get("last_check_at", now)), now)
     return state
 
 
 def _account_valid_sample(state, now):
-    """Credit only a bounded, contiguous interval since the last sample."""
+    """Credit only a bounded interval that advances a non-regressing anchor."""
+    now = int(now)
     _ensure_observation_timing(state, now)
     observed = int(state.get("stage_observed_seconds", 0))
     info = {"credited": 0, "gap": 0, "resumed": False, "clock_anomaly": False}
+    anchor = int(state.get("observation_anchor_at", state.get("last_observation_at", now)))
     if state.get("stage_gap_started_at") is not None:
         gap_start = int(state["stage_gap_started_at"])
-        gap = int(now) - gap_start
-        if gap < 0:
+        if now < gap_start:
             state["stage_clock_anomalies"] = int(state.get("stage_clock_anomalies", 0)) + 1
             info["clock_anomaly"] = True
-            gap = 0
-        else:
-            info["resumed"] = True
-            info["gap"] = gap
-            _record_gap(state, gap, "observation_gap", started_at=gap_start)
+            state["last_check_at"] = max(int(state.get("last_check_at", now)), now)
+            return info
+        info["resumed"] = True
+        info["gap"] = now - gap_start
+        _record_gap(state, info["gap"], "observation_gap", started_at=gap_start)
         state.pop("stage_gap_started_at", None)
-        state["last_observation_at"] = int(now)
+        anchor = now
+    elif now < anchor:
+        state["stage_clock_anomalies"] = int(state.get("stage_clock_anomalies", 0)) + 1
+        info["clock_anomaly"] = True
+        state["last_check_at"] = max(int(state.get("last_check_at", now)), now)
+        return info
     else:
-        last = int(state.get("last_observation_at", now))
-        delta = int(now) - last
-        if delta < 0:
-            state["stage_clock_anomalies"] = int(state.get("stage_clock_anomalies", 0)) + 1
-            info["clock_anomaly"] = True
-        elif delta >= MAX_OBSERVATION_STEP_SECONDS:
+        delta = now - anchor
+        if delta >= MAX_OBSERVATION_STEP_SECONDS:
             info["gap"] = delta
             info["resumed"] = True
-            _record_gap(state, delta, "long_gap", started_at=last)
-        else:
+            _record_gap(state, delta, "long_gap", started_at=anchor)
+            anchor = now
+        elif delta > 0:
             observed += delta
-            state["stage_observed_seconds"] = observed
             info["credited"] = delta
-        state["last_observation_at"] = int(now)
-    state["last_check_at"] = int(now)
-    state["last_valid_sample_at"] = int(now)
-    state["stage_started_at"] = int(now) - int(state.get("stage_observed_seconds", 0))
+            anchor = now
+    state["stage_observed_seconds"] = observed
+    state["observation_anchor_at"] = anchor
+    state["last_observation_at"] = anchor
+    state["last_check_at"] = max(int(state.get("last_check_at", now)), now)
+    state["last_valid_sample_at"] = anchor
+    state["stage_started_at"] = now - observed
     return info
 
 
 def stage_summary(state, now):
-    if "stage_observed_seconds" not in state:
-        observed = max(0, int(now) - int(state["stage_started_at"]))
-    else:
-        observed = int(state.get("stage_observed_seconds", 0))
+    observed = int(state.get("stage_observed_seconds", 0))
     wall_started = int(state.get("stage_wall_started_at", state["stage_started_at"]))
+    unverified = int(state.get("stage_unverified_seconds", 0))
+    if "stage_observed_seconds" not in state:
+        unverified = max(unverified, max(0, int(now) - int(state["stage_started_at"])))
     return {
         "stage": state["stage"],
         "feeds": state["enabled_feeds"],
         "started_at": state["stage_started_at"],
         "finished_at": now,
         "observed_seconds": observed,
+        "unverified_seconds": unverified,
+        "timing_evidence": state.get("stage_timing_evidence", "unverified"),
         "wall_seconds": max(0, int(now) - wall_started),
         "deducted_seconds": int(state.get("stage_total_gap_seconds", 0)),
         "max_gap_seconds": int(state.get("stage_max_gap_seconds", 0)),
@@ -554,7 +585,6 @@ def stage_summary(state, now):
         "peaks": dict(state.get("stage_peaks", {})),
         "last_snapshot": state.get("last_snapshot"),
     }
-
 
 def set_feeds(ids, allowed_feeds):
     ids = sorted(ids)
@@ -576,13 +606,14 @@ def _safe_read_config_mode():
     try:
         config = read_json_private(CAP_CONFIG, 65536)
         mode = config.get("mode") if isinstance(config, dict) else None
-        return {"read": True, "mode": mode if isinstance(mode, str) else "invalid",
-                "confirmed": isinstance(mode, str) and mode == "closed"}
+        valid = isinstance(mode, str) and mode in {"open", "closed", "drain"}
+        return {"read": True, "valid": valid, "mode": mode if valid else "invalid",
+                "confirmed": valid and mode == "closed", "open": valid and mode == "open"}
     except FileNotFoundError:
-        return {"read": True, "mode": "missing", "confirmed": False}
+        return {"read": True, "valid": False, "mode": "missing", "confirmed": False, "open": False}
     except Exception as exc:
-        return {"read": False, "mode": "unknown", "confirmed": False,
-                "error": type(exc).__name__}
+        return {"read": False, "valid": False, "mode": "unknown", "confirmed": False,
+                "open": False, "error": type(exc).__name__}
 
 
 def _safe_read_latch():
@@ -602,60 +633,133 @@ def _safe_read_latch():
                 "error": type(exc).__name__}
 
 
-def _safe_read_gate_mode():
+def _gate_lock_path():
+    return CAP_GATE.with_name(".gate.lock")
+
+
+@contextmanager
+def gate_lock():
+    """Share gate write ordering with the capacity monitor publisher."""
+    path = _gate_lock_path()
     try:
-        info = CAP_GATE.lstat()
-        require(not CAP_GATE.is_symlink() and CAP_GATE.is_file() and info.st_uid == os.getuid()
-                and not info.st_mode & 0o022 and 0 < info.st_size <= 128,
-                "unsafe capacity gate file")
-        fd = os.open(CAP_GATE, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o077 == 0, "unsafe capacity gate lock")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
         try:
-            raw = os.read(fd, 129)
+            fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
-        require(len(raw) == info.st_size, "capacity gate changed while reading")
-        text = raw.decode("ascii").strip()
-        parts = text.split()
-        mode = parts[2] if len(parts) == 3 and parts[0] == "v1" and parts[1].isdigit() else "invalid"
-        return {"read": True, "mode": mode, "confirmed_closed": mode == "closed",
-                "confirmed_open": mode == "open"}
+
+
+def _read_gate_record(now):
+    now = int(now)
+    try:
+        info = CAP_GATE.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o022 == 0 and 0 < info.st_size <= 64,
+                "unsafe capacity gate file")
+        fd = os.open(CAP_GATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            opened = os.fstat(fd)
+            require((opened.st_dev, opened.st_ino, opened.st_uid, opened.st_mode, opened.st_nlink, opened.st_size)
+                    == (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink, info.st_size),
+                    "capacity gate changed while opening")
+            data = os.read(fd, 65)
+            after = os.fstat(fd)
+            require(len(data) == info.st_size and after.st_dev == info.st_dev and after.st_ino == info.st_ino
+                    and after.st_size == info.st_size and after.st_mtime_ns == info.st_mtime_ns,
+                    "capacity gate changed while reading")
+        finally:
+            os.close(fd)
+        match = GATE_LINE.fullmatch(data)
+        if match is None:
+            return {"read": True, "valid": False, "mode": "invalid", "stamp": None, "age": None,
+                    "fresh": False, "confirmed_closed": False, "confirmed_open": False,
+                    "sender_produce": False, "sender_claim": False}
+        stamp = int(match.group(1))
+        mode = match.group(2).decode("ascii")
+        fresh = 0 <= now - stamp <= 90
+        return {"read": True, "valid": True, "mode": mode, "stamp": stamp, "age": now - stamp,
+                "fresh": fresh,
+                "confirmed_closed": bool(mode == "closed" and fresh),
+                "confirmed_open": bool(mode == "open" and fresh),
+                "sender_produce": bool(mode == "open" and fresh),
+                "sender_claim": bool(mode in {"open", "drain"} and fresh),
+                "sha256": hashlib.sha256(data).hexdigest()}
     except FileNotFoundError:
-        return {"read": True, "mode": "missing", "confirmed_closed": False, "confirmed_open": False}
+        return {"read": True, "valid": False, "mode": "missing", "stamp": None, "age": None,
+                "fresh": False, "confirmed_closed": False, "confirmed_open": False,
+                "sender_produce": False, "sender_claim": False}
     except Exception as exc:
-        return {"read": False, "mode": "unknown", "confirmed_closed": False,
-                "confirmed_open": False, "error": type(exc).__name__}
+        return {"read": False, "valid": False, "mode": "unknown", "stamp": None, "age": None,
+                "fresh": False, "confirmed_closed": False, "confirmed_open": False,
+                "sender_produce": False, "sender_claim": False, "error": type(exc).__name__}
+
+
+def _safe_read_gate_mode(now=None):
+    return _read_gate_record(int(time.time()) if now is None else int(now))
 
 
 def _stop_delivery_observation():
     try:
         outbox = collect_outbox_observation()
         enabled = outbox.get("enabled_feeds")
-        confirmed = isinstance(enabled, list) and enabled == []
-        states = outbox.get("states") if isinstance(outbox.get("states"), dict) else None
+        states = outbox.get("states")
+        require(isinstance(states, dict), "outbox states invalid")
+        values = {}
+        for key in ("pending", "inflight", "acked"):
+            count = states.get(key, 0)
+            require(type(count) is int and count >= 0, "outbox state count invalid")
+            values[key] = count
+        held = outbox.get("held")
+        require(type(held) is int and held >= 0, "held count invalid")
+        pending_inflight = values["pending"] + values["inflight"]
+        if "pending_inflight" in outbox:
+            require(outbox["pending_inflight"] == pending_inflight, "outbox state contradiction")
+        feeds_disabled = isinstance(enabled, list) and enabled == []
         return {
-            "read": True, "confirmed": confirmed,
+            "read": True, "valid": True, "confirmed": feeds_disabled,
             "enabled_feeds": enabled if isinstance(enabled, list) else None,
-            "states": states,
-            "pending_inflight": outbox.get("pending_inflight"),
-            "max_active_attempts": outbox.get("max_active_attempts"),
-            "held": outbox.get("held"),
+            "feeds_disabled": feeds_disabled,
+            "states": dict(states), "pending": values["pending"], "inflight": values["inflight"],
+            "acked": values["acked"], "pending_inflight": pending_inflight,
+            "held": held, "max_active_attempts": outbox.get("max_active_attempts"),
         }
     except Exception as exc:
-        return {"read": False, "confirmed": False, "error": type(exc).__name__}
+        return {"read": False, "valid": False, "confirmed": False, "feeds_disabled": False,
+                "error": type(exc).__name__}
 
 
-def _capacity_status_observation():
+def _capacity_status_observation(now):
     try:
         value = read_json_private(CAP_STATUS, 65536)
-        if not isinstance(value, dict):
-            return {"read": True, "valid": False}
-        return {"read": True, "valid": True,
-                "level": value.get("level"), "gate": value.get("gate"),
+        valid = bool(isinstance(value, dict)
+                     and type(value.get("sampled_at")) is int
+                     and value.get("level") in {"STOP", "CRIT", "WARN", "OK"}
+                     and value.get("gate") in {"open", "closed", "drain"}
+                     and isinstance(value.get("latched"), bool)
+                     and isinstance(value.get("reasons"), list))
+        if not valid:
+            return {"read": True, "valid": False, "fresh": False}
+        sampled_at = value["sampled_at"]
+        return {"read": True, "valid": True, "fresh": -30 <= now - sampled_at <= 90,
+                "sampled_at": sampled_at, "level": value.get("level"), "gate": value.get("gate"),
                 "latched": value.get("latched"), "active": value.get("active"),
-                "reasons": value.get("reasons") if isinstance(value.get("reasons"), list) else None,
-                "sampled_at": value.get("sampled_at")}
+                "pending": value.get("pending"), "inflight": value.get("inflight"),
+                "held_new": value.get("held_new"),
+                "reasons": value.get("reasons")}
+    except FileNotFoundError:
+        return {"read": True, "valid": False, "fresh": False, "error": "missing"}
     except Exception as exc:
-        return {"read": False, "valid": False, "error": type(exc).__name__}
+        return {"read": False, "valid": False, "fresh": False, "error": type(exc).__name__}
 
 
 def _stop_item_status(check, *, confirmed_key, write_state=None):
@@ -666,118 +770,162 @@ def _stop_item_status(check, *, confirmed_key, write_state=None):
     return "unknown"
 
 
-def close_gate(reason, now=None):
-    """Request the three fail-closed controls, then read each one back.
-
-    Writes are best-effort individually so one failure cannot hide the state
-    of the other controls.  The returned report distinguishes requested,
-    confirmed, failed and unknown evidence; it is never itself a stop proof.
-    """
-    now = int(time.time()) if now is None else int(now)
-    report = {"requested_at": now, "reason": reason, "writes": {}, "errors": {}, "checks": {}}
+def _write_stop_controls(reason, now):
+    writes, errors = {}, {}
     try:
         config = read_json_private(CAP_CONFIG, 65536)
         require(isinstance(config, dict), "capacity config invalid")
         config["mode"] = "closed"
         atomic_json(CAP_CONFIG, config, 0o600)
-        report["writes"]["config"] = "requested"
+        writes["config"] = "requested"
     except Exception as exc:
-        report["writes"]["config"] = "failed"
-        report["errors"]["config"] = type(exc).__name__
+        writes["config"] = "failed"
+        errors["config"] = type(exc).__name__
     try:
         atomic(CAP_LATCH, json.dumps({"time": now, "reasons": [reason],
                                       "actor": "staged_restore"}, sort_keys=True).encode(), 0o600)
-        report["writes"]["latch"] = "requested"
+        writes["latch"] = "requested"
     except Exception as exc:
-        report["writes"]["latch"] = "failed"
-        report["errors"]["latch"] = type(exc).__name__
+        writes["latch"] = "failed"
+        errors["latch"] = type(exc).__name__
     try:
         atomic(CAP_GATE, f"v1 {now} closed\n".encode(), 0o644)
-        report["writes"]["gate"] = "requested"
+        writes["gate"] = "requested"
     except Exception as exc:
-        report["writes"]["gate"] = "failed"
-        report["errors"]["gate"] = type(exc).__name__
-    checks = {
-        "config": _safe_read_config_mode(),
-        "latch": _safe_read_latch(),
-        "gate": _safe_read_gate_mode(),
-    }
+        writes["gate"] = "failed"
+        errors["gate"] = type(exc).__name__
+    return writes, errors
+
+
+def close_gate(reason, now=None):
+    """Request the fail-closed controls under the shared gate lock and read them back."""
+    now = int(time.time()) if now is None else int(now)
+    report = {"requested_at": now, "reason": reason, "writes": {}, "errors": {}, "checks": {}}
+    try:
+        with gate_lock():
+            writes, errors = _write_stop_controls(reason, now)
+            checks = {
+                "config": _safe_read_config_mode(),
+                "latch": _safe_read_latch(),
+                "gate": _read_gate_record(now),
+            }
+    except Exception as exc:
+        writes, errors = {}, {"gate_lock": type(exc).__name__}
+        checks = {"config": _safe_read_config_mode(), "latch": _safe_read_latch(),
+                  "gate": _read_gate_record(now)}
+    report["writes"] = writes
+    report["errors"] = errors
     report["checks"] = checks
     report["states"] = {
         "config": _stop_item_status(checks["config"], confirmed_key="confirmed"),
         "latch": _stop_item_status(checks["latch"], confirmed_key="confirmed"),
         "gate": _stop_item_status(checks["gate"], confirmed_key="confirmed_closed"),
     }
-    report["confirmed"] = bool(checks["config"]["confirmed"] and checks["latch"]["confirmed"]
-                               and checks["gate"]["confirmed_closed"])
+    report["confirmed"] = (not errors and all(value == "confirmed" for value in report["states"].values()))
     return report
+
+
+def _read_stop_evidence(reason, now):
+    try:
+        with gate_lock():
+            writes, errors = _write_stop_controls(reason, now)
+            return {
+                "writes": writes, "errors": errors,
+                "config": _safe_read_config_mode(), "latch": _safe_read_latch(),
+                "gate": _read_gate_record(now), "status": _capacity_status_observation(now),
+                "delivery": _stop_delivery_observation(),
+            }
+    except Exception as exc:
+        return {
+            "writes": {}, "errors": {"gate_lock_final": type(exc).__name__},
+            "config": _safe_read_config_mode(), "latch": _safe_read_latch(),
+            "gate": _read_gate_record(now), "status": _capacity_status_observation(now),
+            "delivery": _stop_delivery_observation(),
+        }
+
+
+def _stop_evaluation(evidence):
+    config_check, latch_check = evidence["config"], evidence["latch"]
+    gate_check, status_check = evidence["gate"], evidence["status"]
+    delivery = evidence["delivery"]
+    controls = {
+        "config": _stop_item_status(config_check, confirmed_key="confirmed"),
+        "latch": _stop_item_status(latch_check, confirmed_key="confirmed"),
+        "gate": _stop_item_status(gate_check, confirmed_key="confirmed_closed"),
+        "feeds": ("confirmed" if delivery.get("read") and delivery.get("feeds_disabled")
+                  else "unknown" if not delivery.get("read") else "failed"),
+    }
+    status_consistent = bool(status_check.get("read") and status_check.get("valid")
+                             and status_check.get("fresh") and status_check.get("gate") == "closed"
+                             and status_check.get("level") == "STOP"
+                             and status_check.get("latched") is True
+                             and status_check.get("held_new") == 0)
+    controls["status"] = "confirmed" if status_consistent else (
+        "unknown" if not status_check.get("read") else "failed")
+    sender_produce = gate_check.get("sender_produce", True)
+    sender_claim = gate_check.get("sender_claim", True)
+    inflight_tracked = bool(delivery.get("read") and delivery.get("valid"))
+    blocking = {
+        "new_intake_blocked": bool(controls["config"] == "confirmed" and controls["latch"] == "confirmed"
+                                   and gate_check.get("valid") and gate_check.get("mode") == "closed"
+                                   and not sender_produce),
+        "claims_blocked": bool(gate_check.get("valid") and gate_check.get("mode") == "closed"
+                               and gate_check.get("fresh") and not sender_claim),
+        "inflight": {"pending": delivery.get("pending"), "inflight": delivery.get("inflight"),
+                     "max_active_attempts": delivery.get("max_active_attempts"),
+                     "tracked": inflight_tracked},
+        "lock_drain": {"held": delivery.get("held"), "pending_inflight": delivery.get("pending_inflight"),
+                       "acked": delivery.get("acked"), "states": delivery.get("states")},
+    }
+    required = bool(all(value == "confirmed" for value in controls.values())
+                    and blocking["new_intake_blocked"] and blocking["claims_blocked"]
+                    and not sender_produce and not sender_claim and inflight_tracked)
+    return controls, blocking, required, sender_produce, sender_claim
 
 
 def abort(state, reason, now, metric=None):
     now = int(time.time()) if now is None else int(now)
     try:
-        gate_report = close_gate(reason)
+        first_report = close_gate(reason, now)
     except Exception as exc:
-        gate_report = {"requested_at": now, "reason": reason, "writes": {}, "errors": {"close_gate": type(exc).__name__},
-                       "checks": {}, "states": {}, "confirmed": False}
-    legacy_stub = gate_report is None
-    if legacy_stub:
-        gate_report = {"requested_at": now, "reason": reason, "writes": {}, "errors": {},
-                       "checks": {}, "states": {}, "confirmed": True, "legacy_stub": True}
-    feed_write = {"requested": True}
+        first_report = {"errors": {"close_gate": type(exc).__name__}}
+    if not isinstance(first_report, dict):
+        first_report = {"errors": {"close_gate": "invalid_report"}}
     try:
         set_feeds([], ())
     except Exception as exc:
-        feed_write = {"requested": False, "error": type(exc).__name__}
-        log(f"abort disable_feeds_failed reason={reason}")
-    if legacy_stub:
-        delivery = {"read": False, "confirmed": bool(feed_write["requested"]), "legacy_stub": True}
-    else:
-        delivery = _stop_delivery_observation()
-    status_observation = ({"read": False, "valid": False, "legacy_stub": True}
-                          if legacy_stub else _capacity_status_observation())
-    checks = gate_report.get("checks") or {}
-    if legacy_stub:
-        controls = {"config": "confirmed", "latch": "confirmed", "gate": "confirmed"}
-    else:
-        controls = {
-            "config": _stop_item_status(checks.get("config"), confirmed_key="confirmed"),
-            "latch": _stop_item_status(checks.get("latch"), confirmed_key="confirmed"),
-            "gate": _stop_item_status(checks.get("gate"), confirmed_key="confirmed_closed"),
-        }
-    feeds_state = "confirmed" if delivery.get("confirmed") else (
-        "failed" if delivery.get("read") else "unknown")
-    required_confirmed = bool(gate_report.get("confirmed") and delivery.get("confirmed"))
-    if legacy_stub:
-        required_confirmed = bool(feed_write["requested"])
+        log(f"abort disable_feeds_failed reason={reason} error={type(exc).__name__}")
+    evidence = _read_stop_evidence(reason, now)
+    controls, blocking, required, sender_produce, sender_claim = _stop_evaluation(evidence)
     stop_attempts = 1
     if state is not None and isinstance(state.get("stop"), dict):
         stop_attempts = int(state["stop"].get("attempts", 1)) + 1
+    errors = {**first_report.get("errors", {}), **evidence["errors"]}
     stop_record = {
-        "reason": reason,
-        "requested_at": now,
-        "confirmed": required_confirmed,
-        "confirmed_at": now if required_confirmed else None,
-        "attempts": stop_attempts,
-        "states": {**controls, "feeds": feeds_state},
-        "writes": gate_report.get("writes", {}),
-        "checks": checks,
-        "delivery": delivery,
-        "capacity_status": status_observation,
-        "errors": gate_report.get("errors", {}),
+        "reason": reason, "requested_at": now, "confirmed": required,
+        "confirmed_at": now if required else None, "attempts": stop_attempts,
+        "states": controls, "writes": evidence["writes"], "errors": errors,
+        "checks": {"config": evidence["config"], "latch": evidence["latch"], "gate": evidence["gate"]},
+        "delivery": evidence["delivery"], "capacity_status": evidence["status"],
+        "blocking": blocking,
+        "sender": {"produce_allowed": sender_produce, "claim_allowed": sender_claim,
+                   "gate_mode": evidence["gate"].get("mode"), "gate_fresh": evidence["gate"].get("fresh")},
     }
     if state is not None:
-        state["status"] = "stopped" if required_confirmed else STOP_UNCONFIRMED
+        state["status"] = "stopped" if required else STOP_UNCONFIRMED
         state["stop_reason"] = reason
         state["stop_requested_at"] = now
         state["last_check_at"] = now
-        if required_confirmed:
-            state["stopped_at"] = now
-            state["stop_confirmed_at"] = now
-        else:
-            state["stopped_at"] = None
-            state["stop_confirmed_at"] = None
+        state["stopped_at"] = now if required else None
+        state["stop_confirmed_at"] = now if required else None
         state["stop"] = stop_record
+        if required and isinstance(state.get("resume_intent"), dict):
+            closed_intent = {**state.pop("resume_intent"), "closed_at": now,
+                             "stop_reason": reason, "outcome": "stopped_confirmed"}
+            history = state.setdefault("failed_resumes", [])
+            history.append(closed_intent)
+            del history[:-8]
+            log(f"RESUME_INTENT_CLOSED operation={closed_intent.get('operation_id')} reason={reason}")
         if metric is not None and isinstance(metric, dict) and "capacity" in metric:
             state["last_snapshot"] = {
                 "capacity": metric["capacity"], "outbox": metric["outbox"], "budget": metric["budget"],
@@ -787,33 +935,26 @@ def abort(state, reason, now, metric=None):
         except Exception as exc:
             log(f"STOP_STATE_WRITE_FAILED reason={reason} error={type(exc).__name__}")
     alert = {
-        "schema": "ai-filter-staged-restore-alert-v1",
-        "requested_at": now,
-        "stopped_at": now if required_confirmed else None,
-        "reason": reason,
-        "stage": state["stage"] if state else None,
-        "confirmed": required_confirmed,
-        "status": "stopped" if required_confirmed else STOP_UNCONFIRMED,
-        "attempts": stop_attempts,
+        "schema": "ai-filter-staged-restore-alert-v1", "requested_at": now,
+        "stopped_at": now if required else None, "reason": reason,
+        "stage": state["stage"] if state else None, "confirmed": required,
+        "status": "stopped" if required else STOP_UNCONFIRMED, "attempts": stop_attempts,
         "action": ("gate closed, STOP latch set, all feeds disabled; no auto-resume"
-                   if required_confirmed else
-                   "STOP_UNCONFIRMED: stop requested but actual gate/latch/feeds are not all verified; alarm remains active"),
-        "states": stop_record["states"],
-        "errors": stop_record["errors"],
-        "delivery": delivery,
-        "capacity_status": status_observation,
+                   if required else
+                   "STOP_UNCONFIRMED: stop requested but actual gate/latch/feeds/status are not all verified; alarm remains active"),
+        "states": controls, "errors": errors, "delivery": evidence["delivery"],
+        "capacity_status": evidence["status"], "blocking": blocking,
     }
     try:
         atomic_json(ALERT_PATH, alert)
     except Exception as exc:
         log(f"STOP_ALERT_WRITE_FAILED reason={reason} error={type(exc).__name__}")
-    if required_confirmed:
+    if required:
         log(f"RESTORE_ABORT stage={state['stage'] if state else '?'} reason={reason} confirmed=true")
     else:
         log(f"RESTORE_ABORT_UNCONFIRMED stage={state['stage'] if state else '?'} reason={reason} "
-            f"states={json.dumps(stop_record['states'], sort_keys=True)}")
-    return required_confirmed
-
+            f"states={json.dumps(controls, sort_keys=True)}")
+    return required
 
 def activate_scheduler(state, *, compose_path=MINIFLUX_COMPOSE):
     compose_path = Path(compose_path)
@@ -852,11 +993,82 @@ def activate_scheduler(state, *, compose_path=MINIFLUX_COMPOSE):
 def wait_gate_open(now, timeout=45):
     deadline = now + timeout
     while time.time() < deadline:
-        status = read_json_private(CAP_STATUS, 65536)
-        if status.get("gate") == "open" and status.get("level") in ("OK", "WARN"):
+        current = int(time.time())
+        try:
+            status = read_json_private(CAP_STATUS, 65536)
+        except Exception:
+            status = None
+        gate = _read_gate_record(current)
+        if (isinstance(status, dict) and status.get("gate") == "open"
+                and status.get("level") in ("OK", "WARN")
+                and type(status.get("sampled_at")) is int
+                and -30 <= current - status["sampled_at"] <= 90
+                and gate.get("valid") and gate.get("mode") == "open" and gate.get("fresh")):
             return status
         time.sleep(1)
     raise RuntimeError("capacity gate did not open")
+
+
+@contextmanager
+def controller_lock():
+    """Allow exactly one restore observer/resumer to own durable state writes."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = STATE_DIR / ".controller.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o077 == 0, "unsafe controller lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("another restore controller is active") from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _resume_runtime_checks(plan, state, now, target_feeds):
+    checks = {}
+    try:
+        checks["latch_absent"] = not CAP_LATCH.exists() and not CAP_LATCH.is_symlink()
+    except Exception:
+        checks["latch_absent"] = False
+    config_check = _safe_read_config_mode()
+    checks["config_open"] = bool(config_check.get("read") and config_check.get("valid")
+                                 and config_check.get("mode") == "open")
+    gate_check = _read_gate_record(now)
+    checks["gate_open"] = bool(gate_check.get("read") and gate_check.get("valid")
+                               and gate_check.get("mode") == "open" and gate_check.get("fresh")
+                               and gate_check.get("sender_produce") and gate_check.get("sender_claim"))
+    try:
+        capacity = read_capacity_status(now)
+        checks["capacity_ready"] = bool(
+            capacity.get("gate") == "open" and capacity.get("level") in ("OK", "WARN")
+            and capacity.get("held_quarantine_ok") is True and capacity.get("held_new") == 0
+            and capacity.get("held_approved") == state.get("approved_held_count")
+            and capacity.get("held_quarantine_sha256") == state.get("quarantine_sha256")
+            and capacity.get("archive_failures", 0) == 0)
+    except Exception:
+        checks["capacity_ready"] = False
+    try:
+        outbox = collect_outbox_observation()
+        enabled = sorted(int(x) for x in outbox.get("enabled_feeds", []))
+        checks["feeds_enabled"] = enabled == sorted(target_feeds)
+        checks["held_baseline"] = outbox.get("held") == state.get("approved_held_count")
+    except Exception:
+        checks["feeds_enabled"] = False
+        checks["held_baseline"] = False
+    try:
+        budget = read_budget(now, plan["limits"])
+        checks["budget_ready"] = bool(budget.get("ok") is True
+                                      and budget.get("ratio", 1.0) < plan["limits"]["budget_warn_ratio"])
+    except Exception:
+        checks["budget_ready"] = False
+    return checks
 
 
 def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
@@ -963,7 +1175,7 @@ def _resume_operation_id(state, plan_sha, stage, now):
     return hashlib.sha256(material).hexdigest()
 
 
-def resume_restore(plan, now=None, *, plan_path=PLAN_PATH):
+def _resume_restore_impl(plan, now=None, *, plan_path=PLAN_PATH):
     """Resume an explicitly reviewed stopped controller at its existing stage."""
     validate_plan(plan)
     now = int(time.time()) if now is None else int(now)
@@ -1040,6 +1252,10 @@ def resume_restore(plan, now=None, *, plan_path=PLAN_PATH):
                 and status.get("held_approved") == state["approved_held_count"],
                 "held changed during resume")
         enabled = set_feeds(plan["stages"][stage - 1]["feeds"], plan["stages"][-1]["feeds"])
+        check_now = int(time.time())
+        checks = _resume_runtime_checks(plan, state, check_now, enabled)
+        require(all(checks.values()), "resumed runtime did not verify: " + ",".join(
+            name for name, ok in sorted(checks.items()) if not ok))
         state.setdefault("resumes", []).append(prior)
         state.pop("resume_intent", None)
         state["last_resume_operation_id"] = intent["operation_id"]
@@ -1079,6 +1295,11 @@ def resume_restore(plan, now=None, *, plan_path=PLAN_PATH):
         raise
 
 
+def resume_restore(plan, now=None, *, plan_path=PLAN_PATH):
+    with controller_lock():
+        return _resume_restore_impl(plan, now=now, plan_path=plan_path)
+
+
 def reconcile_resume(plan, state, now):
     """Reconcile a persisted resume intent after a crash without repeating writes."""
     validate_plan(plan)
@@ -1100,38 +1321,7 @@ def reconcile_resume(plan, state, now):
         require(state["limits"] == plan["limits"], "resume intent plan limits changed")
     require(type(state.get("approved_held_count")) is int
             and state.get("approved_held_count") == state.get("approved_held"), "approved held invalid")
-    checks = {}
-    try:
-        checks["latch_absent"] = not CAP_LATCH.exists()
-    except Exception:
-        checks["latch_absent"] = False
-    config_check = _safe_read_config_mode()
-    checks["config_open"] = config_check["mode"] == "open" and config_check["read"]
-    gate_check = _safe_read_gate_mode()
-    checks["gate_open"] = gate_check["read"] and gate_check["mode"] == "open"
-    try:
-        capacity = read_capacity_status(now)
-        checks["capacity_ready"] = bool(
-            capacity.get("gate") == "open" and capacity.get("level") in ("OK", "WARN")
-            and capacity.get("held_quarantine_ok") is True and capacity.get("held_new") == 0
-            and capacity.get("archive_failures", 0) == 0
-            and capacity.get("held_approved") == state["approved_held_count"])
-    except Exception:
-        checks["capacity_ready"] = False
-    try:
-        outbox = collect_outbox_observation()
-        enabled = sorted(int(x) for x in outbox.get("enabled_feeds", []))
-        checks["feeds_enabled"] = enabled == target
-        checks["held_baseline"] = outbox.get("held") == state["approved_held_count"]
-    except Exception:
-        checks["feeds_enabled"] = False
-        checks["held_baseline"] = False
-    try:
-        budget = read_budget(now, plan["limits"])
-        checks["budget_ready"] = bool(budget.get("ok") is True
-                                      and budget.get("ratio", 1.0) < plan["limits"]["budget_warn_ratio"])
-    except Exception:
-        checks["budget_ready"] = False
+    checks = _resume_runtime_checks(plan, state, now, target)
     if all(checks.values()):
         prior = intent.get("prior")
         if not isinstance(prior, dict):
@@ -1178,7 +1368,10 @@ def advance_stage(plan, state, now):
     state.update({
         "stage": next_stage["stage"], "enabled_feeds": enabled,
         "stage_started_at": now, "stage_wall_started_at": now,
-        "stage_observed_seconds": 0, "last_observation_at": now,
+        "stage_observed_seconds": 0, "stage_unverified_seconds": 0,
+        "stage_timing_evidence": "verified_since_reset", "timing_migrated_at": now,
+        "last_observation_at": now, "observation_anchor_at": now,
+        "last_valid_sample_at": now,
         "stage_total_gap_seconds": 0, "stage_max_gap_seconds": 0,
         "stage_gaps": [], "stage_clock_anomalies": 0, "stage_gap_started_at": None,
         "stage_samples": 0, "stage_peaks": {}, "consecutive": {}, "recent_503": [],
@@ -1195,12 +1388,12 @@ def _watch_abort(state, reason, now, metric=None):
     except Exception as exc:
         log(f"WATCH_ABORT_FAILED reason={reason} error={type(exc).__name__}")
         return False
-    if confirmed is True or confirmed is None:
+    if confirmed is True:
         return True
     return False
 
 
-def watch(plan, *, poll_seconds=POLL_SECONDS, now_fn=time.time):
+def _watch_impl(plan, *, poll_seconds=POLL_SECONDS, now_fn=time.time):
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     session_id = hashlib.sha256(f"{os.getpid()}:{time.monotonic_ns()}".encode()).hexdigest()[:32]
     session_bound = False
@@ -1316,6 +1509,11 @@ def watch(plan, *, poll_seconds=POLL_SECONDS, now_fn=time.time):
             continue
         atomic_json(STATE_PATH, state)
         time.sleep(poll_seconds)
+
+
+def watch(plan, *, poll_seconds=POLL_SECONDS, now_fn=time.time):
+    with controller_lock():
+        return _watch_impl(plan, poll_seconds=poll_seconds, now_fn=now_fn)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

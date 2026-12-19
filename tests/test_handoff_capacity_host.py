@@ -124,14 +124,16 @@ class CapacityTests(unittest.TestCase):
 
     def test_latched_producer_no_auto_resume(self):
         with tempfile.TemporaryDirectory() as d, patch.object(monitor, "STATE", Path(d)), \
-                patch.object(monitor, "PRIVATE", Path(d)):
+                patch.object(monitor, "PRIVATE", Path(d)), \
+                patch.object(monitor, "CONFIG", Path(d) / "config.json"):
+            (Path(d) / "config.json").write_text('{"mode":"open"}')
             def report(values):
                 base = sample(**values)
                 return dict(base, **monitor.evaluate(base, 5000), requested="open")
             monitor.publish(dict(report({"held": 1}), sampled_at=100))
             self.assertEqual((Path(d) / "gate").read_bytes(), b"v1 100 closed\n")
             monitor.publish(dict(report({}), sampled_at=101))
-            self.assertEqual((Path(d) / "gate").read_bytes(), b"v1 101 drain\n")
+            self.assertEqual((Path(d) / "gate").read_bytes(), b"v1 101 closed\n")
             self.assertEqual((Path(d) / "gate").stat().st_mode & 0o777, 0o644)
             with patch.object(checks, "Path", return_value=Path(d) / "status.json"):
                 result = checks.check_handoff_capacity(None, 101)
@@ -145,7 +147,9 @@ class CapacityTests(unittest.TestCase):
     def test_sample_lock_wait_and_transient_error_without_latch(self):
         self.assertGreaterEqual(monitor.SAMPLE_LOCK_WAIT_S, 10)
         with tempfile.TemporaryDirectory() as d, patch.object(monitor, "STATE", Path(d)), \
-                patch.object(monitor, "PRIVATE", Path(d)):
+                patch.object(monitor, "PRIVATE", Path(d)), \
+                patch.object(monitor, "CONFIG", Path(d) / "config.json"):
+            (Path(d) / "config.json").write_text('{"mode":"open"}')
             error = dict(sampled_at=100, level="STOP", reasons=["sample_ValueError"],
                          requested="closed", proposed="closed")
             monitor.publish(error, latch_on_stop=False)

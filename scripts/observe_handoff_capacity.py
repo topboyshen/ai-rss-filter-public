@@ -181,6 +181,11 @@ def _receiver_locked(spool, expected, deadline, count, total, *, audit=None):
                 and all(original[field] == row[field] for field in ("accepted_strategy", "accepted_revision")),
                 "receipt primary identity conflict")
     require(time.monotonic() <= deadline and spool_identity(spool) == expected, "receiver sample changed or expired")
+    if audit is not None:
+        audit.receiver_delivery_ids = set(records)
+        audit.receiver_task_digests = {row["task_digest"] for row in records.values()}
+        audit.receiver_primary_ids = {key for key, row in records.items()
+                                      if key == row["primary_delivery_id"]}
     free = os.statvfs(spool)
     return {"records": len(records), "reserved_bytes": reserved, "states": states,
             "physical_free_bytes": free.f_bavail * free.f_frsize,

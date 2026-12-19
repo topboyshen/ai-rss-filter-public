@@ -53,7 +53,9 @@ def fixture(tmp_path):
                 "image": private.IMAGE, "mem_limit": "768m", "pids_limit": 256,
                 "user": f"{os.geteuid()}:{os.getegid()}",
                 "command": ["python", "app.py"],
-                "environment": {"AI_FILTER_CONFIG_PATH": "/app/config.yaml", "LLM_API_KEY": "${LLM_API_KEY:?}"},
+                "environment": {"AI_FILTER_CONFIG_PATH": "/app/config.yaml",
+                                "AI_FILTER_ROLE": "web", "AI_FILTER_EVENT_WORKBENCH": "off",
+                                "LLM_API_KEY": "${LLM_API_KEY:?}"},
                 "volumes": [
                     {"type": "bind", "source": str(data), "target": "/app/data", "bind": {"create_host_path": False}},
                     {"type": "bind", "source": private.RUNTIME, "target": "/app/config.yaml", "read_only": True},
@@ -69,6 +71,10 @@ def fixture(tmp_path):
         "volumes": {"redis-data": {"external": True, "name": "existing-project_redis-data"}},
         "configs": {"gateway": {"content": "proxy_set_header Host $$host;"}},
     }
+    worker = deepcopy(manifest["services"]["ai-filter-api"])
+    worker.pop("ports", None)
+    worker["environment"]["AI_FILTER_ROLE"] = "worker"
+    manifest["services"]["ai-filter-worker"] = worker
     manifest_path = save(directory / "manifest.json", manifest)
     review = {
         **private.source_identity(repo), "approved": True, "approved_by": "synthetic-reviewer",
@@ -78,7 +84,8 @@ def fixture(tmp_path):
         "environment_sha256": private.sha(environment.read_bytes()),
         "strategy": "fixture:abcdef012345", "project": "existing-project", "project_directory": str(project_dir),
         "health_services": ["ai-filter-api", "redis"],
-        "service_mapping": {"ai-filter-api": ["ai-filter-api"], "redis": ["redis"]},
+        "service_mapping": {"ai-filter-api": ["ai-filter-api"], "ai-filter-worker": ["ai-filter-worker"],
+                            "redis": ["redis"]},
         "topology": {name: {"mounts": service.get("volumes", []), "networks": service.get("networks", []),
                             "ports": service.get("ports", [])} for name, service in manifest["services"].items()},
     }
@@ -538,6 +545,7 @@ def test_candidate_cross_role_data_swap_rejected_with_same_project_sets(fixture,
     data_b.mkdir(mode=0o700)
     second["volumes"][0]["source"] = str(data_b)
     second["ports"] = []
+    second["environment"]["AI_FILTER_ROLE"] = "worker"
     services["ai-filter-worker"] = second
     review = fixture["review_data"]
     review["service_mapping"]["ai-filter-worker"] = ["ai-filter-worker"]
@@ -708,6 +716,40 @@ def test_multiple_secret_references_have_stable_frozen_order(fixture):
 
 
 
+@pytest.mark.parametrize("mutation", [
+    "no_roles", "missing_worker", "duplicate_web", "preview", "empty",
+    "non_app_role", "profile_role",
+])
+def test_production_workbench_roles_require_exact_off_app_roles(fixture, mutation):
+    services = fixture["manifest_data"]["services"]
+    api, worker = services["ai-filter-api"], services["ai-filter-worker"]
+    if mutation == "no_roles":
+        api["environment"].pop("AI_FILTER_ROLE")
+        worker["environment"].pop("AI_FILTER_ROLE")
+        api["environment"]["AI_FILTER_EVENT_WORKBENCH"] = "preview"
+    elif mutation == "missing_worker":
+        services.pop("ai-filter-worker")
+        fixture["review_data"]["service_mapping"].pop("ai-filter-worker")
+        fixture["review_data"]["topology"].pop("ai-filter-worker")
+        fixture["review_data"]["existing_topology"].pop("ai-filter-worker")
+    elif mutation == "duplicate_web":
+        worker["environment"]["AI_FILTER_ROLE"] = "web"
+    elif mutation == "preview":
+        worker["environment"]["AI_FILTER_EVENT_WORKBENCH"] = "preview"
+    elif mutation == "empty":
+        worker["environment"]["AI_FILTER_EVENT_WORKBENCH"] = ""
+    elif mutation == "non_app_role":
+        services["redis"]["environment"] = {"AI_FILTER_ROLE": "web",
+                                            "AI_FILTER_EVENT_WORKBENCH": "off"}
+    else:
+        api["environment"]["AI_FILTER_EVENT_WORKBENCH"] = "preview"
+        worker["environment"]["AI_FILTER_EVENT_WORKBENCH"] = "preview"
+        worker["profiles"] = ["cron"]
+    reseal_inputs(fixture)
+    with pytest.raises(private.ContractError, match="workbench|application role"):
+        seal(fixture)
+
+
 def test_fixture_teardown_only_restores_disposable_directory_writes(tmp_path):
     generator = fixture.__wrapped__(tmp_path)
     inputs = next(generator)
@@ -730,6 +772,7 @@ def test_image_probe_uses_role_identity_env_aliases_and_scoped_secrets(fixture, 
     service["group_add"] = ["44"]
     worker = deepcopy(service)
     worker["ports"] = []
+    worker["environment"]["AI_FILTER_ROLE"] = "worker"
     worker["secrets"] = ["worker-only"]
     manifest["services"]["ai-filter-worker"] = worker
     second_secret = save(fixture["secret"].parent / "worker-secret", b"worker-only-synthetic-secret-123456789")

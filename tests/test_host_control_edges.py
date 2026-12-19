@@ -121,20 +121,26 @@ def test_set_feeds_close_gate_and_wait_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(restore, "CAP_CONFIG", cap_config)
     monkeypatch.setattr(restore, "CAP_LATCH", cap_latch)
     monkeypatch.setattr(restore, "CAP_GATE", cap_gate)
-    restore.close_gate("test_reason")
+    report = restore.close_gate("test_reason", 200)
+    assert report["confirmed"] is True
     assert json.loads(cap_config.read_text())["mode"] == "closed"
     assert json.loads(cap_latch.read_text())["reasons"] == ["test_reason"]
-    assert cap_gate.read_text().endswith(" closed\n")
+    assert cap_gate.read_text() == "v1 200 closed\n"
     missing = tmp_path / "missing" / "x"
     monkeypatch.setattr(restore, "CAP_CONFIG", missing)
     monkeypatch.setattr(restore, "CAP_LATCH", missing / "STOP")
     monkeypatch.setattr(restore, "CAP_GATE", missing / "gate")
-    restore.close_gate("ignored")  # All three best-effort writes swallow errors.
+    failed = restore.close_gate("ignored", 200)
+    assert failed["confirmed"] is False
+    assert failed["states"]["config"] in {"failed", "unknown"}
+    assert "config" in failed["errors"]
 
     status = tmp_path / "status.json"
-    restore.atomic_json(status, {"gate": "open", "level": "WARN"}, 0o600)
+    now = int(time.time())
+    restore.atomic_json(status, {"gate": "open", "level": "WARN", "sampled_at": now}, 0o600)
+    restore.atomic(restore.CAP_GATE, f"v1 {now} open\n".encode(), 0o644)
     monkeypatch.setattr(restore, "CAP_STATUS", status)
-    assert restore.wait_gate_open(time.time() + 5, timeout=5)["level"] == "WARN"
+    assert restore.wait_gate_open(now + 5, timeout=5)["level"] == "WARN"
     with pytest.raises(RuntimeError, match="did not open"):
         restore.wait_gate_open(0, timeout=0)
 
@@ -254,7 +260,14 @@ def test_advance_stage_failure_and_abort_logs_set_feeds_error(tmp_path, monkeypa
     monkeypatch.setattr(restore, "CAP_CONFIG", tmp_path / "cap.json")
     monkeypatch.setattr(restore, "CAP_LATCH", tmp_path / "STOP")
     monkeypatch.setattr(restore, "CAP_GATE", tmp_path / "gate")
-    monkeypatch.setattr(restore, "close_gate", lambda reason: None)
+    cap_status_path = tmp_path / "cap-status.json"
+    restore.atomic_json(cap_status_path, {"sampled_at": 400, "level": "STOP", "gate": "closed",
+                                          "reasons": ["operator_review"], "latched": True,
+                                          "held_new": 0}, 0o600)
+    monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
+    monkeypatch.setattr(restore, "collect_outbox_observation",
+                        lambda: {"states": {"pending": 0, "inflight": 0, "acked": 1},
+                                 "held": 7, "pending_inflight": 0, "enabled_feeds": [101, 102]})
     monkeypatch.setattr(restore, "set_feeds", lambda ids, allowed: (_ for _ in ()).throw(RuntimeError("feed fail")))
     state = {
         "schema": restore.SCHEMA, "status": "observing", "stage": 1,

@@ -1,6 +1,7 @@
 """Independent drain inventory archive, dedup watermark and source-binding tests."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -11,6 +12,8 @@ import sqlite3
 import pytest
 
 from services import receiver_drain_transfer as transfer
+from services import webhook_receipt_archive as archive_module
+from services import webhook_receipts as receipt_module
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("drain_archive_test", ROOT / "scripts/independent_drain_inventory.py")
@@ -38,7 +41,9 @@ def storage(tmp_path):
     store = drain.capacity.receipt.ReceiptStore(spool)
     record, _ = store.accept(b"synthetic exact bytes", {"entries": []},
                              strategy="synthetic", revision="synthetic", accepted_at=100.0)
-    store.update_status(record["delivery_id"], status="completed", completion={"synthetic": True})
+    store.update_status(record["delivery_id"], status="completed", completion={
+        "task_digest": record["task_digest"], "terminal_count": 0,
+        "entry_count": 0, "next_entry_index": 0, "finished_at": 100.0})
     with sqlite3.connect(db) as connection:
         connection.execute("CREATE TABLE app_meta (k TEXT PRIMARY KEY,v TEXT NOT NULL)")
         connection.executemany("INSERT INTO app_meta VALUES (?,?)", zip(drain.META_KEYS, ("5", "5", "100")))
@@ -46,10 +51,55 @@ def storage(tmp_path):
     ids = {"spool": drain.directory_identity(spool), "journal": drain.directory_identity(journal),
            "database": drain._identity(db.lstat())}
     spec = {"spool": str(spool), "journal": str(journal), "database": str(db), "identities": ids}
-    return {"spool": spool, "journal": journal, "db": db, "spec": spec}
+    return {"spool": spool, "journal": journal, "db": db, "spec": spec, "store": store}
+
+
+def _real_archive(storage, *, aliases=0, cleanup=False, mutate=None):
+    spool = storage["spool"]
+    store = receipt_module.ReceiptStore(spool)
+    task = {"feed_url": "https://example.invalid/archive", "entries": [{"id": 7}]}
+    primary, _ = store.accept(b"archive-primary-body", task, strategy="archive", revision="r1",
+                              accepted_at=100.0)
+    alias_records = []
+    for index in range(aliases):
+        alias, _ = store.accept(f"archive-alias-{index}".encode(), task,
+                                strategy="archive", revision="r1", accepted_at=100.0)
+        alias_records.append(alias)
+    store.update_status(primary["delivery_id"], status="completed", completion={
+        "task_digest": primary["task_digest"], "terminal_count": 0, "entry_count": 1,
+        "next_entry_index": 1, "finished_at": 100.0})
+    archive = archive_module.Archive(store)
+    previous_env = os.environ.get("WEBHOOK_RECEIPT_ARCHIVE")
+    os.environ["WEBHOOK_RECEIPT_ARCHIVE"] = "1"
+    try:
+        archive.initialize()
+        archive.migrate([[primary["delivery_id"], *[a["delivery_id"] for a in alias_records]]])
+    finally:
+        if previous_env is None:
+            os.environ.pop("WEBHOOK_RECEIPT_ARCHIVE", None)
+        else:
+            os.environ["WEBHOOK_RECEIPT_ARCHIVE"] = previous_env
+    database = archive.path
+    if cleanup:
+        manifest = json.dumps([primary["delivery_id"]]).encode()
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            with connection:
+                connection.execute("INSERT INTO cleanup VALUES (1,?,?)",
+                                   (manifest, hashlib.sha256(manifest).hexdigest()))
+        os.chmod(database, 0o600)
+    if mutate:
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            with connection:
+                mutate(connection)
+        os.chmod(database, 0o600)
+    return archive.root, archive.marker, database
 
 
 def _archive(storage, *, aliases=0, cleanup=False, mutate=None):
+    return _real_archive(storage, aliases=aliases, cleanup=cleanup, mutate=mutate)
+
+
+def _synthetic_archive(storage, *, payload=b"primary-payload"):
     spool = storage["spool"]
     root = spool / "receipt-archive"
     root.mkdir(mode=0o700, exist_ok=True)
@@ -58,38 +108,18 @@ def _archive(storage, *, aliases=0, cleanup=False, mutate=None):
     database = root / "receipts.sqlite3"
     with sqlite3.connect(database) as connection:
         connection.executescript("""
-            CREATE TABLE objects (
-                sha256 TEXT PRIMARY KEY, payload BLOB NOT NULL,
+            CREATE TABLE objects (sha256 TEXT PRIMARY KEY, payload BLOB NOT NULL,
                 delivery_id TEXT UNIQUE NOT NULL, task_digest TEXT NOT NULL);
-            CREATE INDEX object_task ON objects(task_digest);
-            CREATE TABLE tombstones (
-                delivery_id TEXT PRIMARY KEY, task_digest TEXT NOT NULL,
+            CREATE TABLE tombstones (delivery_id TEXT PRIMARY KEY, task_digest TEXT NOT NULL,
                 primary_delivery_id TEXT NOT NULL, completed_at REAL NOT NULL,
-                archive_ref TEXT NOT NULL REFERENCES objects(sha256));
-            CREATE UNIQUE INDEX primary_task ON tombstones(task_digest)
-                WHERE delivery_id=primary_delivery_id;
-            CREATE TABLE cleanup (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                manifest BLOB NOT NULL, sha256 TEXT NOT NULL);
+                archive_ref TEXT NOT NULL);
+            CREATE TABLE cleanup (singleton INTEGER PRIMARY KEY, manifest BLOB NOT NULL, sha256 TEXT NOT NULL);
             PRAGMA user_version=1;
         """)
-        primary = "a" * 64
-        task = "b" * 64
-        rows = [(primary, primary, 100.0, b"primary-payload")]
-        rows += [(f"{index + 1:064x}", primary, 100.0, f"alias-{index}".encode())
-                 for index in range(aliases)]
-        for delivery, primary_id, finished, payload in rows:
-            ref = hashlib.sha256(payload).hexdigest()
-            connection.execute("INSERT INTO objects VALUES (?,?,?,?)", (ref, payload, delivery, task))
-            connection.execute("INSERT INTO tombstones VALUES (?,?,?,?,?)",
-                               (delivery, task, primary_id, finished, ref))
-        if cleanup:
-            manifest = json.dumps([primary]).encode()
-            connection.execute("INSERT INTO cleanup VALUES (1,?,?)",
-                               (manifest, hashlib.sha256(manifest).hexdigest()))
-        if mutate:
-            mutate(connection)
-        connection.commit()
+        ref = hashlib.sha256(payload).hexdigest()
+        connection.execute("INSERT INTO objects VALUES (?,?,?,?)", (ref, payload, "a" * 64, "b" * 64))
+        connection.execute("INSERT INTO tombstones VALUES (?,?,?,?,?)",
+                           ("a" * 64, "b" * 64, "a" * 64, 100.0, ref))
     os.chmod(database, 0o600)
     return root, marker, database
 
@@ -151,11 +181,12 @@ def test_archive_dedup_and_reference_invariants_fail_closed(storage, case):
                                ("e" * 64, "f" * 64, "1" * 64, 100.0, ref))
         elif case == "duplicate_primary":
             connection.execute("DROP INDEX primary_task")
+            task = connection.execute("SELECT task_digest FROM tombstones WHERE delivery_id=primary_delivery_id LIMIT 1").fetchone()[0]
             payload = b"second-primary"
             ref = hashlib.sha256(payload).hexdigest()
-            connection.execute("INSERT INTO objects VALUES (?,?,?,?)", (ref, payload, "2" * 64, "b" * 64))
+            connection.execute("INSERT INTO objects VALUES (?,?,?,?)", (ref, payload, "2" * 64, task))
             connection.execute("INSERT INTO tombstones VALUES (?,?,?,?,?)",
-                               ("2" * 64, "b" * 64, "2" * 64, 100.0, ref))
+                               ("2" * 64, task, "2" * 64, 100.0, ref))
         elif case == "bad_ref":
             connection.execute("UPDATE tombstones SET archive_ref=?", ("0" * 64,))
         else:
@@ -179,6 +210,63 @@ def test_corrupt_cleanup_watermark_fails_closed(storage):
         _sample(storage)
 
 
+def test_uncompressed_or_damaged_archive_payload_fails_closed(storage):
+    _synthetic_archive(storage)
+    with pytest.raises(drain.InventoryError):
+        _sample(storage)
+    # Rebuild a real archive with a damaged compressed byte.
+    import shutil
+    shutil.rmtree(storage["spool"] / "receipt-archive")
+    (storage["spool"] / ".receipt-archive-v1").unlink()
+    _real_archive(storage)
+    database = storage["spool"] / "receipt-archive" / "receipts.sqlite3"
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        with connection:
+            identity, payload = connection.execute(
+                "SELECT delivery_id,payload FROM objects LIMIT 1").fetchone()
+            connection.execute("UPDATE objects SET payload=? WHERE delivery_id=?",
+                               (payload[:-1] + bytes([payload[-1] ^ 1]), identity))
+    os.chmod(database, 0o600)
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        with pytest.raises(receipt_module.ReceiptCorrupt):
+            archive_module.Archive._lookup(connection, delivery=identity)
+    with pytest.raises(drain.InventoryError):
+        _sample(storage)
+
+
+def test_hot_copy_conflicting_with_archive_fails_closed(storage):
+    spool = storage["spool"]
+    store = receipt_module.ReceiptStore(spool)
+    task = {"feed_url": "https://example.invalid/conflict", "entries": [{"id": 8}]}
+    primary, _ = store.accept(b"hot-conflict-body", task, strategy="hot", revision="r1", accepted_at=100.0)
+    primary = store.update_status(primary["delivery_id"], status="completed", completion={
+        "task_digest": primary["task_digest"], "terminal_count": 0, "entry_count": 1,
+        "next_entry_index": 1, "finished_at": 100.0})
+    identity = primary["delivery_id"]
+    hot = [store.directory / (identity + ".json"), store.tasks / (primary["task_digest"] + ".json")]
+    saved = {path: path.read_bytes() for path in hot}
+    archive = archive_module.Archive(store)
+    previous_env = os.environ.get("WEBHOOK_RECEIPT_ARCHIVE")
+    os.environ["WEBHOOK_RECEIPT_ARCHIVE"] = "1"
+    try:
+        archive.initialize()
+        archive.migrate([[identity]])
+    finally:
+        if previous_env is None:
+            os.environ.pop("WEBHOOK_RECEIPT_ARCHIVE", None)
+        else:
+            os.environ["WEBHOOK_RECEIPT_ARCHIVE"] = previous_env
+    assert not any(path.exists() for path in hot)
+    assert receipt_module.ReceiptStore(spool).load(identity) == primary
+    for path, raw in saved.items():
+        path.write_bytes(raw)
+        path.chmod(0o600)
+    with pytest.raises(receipt_module.ReceiptError):
+        receipt_module.ReceiptStore(spool).load(identity)
+    with pytest.raises(drain.InventoryError, match="conflicts"):
+        _sample(storage)
+
+
 def test_archive_does_not_bypass_retained_held_refusal(storage):
     _archive(storage)
     held = drain.capacity._postgres_counts([("outbox", "held", 1, 1024, 0, 0, 0, 0)])
@@ -186,3 +274,22 @@ def test_archive_does_not_bypass_retained_held_refusal(storage):
     assert result["storage_drained"] is False
     assert "sender_held_retained" in result["blockers"]
     assert result["switch_authorized"] is False
+
+
+def test_continuation_checker_and_independent_inventory_agree_on_real_and_corrupt_archive(storage):
+    from scripts import check_continuation_cutover as cutover
+    _archive(storage)
+    assert cutover.inspect_spool(storage["spool"])["ok"] is True
+    assert _sample(storage)["storage_drained"] is True
+    database = storage["spool"] / "receipt-archive" / "receipts.sqlite3"
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        with connection:
+            identity, payload = connection.execute(
+                "SELECT delivery_id,payload FROM objects LIMIT 1").fetchone()
+            connection.execute("UPDATE objects SET payload=? WHERE delivery_id=?",
+                               (payload[:-1] + bytes([payload[-1] ^ 1]), identity))
+    os.chmod(database, 0o600)
+    with pytest.raises(ValueError, match="archive"):
+        cutover.inspect_spool(storage["spool"])
+    with pytest.raises(drain.InventoryError):
+        _sample(storage)
