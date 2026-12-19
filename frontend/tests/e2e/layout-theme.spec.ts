@@ -75,7 +75,8 @@ test("未知地址显示 404 并返回首页", async ({ page }) => {
   await expect(page.getByTestId("edition-stamp")).toBeVisible()
 })
 
-test("键盘：跳转到正文链接可见，焦点有可见轮廓", async ({ page }) => {
+test("键盘：跳转到正文链接可见，焦点有可见轮廓", async ({ page, isMobile }) => {
+  test.skip(isMobile, "keyboard focus check runs on desktop projects")
   await openReadyToday(page)
   await page.evaluate(() => window.scrollTo(0, 0))
   await page.keyboard.press("Tab")

@@ -113,7 +113,7 @@ function clearFilters(): void {
             id="filter-source"
             :value="filter.source"
             data-filter="source"
-            class="min-h-11 w-full rounded border border-rule bg-paper px-3 py-2 text-base text-ink lg:text-[15px]"
+            class="filter-select min-h-11 w-full rounded border border-rule bg-paper px-3 py-2 text-base text-ink lg:text-[15px]"
             @change="onSelect('source', $event)"
           >
             <option value="">全部来源</option>
@@ -126,7 +126,7 @@ function clearFilters(): void {
             id="filter-score"
             :value="filter.score"
             data-filter="score"
-            class="min-h-11 w-full rounded border border-rule bg-paper px-3 py-2 text-base text-ink lg:text-[15px]"
+            class="filter-select min-h-11 w-full rounded border border-rule bg-paper px-3 py-2 text-base text-ink lg:text-[15px]"
             @change="onSelect('score', $event)"
           >
             <option value="">不限</option>
@@ -139,7 +139,7 @@ function clearFilters(): void {
             id="filter-sort"
             :value="filter.sort"
             data-filter="sort"
-            class="min-h-11 w-full rounded border border-rule bg-paper px-3 py-2 text-base text-ink lg:text-[15px]"
+            class="filter-select min-h-11 w-full rounded border border-rule bg-paper px-3 py-2 text-base text-ink lg:text-[15px]"
             @change="onSelect('sort', $event)"
           >
             <option value="">默认顺序</option>
