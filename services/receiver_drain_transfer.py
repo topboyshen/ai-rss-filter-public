@@ -27,7 +27,8 @@ MAX_REPLAYS = 4096
 SOURCE_FILES = ("services/receiver_drain_transfer.py", "services/receiver_drain_storage.py",
                 "services/receiver_drain_control.py",
                 "services/sender_drain_contract.py", "services/admission_fence.py",
-                "services/admission_http.py", "services/webhook_receipts.py", "routes/webhook_routes.py",
+                "services/admission_http.py", "services/webhook_receipts.py",
+                "services/webhook_receipt_archive.py", "routes/webhook_routes.py",
                 "services/webhook_queue.py", "services/webhook_tasks.py", "utils/environment.py",
                 "routes/security.py", "utils/helpers.py", "core/user_feedback.py", "db/database.py",
                 "db/quality_queries.py", "db/query_support.py", "app.py")

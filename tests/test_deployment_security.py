@@ -87,7 +87,6 @@ def test_compose_projects_only_explicit_role_credentials_without_env_file():
         "ai-filter-api": {
             "PUBLIC_BASE_URL",
             "AI_FILTER_API_KEY",
-            "AI_FILTER_EVENT_WORKBENCH",
             "KIMI_CODE_API_KEY",
             "LLM_API_KEY",
             "MINIFLUX_WEBHOOK_SECRET",
@@ -122,6 +121,12 @@ def test_compose_projects_only_explicit_role_credentials_without_env_file():
         services["ai-filter-api"]["environment"]["PUBLIC_BASE_URL"]
         == "${PUBLIC_BASE_URL:-}"
     )
+
+
+def test_compose_explicitly_disables_event_workbench_for_both_roles():
+    services = _compose_services()
+    assert services["ai-filter-api"]["environment"]["AI_FILTER_EVENT_WORKBENCH"] == "off"
+    assert services["ai-filter-worker"]["environment"]["AI_FILTER_EVENT_WORKBENCH"] == "off"
 
 
 def test_env_example_contains_only_projected_credential_plane():

@@ -33,6 +33,7 @@ def custody_case(private_fixture):  # noqa: F811
         services[name] = {"image": private.IMAGE, "mem_limit": "768m", "pids_limit": 256,
             "user": f"{os.geteuid()}:{os.getegid()}", "command": ["python", "app.py"],
             "environment": {"AI_FILTER_CONFIG_PATH": "/app/config.yaml", "AI_FILTER_ROLE": role,
+                            "AI_FILTER_EVENT_WORKBENCH": "off",
                             "LLM_API_KEY": "$" + "{LLM_API_KEY:?}"},
             "volumes": [{"type": "bind", "source": private.RUNTIME, "target": "/app/config.yaml", "read_only": True}],
             "networks": ["network"]}

@@ -263,7 +263,8 @@ def test_advance_stage_failure_and_abort_logs_set_feeds_error(tmp_path, monkeypa
         "stage_peaks": {}, "consecutive": {}, "recent_503": [], "samples": 0,
         "last_check_at": 100, "last_log_check_at": 99, "history": [],
     }
-    assert restore.advance_stage(plan(), state, 400) == "stopped"
+    assert restore.advance_stage(plan(), state, 400) == restore.STOP_UNCONFIRMED
+    assert state["status"] == restore.STOP_UNCONFIRMED
     assert state["stop_reason"] == "feed_enable_failed"
     assert "abort disable_feeds_failed reason=feed_enable_failed" in (state_dir / "restore.log").read_text()
 
@@ -330,6 +331,7 @@ def test_watch_terminal_waiting_advance_and_main(tmp_path, monkeypatch, capsys):
         "schema": restore.SCHEMA, "status": "observing", "stage": 1,
         "approved_held_count": 7, "limits": dict(restore.DEFAULT_LIMITS),
         "enabled_feeds": [101, 102], "stage_started_at": 0, "stage_samples": 0,
+        "stage_observed_seconds": 300, "last_observation_at": 1000,
         "stage_peaks": {}, "consecutive": {}, "recent_503": [], "samples": 0,
         "last_check_at": 0, "last_log_check_at": -1, "history": [],
     }

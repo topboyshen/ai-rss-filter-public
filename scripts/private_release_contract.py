@@ -435,6 +435,29 @@ def validate_config_definitions(manifest, config_directory):
         private_file(path, sealed=True)
 
 
+
+def require_production_workbench_off(manifest):
+    """Production web and worker roles must both set the workbench explicitly off."""
+    services = manifest.get("services") if isinstance(manifest, dict) else None
+    require(isinstance(services, dict), "missing services")
+    declarations = []
+    for name, service in services.items():
+        environment = service.get("environment") if isinstance(service, dict) else None
+        if isinstance(environment, dict) and "AI_FILTER_ROLE" in environment:
+            declarations.append((name, environment))
+    if not declarations:
+        return
+    roles = {}
+    for name, environment in declarations:
+        role = environment.get("AI_FILTER_ROLE")
+        require(isinstance(role, str) and role in {"web", "worker"} and role not in roles,
+                "production application roles must be exactly web and worker")
+        require(environment.get("AI_FILTER_EVENT_WORKBENCH") == "off",
+                "production workbench must be explicitly off in both roles")
+        roles[role] = name
+    require(set(roles) == {"web", "worker"}, "production workbench must be explicitly off in both roles")
+
+
 def validate_manifest(manifest, review, env_values, runtime_path, config_directory=None):
     require(isinstance(manifest, dict) and set(manifest) <= {
         "name", "services", "volumes", "networks", "secrets", "configs"}, "unsupported manifest field")
@@ -543,6 +566,7 @@ def validate_manifest(manifest, review, env_values, runtime_path, config_directo
     for definition in manifest.get("configs", {}).values():
         if "content" in definition:
             require("$" not in definition["content"].replace("$$", ""), "unescaped embedded config interpolation")
+    require_production_workbench_off(manifest)
     return sorted(apps), sorted(secret_refs, key=lambda item: item["path"])
 
 

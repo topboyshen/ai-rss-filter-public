@@ -4,5 +4,5 @@ import os
 
 
 def workbench_mode() -> str:
-    mode = os.environ.get("AI_FILTER_EVENT_WORKBENCH", "preview").strip().lower()
+    mode = os.environ.get("AI_FILTER_EVENT_WORKBENCH", "off").strip().lower()
     return mode if mode in {"preview", "on", "off"} else "off"

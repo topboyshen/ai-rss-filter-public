@@ -20,10 +20,10 @@
 
 | `AI_FILTER_EVENT_WORKBENCH` | 行为 |
 | --- | --- |
-| `preview`（默认） | 原路由默认仍显示旧视图。可从「今日」及显式速览链接试用 |
-| `on` | 裸事件雷达入口默认打开「今日」。日报、周报自动包含速览 |
-| `off` | 恢复旧默认并关闭新增入口 |
+| `off`（默认） | 恢复旧默认并关闭「今日」、速览和追踪入口；生产 API/Worker 必须显式设置 |
+| `preview` | 原路由默认仍显示旧视图。可从「今日」及显式速览链接试用（仅候选评估） |
+| `on` | 裸事件雷达入口默认打开「今日」。日报、周报自动包含速览（仅候选评估） |
 
-旧版日报、周报和雷达可加 `view=legacy`。发布时先在候选环境保留 `preview`，用同一冻结样本对照两种视图。验证切到 `on` 和回到 `off` 后，再走部署与恢复手册中的 JD 发布门禁。测试部署和生产部署使用同一候选提交。
+旧版日报、周报和雷达可加 `view=legacy`。候选环境如需评估可显式设置 `preview` 或 `on`，用同一冻结样本对照两种视图。生产 API 与 Worker 必须显式设置 `off`，部署前合同和受控生命周期检查会拒绝缺失、空值、`preview` 或非法值；验证切到 `on` 和回到 `off` 后，再走部署与恢复手册中的 JD 发布门禁。测试部署和生产部署使用同一候选提交。
 
-使用 `RELEASE_PRIVATE_CONTRACT` 时，承载 Flask 的 `ai-filter-api` 从封存的部署清单读取工作台模式。切默认时在新清单中设置 `AI_FILTER_EVENT_WORKBENCH=on`，按[私有部署合同流程](private-release-config.md)复核并封存。部署后用已登录浏览器打开 `/dashboard/events`，核对默认进入「今日」；再从导航检查本周、完整雷达和追踪。
+使用 `RELEASE_PRIVATE_CONTRACT` 时，`ai-filter-api`（web）和 `ai-filter-worker`（worker）都必须从封存清单显式读取 `AI_FILTER_EVENT_WORKBENCH=off`；缺失或非 `off` 会在封存/部署预检拒绝。评估 `on` 仅可在候选环境按[私有部署合同流程](private-release-config.md)复核并封存。部署后核对旧雷达不显示「今日」入口、`/dashboard/events/today` 重定向回 `/dashboard/events`、追踪入口在关闭时不可用。

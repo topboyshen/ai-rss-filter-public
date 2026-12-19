@@ -26,6 +26,18 @@ HEX = re.compile(r"[0-9a-f]{64}\Z")
 MAX_FILES = 24000
 MAX_BYTES = 272 * 1024**2
 MAX_SINGLE = 8 * 1024**2
+MAX_ARCHIVE_BYTES = 2 * 1024**3
+ARCHIVE_DIRECTORY = "receipt-archive"
+ARCHIVE_MARKER = ".receipt-archive-v1"
+ARCHIVE_MAGIC = b"webhook-receipt-archive-v1\n"
+ARCHIVE_SCHEMA_VERSION = 1
+ARCHIVE_SOURCE_FILES = (
+    "scripts/independent_drain_inventory.py",
+    "services/webhook_receipt_archive.py",
+    "services/webhook_receipts.py",
+    "services/sender_drain_contract.py",
+    "services/receiver_drain_transfer.py",
+)
 META_KEYS = ("dashboard_realtime_input_revision", "dashboard_realtime_published_revision",
              "dashboard_realtime_published_at")
 
@@ -149,6 +161,51 @@ class Reader:
         return json.loads(self.read(path, limit), object_pairs_hook=pairs,
                           parse_constant=lambda _: require(False, "nonfinite inventory JSON"))
 
+    def fingerprint_file(self, path, limit=MAX_ARCHIVE_BYTES):
+        """Hash a bounded private file without loading the whole archive into memory."""
+        path = Path(path)
+        self.tick()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            before = os.fstat(fd)
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                    and before.st_uid == os.getuid() and stat.S_IMODE(before.st_mode) == 0o600
+                    and 0 < before.st_size <= limit, "unsafe inventory archive file")
+            require(self.bytes + before.st_size <= MAX_BYTES, "inventory byte budget")
+            self.observe(path, before)
+            while True:
+                require(time.monotonic() <= self.deadline, "inventory deadline")
+                part = os.read(fd, 65536)
+                if not part:
+                    break
+                total += len(part)
+                require(total <= limit, "inventory file budget")
+                digest.update(part)
+            after = os.fstat(fd)
+            require(self._signature(before) == self._signature(after)
+                    == self._signature(path.lstat()) and total == before.st_size,
+                    "inventory file changed")
+        finally:
+            os.close(fd)
+        self.bytes += total
+        self.fingerprints[str(path)] = digest.hexdigest()
+        return digest.hexdigest()
+
+
+def source_binding():
+    """Return the fixed source inventory that defines archive and drain checks."""
+    files = {}
+    for relative in ARCHIVE_SOURCE_FILES:
+        path = ROOT / relative
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+                "unsafe drain inventory source file")
+        files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    return {"files": files, "sha256": hashlib.sha256(encoded).hexdigest()}
+
 
 @contextmanager
 def existing_lock(path):
@@ -167,12 +224,143 @@ def existing_lock(path):
         os.close(fd)
 
 
+def _archive_database_summary(database, reader):
+    """Validate archive schema, references, dedup identities and cleanup watermark."""
+    connection = None
+    try:
+        connection = sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA trusted_schema=OFF")
+        deadline = min(reader.deadline, time.monotonic() + 4)
+        connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        require(version == ARCHIVE_SCHEMA_VERSION, "unsupported receipt archive schema")
+        require(connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok",
+                "receipt archive integrity check failed")
+        journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        require(journal_mode == "delete", "unsupported receipt archive journal mode")
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        require(tables == {"objects", "tombstones", "cleanup"}, "unexpected receipt archive tables")
+        columns = {
+            table: {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+            for table in ("objects", "tombstones", "cleanup")
+        }
+        require(columns["objects"] == {"sha256", "payload", "delivery_id", "task_digest"}
+                and columns["tombstones"] == {"delivery_id", "task_digest", "primary_delivery_id",
+                                              "completed_at", "archive_ref"}
+                and columns["cleanup"] == {"singleton", "manifest", "sha256"},
+                "receipt archive table schema differs")
+        objects = connection.execute("SELECT count(*) FROM objects").fetchone()[0]
+        tombstones = connection.execute("SELECT count(*) FROM tombstones").fetchone()[0]
+        aliases = connection.execute(
+            "SELECT count(*) FROM tombstones WHERE delivery_id <> primary_delivery_id"
+        ).fetchone()[0]
+        cleanup = connection.execute("SELECT count(*) FROM cleanup").fetchone()[0]
+        require(type(objects) is int and type(tombstones) is int and type(aliases) is int
+                and 0 <= cleanup <= 1 and objects == tombstones,
+                "receipt archive object/tombstone counts invalid")
+        object_hex_bad = connection.execute("""
+            SELECT count(*) FROM objects WHERE
+                length(sha256) <> 64 OR sha256 GLOB '*[^0-9a-f]*' OR
+                length(delivery_id) <> 64 OR delivery_id GLOB '*[^0-9a-f]*' OR
+                length(task_digest) <> 64 OR task_digest GLOB '*[^0-9a-f]*'
+        """).fetchone()[0]
+        tombstone_hex_bad = connection.execute("""
+            SELECT count(*) FROM tombstones WHERE
+                length(delivery_id) <> 64 OR delivery_id GLOB '*[^0-9a-f]*' OR
+                length(primary_delivery_id) <> 64 OR primary_delivery_id GLOB '*[^0-9a-f]*' OR
+                length(task_digest) <> 64 OR task_digest GLOB '*[^0-9a-f]*' OR
+                length(archive_ref) <> 64 OR archive_ref GLOB '*[^0-9a-f]*' OR
+                typeof(completed_at) NOT IN ('real', 'integer') OR completed_at < 0
+        """).fetchone()[0]
+        require(object_hex_bad == 0 and tombstone_hex_bad == 0, "receipt archive identity invalid")
+        bad_reference = connection.execute("""
+            SELECT count(*) FROM tombstones t
+            LEFT JOIN objects o ON o.sha256=t.archive_ref
+                AND o.delivery_id=t.delivery_id AND o.task_digest=t.task_digest
+            WHERE o.sha256 IS NULL
+        """).fetchone()[0]
+        orphaned = connection.execute("""
+            SELECT count(*) FROM objects o
+            LEFT JOIN tombstones t ON t.archive_ref=o.sha256
+                AND t.delivery_id=o.delivery_id AND t.task_digest=o.task_digest
+            WHERE t.delivery_id IS NULL
+        """).fetchone()[0]
+        require(bad_reference == 0 and orphaned == 0, "receipt archive object/tombstone mismatch")
+        primary_bad = connection.execute("""
+            SELECT count(*) FROM (
+                SELECT task_digest FROM tombstones GROUP BY task_digest
+                HAVING SUM(CASE WHEN delivery_id=primary_delivery_id THEN 1 ELSE 0 END) <> 1
+            )
+        """).fetchone()[0]
+        alias_bad = connection.execute("""
+            SELECT count(*) FROM tombstones t
+            WHERE t.delivery_id <> t.primary_delivery_id AND NOT EXISTS (
+                SELECT 1 FROM tombstones p WHERE p.delivery_id=t.primary_delivery_id
+                    AND p.task_digest=t.task_digest
+                    AND p.delivery_id=p.primary_delivery_id
+            )
+        """).fetchone()[0]
+        require(primary_bad == 0 and alias_bad == 0, "receipt archive duplicate identity")
+        if cleanup:
+            manifest, digest = connection.execute(
+                "SELECT manifest, sha256 FROM cleanup WHERE singleton=1").fetchone()
+            require(isinstance(manifest, bytes) and isinstance(digest, str)
+                    and len(manifest) <= 262144
+                    and hashlib.sha256(manifest).hexdigest() == digest,
+                    "receipt archive cleanup watermark invalid")
+        return {"schema_version": version, "journal_mode": journal_mode, "objects": objects,
+                "tombstones": tombstones, "aliases": aliases, "cleanup_pending": cleanup}
+    except sqlite3.Error as error:
+        raise InventoryError("receipt archive unavailable or corrupt") from error
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _archive(reader, spool):
+    """Independently validate the optional archived-receipt store under the spool lock."""
+    root = spool / ARCHIVE_DIRECTORY
+    marker = spool / ARCHIVE_MARKER
+    root_present = os.path.lexists(root)
+    marker_present = os.path.lexists(marker)
+    if not root_present and not marker_present:
+        return {"present": False, "tombstones": 0, "objects": 0, "aliases": 0,
+                "cleanup_pending": 0, "schema_version": None, "marker": False}
+    require(root_present and marker_present, "incomplete receipt archive storage")
+    directory_identity(root)
+    require(not marker.is_symlink() and reader.read(marker, 64) == ARCHIVE_MAGIC,
+            "invalid receipt archive marker")
+    entries = reader.entries(root)
+    require(len(entries) == 1 and entries[0].name == "receipts.sqlite3",
+            "unknown receipt archive artifact")
+    database = entries[0]
+    before = database.lstat()
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+            and before.st_uid == os.getuid() and stat.S_IMODE(before.st_mode) == 0o600
+            and 0 < before.st_size <= MAX_ARCHIVE_BYTES, "unsafe receipt archive database")
+    for suffix in ("-journal", "-wal", "-shm"):
+        require(not os.path.lexists(str(database) + suffix), "unexpected receipt archive sidecar")
+    database_sha256 = reader.fingerprint_file(database)
+    summary = _archive_database_summary(database, reader)
+    require(not any(os.path.lexists(str(database) + suffix)
+                    for suffix in ("-journal", "-wal", "-shm")),
+            "receipt archive sidecar appeared during inventory")
+    require(Reader._signature(database.lstat())[:7] == Reader._signature(before)[:7],
+            "inventory file changed")
+    return {**summary, "present": True, "marker": True,
+            "marker_sha256": hashlib.sha256(ARCHIVE_MAGIC).hexdigest(),
+            "database_sha256": database_sha256, "archive_bytes": before.st_size}
+
 def _queue(reader, spool):
     counts = {"queue_pending": 0, "queue_inflight": 0, "terminal_pending": 0,
               "archive_pending": 0, "retained_dead_letters": 0}
     for path in reader.entries(spool):
         if path.name in {"inflight", "dead-letter", "receipts"}:
             directory_identity(path)
+        elif path.name in {ARCHIVE_DIRECTORY, ARCHIVE_MARKER}:
+            continue
         elif path.name == ".lock":
             require(reader.read(path) == b"", "nonempty spool lock")
         elif path.name == ".completed-digests":
@@ -185,6 +373,9 @@ def _queue(reader, spool):
             counts["archive_pending"] += int("archive_pending" in value)
         else:
             raise InventoryError("unknown or incomplete spool artifact")
+    archive = _archive(reader, spool)
+    reader.archive = archive
+    counts["archive_cleanup_pending"] = archive["cleanup_pending"]
     for path in reader.entries(spool / "inflight"):
         require(path.suffix == ".json" and HEX.fullmatch(path.stem), "unknown inflight artifact")
         value = _envelope(reader, path)
@@ -384,7 +575,12 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
         for path, identity in lock_identities.items():
             _verify_lock(path, identity)
         reader.tick()
+        source_binding_value = source_binding()
+        archive = dict(getattr(reader, "archive", {}))
+        if archive:
+            archive["source_binding"] = source_binding_value
         result = {"schema": 1, "counts": counts, "journal": states, "receiver": receiver,
+                  "archive": archive, "source_binding": source_binding_value,
                   "publication": publication, "sender": sender, "blockers": sorted(blockers),
                   "storage_drained": not blockers, "locks_held": True, "switch_authorized": False,
                   "lock_identities": lock_identities,
