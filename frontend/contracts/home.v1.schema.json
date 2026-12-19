@@ -1,0 +1,664 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-filter.example.invalid/contracts/home.v1.schema.json",
+  "title": "AI Filter home response v1 (GET /api/v1/home)",
+  "description": "Contract for the read-only home endpoint. Time values are ISO 8601 with an explicit UTC offset. Display and day boundaries use Asia/Shanghai. as_of equals the latest generated_at among usable modules and is null when every module is unavailable. HTTP 503 uses the same body shape with every module unavailable plus a Retry-After header.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "as_of",
+    "modules"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "as_of": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "modules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "news",
+        "briefing",
+        "event_changes"
+      ],
+      "properties": {
+        "news": {
+          "$ref": "#/$defs/newsModule"
+        },
+        "briefing": {
+          "$ref": "#/$defs/briefingModule"
+        },
+        "event_changes": {
+          "$ref": "#/$defs/eventChangesModule"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "dateOnly": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "publicUrl": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://[^\\s]+$"
+    },
+    "state": {
+      "enum": [
+        "ready",
+        "stale",
+        "unavailable"
+      ]
+    },
+    "ingestionState": {
+      "enum": [
+        "complete",
+        "incomplete",
+        "noop",
+        "unknown",
+        null
+      ]
+    },
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "nullableUuid": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/uuid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "newsArticleRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "url",
+        "source",
+        "first_seen_at"
+      ],
+      "properties": {
+        "title": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "url": {
+          "$ref": "#/$defs/publicUrl"
+        },
+        "source": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "first_seen_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "newsItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "title",
+        "url",
+        "source",
+        "first_seen_at",
+        "importance_score",
+        "direction",
+        "section"
+      ],
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/nullableUuid"
+        },
+        "title": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "url": {
+          "$ref": "#/$defs/publicUrl"
+        },
+        "source": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "first_seen_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "importance_score": {
+          "$ref": "#/$defs/score"
+        },
+        "direction": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "section": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uncertainty": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "event_version": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "newsData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fresh_count",
+        "fallback_count",
+        "items"
+      ],
+      "properties": {
+        "fresh_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fallback_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 15,
+          "items": {
+            "$ref": "#/$defs/newsItem"
+          }
+        }
+      }
+    },
+    "newsModule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "generated_at",
+        "ingestion_state",
+        "data"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "generated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ingestion_state": {
+          "$ref": "#/$defs/ingestionState"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/newsData"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/newsData"
+              },
+              "generated_at": {
+                "$ref": "#/$defs/timestamp"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "briefingTheme": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "theme_display_name",
+        "importance",
+        "direction",
+        "source_confirmation",
+        "articles"
+      ],
+      "properties": {
+        "theme_display_name": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "importance": {
+          "$ref": "#/$defs/score"
+        },
+        "direction": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "source_confirmation": {
+          "type": "string"
+        },
+        "articles": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/newsArticleRef"
+          }
+        }
+      }
+    },
+    "marketBackgroundItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "label"
+      ],
+      "properties": {
+        "label": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "change_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direction": {
+          "enum": [
+            "up",
+            "down",
+            "flat",
+            null
+          ]
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "briefingData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "period_hours",
+        "themes"
+      ],
+      "properties": {
+        "period_hours": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 720
+        },
+        "themes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/briefingTheme"
+          }
+        },
+        "market_background": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/marketBackgroundItem"
+          }
+        }
+      }
+    },
+    "briefingModule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "generated_at",
+        "ingestion_state",
+        "data"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "generated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ingestion_state": {
+          "$ref": "#/$defs/ingestionState"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/briefingData"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/briefingData"
+              },
+              "generated_at": {
+                "$ref": "#/$defs/timestamp"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "eventSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "publisher"
+      ],
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/publicUrl"
+        },
+        "publisher": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "observed_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "eventChangeItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "title",
+        "block",
+        "correction_kind",
+        "change",
+        "priority",
+        "latest_at",
+        "companies",
+        "sources"
+      ],
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/nullableUuid"
+        },
+        "title": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "block": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "correction_kind": {
+          "type": "string"
+        },
+        "change": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "priority": {
+          "$ref": "#/$defs/score"
+        },
+        "latest_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "companies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/eventSource"
+          }
+        },
+        "block_label": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "background_note": {
+          "type": "string"
+        }
+      }
+    },
+    "eventChangesData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "report_date",
+        "week",
+        "cutoff",
+        "data_state",
+        "highlights",
+        "corrections"
+      ],
+      "properties": {
+        "report_date": {
+          "$ref": "#/$defs/dateOnly"
+        },
+        "week": {
+          "$ref": "#/$defs/dateOnly"
+        },
+        "cutoff": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "data_state": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "highlights": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "$ref": "#/$defs/eventChangeItem"
+          }
+        },
+        "corrections": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/eventChangeItem"
+          }
+        },
+        "data_state_label": {
+          "type": "string"
+        },
+        "stale": {
+          "type": "boolean"
+        }
+      }
+    },
+    "eventChangesModule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "generated_at",
+        "ingestion_state",
+        "data"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "generated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ingestion_state": {
+          "$ref": "#/$defs/ingestionState"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/eventChangesData"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/eventChangesData"
+              },
+              "generated_at": {
+                "$ref": "#/$defs/timestamp"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
