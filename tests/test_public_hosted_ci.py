@@ -22,6 +22,7 @@ EXPECTED_JOBS = {
     "miniflux-pause.yml": {"native-fixed-image": "ubuntu-latest"},
     "webhook-capacity.yml": {"native-amd64": "ubuntu-24.04"},
     "private-release-config.yml": {"native-amd64": "ubuntu-24.04"},
+    "frontend.yml": {"frontend": "ubuntu-latest"},
 }
 EXPECTED_TIMEOUTS = {
     "admission-fence.yml": {"native-amd64": 8},
@@ -46,7 +47,7 @@ def _workflow(name):
 
 def test_all_existing_workflows_and_job_names_are_preserved():
     assert {path.name for path in WORKFLOWS.glob("*.yml")} == set(EXPECTED_JOBS)
-    assert sum(len(jobs) for jobs in EXPECTED_JOBS.values()) == 11
+    assert sum(len(jobs) for jobs in EXPECTED_JOBS.values()) == 12
 
 
 def _assert_hosted_jobs(name, source, workflow):
