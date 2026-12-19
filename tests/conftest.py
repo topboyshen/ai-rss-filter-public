@@ -101,7 +101,7 @@ def pytest_unconfigure(config):
     shutil.rmtree(_TEST_SESSION_DB_DIR, ignore_errors=True)
 
 @pytest.fixture(autouse=True)
-def isolate_restore_and_capacity_paths(tmp_path_factory, monkeypatch):
+def isolate_restore_and_capacity_paths(monkeypatch):
     """Never let controller or capacity unit tests use host production paths."""
     try:
         from ops import staged_restore as restore
@@ -111,7 +111,7 @@ def isolate_restore_and_capacity_paths(tmp_path_factory, monkeypatch):
         from ops import handoff_capacity as capacity
     except Exception:
         capacity = None
-    root = tmp_path_factory.mktemp("isolated-controller-paths")
+    root = Path(tempfile.mkdtemp(prefix="ai-filter-isolated-paths-"))
     if restore is not None:
         state_dir = root / "restore-state"
         state_dir.mkdir(mode=0o700)
@@ -141,4 +141,7 @@ def isolate_restore_and_capacity_paths(tmp_path_factory, monkeypatch):
             spool = root / "capacity-spool"
             spool.mkdir(mode=0o700)
             monkeypatch.setattr(capacity, "SPOOL", spool)
-    yield
+    try:
+        yield
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
