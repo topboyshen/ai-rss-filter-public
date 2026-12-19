@@ -11,6 +11,7 @@ import os
 import uuid
 from contextlib import contextmanager
 
+from core.config import cfg as _cfg
 from core.prompts import resolve_prompt
 from core.scorer import capture_llm_calls
 from core.processor import process_feed, process_entry, build_rss_xml
@@ -20,6 +21,8 @@ from services.refresh_state import (
     deferred_only_partial,
     record_live_queue,
     rss_overflow_sampling_enabled,
+    set_refresh_running,
+    try_acquire_refresh_lock,
 )
 from services.news_processing_trace import processing_origin
 from services.admission_fence import guarded
@@ -34,12 +37,6 @@ from utils.helpers import (
     flush_stats,
     extract_score_from_title,
     strategy_cache_key,
-)
-
-from routes.shared import (
-    _cfg,
-    set_refresh_running,
-    try_acquire_refresh_lock,
 )
 
 from core.user_feedback import resolve_scoring_contract

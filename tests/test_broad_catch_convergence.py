@@ -18,7 +18,7 @@ from flask import Flask
 from core import processor
 from routes import feed_routes
 from routes import shared
-from services import intelligence_query
+from services import intelligence_query, refresh_state
 
 
 def _raise(message):
@@ -96,12 +96,12 @@ def test_canonical_feed_url_falls_back_and_warns(monkeypatch, caplog):
 def test_refresh_status_read_failure_is_logged(monkeypatch, caplog):
     import services.shared_cache as shared_cache
 
-    monkeypatch.setattr(shared, "_refresh_running", False)
+    monkeypatch.setattr(refresh_state, "_refresh_running", False)
     monkeypatch.setattr(
         shared_cache, "get_shared_json", _raise("redis unavailable")
     )
 
-    with caplog.at_level(logging.WARNING, logger="routes.shared"):
+    with caplog.at_level(logging.WARNING, logger="services.refresh_state"):
         assert shared.is_refresh_job_running() is False
 
     assert "refresh" in caplog.text.lower()

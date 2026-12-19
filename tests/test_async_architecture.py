@@ -175,9 +175,10 @@ def test_quotes_web_route_only_reads_shared_cache(monkeypatch):
 
 def test_web_reads_worker_refresh_state_from_shared_cache(monkeypatch):
     import routes.shared as shared
+    import services.refresh_state as refresh_state
     import services.shared_cache as shared_cache
 
-    monkeypatch.setattr(shared, "_refresh_running", False)
+    monkeypatch.setattr(refresh_state, "_refresh_running", False)
     monkeypatch.setattr(
         shared_cache,
         "get_shared_json",

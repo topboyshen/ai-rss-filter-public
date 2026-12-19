@@ -80,7 +80,8 @@ def _bootstrap_dashboard_publication() -> None:
 
 
 def main() -> int:
-    from routes.shared import _security_cfg, init_db
+    from core.config import security_cfg
+    from db.database import init_db
     from services.shared_cache import process_role
 
     role = process_role()
@@ -89,7 +90,7 @@ def main() -> int:
         return 2
 
     initialize_runtime_database("worker", init_db, "worker_database_initialize")
-    if not (_security_cfg().get("api_key") or "").strip():
+    if not (security_cfg().get("api_key") or "").strip():
         logger.error("Effective security.api_key is required before worker starts")
         return 2
 

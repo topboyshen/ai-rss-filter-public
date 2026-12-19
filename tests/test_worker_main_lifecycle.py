@@ -29,8 +29,9 @@ class _Harness:
     """Records calls and lets a test decide when the supervision loop stops."""
 
     def __init__(self, monkeypatch, *, ticks: int = 2, quant_enabled: bool = False):
+        import core.config as config_module
+        import db.database as database_module
         import services.market_quotes as quotes
-        import routes.shared as shared
         import services.webhook_queue as webhook
         import services.quant_market_context as quant
         import services.score_continuation_worker as continuation
@@ -59,8 +60,8 @@ class _Harness:
         monkeypatch.setattr(cache, "process_role", lambda: self.role)
         monkeypatch.setattr(cache, "redis_enabled", lambda: self.redis_enabled)
         monkeypatch.setattr(cache, "redis_ping", lambda: self.redis_ok)
-        monkeypatch.setattr(shared, "init_db", lambda: record(("init_db",)))
-        monkeypatch.setattr(shared, "_security_cfg", lambda: {"api_key": self.api_key})
+        monkeypatch.setattr(database_module, "init_db", lambda: record(("init_db",)))
+        monkeypatch.setattr(config_module, "security_cfg", lambda: {"api_key": self.api_key})
 
         def next_thread(seq):
             # Hand threads out in order; the last one is reused afterwards.

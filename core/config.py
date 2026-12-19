@@ -555,3 +555,13 @@ class ConfigHolder:
 
 # 全局单例
 config = ConfigHolder()
+
+
+def cfg():
+    """Return the current runtime configuration mapping."""
+    return config.cfg
+
+
+def security_cfg():
+    """Return the current security section mapping without coercing values."""
+    return (cfg().get("security", {}) or {})

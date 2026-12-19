@@ -14,7 +14,7 @@ import logging
 from utils.beijing_time import beijing_fromtimestamp
 from flask import Response, request
 
-from core.config import config
+from core.config import config as config, cfg, security_cfg
 from core.scorer import Scorer
 from core.prompts import get_prompt_for_url as get_prompt_for_url
 from core.prompts import resolve_prompt as resolve_prompt
@@ -27,8 +27,11 @@ from db.database import (
 from services.refresh_state import (
     LIVE_QUEUE_META_KEY,
     deferred_only_partial,
+    is_refresh_job_running,
     queue_assessment,
     rss_overflow_sampling_enabled,
+    set_refresh_running as set_refresh_running,
+    try_acquire_refresh_lock as try_acquire_refresh_lock,
 )
 # These names are shared compatibility exports used by routes and workers.
 from utils.helpers import (
@@ -43,14 +46,14 @@ from utils.helpers import (
     clean_title_for_compare as clean_title_for_compare,
 )
 
+# Compatibility names used by route blueprints.
+_cfg = cfg
+_security_cfg = security_cfg
+
 logger = logging.getLogger(__name__)
 
 # Scorer（全局单例）
 scorer = Scorer()
-
-# Refresh 并发控制
-_refresh_state_lock = threading.Lock()
-_refresh_running = False
 
 # Config 并发锁
 cfg_lock = threading.Lock()
@@ -71,14 +74,6 @@ def feed_unavailable_response() -> Response:
         "Retry-After": "30", "Cache-Control": "no-store", "X-Filter-State": "unavailable",
     })
     return response
-
-
-def _cfg():
-    return config.cfg
-
-
-def _security_cfg():
-    return (_cfg().get("security", {}) or {})
 
 
 def _allowed_cors_origin():
@@ -128,63 +123,6 @@ def check_api_key():
         query_key = credential_text(request.args.get("key"))
         return bool(query_key) and constant_time_text_equal(query_key, expected)
     return False
-
-
-# ---------- Refresh state ----------
-
-def is_refresh_job_running() -> bool:
-    with _refresh_state_lock:
-        local_running = _refresh_running
-    if local_running:
-        return True
-    try:
-        from services.shared_cache import get_shared_json
-
-        shared = get_shared_json("refresh-status")
-        return bool(shared and shared.get("running") is True)
-    except Exception as e:
-        # 读不到共享状态时按「未运行」处理（保守、只影响展示与监控），
-        # 但必须留痕，否则缓存故障会伪装成正常的空闲状态。
-        logger.warning(
-            "[refresh] shared refresh status unreadable: %s", str(e)[:160]
-        )
-        return False
-
-
-def set_refresh_running(val: bool):
-    global _refresh_running
-    with _refresh_state_lock:
-        _refresh_running = val
-    try:
-        from services.shared_cache import set_shared_json
-
-        set_shared_json(
-            "refresh-status",
-            {"running": bool(val), "updated_at": time.time()},
-            3600,
-        )
-    except Exception:
-        logger.debug("Could not update shared refresh status", exc_info=True)
-
-
-def try_acquire_refresh_lock() -> bool:
-    """原子尝试获取 refresh 锁，返回是否成功。"""
-    global _refresh_running
-    with _refresh_state_lock:
-        if _refresh_running:
-            return False
-        _refresh_running = True
-    try:
-        from services.shared_cache import set_shared_json
-
-        set_shared_json(
-            "refresh-status",
-            {"running": True, "updated_at": time.time()},
-            3600,
-        )
-    except Exception:
-        logger.debug("Could not update shared refresh status", exc_info=True)
-    return True
 
 
 # ---------- Staleness ----------
