@@ -66,24 +66,22 @@
       "data": {
         "report_date": "2026-12-18",
         "week": "2026-12-14",
-        "cutoff": "2026-12-18T15:29:50+08:00",
+        "cutoff": "2026-12-18T15:29:00+08:00",
         "data_state": "ok",
         "data_state_label": "",
         "stale": false,
         "highlights": [
           {
-            "event_id": "11111111-1111-4111-8111-111111111111",
-            "title": "澄川材料披露储能新线试产进度，量产时间仍待确认",
+            "event_id": "4173199b-5a4d-4aac-8794-4f56d96f85ba",
+            "title": "澄川材料计划投资储能项目",
             "block": "pending",
             "block_label": "待验证",
             "correction_kind": "",
-            "change": "待验证：试制品进入验证阶段，量产时间仍待确认",
+            "change": "已有事件出现新的计划/传闻/预期表述：澄川材料计划投资储能项目",
             "background_note": "",
-            "priority": 8.4,
+            "priority": 8.5,
             "latest_at": "2026-12-18T15:10:00+08:00",
-            "companies": [
-              "澄川材料"
-            ],
+            "companies": [],
             "sources": [
               {
                 "url": "https://news.example.invalid/trial",
@@ -93,39 +91,35 @@
             ]
           },
           {
-            "event_id": "44444444-4444-4444-8444-444444444444",
-            "title": "霁原装备完成首批样机测试，客户验收尚未结束",
+            "event_id": "567bac22-4a40-4e18-8f8c-5df9de57b510",
+            "title": "霁原装备披露项目进展",
             "block": "advanced",
             "block_label": "推进",
             "correction_kind": "",
-            "change": "此前报道为计划，随后原文更新为：霁原装备完成首批样机测试",
+            "change": "已有事件出现新表述：霁原装备披露项目进展",
             "background_note": "此前已有否认／更正，新增报道不代表推翻",
-            "priority": 8.1,
+            "priority": 8.2,
             "latest_at": "2026-12-18T15:12:00+08:00",
-            "companies": [
-              "霁原装备"
-            ],
+            "companies": [],
             "sources": [
               {
                 "url": "https://news.example.invalid/jiyuan",
                 "publisher": "news.example.invalid",
-                "observed_at": "2026-12-18T15:11:00+08:00"
+                "observed_at": "2026-12-18T15:12:00+08:00"
               }
             ]
           },
           {
-            "event_id": "33333333-3333-4333-8333-333333333333",
+            "event_id": "d2687f43-2f61-4b41-b43f-093443ef2c36",
             "title": "北湾港新增两条内河航线，首批班次下周开行",
             "block": "new",
             "block_label": "新增",
             "correction_kind": "",
-            "change": "新增进展：公布两条内河航线首批班次",
+            "change": "首次出现（此前 7 天内无同标题记录）",
             "background_note": "",
             "priority": 7.9,
-            "latest_at": "2026-12-18T15:04:00+08:00",
-            "companies": [
-              "北湾港"
-            ],
+            "latest_at": "2026-12-18T15:00:00+08:00",
+            "companies": [],
             "sources": [
               {
                 "url": "https://news.example.invalid/northbay",
@@ -137,15 +131,15 @@
         ],
         "corrections": [
           {
-            "event_id": "22222222-2222-4222-8222-222222222222",
+            "event_id": "1d14d16d-90d3-488d-81d4-abb7dbb69b19",
             "title": "交易所要求示例市澄清储能示范项目招标安排",
             "block": "correction",
             "block_label": "要求澄清／问询 · 非否认",
             "correction_kind": "request",
-            "change": "要求澄清／问询：交易所要求示例市澄清招标安排",
+            "change": "今日出现要求澄清/问询：交易所要求示例市澄清储能示范项目招标安排。这是监管或交易所的要求，不是当事方的否认或更正",
             "background_note": "",
             "priority": 7.2,
-            "latest_at": "2026-12-18T14:50:00+08:00",
+            "latest_at": "2026-12-18T14:40:00+08:00",
             "companies": [],
             "sources": [
               {
@@ -156,14 +150,14 @@
             ]
           },
           {
-            "event_id": "55555555-5555-4555-8555-555555555555",
+            "event_id": "9ba3f826-5a2d-4636-9a68-f62844d030fa",
             "title": "示例市否认储能示范项目已暂停招标",
             "block": "correction",
             "block_label": "澄清／更正线索",
             "correction_kind": "denial",
             "change": "今日出现否认/更正：示例市否认储能示范项目已暂停招标",
             "background_note": "",
-            "priority": 7.6,
+            "priority": 1.0,
             "latest_at": "2026-12-18T14:36:00+08:00",
             "companies": [],
             "sources": [
