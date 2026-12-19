@@ -257,3 +257,21 @@ h3 {
     scroll-behavior: auto !important;
   }
 }
+
+/* Keep native filter selects touch-sized in mobile WebKit as well as Chromium. */
+.filter-select {
+  -webkit-appearance: none;
+  appearance: none;
+  min-height: 44px;
+  padding: 8px 32px 8px 12px;
+  font-size: 16px;
+  line-height: 1.4;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%2352636d' stroke-width='1.6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+}
+@media (min-width: 1024px) {
+  .filter-select {
+    font-size: 15px;
+  }
+}
