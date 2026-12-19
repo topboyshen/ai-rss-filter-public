@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -20,6 +21,16 @@ def _private_json(path, value):
 
 def _gate(path, mode, stamp=1):
     restore.atomic(path, f"v1 {stamp} {mode}\n".encode(), 0o644)
+
+
+def _sender_inspect(cap_gate):
+    def fake(args, **kwargs):
+        assert args[:2] == ["inspect", restore.SENDER]
+        return json.dumps([{
+            "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
+            "Mounts": [{"Type": "bind", "Source": str(Path(cap_gate).parent),
+                        "Destination": "/run/ai-filter-capacity", "RW": False}]}])
+    return fake
 
 
 def _controls(tmp_path, monkeypatch):
@@ -231,6 +242,7 @@ def test_stop_intent_persists_and_reconcile_avoids_duplicate_mutations(tmp_path,
         "CAP_STATUS": cap_status, "CAP_CONFIG": cap_config, "CAP_LATCH": latch, "CAP_GATE": gate,
     }.items():
         monkeypatch.setattr(restore, name, value)
+    monkeypatch.setattr(restore, "docker_output", _sender_inspect(gate))
     enabled = {"ids": []}
 
     def observe():
@@ -342,6 +354,7 @@ def test_resume_reconcile_fails_closed_on_partial_or_unknown_state(tmp_path, mon
         "CAP_STATUS": cap_status, "CAP_CONFIG": cap_config, "CAP_LATCH": latch, "CAP_GATE": gate,
     }.items():
         monkeypatch.setattr(restore, name, value)
+    monkeypatch.setattr(restore, "docker_output", _sender_inspect(gate))
     calls = []
     def observe():
         return {"held": 7, "enabled_feeds": list(enabled),
@@ -795,3 +808,155 @@ def test_staged_restore_service_restarts_after_any_unexpected_exit():
     unit = (Path(__file__).resolve().parents[1] / "ops/systemd/ai-filter-staged-restore.service").read_text()
     assert "Restart=always" in unit
     assert "ExecStart=/usr/bin/python3.11 -I -B /usr/local/libexec/ai-filter/staged_restore.py --watch" in unit
+
+
+def _sender_inspect_case(cap_gate, case):
+    gate_path = str(cap_gate)
+    if case == "correct":
+        env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
+        mounts = [{"Type": "bind", "Source": str(Path(gate_path).parent),
+                   "Destination": "/run/ai-filter-capacity", "RW": False}]
+    elif case == "unconfigured":
+        env, mounts = [], []
+    elif case == "wrong_mount":
+        env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
+        mounts = [{"Type": "bind", "Source": str(Path(gate_path).parent / "elsewhere"),
+                   "Destination": "/run/ai-filter-capacity", "RW": False}]
+    elif case == "rw_mount":
+        env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
+        mounts = [{"Type": "bind", "Source": str(Path(gate_path).parent),
+                   "Destination": "/run/ai-filter-capacity", "RW": True}]
+    else:
+        env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
+        mounts = [{"Type": "bind", "Source": gate_path,
+                   "Destination": "/run/ai-filter-capacity/gate", "RW": False}]
+    return json.dumps([{"Config": {"Env": env}, "Mounts": mounts}])
+
+
+def _resume_ready_state(tmp_path, monkeypatch, events):
+    c = _controls(tmp_path, monkeypatch)
+    p = plan()
+    plan_path = tmp_path / "plan.json"
+    restore.atomic(plan_path, (json.dumps(p) + "\n").encode(), 0o600)
+    sha = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    s = state()
+    s.update({
+        "status": "stopped", "stage": 2, "enabled_feeds": [101, 102, 103],
+        "history": [{"stage": 1}], "stop_reason": "held_quarantine_anomaly",
+        "stopped_at": 990, "stage_started_at": 900, "stage_samples": 61,
+        "samples": 535, "approved_plan_sha256": sha,
+        "approved_held": 7, "approved_held_count": 7,
+        "quarantine_sha256": "a" * 64, "stages_plan": p["stages"], "limits": p["limits"],
+    })
+    _private_json(c["STATE_PATH"], s)
+    cap = {"sampled_at": 1000, "level": "STOP", "gate": "closed", "reasons": ["operator_review"],
+           "latched": True, "active": 0, "held": 7, "held_approved": 7, "held_new": 0,
+           "held_quarantine_ok": True, "held_quarantine_sha256": "a" * 64, "archive_failures": 0}
+    _private_json(c["CAP_STATUS"], cap)
+    c["delivery"].update(enabled_feeds=[])
+    monkeypatch.setattr(restore.time, "time", lambda: 1000)
+    monkeypatch.setattr(restore, "read_budget", lambda *a: {"ok": True, "ratio": 0.01})
+    monkeypatch.setattr(restore, "run_system",
+                        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=b""))
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    monkeypatch.setattr(restore, "activate_scheduler",
+                        lambda st: events.append("activate"))
+    def wait_gate(now):
+        events.append("wait_gate")
+        opened = {**cap, "level": "OK", "gate": "open", "reasons": [], "latched": False}
+        _private_json(c["CAP_STATUS"], opened)
+        _gate(c["CAP_GATE"], "open", 1000)
+        return opened
+    monkeypatch.setattr(restore, "wait_gate_open", wait_gate)
+    def feeds(ids, allowed):
+        events.append(("feeds", sorted(ids)))
+        c["delivery"]["enabled_feeds"] = sorted(ids)
+        return sorted(ids)
+    monkeypatch.setattr(restore, "set_feeds", feeds)
+    return c, p, plan_path, s
+
+
+@pytest.mark.parametrize("case", ["unconfigured", "wrong_mount", "rw_mount", "file_mount"])
+def test_resume_checks_rebuilt_miniflux_gate_before_opening_or_enabling(tmp_path, monkeypatch, case):
+    events = []
+    c, p, plan_path, _ = _resume_ready_state(tmp_path, monkeypatch, events)
+    def inspect(args, **kwargs):
+        events.append("sender_inspect")
+        return _sender_inspect_case(c["CAP_GATE"], case)
+    monkeypatch.setattr(restore, "docker_output", inspect)
+    with pytest.raises(ValueError, match="sender capacity gate"):
+        restore.resume_restore(p, now=1000, plan_path=plan_path)
+    assert events[0] == "activate" and events[1] == "sender_inspect"
+    assert "wait_gate" not in events
+    assert all(item[1] == [] for item in events if isinstance(item, tuple) and item[0] == "feeds")
+    assert json.loads(c["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert c["CAP_GATE"].read_text().endswith(" closed\n")
+    assert c["CAP_LATCH"].exists()
+    assert json.loads(c["STATE_PATH"].read_text())["status"] != "observing"
+
+
+def test_resume_with_correct_rebuilt_gate_defers_timing_to_first_valid_sample(tmp_path, monkeypatch):
+    events = []
+    c, p, plan_path, _ = _resume_ready_state(tmp_path, monkeypatch, events)
+    def inspect(args, **kwargs):
+        events.append("sender_inspect")
+        return _sender_inspect_case(c["CAP_GATE"], "correct")
+    monkeypatch.setattr(restore, "docker_output", inspect)
+    result = restore.resume_restore(p, now=1000, plan_path=plan_path)
+    assert result["status"] == "observing" and result["enabled_feeds"] == [101, 102, 103]
+    assert events[0] == "activate" and events[1] == "sender_inspect"
+    assert "wait_gate" in events and ("feeds", [101, 102, 103]) in events
+    assert result["stage_awaiting_first_sample"] is True
+    assert result["stage_observed_seconds"] == 0 and result["stage_started_at"] == 1000
+    info = restore._account_valid_sample(result, 1100)
+    assert info.get("anchor_initialized") is True
+    assert result["stage_observed_seconds"] == 0
+    assert result["stage_started_at"] == 1100 and result["stage_wall_started_at"] == 1100
+    assert "stage_awaiting_first_sample" not in result
+    restore._account_valid_sample(result, 1115)
+    assert result["stage_observed_seconds"] == 15 and result["stage_started_at"] == 1100
+    # Pause/error before the first valid sample also never credits preparation time.
+    fresh = state()
+    restore._reset_observation_timing(fresh, 1000, await_first_sample=True)
+    restore._pause_observation(fresh, 1080)
+    assert fresh["stage_observed_seconds"] == 0
+    restore._account_valid_sample(fresh, 1090)
+    assert fresh["stage_observed_seconds"] == 0 and fresh["stage_started_at"] == 1090
+
+
+@pytest.mark.parametrize("case", ["unconfigured", "wrong_mount", "rw_mount", "file_mount"])
+def test_restart_takeover_rejects_sender_gate_drift(tmp_path, monkeypatch, case):
+    c = _controls(tmp_path, monkeypatch)
+    p = plan()
+    sha = hashlib.sha256(json.dumps(p).encode()).hexdigest()
+    s = state()
+    s.update({
+        "status": restore.RESUMING, "stage": 1, "stopped_at": 990,
+        "stop_reason": "capacity_stop", "approved_plan_sha256": sha,
+        "approved_held": 7, "approved_held_count": 7, "quarantine_sha256": "a" * 64,
+        "stages_plan": p["stages"], "limits": p["limits"],
+        "resume_intent": {
+            "stage": 1, "operation_id": "c" * 64, "plan_sha256": sha,
+            "target_feeds": [101, 102], "requested_at": 1000, "phase": "intent_persisted",
+            "prior": {"stage": 1, "stop_reason": "capacity_stop", "stopped_at": 990},
+        },
+    })
+    _private_json(c["STATE_PATH"], s)
+    _private_json(c["CAP_STATUS"], {
+        "sampled_at": 1100, "level": "OK", "gate": "open", "reasons": [], "latched": False,
+        "active": 0, "held": 7, "held_approved": 7, "held_new": 0, "held_quarantine_ok": True,
+        "held_quarantine_sha256": "a" * 64, "archive_failures": 0,
+    })
+    _private_json(c["CAP_CONFIG"], {"mode": "open"})
+    _gate(c["CAP_GATE"], "open", 1100)
+    c["delivery"].update(enabled_feeds=[101, 102])
+    monkeypatch.setattr(restore, "docker_output",
+                        lambda args, **kw: _sender_inspect_case(c["CAP_GATE"], case))
+    monkeypatch.setattr(restore, "read_budget", lambda *a: {"ok": True, "ratio": 0.01})
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    reconciled = restore.reconcile_resume(p, s, 1100)
+    assert reconciled["status"] in {"stopped", restore.STOP_UNCONFIRMED}
+    assert reconciled["status"] != "observing"
+    assert reconciled["enabled_feeds"] == [] or c["delivery"]["enabled_feeds"] == []
+    assert json.loads(c["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert restore.CAP_LATCH.exists()

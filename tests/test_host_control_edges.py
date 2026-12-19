@@ -203,14 +203,19 @@ def _prepare_restore_paths(tmp_path, monkeypatch, status=None, latch_content=b'{
         restore.atomic(latch, latch_content, 0o600)
     alert = state_dir / "stopped.json"
     compose = tmp_path / "compose.yml"
+    cap_gate = tmp_path / "gate"
     monkeypatch.setattr(restore, "STATE_DIR", state_dir)
     monkeypatch.setattr(restore, "STATE_PATH", state_path)
     monkeypatch.setattr(restore, "ALERT_PATH", alert)
     monkeypatch.setattr(restore, "CAP_CONFIG", cap_config)
     monkeypatch.setattr(restore, "CAP_LATCH", latch)
-    monkeypatch.setattr(restore, "CAP_GATE", tmp_path / "gate")
+    monkeypatch.setattr(restore, "CAP_GATE", cap_gate)
     monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
     monkeypatch.setattr(restore, "MINIFLUX_COMPOSE", compose)
+    monkeypatch.setattr(restore, "docker_output", lambda args, **kw: json.dumps([{
+        "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
+        "Mounts": [{"Type": "bind", "Source": str(tmp_path),
+                    "Destination": "/run/ai-filter-capacity", "RW": False}]}]))
     restore._write_watch_heartbeat("test-session")
     return state_dir, state_path, plan_path, cap_config, cap_status_path, latch, alert
 
@@ -266,6 +271,10 @@ def test_advance_stage_failure_and_abort_logs_set_feeds_error(tmp_path, monkeypa
                                           "reasons": ["operator_review"], "latched": True,
                                           "held_new": 0}, 0o600)
     monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
+    monkeypatch.setattr(restore, "docker_output", lambda args, **kw: json.dumps([{
+        "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
+        "Mounts": [{"Type": "bind", "Source": str(tmp_path),
+                    "Destination": "/run/ai-filter-capacity", "RW": False}]}]))
     monkeypatch.setattr(restore, "collect_outbox_observation",
                         lambda: {"states": {"pending": 0, "inflight": 0, "acked": 1},
                                  "held": 7, "pending_inflight": 0, "enabled_feeds": [101, 102]})

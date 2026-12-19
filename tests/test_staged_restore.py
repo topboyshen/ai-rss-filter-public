@@ -380,6 +380,10 @@ def test_resume_restarts_stage_window_and_preserves_history():
                 patch.object(restore, "collect_outbox_observation", side_effect=outbox), \
                 patch.object(restore, "read_budget", return_value={"ok": True, "ratio": 0.1}), \
                 patch.object(restore, "activate_scheduler", side_effect=lambda st: calls.append(("scheduler", st["stage"]))), \
+                patch.object(restore, "docker_output", side_effect=lambda args, **kw: json.dumps([{
+                    "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
+                    "Mounts": [{"Type": "bind", "Source": str(root),
+                                "Destination": "/run/ai-filter-capacity", "RW": False}]}])), \
                 patch.object(restore, "wait_gate_open", side_effect=wait_gate), \
                 patch.object(restore, "set_feeds", side_effect=feeds), \
                 patch.object(restore, "log", side_effect=lambda msg: calls.append(("log", msg))):

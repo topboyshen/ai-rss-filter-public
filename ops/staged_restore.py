@@ -204,8 +204,18 @@ def read_capacity_status(now):
         raise ObservationError("capacity_status_invalid") from exc
 
 
+def run_system(args, **kwargs):
+    """Single host-command seam for Docker/Compose calls (mocked in unit tests)."""
+    return subprocess.run(["/usr/bin/docker", *args], **kwargs)
+
+
+def healthcheck_status(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return response.status
+
+
 def docker_output(args, *, data=None, timeout=10):
-    result = subprocess.run(["/usr/bin/docker", *args], input=data, capture_output=True, timeout=timeout)
+    result = run_system(args, input=data, capture_output=True, timeout=timeout)
     if result.returncode != 0:
         raise ObservationError("docker_command_failed")
     return result.stdout.decode("utf-8", errors="replace")
@@ -452,7 +462,7 @@ def _record_gap(state, seconds, kind, started_at=None):
         state["stage_gaps"] = gaps
 
 
-def _reset_observation_timing(state, now):
+def _reset_observation_timing(state, now, *, await_first_sample=False):
     now = int(now)
     state.update({
         "stage_started_at": now,
@@ -471,6 +481,11 @@ def _reset_observation_timing(state, now):
         "stage_gap_started_at": None,
         "watch_instance": None,
     })
+    if await_first_sample:
+        state["stage_awaiting_first_sample"] = True
+        state["stage_timing_evidence"] = "awaiting_first_valid_sample"
+    else:
+        state.pop("stage_awaiting_first_sample", None)
     return state
 
 
@@ -478,6 +493,9 @@ def _bind_watch_session(state, now, session_id):
     now = int(now)
     _ensure_observation_timing(state, now)
     previous = state.get("watch_instance")
+    if state.get("stage_awaiting_first_sample"):
+        state["watch_instance"] = session_id
+        return state
     if previous is not None and previous != session_id:
         state["watch_restarts"] = int(state.get("watch_restarts", 0)) + 1
         if state.get("stage_gap_started_at") is None:
@@ -497,6 +515,9 @@ def _pause_observation(state, now):
     """Account elapsed valid time up to an unavailable sample, then pause."""
     now = int(now)
     _ensure_observation_timing(state, now)
+    if state.get("stage_awaiting_first_sample"):
+        state["last_check_at"] = max(int(state.get("last_check_at", now)), now)
+        return state
     if state.get("stage_gap_started_at") is None:
         anchor = int(state.get("observation_anchor_at", now))
         observed = int(state.get("stage_observed_seconds", 0))
@@ -529,8 +550,20 @@ def _account_valid_sample(state, now):
     """Credit only intervals after the highest accounted anchor; rollbacks never re-credit."""
     now = int(now)
     _ensure_observation_timing(state, now)
-    observed = int(state.get("stage_observed_seconds", 0))
     info = {"credited": 0, "gap": 0, "resumed": False, "clock_anomaly": False}
+    if state.pop("stage_awaiting_first_sample", False):
+        state["stage_timing_evidence"] = "verified_since_reset"
+        state.update({
+            "stage_started_at": now, "stage_wall_started_at": now,
+            "stage_observed_seconds": 0, "observation_anchor_at": now,
+            "last_observation_at": now, "last_valid_sample_at": now,
+            "last_check_at": max(int(state.get("last_check_at", now)), now),
+            "stage_total_gap_seconds": 0, "stage_max_gap_seconds": 0,
+            "stage_gaps": [], "stage_clock_anomalies": 0,
+        })
+        info["anchor_initialized"] = True
+        return info
+    observed = int(state.get("stage_observed_seconds", 0))
     anchor = int(state.get("observation_anchor_at", state.get("last_observation_at", now)))
     if now < anchor:
         if state.get("stage_gap_started_at") is not None:
@@ -766,6 +799,13 @@ def _sender_capacity_gate(now):
                 "sender_produce": False, "sender_claim": False, "error": None}
     except Exception as exc:
         return {**unsafe, "error": type(exc).__name__}
+
+
+def _require_sender_gate(now):
+    sender = _sender_capacity_gate(now)
+    require(sender.get("valid") is True and sender.get("configured") is True,
+            "sender capacity gate not verified after Miniflux recreate")
+    return sender
 
 
 def _stop_delivery_observation():
@@ -1090,15 +1130,14 @@ def activate_scheduler(state, *, compose_path=MINIFLUX_COMPOSE):
         if changed != before:
             atomic(compose_path, changed.encode(), 0o644)
         state["compose_sha256_after"] = hashlib.sha256(changed.encode()).hexdigest()
-    result = subprocess.run(["/usr/bin/docker", "compose", "-f", str(compose_path), "up", "-d", "--no-deps", "miniflux"],
-                            capture_output=True, timeout=120)
+    result = run_system(["compose", "-f", str(compose_path), "up", "-d", "--no-deps", "miniflux"],
+                        capture_output=True, timeout=120)
     if result.returncode != 0:
         raise RuntimeError("miniflux recreate failed")
     for _ in range(30):
         try:
-            with urllib.request.urlopen("http://172.17.0.1:8888/healthcheck", timeout=3) as response:
-                if response.status == 200:
-                    return
+            if healthcheck_status("http://172.17.0.1:8888/healthcheck", timeout=3) == 200:
+                return
         except Exception:
             time.sleep(1)
     raise RuntimeError("miniflux health failed")
@@ -1185,6 +1224,8 @@ def _resume_runtime_checks(plan, state, now, target_feeds):
                                       and budget.get("ratio", 1.0) < plan["limits"]["budget_warn_ratio"])
     except Exception:
         checks["budget_ready"] = False
+    sender = _sender_capacity_gate(now)
+    checks["sender_gate"] = bool(sender.get("valid") is True and sender.get("configured") is True)
     return checks
 
 
@@ -1232,6 +1273,8 @@ def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
     try:
         activate_scheduler(state)
         scheduler_changed = True
+        check_now = int(time.time())
+        _require_sender_gate(check_now)
         config = read_json_private(CAP_CONFIG, 65536)
         config["mode"] = "open"
         atomic_json(CAP_CONFIG, config, 0o600)
@@ -1242,7 +1285,10 @@ def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
         require(status.get("held_approved") == state["approved_held_count"]
                 and status.get("held_new") == 0, "held changed during activation")
         enabled = set_feeds(plan["stages"][0]["feeds"], plan["stages"][-1]["feeds"])
+        check_now = int(time.time())
+        _require_sender_gate(check_now)
         state["enabled_feeds"] = enabled
+        _reset_observation_timing(state, check_now, await_first_sample=True)
         atomic_json(STATE_PATH, state)
         log(f"STAGE_START stage=1 feeds={enabled} gate=open scheduler=0")
         return state
@@ -1258,8 +1304,8 @@ def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
                 compose = Path(state.get("compose_backup", MINIFLUX_COMPOSE))
                 if compose.exists():
                     atomic(MINIFLUX_COMPOSE, private_file_bytes(compose, 262144), 0o644)
-                subprocess.run(["/usr/bin/docker", "compose", "-f", str(MINIFLUX_COMPOSE),
-                                "up", "-d", "--no-deps", "miniflux"], capture_output=True, timeout=120)
+                run_system(["compose", "-f", str(MINIFLUX_COMPOSE),
+                            "up", "-d", "--no-deps", "miniflux"], capture_output=True, timeout=120)
             except Exception:
                 pass
         if latch_existed:
@@ -1360,6 +1406,8 @@ def _resume_restore_impl(plan, now=None, *, plan_path=PLAN_PATH):
     try:
         activate_scheduler(state)
         scheduler_changed = True
+        check_now = int(time.time())
+        _require_sender_gate(check_now)
         config = read_json_private(CAP_CONFIG, 65536)
         config["mode"] = "open"
         atomic_json(CAP_CONFIG, config, 0o600)
@@ -1380,9 +1428,9 @@ def _resume_restore_impl(plan, now=None, *, plan_path=PLAN_PATH):
             "status": "observing", "stopped_at": None, "stop_reason": None,
             "enabled_feeds": enabled, "stage_samples": 0, "stage_peaks": {},
             "consecutive": {}, "recent_503": [], "capacity_observation_errors": 0,
-            "last_check_at": now, "last_log_check_at": now - 1, "last_snapshot": None,
+            "last_check_at": check_now, "last_log_check_at": check_now - 1, "last_snapshot": None,
         })
-        _reset_observation_timing(state, now)
+        _reset_observation_timing(state, check_now, await_first_sample=True)
         atomic_json(STATE_PATH, state)
         log(f"STAGE_RESUME stage={stage} feeds={enabled} prior_stop={prior['stop_reason']} "
             f"operation={intent['operation_id']}")
@@ -1398,8 +1446,8 @@ def _resume_restore_impl(plan, now=None, *, plan_path=PLAN_PATH):
                 compose = Path(state.get("compose_backup", MINIFLUX_COMPOSE))
                 if compose.exists():
                     atomic(MINIFLUX_COMPOSE, private_file_bytes(compose, 262144), 0o644)
-                subprocess.run(["/usr/bin/docker", "compose", "-f", str(MINIFLUX_COMPOSE),
-                                "up", "-d", "--no-deps", "miniflux"], capture_output=True, timeout=120)
+                run_system(["compose", "-f", str(MINIFLUX_COMPOSE),
+                            "up", "-d", "--no-deps", "miniflux"], capture_output=True, timeout=120)
             except Exception:
                 pass
         state["resume_intent"] = {**intent, "phase": "failed", "failed_at": now}
@@ -1458,7 +1506,7 @@ def reconcile_resume(plan, state, now):
             "consecutive": {}, "recent_503": [], "capacity_observation_errors": 0,
             "last_check_at": now, "last_log_check_at": now - 1, "last_snapshot": None,
         })
-        _reset_observation_timing(state, now)
+        _reset_observation_timing(state, now, await_first_sample=True)
         atomic_json(STATE_PATH, state)
         log(f"STAGE_RECONCILED stage={stage} feeds={target} operation={operation_id}")
         return state

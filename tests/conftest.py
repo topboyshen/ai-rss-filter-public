@@ -102,7 +102,7 @@ def pytest_unconfigure(config):
 
 @pytest.fixture(autouse=True)
 def isolate_restore_and_capacity_paths(monkeypatch):
-    """Never let controller or capacity unit tests use host production paths."""
+    """Never let controller or capacity unit tests use host production paths or Docker."""
     try:
         from ops import staged_restore as restore
     except Exception:
@@ -112,6 +112,25 @@ def isolate_restore_and_capacity_paths(monkeypatch):
     except Exception:
         capacity = None
     root = Path(tempfile.mkdtemp(prefix="ai-filter-isolated-paths-"))
+    undeclared_host_calls = []
+    if restore is not None and hasattr(restore, "run_system"):
+        real_subprocess_run = restore.subprocess.run
+        real_urlopen = restore.urllib.request.urlopen
+        def guarded_run_system(args, **kwargs):
+            current = restore.subprocess.run
+            if current is not real_subprocess_run:
+                return current(["/usr/bin/docker", *args], **kwargs)
+            undeclared_host_calls.append(("docker", tuple(args), sorted(kwargs)))
+            raise AssertionError("undeclared host Docker command in controller unit test")
+        def guarded_healthcheck(url, timeout=3):
+            current = restore.urllib.request.urlopen
+            if current is not real_urlopen:
+                with current(url, timeout=timeout) as response:
+                    return response.status
+            undeclared_host_calls.append(("healthcheck", str(url)))
+            raise AssertionError("undeclared host healthcheck in controller unit test")
+        monkeypatch.setattr(restore, "run_system", guarded_run_system)
+        monkeypatch.setattr(restore, "healthcheck_status", guarded_healthcheck)
     if restore is not None:
         state_dir = root / "restore-state"
         state_dir.mkdir(mode=0o700)
@@ -142,3 +161,5 @@ def isolate_restore_and_capacity_paths(monkeypatch):
             spool.mkdir(mode=0o700)
             monkeypatch.setattr(capacity, "SPOOL", spool)
     yield
+    assert undeclared_host_calls == [], (
+        "undeclared host calls reached during unit test: " + repr(undeclared_host_calls[:8]))
