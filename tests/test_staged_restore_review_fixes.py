@@ -918,6 +918,9 @@ def test_resume_with_correct_rebuilt_gate_defers_timing_to_first_valid_sample(tm
     # Pause/error before the first valid sample also never credits preparation time.
     fresh = state()
     restore._reset_observation_timing(fresh, 1000, await_first_sample=True)
+    restore._bind_watch_session(fresh, 1050, "session-after-resume")
+    assert fresh["watch_instance"] == "session-after-resume"
+    assert fresh["stage_observed_seconds"] == 0 and fresh["stage_awaiting_first_sample"] is True
     restore._pause_observation(fresh, 1080)
     assert fresh["stage_observed_seconds"] == 0
     restore._account_valid_sample(fresh, 1090)
