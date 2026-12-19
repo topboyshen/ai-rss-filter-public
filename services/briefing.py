@@ -741,7 +741,7 @@ def _run_briefing_refresh_admitted(task):
     )
 
 
-def render_briefing_card(*, hours, min_score, limit, feed_url, use_llm) -> tuple[str, str]:
+def _render_briefing_card_parts(*, hours, min_score, limit, feed_url, use_llm):
     rows = get_briefing_articles(
         min_score=min_score,
         limit=limit,
@@ -760,6 +760,13 @@ def render_briefing_card(*, hours, min_score, limit, feed_url, use_llm) -> tuple
     )
     briefing = attach_quant_market_context(briefing)
     html = render_briefing_reading_html(briefing, hours)
+    return html, refresh_state, briefing
+
+
+def render_briefing_card(*, hours, min_score, limit, feed_url, use_llm) -> tuple[str, str]:
+    html, refresh_state, _briefing = _render_briefing_card_parts(
+        hours=hours, min_score=min_score, limit=limit, feed_url=feed_url, use_llm=use_llm,
+    )
     return html, refresh_state
 
 
@@ -769,3 +776,12 @@ def render_default_briefing_card() -> str:
         hours=default_hours(), min_score=7.0, limit=12, feed_url="", use_llm=False,
     )
     return html
+
+
+def render_default_briefing_card_with_home() -> tuple[str, dict]:
+    """Same single gather/render, also returning the pre-render briefing result."""
+    hours = default_hours()
+    html, _refresh_state, briefing = _render_briefing_card_parts(
+        hours=hours, min_score=7.0, limit=12, feed_url="", use_llm=False,
+    )
+    return html, {"result": briefing, "period_hours": hours}

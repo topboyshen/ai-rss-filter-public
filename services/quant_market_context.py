@@ -1853,6 +1853,21 @@ def _number_label(value: Any, digits: int = 2) -> str:
     return formatted if digits <= 0 else formatted.rstrip("0").rstrip(".")
 
 
+def quant_macro_evidence(risk: dict[str, Any]) -> list[str]:
+    """Shared public formatting for the macro risk indicators."""
+    evidence = []
+    vix = _number_label(risk.get("vix"))
+    us_10y = _number_label(risk.get("us_10y"))
+    crude_oil = _number_label(risk.get("crude_oil"))
+    if vix:
+        evidence.append(f"VIX {vix}")
+    if us_10y:
+        evidence.append(f"美债10Y {us_10y}%")
+    if crude_oil:
+        evidence.append(f"原油 {crude_oil}")
+    return evidence
+
+
 def render_quant_market_context_html(context: Any) -> str:
     """Render two independent AI-theme and Quant-risk evidence axes."""
     context = context if isinstance(context, dict) else _neutral_public_context()
@@ -1890,16 +1905,7 @@ def render_quant_market_context_html(context: Any) -> str:
         market_evidence.append(
             f"收盘涨停 {limit_up or '—'} / 跌停 {limit_down or '—'}"
         )
-    macro_evidence = []
-    vix = _number_label(risk.get("vix"))
-    us_10y = _number_label(risk.get("us_10y"))
-    crude_oil = _number_label(risk.get("crude_oil"))
-    if vix:
-        macro_evidence.append(f"VIX {vix}")
-    if us_10y:
-        macro_evidence.append(f"美债10Y {us_10y}%")
-    if crude_oil:
-        macro_evidence.append(f"原油 {crude_oil}")
+    macro_evidence = quant_macro_evidence(risk)
     ai_label = _short_text(comparison.get("ai_label"), 32) or "中性"
     relation_label = (
         _short_text(comparison.get("relation_label"), 48) or "双轴独立观察"
