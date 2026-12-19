@@ -300,6 +300,7 @@ def _build_home_event_digest(conn: sqlite3.Connection, now: int, checkpoint: Cal
     checkpoint("materialize", selected=len(primary_source_ids))
     daily._materialize_daily_blocks(
         conn, selected, candidates, members, metadata["cutoff"], primary_source_ids=primary_source_ids,
+        include_source_observed_at=True,
     )
     for block in selected:
         for item in block["entries"]:
