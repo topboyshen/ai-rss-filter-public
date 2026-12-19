@@ -5,9 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
-import sys
 
-import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,9 +92,10 @@ def test_publish_and_rollback_verify_digest_and_retain_previous_assets(tmp_path)
     second = tmp_path / "dist-two"
     digest_one = _synthetic_dist(first, "one")
     digest_two = _synthetic_dist(second, "two")
-    run = lambda *args: subprocess.run(
-        ["sh", *map(str, args)], check=True, capture_output=True, text=True,
-    )
+    def run(*args):
+        return subprocess.run(
+            ["sh", *map(str, args)], check=True, capture_output=True, text=True,
+        )
     run(DEPLOY / "publish-static.sh", first, root)
     assert (root / "current").resolve() == (root / "releases" / digest_one).resolve()
     run(DEPLOY / "publish-static.sh", second, root)
