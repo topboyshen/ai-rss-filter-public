@@ -141,7 +141,4 @@ def isolate_restore_and_capacity_paths(monkeypatch):
             spool = root / "capacity-spool"
             spool.mkdir(mode=0o700)
             monkeypatch.setattr(capacity, "SPOOL", spool)
-    try:
-        yield
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    yield
