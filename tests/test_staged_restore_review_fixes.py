@@ -23,13 +23,35 @@ def _gate(path, mode, stamp=1):
     restore.atomic(path, f"v1 {stamp} {mode}\n".encode(), 0o644)
 
 
+SENDER_ID = "a" * 64
+SENDER_LABELS = {
+    "com.docker.compose.project": "miniflux",
+    "com.docker.compose.service": "miniflux",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.oneoff": "False",
+}
+
+
+def _sender_payload(cap_gate, *, cid=SENDER_ID, running=True, env=None, mounts=None):
+    if env is None:
+        env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
+    if mounts is None:
+        mounts = [{"Type": "bind", "Source": str(Path(cap_gate).parent),
+                   "Destination": "/run/ai-filter-capacity", "RW": False}]
+    return {
+        "Id": cid, "Name": "/miniflux-miniflux-1",
+        "State": {"Running": running, "Status": "running" if running else "created"},
+        "Config": {"Env": env, "Labels": dict(SENDER_LABELS)},
+        "Mounts": mounts,
+    }
+
+
 def _sender_inspect(cap_gate):
     def fake(args, **kwargs):
+        if args and args[0] == "ps":
+            return SENDER_ID + "\n"
         assert args[:2] == ["inspect", restore.SENDER]
-        return json.dumps([{
-            "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
-            "Mounts": [{"Type": "bind", "Source": str(Path(cap_gate).parent),
-                        "Destination": "/run/ai-filter-capacity", "RW": False}]}])
+        return json.dumps([_sender_payload(cap_gate)])
     return fake
 
 
@@ -73,13 +95,7 @@ def _controls(tmp_path, monkeypatch):
 
     monkeypatch.setattr(restore, "collect_outbox_observation", observe_feeds)
     monkeypatch.setattr(restore, "set_feeds", set_feeds)
-    def inspect_sender(args, **kwargs):
-        assert args[:2] == ["inspect", restore.SENDER]
-        return json.dumps([{"Config": {"Env": [
-            "WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
-            "Mounts": [{"Type": "bind", "Source": str(paths["CAP_GATE"].parent),
-                        "Destination": "/run/ai-filter-capacity", "RW": False}]}])
-    monkeypatch.setattr(restore, "docker_output", inspect_sender)
+    monkeypatch.setattr(restore, "docker_output", _sender_inspect(paths["CAP_GATE"]))
     heartbeat = {"session": "test-session", "pid": os.getpid(), "boot_id": restore._boot_id(),
                  "proc_start": restore._proc_start(os.getpid()), "monotonic": time.monotonic()}
     _private_json(state_dir / ".watch-heartbeat.json", heartbeat)
@@ -644,6 +660,8 @@ def test_sender_runtime_or_status_time_mismatch_keeps_stop_unconfirmed(tmp_path,
         status["sampled_at"] = 150
         _private_json(c["CAP_STATUS"], status)
     def inspect_sender(args, **kwargs):
+        if args and args[0] == "ps":
+            return SENDER_ID + "\n"
         env = [] if case == "unconfigured" else ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
         if case == "file_mount":
             mounts = [{"Type": "bind", "Source": gate_path,
@@ -652,7 +670,7 @@ def test_sender_runtime_or_status_time_mismatch_keeps_stop_unconfirmed(tmp_path,
             source = str(Path(gate_path).parent) if case != "wrong_mount" else str(tmp_path / "other")
             mounts = [{"Type": "bind", "Source": source,
                        "Destination": "/run/ai-filter-capacity", "RW": case == "rw_mount"}]
-        return json.dumps([{"Config": {"Env": env}, "Mounts": mounts}])
+        return json.dumps([_sender_payload(c["CAP_GATE"], env=env, mounts=mounts)])
     monkeypatch.setattr(restore, "docker_output", inspect_sender)
     s = state()
     assert restore.abort(s, "sender_check", 200, metric()) is False
@@ -830,7 +848,21 @@ def _sender_inspect_case(cap_gate, case):
         env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
         mounts = [{"Type": "bind", "Source": gate_path,
                    "Destination": "/run/ai-filter-capacity/gate", "RW": False}]
-    return json.dumps([{"Config": {"Env": env}, "Mounts": mounts}])
+    return json.dumps([_sender_payload(cap_gate, env=env, mounts=mounts)])
+
+
+def _sender_case_docker(cap_gate, case):
+    def fake(args, **kwargs):
+        if args and args[0] == "ps":
+            return SENDER_ID + "\n"
+        assert args[:2] == ["inspect", restore.SENDER]
+        return _sender_inspect_case(cap_gate, case)
+    return fake
+
+
+def _sender_json(cap_gate, cid, running, env, mounts):
+    return json.dumps([_sender_payload(cap_gate, cid=cid, running=running,
+                                       env=env, mounts=mounts)])
 
 
 def _resume_ready_state(tmp_path, monkeypatch, events):
@@ -881,6 +913,8 @@ def test_resume_checks_rebuilt_miniflux_gate_before_opening_or_enabling(tmp_path
     events = []
     c, p, plan_path, _ = _resume_ready_state(tmp_path, monkeypatch, events)
     def inspect(args, **kwargs):
+        if args and args[0] == "ps":
+            return SENDER_ID + "\n"
         events.append("sender_inspect")
         return _sender_inspect_case(c["CAP_GATE"], case)
     monkeypatch.setattr(restore, "docker_output", inspect)
@@ -899,6 +933,8 @@ def test_resume_with_correct_rebuilt_gate_defers_timing_to_first_valid_sample(tm
     events = []
     c, p, plan_path, _ = _resume_ready_state(tmp_path, monkeypatch, events)
     def inspect(args, **kwargs):
+        if args and args[0] == "ps":
+            return SENDER_ID + "\n"
         events.append("sender_inspect")
         return _sender_inspect_case(c["CAP_GATE"], "correct")
     monkeypatch.setattr(restore, "docker_output", inspect)
@@ -953,8 +989,7 @@ def test_restart_takeover_rejects_sender_gate_drift(tmp_path, monkeypatch, case)
     _private_json(c["CAP_CONFIG"], {"mode": "open"})
     _gate(c["CAP_GATE"], "open", 1100)
     c["delivery"].update(enabled_feeds=[101, 102])
-    monkeypatch.setattr(restore, "docker_output",
-                        lambda args, **kw: _sender_inspect_case(c["CAP_GATE"], case))
+    monkeypatch.setattr(restore, "docker_output", _sender_case_docker(c["CAP_GATE"], case))
     monkeypatch.setattr(restore, "read_budget", lambda *a: {"ok": True, "ratio": 0.01})
     monkeypatch.setattr(restore, "log", lambda *a: None)
     reconciled = restore.reconcile_resume(p, s, 1100)
@@ -1022,7 +1057,10 @@ def _rebuild_env(tmp_path, monkeypatch, *, config_mode="open", pending=0,
         publishes.append({"tag": tag, "gate": gate_text, "config": config_mode_now,
                           "latch": paths["CAP_LATCH"].exists()})
     def fake_docker(args, **kwargs):
-        assert args[:2] == ["inspect", restore.SENDER]
+        if args and args[0] == "ps":
+            return sender["id"] + "\n"
+        assert args[0] == "inspect"
+        assert args[1] in (restore.SENDER, sender["id"])
         events.append(("inspect", sender["running"]))
         inspects.append(sender["running"])
         base_env = ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
@@ -1040,8 +1078,7 @@ def _rebuild_env(tmp_path, monkeypatch, *, config_mode="open", pending=0,
         else:
             env, mounts = base_env, [{"Type": "bind", "Source": str(paths["CAP_GATE"]),
                                       "Destination": "/run/ai-filter-capacity/gate", "RW": False}]
-        return json.dumps([{"Id": sender["id"], "State": {"Running": sender["running"]},
-                            "Config": {"Env": env}, "Mounts": mounts}])
+        return _sender_json(paths["CAP_GATE"], sender["id"], sender["running"], env, mounts)
     monkeypatch.setattr(restore, "docker_output", fake_docker)
     def fake_system(args, **kwargs):
         events.append(("compose", tuple(args)))
@@ -1053,7 +1090,8 @@ def _rebuild_env(tmp_path, monkeypatch, *, config_mode="open", pending=0,
             capacity.publish(report(1001))
             snapshot("compose_create")
             sender["running"] = False
-        elif tuple(args[:4]) == ("compose", "-f", str(paths["MINIFLUX_COMPOSE"]), "start"):
+        elif tuple(args[:1]) == ("start",):
+            assert args[1] == sender["id"]
             capacity.publish(report(1001))
             snapshot("compose_start")
             if fault == "start_fail":
@@ -1163,3 +1201,141 @@ def test_rebuild_fault_interruption_keeps_controls_closed_and_pending_intact(tmp
     saved = restore.read_json_private(env["paths"]["STATE_PATH"], 524288)
     assert saved["status"] in {"stopped", restore.STOP_UNCONFIRMED}
     assert saved["status"] != "observing"
+
+
+def test_sender_identity_accepts_complete_unique_container(tmp_path, monkeypatch):
+    gate = tmp_path / "gate"
+    monkeypatch.setattr(restore, "CAP_GATE", gate)
+    monkeypatch.setattr(restore, "docker_output", _sender_case_docker(gate, "correct"))
+    sender = restore._sender_capacity_gate(200)
+    assert sender["valid"] is True and sender["configured"] is True
+    assert sender["container_id"] == SENDER_ID and sender["running"] is True
+
+
+@pytest.mark.parametrize("case", [
+    "missing_id", "short_id", "uppercase_id", "missing_state", "missing_running",
+    "nonbool_running", "running_status_mismatch", "missing_name", "wrong_name",
+    "missing_config", "missing_labels", "wrong_project", "wrong_service",
+    "wrong_number", "oneoff",
+])
+def test_sender_identity_rejects_missing_or_mismatched_fields(tmp_path, monkeypatch, case):
+    gate = tmp_path / "gate"
+    monkeypatch.setattr(restore, "CAP_GATE", gate)
+    payload = _sender_payload(gate)
+    if case == "missing_id":
+        del payload["Id"]
+    elif case == "short_id":
+        payload["Id"] = "a" * 12
+    elif case == "uppercase_id":
+        payload["Id"] = "A" * 64
+    elif case == "missing_state":
+        del payload["State"]
+    elif case == "missing_running":
+        del payload["State"]["Running"]
+    elif case == "nonbool_running":
+        payload["State"]["Running"] = 1
+    elif case == "running_status_mismatch":
+        payload["State"] = {"Running": False, "Status": "running"}
+    elif case == "missing_name":
+        del payload["Name"]
+    elif case == "wrong_name":
+        payload["Name"] = "/miniflux-miniflux-2"
+    elif case == "missing_config":
+        del payload["Config"]
+    elif case == "missing_labels":
+        del payload["Config"]["Labels"]
+    elif case == "wrong_project":
+        payload["Config"]["Labels"]["com.docker.compose.project"] = "other"
+    elif case == "wrong_service":
+        payload["Config"]["Labels"]["com.docker.compose.service"] = "scheduler"
+    elif case == "wrong_number":
+        payload["Config"]["Labels"]["com.docker.compose.container-number"] = "2"
+    else:
+        payload["Config"]["Labels"]["com.docker.compose.oneoff"] = "True"
+    def fake_docker(args, **kwargs):
+        if args and args[0] == "ps":
+            return SENDER_ID + "\n"
+        return json.dumps([payload])
+    monkeypatch.setattr(restore, "docker_output", fake_docker)
+    sender = restore._sender_capacity_gate(200)
+    assert sender["valid"] is False and sender["configured"] is False
+    with pytest.raises(ValueError, match="sender capacity gate"):
+        restore._require_sender_gate(200)
+
+
+@pytest.mark.parametrize("ps_mode", ["two", "zero", "other"])
+def test_activation_rejects_non_unique_sender_service_before_start(tmp_path, monkeypatch, ps_mode):
+    env = _rebuild_env(tmp_path, monkeypatch, config_mode="open", pending=1, sender_case="correct")
+    original = restore.docker_output
+    def wrapped(args, **kwargs):
+        if args and args[0] == "ps":
+            ids = {"two": env["sender"]["id"] + "\n" + "b" * 64 + "\n",
+                   "zero": "", "other": "b" * 64 + "\n"}[ps_mode]
+            return ids
+        return original(args, **kwargs)
+    monkeypatch.setattr(restore, "docker_output", wrapped)
+    with pytest.raises(ValueError, match="sender capacity gate"):
+        restore._resume_restore_impl(plan(), now=1000, plan_path=env["plan_path"])
+    assert not any(item[0] == "compose" and "start" in item[1] for item in env["events"])
+    assert env["sender"]["running"] is False
+    assert all(item["gate"].endswith(" closed") for item in env["publishes"])
+    assert env["outbox"]["states"].get("pending") == 1 and env["outbox"]["states"]["acked"] == 2
+    assert all(ids == [] for ids in env["feed_calls"])
+    assert json.loads(env["paths"]["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert env["paths"]["CAP_LATCH"].exists()
+
+
+@pytest.mark.parametrize("case", ["missing_id", "missing_running", "wrong_name"])
+def test_activation_rejects_incomplete_sender_identity_before_start(tmp_path, monkeypatch, case):
+    env = _rebuild_env(tmp_path, monkeypatch, config_mode="open", pending=1, sender_case="correct")
+    original = restore.docker_output
+    def wrapped(args, **kwargs):
+        raw = original(args, **kwargs)
+        if args and args[0] == "inspect":
+            payload = json.loads(raw)[0]
+            if case == "missing_id":
+                del payload["Id"]
+            elif case == "missing_running":
+                del payload["State"]["Running"]
+            else:
+                payload["Name"] = "/other-miniflux-1"
+            return json.dumps([payload])
+        return raw
+    monkeypatch.setattr(restore, "docker_output", wrapped)
+    with pytest.raises(ValueError, match="sender capacity gate"):
+        restore._resume_restore_impl(plan(), now=1000, plan_path=env["plan_path"])
+    assert not any(item[0] == "compose" and "start" in item[1] for item in env["events"])
+    assert env["sender"]["running"] is False
+    assert env["feed_calls"] == [] or all(ids == [] for ids in env["feed_calls"])
+    assert json.loads(env["paths"]["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert env["paths"]["CAP_GATE"].read_text().endswith(" closed\n")
+    assert env["paths"]["CAP_LATCH"].exists()
+
+
+def test_activation_starts_verified_id_and_rejects_same_name_replacement(tmp_path, monkeypatch):
+    env = _rebuild_env(tmp_path, monkeypatch, config_mode="open", pending=1, sender_case="correct")
+    verified_id = env["sender"]["id"]
+    replacement = "b" * 64
+    original_system = restore.run_system
+    original_docker = restore.docker_output
+    def system(args, **kwargs):
+        result = original_system(args, **kwargs)
+        if args and args[0] == "start":
+            env["sender"]["replaced"] = True
+        return result
+    def docker(args, **kwargs):
+        if env["sender"].get("replaced") and args and args[0] == "inspect":
+            return json.dumps([_sender_payload(env["paths"]["CAP_GATE"], cid=replacement,
+                                               running=True)])
+        return original_docker(args, **kwargs)
+    monkeypatch.setattr(restore, "run_system", system)
+    monkeypatch.setattr(restore, "docker_output", docker)
+    with pytest.raises(ValueError, match="sender capacity gate"):
+        restore._resume_restore_impl(plan(), now=1000, plan_path=env["plan_path"])
+    starts = [item[1] for item in env["events"] if item[0] == "compose" and "start" in item[1]]
+    assert starts and all(step[1] == verified_id for step in starts)
+    assert all(item["gate"].endswith(" closed") for item in env["publishes"])
+    assert env["outbox"]["states"].get("pending") == 1 and env["outbox"]["states"]["acked"] == 2
+    assert all(ids == [] for ids in env["feed_calls"])
+    assert json.loads(env["paths"]["CAP_CONFIG"].read_text())["mode"] == "closed"
+    assert env["paths"]["CAP_LATCH"].exists()

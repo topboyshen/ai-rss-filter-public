@@ -183,9 +183,18 @@ def test_abort_closes_gate_latch_and_disables_feeds():
             return enabled["ids"]
         s = state()
         def inspect_sender(args, **kwargs):
-            return json.dumps([{"Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
-                                "Mounts": [{"Type": "bind", "Source": str(root),
-                                            "Destination": "/run/ai-filter-capacity", "RW": False}]}])
+            if args[0] == "ps":
+                return "a" * 64 + "\n"
+            return json.dumps([{
+                "Id": "a" * 64, "Name": "/miniflux-miniflux-1",
+                "State": {"Running": True, "Status": "running"},
+                "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"],
+                           "Labels": {"com.docker.compose.project": "miniflux",
+                                      "com.docker.compose.service": "miniflux",
+                                      "com.docker.compose.container-number": "1",
+                                      "com.docker.compose.oneoff": "False"}},
+                "Mounts": [{"Type": "bind", "Source": str(root),
+                            "Destination": "/run/ai-filter-capacity", "RW": False}]}])
         with patch.object(restore, "STATE_DIR", root), patch.object(restore, "STATE_PATH", state_file), \
                 patch.object(restore, "ALERT_PATH", alert_file), \
                 patch.object(restore, "CAP_CONFIG", cap_config), patch.object(restore, "CAP_LATCH", latch), \
@@ -370,6 +379,19 @@ def test_resume_restarts_stage_window_and_preserves_history():
             restore.atomic_json(cap_status, cap_open, 0o600)
             restore.atomic(cap_gate, b"v1 1000 open\n", 0o644)
             return cap_open
+        def sender_inspect(args, **kwargs):
+            if args[0] == "ps":
+                return "a" * 64 + "\n"
+            return json.dumps([{
+                "Id": "a" * 64, "Name": "/miniflux-miniflux-1",
+                "State": {"Running": True, "Status": "running"},
+                "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"],
+                           "Labels": {"com.docker.compose.project": "miniflux",
+                                      "com.docker.compose.service": "miniflux",
+                                      "com.docker.compose.container-number": "1",
+                                      "com.docker.compose.oneoff": "False"}},
+                "Mounts": [{"Type": "bind", "Source": str(root),
+                            "Destination": "/run/ai-filter-capacity", "RW": False}]}])
         with patch.object(restore, "STATE_DIR", state_dir), \
                 patch.object(restore, "STATE_PATH", state_path), \
                 patch.object(restore, "CAP_STATUS", cap_status), \
@@ -380,10 +402,7 @@ def test_resume_restarts_stage_window_and_preserves_history():
                 patch.object(restore, "collect_outbox_observation", side_effect=outbox), \
                 patch.object(restore, "read_budget", return_value={"ok": True, "ratio": 0.1}), \
                 patch.object(restore, "activate_scheduler", side_effect=lambda st: calls.append(("scheduler", st["stage"]))), \
-                patch.object(restore, "docker_output", side_effect=lambda args, **kw: json.dumps([{
-                    "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
-                    "Mounts": [{"Type": "bind", "Source": str(root),
-                                "Destination": "/run/ai-filter-capacity", "RW": False}]}])), \
+                patch.object(restore, "docker_output", side_effect=sender_inspect), \
                 patch.object(restore, "wait_gate_open", side_effect=wait_gate), \
                 patch.object(restore, "set_feeds", side_effect=feeds), \
                 patch.object(restore, "log", side_effect=lambda msg: calls.append(("log", msg))):

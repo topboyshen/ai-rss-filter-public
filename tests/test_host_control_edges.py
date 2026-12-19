@@ -145,6 +145,32 @@ def test_set_feeds_close_gate_and_wait_gate(tmp_path, monkeypatch):
         restore.wait_gate_open(0, timeout=0)
 
 
+
+def _sender_payload(cap_gate, *, running=True, cid="a" * 64):
+    return [{
+        "Id": cid, "Name": "/miniflux-miniflux-1",
+        "State": {"Running": running, "Status": "running" if running else "created"},
+        "Config": {
+            "Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"],
+            "Labels": {"com.docker.compose.project": "miniflux",
+                       "com.docker.compose.service": "miniflux",
+                       "com.docker.compose.container-number": "1",
+                       "com.docker.compose.oneoff": "False"},
+        },
+        "Mounts": [{"Type": "bind", "Source": str(Path(cap_gate).parent),
+                    "Destination": "/run/ai-filter-capacity", "RW": False}],
+    }]
+
+
+def _sender_docker(cap_gate, *, running=True, cid="a" * 64):
+    def fake(args, **kwargs):
+        if args and args[0] == "ps":
+            return cid + "\n"
+        assert args[:2] in (["inspect", restore.SENDER], ["inspect", cid])
+        return json.dumps(_sender_payload(cap_gate, running=running, cid=cid))
+    return fake
+
+
 def test_activate_scheduler_updates_compose_and_checks_health(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
@@ -160,19 +186,17 @@ def test_activate_scheduler_updates_compose_and_checks_health(tmp_path, monkeypa
         monkeypatch.setattr(restore, name, value)
     sender = {"running": False}
     def inspect(args, **kw):
-        assert args[:2] == ["inspect", restore.SENDER]
-        return json.dumps([{
-            "Id": "a" * 64, "State": {"Running": sender["running"]},
-            "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
-            "Mounts": [{"Type": "bind", "Source": str(tmp_path),
-                        "Destination": "/run/ai-filter-capacity", "RW": False}]}])
+        if args[0] == "ps":
+            return "a" * 64 + "\n"
+        assert args[:2] in (["inspect", restore.SENDER], ["inspect", "a" * 64])
+        return json.dumps(_sender_payload(cap_gate, running=sender["running"]))
     monkeypatch.setattr(restore, "docker_output", inspect)
     calls = []
     def system(args, **kw):
         calls.append(tuple(args))
         if args[:2] == ["compose", "-f"] and "up" in args:
             sender["running"] = False
-        if args[:2] == ["compose", "-f"] and "start" in args:
+        if args[:1] == ["start"]:
             sender["running"] = True
         return subprocess.CompletedProcess([], 0, stdout=b"")
     monkeypatch.setattr(restore, "run_system", system)
@@ -184,8 +208,9 @@ def test_activate_scheduler_updates_compose_and_checks_health(tmp_path, monkeypa
     assert state["compose_sha256_before"] != state["compose_sha256_after"]
     assert calls[0][:4] == ("compose", "-f", str(compose), "up")
     assert "--no-start" in calls[0] and "--force-recreate" in calls[0]
-    assert calls[1][:4] == ("compose", "-f", str(compose), "start")
+    assert calls[1] == ("start", "a" * 64)
     assert sender["running"] is True
+    assert state["sender_container_id"] == "a" * 64
 
     # Missing compose file skips backup but still creates, verifies and starts.
     sender["running"] = False
@@ -198,7 +223,7 @@ def test_activate_scheduler_updates_compose_and_checks_health(tmp_path, monkeypa
         restore.activate_scheduler({}, compose_path=tmp_path / "absent.yml")
     sender["running"] = False
     def fail_start(args, **kw):
-        if "start" in args:
+        if args[:1] == ["start"]:
             return subprocess.CompletedProcess([], 1, stdout=b"")
         sender["running"] = False
         return subprocess.CompletedProcess([], 0, stdout=b"")
@@ -238,10 +263,7 @@ def _prepare_restore_paths(tmp_path, monkeypatch, status=None, latch_content=b'{
     monkeypatch.setattr(restore, "CAP_GATE", cap_gate)
     monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
     monkeypatch.setattr(restore, "MINIFLUX_COMPOSE", compose)
-    monkeypatch.setattr(restore, "docker_output", lambda args, **kw: json.dumps([{
-        "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
-        "Mounts": [{"Type": "bind", "Source": str(tmp_path),
-                    "Destination": "/run/ai-filter-capacity", "RW": False}]}]))
+    monkeypatch.setattr(restore, "docker_output", _sender_docker(cap_gate))
     restore._write_watch_heartbeat("test-session")
     return state_dir, state_path, plan_path, cap_config, cap_status_path, latch, alert
 
@@ -297,10 +319,7 @@ def test_advance_stage_failure_and_abort_logs_set_feeds_error(tmp_path, monkeypa
                                           "reasons": ["operator_review"], "latched": True,
                                           "held_new": 0}, 0o600)
     monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
-    monkeypatch.setattr(restore, "docker_output", lambda args, **kw: json.dumps([{
-        "Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
-        "Mounts": [{"Type": "bind", "Source": str(tmp_path),
-                    "Destination": "/run/ai-filter-capacity", "RW": False}]}]))
+    monkeypatch.setattr(restore, "docker_output", _sender_docker(tmp_path / "gate"))
     monkeypatch.setattr(restore, "collect_outbox_observation",
                         lambda: {"states": {"pending": 0, "inflight": 0, "acked": 1},
                                  "held": 7, "pending_inflight": 0, "enabled_feeds": [101, 102]})

@@ -39,6 +39,8 @@ CACHE_DB = Path("/root/ai-rss-filter/data/cache.db")
 API = "ai-rss-filter-ai-filter-api-1"
 PG = "miniflux-postgres-1"
 SENDER = "miniflux-miniflux-1"
+SENDER_COMPOSE_PROJECT = "miniflux"
+SENDER_COMPOSE_SERVICE = "miniflux"
 POLL_SECONDS = 15
 SCHEMA = "ai-filter-staged-restore-v1"
 STOP_UNCONFIRMED = "stop_unconfirmed"
@@ -744,17 +746,72 @@ def _safe_read_gate_mode(now=None):
     return _read_gate_record(int(time.time()) if now is None else int(now))
 
 
-def _sender_capacity_gate(now):
+def _sender_identity(info):
+    """Validate the inspected container is the unique Compose sender instance."""
+    container_id = info.get("Id")
+    require(isinstance(container_id, str) and HEX64.fullmatch(container_id),
+            "sender container id invalid")
+    name = info.get("Name")
+    require(name in (SENDER, "/" + SENDER), "sender container name mismatch")
+    config = info.get("Config")
+    require(isinstance(config, dict), "sender config invalid")
+    labels = config.get("Labels")
+    require(isinstance(labels, dict), "sender labels invalid")
+    require(labels.get("com.docker.compose.project") == SENDER_COMPOSE_PROJECT
+            and labels.get("com.docker.compose.service") == SENDER_COMPOSE_SERVICE,
+            "sender compose project/service mismatch")
+    if "com.docker.compose.container-number" in labels:
+        require(labels["com.docker.compose.container-number"] == "1",
+                "sender container number invalid")
+    if "com.docker.compose.oneoff" in labels:
+        require(labels["com.docker.compose.oneoff"] == "False",
+                "sender one-off container invalid")
+    state = info.get("State")
+    require(isinstance(state, dict), "sender state invalid")
+    running = state.get("Running")
+    require(type(running) is bool, "sender running state missing")
+    status = state.get("Status")
+    if status is not None:
+        require(isinstance(status, str) and status != "", "sender status invalid")
+        if running:
+            require(status in {"running", "restarting"}, "sender running status mismatch")
+        else:
+            require(status in {"created", "exited", "dead"}, "sender stopped status mismatch")
+    return container_id, running, config
+
+
+def _sender_service_instance(container_id):
+    raw = docker_output([
+        "ps", "-aq", "--no-trunc",
+        "--filter", f"label=com.docker.compose.project={SENDER_COMPOSE_PROJECT}",
+        "--filter", f"label=com.docker.compose.service={SENDER_COMPOSE_SERVICE}",
+    ], timeout=10)
+    ids = [line.strip() for line in raw.splitlines() if line.strip()]
+    require(len(ids) == 1 and ids[0] == container_id
+            and HEX64.fullmatch(ids[0]), "sender compose service not unique")
+    return ids[0]
+
+
+def _sender_capacity_gate(now, *, container=None):
     """Prove the live sender reads the same closed gate through its own read-only mount."""
     unsafe = {"read": False, "valid": False, "configured": False,
-              "sender_produce": True, "sender_claim": True, "error": None}
+              "sender_produce": True, "sender_claim": True, "error": None,
+              "container_id": None, "running": None}
     try:
-        raw = docker_output(["inspect", SENDER], timeout=10)
+        target = SENDER if container is None else container
+        require(target == SENDER or (isinstance(target, str)
+                                     and HEX64.fullmatch(target)),
+                "sender inspect target invalid")
+        raw = docker_output(["inspect", target], timeout=10)
         data = json.loads(raw)
         require(isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict),
                 "sender inspect shape invalid")
         info = data[0]
-        env_items = info.get("Config", {}).get("Env") or []
+        container_id, running, config = _sender_identity(info)
+        if target != SENDER:
+            require(container_id == target, "sender container id changed")
+        _sender_service_instance(container_id)
+        env_items = config.get("Env") or []
         require(isinstance(env_items, list) and all(isinstance(item, str) and "=" in item
                                                     for item in env_items), "sender env invalid")
         env = {}
@@ -766,14 +823,10 @@ def _sender_capacity_gate(now):
         configured = (isinstance(path, str) and path.startswith("/") and path != "/"
                       and "\x00" not in path and "\n" not in path and "\r" not in path
                       and str(Path(path)) == path)
-        meta = {
-            "container_id": info.get("Id") if isinstance(info.get("Id"), str) and info.get("Id") else None,
-            "running": (info.get("State", {}).get("Running")
-                        if isinstance(info.get("State"), dict)
-                        and type(info.get("State", {}).get("Running")) is bool else None),
-        }
+        meta = {"container_id": container_id, "running": running}
         if not configured:
-            return {**unsafe, **meta, "read": True, "configured": False, "error": "sender_gate_unconfigured"}
+            return {**unsafe, **meta, "read": True, "configured": False,
+                    "error": "sender_gate_unconfigured"}
         mounts = info.get("Mounts")
         require(isinstance(mounts, list) and all(isinstance(item, dict) for item in mounts),
                 "sender mounts invalid")
@@ -806,17 +859,16 @@ def _sender_capacity_gate(now):
     except Exception as exc:
         return {**unsafe, "error": type(exc).__name__}
 
-
-def _require_sender_gate(now, *, expected_running=None, expected_id=None):
-    sender = _sender_capacity_gate(now)
+def _require_sender_gate(now, *, expected_running=None, expected_id=None, container=None):
+    sender = _sender_capacity_gate(now, container=container)
     require(sender.get("valid") is True and sender.get("configured") is True,
             "sender capacity gate not verified after Miniflux recreate")
-    if expected_running is False and sender.get("running") is True:
-        raise ValueError("sender container running before gate verification")
-    if expected_running is True and sender.get("running") is False:
-        raise ValueError("sender container not running after start")
-    if expected_id is not None and sender.get("container_id") != expected_id:
-        raise ValueError("sender container identity changed after start")
+    if expected_running is not None:
+        require(sender.get("running") is expected_running,
+                "sender container running state mismatch")
+    if expected_id is not None:
+        require(sender.get("container_id") == expected_id,
+                "sender container identity changed after start")
     return sender
 
 
@@ -1193,8 +1245,10 @@ def activate_scheduler(state, *, compose_path=None):
         if changed != before:
             atomic(compose_path, changed.encode(), 0o644)
         state["compose_sha256_after"] = hashlib.sha256(changed.encode()).hexdigest()
-    _create_verify_start_sender(compose_path, check_health=True)
-    return
+    sender_id = _create_verify_start_sender(compose_path, check_health=True)
+    if isinstance(state, dict):
+        state["sender_container_id"] = sender_id
+    return sender_id
 
 
 def _create_verify_start_sender(compose_path, *, check_health):
@@ -1207,18 +1261,19 @@ def _create_verify_start_sender(compose_path, *, check_health):
     check_now = int(time.time())
     pre = _require_sender_gate(check_now, expected_running=False)
     _verify_rebuild_protection(int(time.time()))
-    start_result = run_system(["compose", "-f", str(compose_path), "start", "miniflux"],
+    container_id = pre["container_id"]
+    start_result = run_system(["start", container_id],
                               capture_output=True, timeout=120)
     if start_result.returncode != 0:
         raise RuntimeError("miniflux start failed")
     _require_sender_gate(int(time.time()), expected_running=True,
-                         expected_id=pre.get("container_id"))
+                         expected_id=container_id, container=container_id)
     if not check_health:
-        return
+        return container_id
     for _ in range(30):
         try:
             if healthcheck_status("http://172.17.0.1:8888/healthcheck", timeout=3) == 200:
-                return
+                return container_id
         except Exception:
             time.sleep(1)
     raise RuntimeError("miniflux health failed")
@@ -1305,8 +1360,10 @@ def _resume_runtime_checks(plan, state, now, target_feeds):
                                       and budget.get("ratio", 1.0) < plan["limits"]["budget_warn_ratio"])
     except Exception:
         checks["budget_ready"] = False
-    sender = _sender_capacity_gate(now)
-    checks["sender_gate"] = bool(sender.get("valid") is True and sender.get("configured") is True)
+    sender_container = state.get("sender_container_id") if isinstance(state, dict) else None
+    sender = _sender_capacity_gate(now, container=sender_container)
+    checks["sender_gate"] = bool(sender.get("valid") is True and sender.get("configured") is True
+                                 and sender.get("running") is True)
     return checks
 
 
@@ -1352,17 +1409,19 @@ def start_restore(plan, now=None, *, state_dir=STATE_DIR, plan_path=PLAN_PATH):
     scheduler_changed = False
     try:
         _prepare_rebuild_protection("start_rebuild", now)
-        activate_scheduler(state)
+        sender_id = activate_scheduler(state)
         scheduler_changed = True
         check_now = int(time.time())
-        _require_sender_gate(check_now)
+        _require_sender_gate(check_now, expected_running=True, expected_id=sender_id,
+                             container=sender_id)
         _release_rebuild_protection(check_now)
         status = wait_gate_open(time.time())
         require(status.get("held_approved") == state["approved_held_count"]
                 and status.get("held_new") == 0, "held changed during activation")
         enabled = set_feeds(plan["stages"][0]["feeds"], plan["stages"][-1]["feeds"])
         check_now = int(time.time())
-        _require_sender_gate(check_now)
+        _require_sender_gate(check_now, expected_running=True, expected_id=sender_id,
+                             container=sender_id)
         state["enabled_feeds"] = enabled
         _reset_observation_timing(state, check_now, await_first_sample=True)
         atomic_json(STATE_PATH, state)
@@ -1479,10 +1538,11 @@ def _resume_restore_impl(plan, now=None, *, plan_path=PLAN_PATH):
     scheduler_changed = False
     try:
         _prepare_rebuild_protection("resume_rebuild", now)
-        activate_scheduler(state)
+        sender_id = activate_scheduler(state)
         scheduler_changed = True
         check_now = int(time.time())
-        _require_sender_gate(check_now)
+        _require_sender_gate(check_now, expected_running=True, expected_id=sender_id,
+                             container=sender_id)
         _release_rebuild_protection(check_now)
         status = wait_gate_open(time.time())
         require(status.get("held_quarantine_ok") is True
