@@ -1043,3 +1043,85 @@ def test_realtime_build_records_unconfirmed_new_file_without_failing_card(
             card, snapshot_dir=directory, db_path=database,
             expected_release_version=VERSION,
         ) is not None
+
+
+@pytest.mark.parametrize("module", ["news", "briefing", "event_changes"])
+def test_projection_rejects_unencoded_whitespace_in_every_public_url(module):
+    from home_contract_fixture import (
+        GENERATED_AT, INVALID_URL, VALID_URL, projection_sources,
+    )
+
+    card, source, ingestion = projection_sources(VALID_URL)[module]
+    valid = home_projection.project_home_module(
+        card, source, generated_at=GENERATED_AT, ingestion_state=ingestion,
+    )
+    assert VALID_URL in json.dumps(valid, ensure_ascii=False)
+    card, invalid_source, ingestion = projection_sources(INVALID_URL)[module]
+    with pytest.raises(home_projection.HomeProjectionError) as raised:
+        home_projection.project_home_module(
+            card, invalid_source, generated_at=GENERATED_AT, ingestion_state=ingestion,
+        )
+    assert INVALID_URL not in str(raised.value)
+
+
+@pytest.mark.parametrize("card,module", [
+    ("briefing", "briefing"),
+    ("realtime", "news"),
+    ("event_radar", "event_changes"),
+])
+def test_invalid_whitespace_url_preserves_previous_and_only_degrades_its_module(
+    projection_env, monkeypatch, card, module,
+):
+    import sse_engine
+    from home_contract_fixture import (
+        INVALID_URL, NOW, projection_sources,
+    )
+
+    directory, database = projection_env
+    stamp = "2026-12-19T09:59:50+08:00"
+    for other in ("news", "briefing", "event_changes"):
+        _write_valid(directory, other, stamp)
+    target = directory / home_snapshots._ARTIFACT_FILES[module]
+    before = target.read_bytes()
+    selected_card, source, ingestion = projection_sources(INVALID_URL)[module]
+    assert selected_card == card
+    rendered = snapshots._RenderedCard(
+        html="<div>candidate</div>",
+        generated_at="2026-12-19T10:00:05+08:00",
+        home_source=source,
+    )
+    monkeypatch.setattr(snapshots, "_render_card", lambda _card: rendered)
+    monkeypatch.setattr(snapshots, "_utc_now", lambda: "2026-12-19T10:00:10+08:00")
+    monkeypatch.setattr(
+        sse_engine, "prepend_realtime_ingestion_coverage",
+        lambda html: (html, "complete"),
+    )
+    report = {}
+    snapshot = snapshots._build_one_dashboard_snapshot(
+        card, snapshot_dir=directory, db_path=database, projection_report=report,
+    )
+    assert snapshot["html"]
+    assert report["status"] == "failed"
+    assert report["artifact_state"] == "previous_preserved"
+    assert target.read_bytes() == before
+    read = _read(directory, module)
+    assert read["module_payload"]["generated_at"] == stamp
+
+    target.unlink()
+    second_report = {}
+    snapshots._build_one_dashboard_snapshot(
+        card, snapshot_dir=directory, db_path=database, projection_report=second_report,
+    )
+    assert second_report["status"] == "failed"
+    assert not target.exists()
+    response = home_snapshots.build_home_response(
+        now=NOW, snapshot_dir=directory, expected_release_version=VERSION,
+    )
+    assert response["status"] == 200
+    body = response["body"]
+    assert body["modules"][module] == {
+        "state": "unavailable", "generated_at": None, "ingestion_state": None, "data": None,
+    }
+    for other in ("news", "briefing", "event_changes"):
+        if other != module:
+            assert body["modules"][other]["state"] == "ready"
