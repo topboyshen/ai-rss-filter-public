@@ -149,6 +149,43 @@ def spool_at(root):
     return spool
 
 
+def test_verify_both_originals_and_completed_receipt_under_one_lock_interval(ingress, tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    spec = {"archive": str(ingress.archive), "spool": str(spool),
+            "identities": {"archive": disk.identity(ingress.archive), "spool": disk.identity(spool)}}
+    store = receipts.ReceiptStore(spool)
+    calls = []
+    monkeypatch.setattr(ingress, "_forward", lambda *_: calls.append(ID))
+    assert accept(ingress) == ID
+    journal = ingress.journal / "state.json"
+    original = journal.read_bytes()
+    store.accept(BODY, {"entries": []}, strategy="synthetic", revision="fixture", accepted_at=10.0)
+    with pytest.raises(gate.AdmissionError, match="incomplete"):
+        ingress.verified_receipts(spec)
+    store.update_status(ID, status="completed", completion={"filtered": True})
+    match = wire.custody._match
+
+    def inspect(*args):
+        for folder in (ingress.journal, ingress.originals, ingress.archive, spool):
+            with pytest.raises(BlockingIOError), wire.inventory.existing_lock(folder / ".lock"):
+                pytest.fail("original or receipt lock missing")
+        return match(*args)
+
+    monkeypatch.setattr(wire.custody, "_match", inspect)
+    ids, matched = ingress.verified_receipts(spec)
+    assert ids == [ID] and gate.HEX64.fullmatch(matched)
+    for folder in (ingress.archive, ingress.originals):
+        path = folder / (ID + ".json")
+        saved = disk.read(path)
+        disk.write(path, dict(saved, signature="0" * 64))
+        with pytest.raises(gate.AdmissionError, match="signed original"):
+            ingress.verified_receipts(spec)
+        with pytest.raises(gate.AdmissionError, match="signed original"):
+            ingress.reconcile(spool)
+        disk.write(path, saved)
+    assert journal.read_bytes() == original and calls == [ID]
+
+
 class Receiver(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))

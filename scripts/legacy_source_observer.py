@@ -24,7 +24,6 @@ from scripts import legacy_stock_profile as profile
 from scripts import legacy_webhook_ingress as wire
 from scripts import production_legacy_takeover as legacy
 from services import admission_fence as gate
-from services import receiver_drain_storage as disk
 
 
 def _activity(snapshot):
@@ -72,9 +71,7 @@ def _wire_census(ingress):
 def _locked_census(ingress):
     state = ingress._load()
     ingress._check_archive()
-    copies, _ = custody._entries(ingress.originals)
-    for delivery, path in copies.items():
-        custody.verify_original(disk.read(path), ingress.operation, ingress.key, delivery)
+    copies = ingress._verified_copies()
     counts = collections.Counter(state["deliveries"].values())
     return {"reading": len(state["reading"]), "retained": counts["held"],
             "awaiting_receipt": counts["dispatched"], "acknowledged": counts["acknowledged"],
@@ -102,6 +99,11 @@ def sample(plan, request, ingress, listen_port):
             "switch_authorized": False}
 
 
+def _prepare_request(plan):
+    return {"phase": "prepare", "challenge": secrets.token_hex(32), "operation_id": plan["operation_id"],
+            "generation": plan["handover"]["generation"], "plan_sha256": gate._hash(plan)}
+
+
 def _inspect(request):
     from scripts import legacy_window_supervisor as window
     selected, approval = window._review()
@@ -117,8 +119,7 @@ def _inspect(request):
     ingress = wire.Ingress(window._existing_root(capture["journal"]), plan["handover"]["archive"],
                            plan["operation_id"], legacy._bound(selected["key"]).strip(), capture["receiver_port"])
     if request is None:
-        request = {"phase": "prepare", "challenge": secrets.token_hex(32), "operation_id": plan["operation_id"],
-                   "generation": plan["handover"]["generation"], "plan_sha256": gate._hash(plan)}
+        request = _prepare_request(plan)
     window._capture_listener(selected, cap, ingress)
     report = sample(plan, request, ingress, capture["listen_port"])
     window._capture_listener(selected, cap, ingress)
@@ -141,19 +142,38 @@ def _idle(report, ids):
             and gate._encoded(report["wire"]) == gate._encoded(_acknowledged(ids)))
 
 
-def require_idle(plan, request, frozen):
+def require_idle(plan, request, frozen, *, expected_ids=None):
     """Bind the child result to this kernel sample and the independently locked archive."""
     raw = legacy.bounded._capture(
         [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--challenge"],
         input_bytes=gate._encoded(request), deadline=time.monotonic() + 8, max_bytes=4096)
     report = gate._parsed(raw)
     ids = custody._roster(plan["handover"])
+    gate._require(expected_ids is None or ids == expected_ids, "first-hop inventory changed")
     gate._require(set(report) == {"request_sha256", "kernel_sha256", "application_sha256", "wire", "wire_stable",
                                   "switch_authorized", "connections", "activity", "idle"}
                   and report["request_sha256"] == gate._hash(request) and report["kernel_sha256"] == gate._hash(frozen)
                   and report["idle"] is True and _idle(report, ids),
                   "legacy source is active, incomplete or changed")
     return report["application_sha256"]
+
+
+def observe_receipts(plan, ingress):
+    """Under the window locks, bind both signed copies and completed receipts to a stopped sender."""
+    spec = plan["handover"]
+    request = _prepare_request(plan)
+    frozen = witness.kernel_observation(plan, request)
+    custody.authorize_census(plan, "prepare", frozen, legacy._process)
+    ids, matched = ingress.verified_receipts(spec)
+    application = require_idle(plan, request, frozen, expected_ids=ids)
+    gate._require(ingress.verified_receipts(spec) == (ids, matched) and witness.kernel_observation(plan, request) == frozen,
+                  "first-hop receipts or scheduling epoch changed")
+    custody.authorize_census(plan, "prepare", frozen, legacy._process)
+    return {"scope": "frozen_source_and_first_hop", "generation": spec["generation"],
+            "epoch_sha256": frozen["scheduling_epoch_sha256"], "application_sha256": application,
+            "completed": len(ids), "ids_sha256": gate._hash(ids), "matched_sha256": matched,
+            "request_sha256": gate._hash(request),
+            "old_ingress_verified": False, "switch_authorized": False}
 
 
 def main(argv=None):
