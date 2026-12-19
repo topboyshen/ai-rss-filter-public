@@ -363,7 +363,7 @@ def execute(root, output):
         private.verify_runtime(contract, deployment, sealed.parent, digest)
         report["checks"].append("actual_project_existing_volume_network_mount_hash_strategy")
         advance_stage(report_path, report, "prove_read_only_mount")
-        containers = private.verify_synthetic_roles(manifest, private.inspect_project(contract))
+        containers = verify_synthetic_roles(manifest, private.inspect_project(contract))
         private.require(set(containers) == set(manifest["services"]) and len(containers) == 2,
                         "both application role containers must be verified")
         for container in containers.values():
