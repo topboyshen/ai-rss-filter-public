@@ -11,6 +11,13 @@ services:
 
   ai-filter-frontend:
     image: "${FRONTEND_IMAGE_REF:?set an immutable frontend image reference}"
+    # Share the main stack's explicit network so nginx can resolve and proxy
+    # the API service name, including after the API container is recreated.
+    depends_on:
+      ai-filter-api:
+        condition: service_healthy
+    networks:
+      - ai-net
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m

@@ -1,17 +1,38 @@
 <script setup lang="ts">
-import { computed } from "vue"
-import { useRoute } from "vue-router"
-import { externalEventDetailUrl, externalEventsListUrl } from "@/lib/events"
+import { computed, watch } from "vue"
+import { useRoute, useRouter } from "vue-router"
+import {
+  EVENT_TABS,
+  externalEventDetailUrl,
+  externalEventsListUrl,
+  normalizeEventsRouteQuery,
+} from "@/lib/events"
 
 const route = useRoute()
+const router = useRouter()
 const listUrl = externalEventsListUrl()
-const targetUrl = computed(() => {
-  const rawId = route.query.id
-  const eventId = typeof rawId === "string" && rawId.length > 0 ? rawId : null
-  const rawTab = route.query.tab
-  const tab = typeof rawTab === "string" ? rawTab : "overview"
-  return externalEventDetailUrl(eventId, tab) ?? listUrl
-})
+
+const normalizedQuery = computed(() => normalizeEventsRouteQuery(route.query as Record<string, unknown>))
+const eventId = computed(() => normalizedQuery.value.id ?? null)
+const rawTab = route.query.tab
+const tab = computed(() =>
+  typeof rawTab === "string" && (EVENT_TABS as readonly string[]).includes(rawTab)
+    ? rawTab
+    : "overview",
+)
+const targetUrl = computed(() => externalEventDetailUrl(eventId.value, tab.value) ?? listUrl)
+
+watch(
+  [() => route.name, () => route.fullPath, () => route.query],
+  () => {
+    if (route.name !== "events") return
+    const resolved = router.resolve({ name: "events", query: normalizedQuery.value })
+    if (route.fullPath !== resolved.fullPath) {
+      void router.replace({ name: "events", query: normalizedQuery.value })
+    }
+  },
+  { immediate: true },
+)
 </script>
 
 <template>

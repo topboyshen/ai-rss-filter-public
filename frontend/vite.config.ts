@@ -6,7 +6,17 @@ import tailwindcss from "@tailwindcss/vite"
 const srcPath = (relative: string) => fileURLToPath(new URL(relative, import.meta.url))
 
 export default defineConfig(({ mode }) => {
-  const mock = (process.env.VITE_DATA_SOURCE ?? (mode === "api" ? "api" : "mock")) !== "api"
+  const apiMode = mode === "api"
+  const requested = (process.env.VITE_DATA_SOURCE ?? "").trim().toLowerCase()
+  if (requested && requested !== "api" && requested !== "mock") {
+    throw new Error(`VITE_DATA_SOURCE=${requested} is unsupported; use api or mock.`)
+  }
+  if (requested && (requested === "api") !== apiMode) {
+    throw new Error(
+      `VITE_DATA_SOURCE=${requested} conflicts with Vite mode ${mode}; use --mode api for the release build and omit VITE_DATA_SOURCE for mock builds.`,
+    )
+  }
+  const mock = !apiMode
   const apiAliases = mock ? [] : [
     { find: "@/components/DemoBar.vue", replacement: srcPath("./src/stubs/NoopComponent.vue") },
     { find: "@/components/SourceDialog.vue", replacement: srcPath("./src/stubs/NoopComponent.vue") },
@@ -25,7 +35,11 @@ export default defineConfig(({ mode }) => {
     },
     server: { host: "127.0.0.1", port: 5173, strictPort: true },
     preview: { host: "127.0.0.1", port: 4173, strictPort: true },
-    build: { target: "es2022" },
+    build: {
+      outDir: apiMode ? "dist-api" : "dist-mock",
+      emptyOutDir: true,
+      target: "es2022",
+    },
     test: {
       environment: "happy-dom",
       include: ["tests/unit/**/*.test.ts"],

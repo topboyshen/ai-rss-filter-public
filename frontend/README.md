@@ -18,18 +18,22 @@ npm ci
 npm run typecheck
 npm run lint
 npm run test:unit
-npm run build:api             # 正式 API 构建（关闭 mock/样稿/合成场景）
-npm run verify:release-build  # 检查 dist 无合成标记且脚本同源
-npm run check:bundle          # 首屏 JS gzip 预算（含 /config.js 与 /theme-init.js）
-npm run build                 # mock 构建，用于浏览器回归
+npm run build:api             # 正式 API 构建 -> dist-api（关闭 mock/样稿/合成场景）
+npm run verify:release-build  # 检查 dist-api 无合成标记、同源脚本与 api 清单
+npm run check:bundle          # dist-api 首屏 JS gzip 预算（含 /config.js 与 /theme-init.js）
+npm run smoke:release         # 真实 dist-api 浏览器冒烟（合成同源 API/config）
+npm run build                 # mock 构建 -> dist-mock，用于四浏览器回归
 npx playwright install chromium firefox webkit   # 仅首次；测试环境需能启动浏览器
 npm run test:e2e
-npm run preview                                  # http://127.0.0.1:4173
+npm run preview                                  # dist-mock: http://127.0.0.1:4173
 ```
 
-`npm run build:api` / `npm run build` 均生成 `dist/` 与 `dist/build-info.json`（提交 SHA、分支、Node 版本、
-`package-lock.json` SHA-256、产物清单与聚合摘要）。正式构建在 `vite --mode api` 下把合成数据源、模拟会话、
-样稿组件和站内事件页替换为无操作桩或外链页，并用 `__AI_FILTER_MOCK__` 编译期常量移除 mock 分支。
+`npm run build:api` 写入 `dist-api/`，`npm run build` 写入 `dist-mock/`，两者互不覆盖；各自生成
+`build-info.json`（`mode`/`data_source`、提交 SHA、分支、Node 版本、`package-lock.json` SHA-256、产物清单与
+聚合摘要）。正式构建在 `vite --mode api` 下把合成数据源、模拟会话、样稿组件和站内事件页替换为无操作桩或外链页，
+并用 `__AI_FILTER_MOCK__` 编译期常量移除 mock 分支。数据源模式由 Vite mode 决定，外部 `VITE_DATA_SOURCE` 与
+mode 冲突时构建直接失败；Playwright 明确预览 `dist-mock`。清单不包含运行时配置 `config.js`：它是部署自有文件，
+构建时提供默认模板，发布后可按部署替换（详见 `deploy/frontend/README.md`）。
 
 ## 目录
 
@@ -49,7 +53,7 @@ frontend/
   tests/unit/           Vitest：契约、筛选、轮询、竞态、对比度、外部链接等
   tests/e2e/            Playwright：桌面与手机阅读流程、异常、布局
   tests/fixtures/home/  合成契约正反例 JSON
-  scripts/              构建信息、首屏 JS 体积检查、正式构建检查
+  scripts/              构建信息、首屏体积、正式构建检查、发布包浏览器冒烟
 ```
 
 部署样例（nginx 路由/CSP、灰度 Compose 覆盖、runtime `config.js`、静态发布与回退脚本）位于仓库根目录
@@ -91,6 +95,7 @@ frontend/
 - `window.__AI_FILTER_CONFIG__.footerLinks`：`[{ label, href }]`，用于保留现有备案链接，位于文档流末尾。
   链接只接受 `http(s)`，无配置时不渲染占位链接。
 - `/config.js` 是同源外部脚本，在 `index.html` 中先于主题初始化加载；默认文件不包含任何地址或密钥。
+  运行时配置不属于不可变构建摘要，发布后替换规则见 `deploy/frontend/README.md`。
 
 ## 关键行为
 
