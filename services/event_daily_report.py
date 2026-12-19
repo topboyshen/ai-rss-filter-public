@@ -1783,22 +1783,8 @@ def prepare_daily_report(
     return metadata, items, candidates, members
 
 
-def build_daily_report(
-    conn: sqlite3.Connection, day: date, now: int, *, block=None, page=1, workbench: bool = False,
-) -> dict[str, Any]:
-    """Aggregate one Beijing day from a read-only snapshot (no writes)."""
-    shown = CORRECTION_PREVIEW_LIMITS.get(block) if workbench else None
-    metadata, items, candidates, members = prepare_daily_report(
-        conn, day, now, workbench=workbench, shown=shown, page=page,
-    )
-    if shown is not None:
-        return metadata
-    blocks = _assemble_blocks(
-        items, metadata["data_state"], metadata["data_state_label"],
-        block_pages={block: page} if block else {},
-    )
-    blocks = _page_report_blocks(blocks, day.isoformat(), block)
-    _materialize_daily_blocks(conn, blocks, candidates, members, metadata["cutoff"])
+def fold_report_blocks(conn: sqlite3.Connection, blocks: list[dict[str, Any]]) -> tuple[int, int]:
+    """Apply display-level possible-same folding to each assembled report block."""
     possible_same_folded = 0
     try:
         event_possible_same_pairs = [
@@ -1818,6 +1804,26 @@ def build_daily_report(
         report_block["entries"] = folded_entries
         possible_same_folded += folded_n
         event_possible_same_folded += event_folded_n
+    return possible_same_folded, event_possible_same_folded
+
+
+def build_daily_report(
+    conn: sqlite3.Connection, day: date, now: int, *, block=None, page=1, workbench: bool = False,
+) -> dict[str, Any]:
+    """Aggregate one Beijing day from a read-only snapshot (no writes)."""
+    shown = CORRECTION_PREVIEW_LIMITS.get(block) if workbench else None
+    metadata, items, candidates, members = prepare_daily_report(
+        conn, day, now, workbench=workbench, shown=shown, page=page,
+    )
+    if shown is not None:
+        return metadata
+    blocks = _assemble_blocks(
+        items, metadata["data_state"], metadata["data_state_label"],
+        block_pages={block: page} if block else {},
+    )
+    blocks = _page_report_blocks(blocks, day.isoformat(), block)
+    _materialize_daily_blocks(conn, blocks, candidates, members, metadata["cutoff"])
+    possible_same_folded, event_possible_same_folded = fold_report_blocks(conn, blocks)
     return {
         **metadata,
         "blocks": blocks,

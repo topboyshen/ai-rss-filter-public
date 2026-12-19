@@ -19,8 +19,6 @@ from urllib.parse import urlencode
 import db.database as database
 from db.database import get_read_only_connection
 from services import event_daily_report as daily
-from services.event_possible_same_display import fold_event_possible_same_entries
-from services.event_possible_same_read import active_possible_same_pairs
 from services.event_radar_query import EventRadarQueryError, EventRadarUnavailableError
 from services.event_report_cache import SingleFlightReportCache
 from utils.report_paging import CORRECTION_PREVIEW_LIMITS, parse_weekly_paging
@@ -494,25 +492,7 @@ def _build_weekly_report(
     )
     blocks = _page_blocks(blocks, week_start.isoformat(), block)
     _materialize_blocks(conn, blocks, candidates, members, window["cutoff"], deadline)
-    possible_same_folded = 0
-    try:
-        event_possible_same_pairs = [
-            tuple(pair["event_ids"]) for pair in active_possible_same_pairs(conn)
-        ]
-    except sqlite3.Error:
-        event_possible_same_pairs = []
-    event_possible_same_folded = 0
-    for report_block in blocks:
-        folded_entries, folded_n = daily.fold_possible_same_report_entries(
-            list(report_block.get("entries") or []),
-        )
-        folded_entries, event_folded_n = fold_event_possible_same_entries(
-            folded_entries,
-            event_possible_same_pairs,
-        )
-        report_block["entries"] = folded_entries
-        possible_same_folded += folded_n
-        event_possible_same_folded += event_folded_n
+    possible_same_folded, event_possible_same_folded = daily.fold_report_blocks(conn, blocks)
     return {
         **_header(week_start, window, now),
         **({"workbench": summary} if workbench else {}),

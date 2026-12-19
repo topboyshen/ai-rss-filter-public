@@ -642,24 +642,30 @@ def _is_allowed_briefing_feed(feed_url):
     return feed_url in allowed
 
 
-def select_briefing_result(rows, articles_info, *, hours, min_score, limit, feed_url, use_llm):
-    local = local_briefing_from_articles(
-        articles_info,
-        hours=hours,
-        limit=limit,
-        cfg=_cfg(),
-    )
+def select_briefing_result(rows, articles_info=None, *, hours, min_score, limit, feed_url, use_llm):
+    def local_result():
+        nonlocal articles_info
+        if articles_info is None:
+            articles_info = articles_from_rows(rows)
+        return local_briefing_from_articles(
+            articles_info,
+            hours=hours,
+            limit=limit,
+            cfg=_cfg(),
+        )
+
     if not use_llm:
-        return local, "local"
+        return local_result(), "local"
     if not rows:
-        return local, "empty"
+        return local_result(), "empty"
     if feed_url and not _is_allowed_briefing_feed(feed_url):
         logger.warning("[Briefing] rejected unconfigured feed filter from LLM queue")
-        return local, "invalid-feed"
+        return local_result(), "invalid-feed"
     cache_name = _briefing_llm_cache_name(hours, min_score, limit, feed_url, rows)
     cached = _get_cached_briefing_llm(cache_name)
     if cached is not None:
         return cached, "hit"
+    local = local_result()
     outcome = _queue_briefing_llm_refresh(hours, min_score, limit, feed_url, rows)
     return local, outcome
 
@@ -702,15 +708,15 @@ def _run_briefing_refresh_admitted(task):
         feed_url=feed_url or None,
         overfetch=True,
     )
+    cache_name = _briefing_llm_cache_name(hours, min_score, limit, feed_url, rows)
+    if _get_cached_briefing_llm(cache_name) is not None:
+        return True
     articles = articles_from_rows(rows)
     enriched, assembly_audit = _prepare_briefing_candidates(
         articles,
         limit=limit,
         cfg=cfg,
     )
-    cache_name = _briefing_llm_cache_name(hours, min_score, limit, feed_url, rows)
-    if _get_cached_briefing_llm(cache_name) is not None:
-        return True
     result = aggregate_themes(
         enriched,
         scorer=Scorer(),
@@ -743,10 +749,9 @@ def render_briefing_card(*, hours, min_score, limit, feed_url, use_llm) -> tuple
         feed_url=feed_url or None,
         overfetch=True,
     )
-    articles_info = articles_from_rows(rows)
     briefing, refresh_state = select_briefing_result(
         rows,
-        articles_info,
+        None,
         hours=hours,
         min_score=min_score,
         limit=limit,
