@@ -288,3 +288,23 @@ def test_missing_wal_sidecar_refuses_before_readonly_sqlite_can_create_it(receiv
 def test_raw_freeze_helper_requires_actual_lock_descriptors(receiver):  # noqa: F811
     with pytest.raises(Exception, match="live receiver lock"):
         joint._finish_freeze_held(receiver.fence, {}, True)
+
+
+@pytest.mark.parametrize("receiver", ["open"], indirect=True)
+def test_joint_inventory_binds_optional_archive_watermark_and_rejects_invalid(receiver, combined):  # noqa: F811
+    controller, reader, _ = combined
+    with pytest.raises(Exception):
+        joint.JointDrainController(
+            controller.sender, controller.receiver,
+            {**controller.plan, "archive_watermark": {"present": "not-a-bool"}},
+            receiver.root / "bad-watermark")
+    plan = {**controller.plan, "archive_watermark": {"present": False}}
+    bounded = joint.JointDrainController(controller.sender, controller.receiver, plan,
+                                         receiver.root / "watermarked-joint")
+    bounded.transfer_originals()
+    clear(reader)
+    bounded.freeze_sender()
+    run_one(receiver)
+    result = bounded.freeze_receiver()
+    assert result["inventory"]["storage_drained"] is True
+    assert result["receipt"]["phase"] == "frozen"

@@ -99,14 +99,18 @@ class JointDrainController:
         self.sender, self.receiver = sender, receiver
         self.plan = gate._parsed(encoded(plan))
         self.root = disk.directory(evidence_root, create=True)
-        require(set(plan) == {"schema", "scope", "sender_plan_sha256", "receiver_plan_sha256", "operations",
-                              "transfer_policy", "inventory", "locks", "source_sha256"}
+        require(set(plan) <= {"schema", "scope", "sender_plan_sha256", "receiver_plan_sha256", "operations",
+                              "transfer_policy", "inventory", "locks", "source_sha256", "archive_watermark"}
+                and {"schema", "scope", "sender_plan_sha256", "receiver_plan_sha256", "operations",
+                     "transfer_policy", "inventory", "locks", "source_sha256"} <= set(plan)
                 and plan["schema"] == 1 and type(plan["schema"]) is int
                 and plan["scope"] == "instrumented_joint_drain_only"
                 and plan["sender_plan_sha256"] == sender.plan_sha256
                 and plan["receiver_plan_sha256"] == receiver.plan_sha256
                 and plan["source_sha256"] == sources(), "exact source-bound joint plan required")
         ops, policy = plan["operations"], plan["transfer_policy"]
+        if "archive_watermark" in plan:
+            inventory._archive_watermark(plan["archive_watermark"])
         require(isinstance(ops, dict) and set(ops) == OPERATIONS and len(set(ops.values())) == len(OPERATIONS)
                 and all(isinstance(v, str) and gate.HEX64.fullmatch(v) for v in ops.values()), "distinct exact joint operations required")
         require(isinstance(policy, dict) and set(policy) == POLICY and policy["source_sha256"] == transfer.sources(), "fixed transfer policy required")
@@ -327,7 +331,8 @@ class JointDrainController:
             pg = stack.enter_context(self.sender.postgres.locked(self.plan["operations"]["sender_freeze"], self.sender.plan["binding"]["manifest"]))
             return pg.snapshot
         sidecars = _sqlite_boundary(self.plan["inventory"]["database"])
-        with inventory.locked_inventory(self.plan["inventory"], postgres=sample_sender) as observed:
+        with inventory.locked_inventory(self.plan["inventory"], postgres=sample_sender,
+                                        archive_watermark=self.plan.get("archive_watermark")) as observed:
             require(observed["storage_drained"] and not observed["blockers"], "receiver storage not independently drained; consumers remain enabled")
             pg.check()
             self._check(window=not attempted)

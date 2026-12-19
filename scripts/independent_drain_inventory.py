@@ -462,23 +462,36 @@ def _archive_watermark(watermark):
         return None
     require(isinstance(watermark, dict) and watermark, "invalid archive watermark")
     allowed = {"present", "expected_present", "objects", "tombstones", "archive_bytes",
-               "database_sha256", "sha256", "marker_sha256", "database_identity"}
+               "database_sha256", "sha256", "marker_sha256", "database_identity",
+               "required_delivery_ids", "required_task_digests", "delivery_ids", "task_digests"}
     require(set(watermark) <= allowed, "invalid archive watermark fields")
     numeric = {}
     for key in ("objects", "tombstones", "archive_bytes"):
         if key in watermark:
             require(type(watermark[key]) is int and watermark[key] >= 0, "invalid archive watermark count")
             numeric[key] = watermark[key]
+    required = {}
+    for source in ("required_delivery_ids", "delivery_ids", "required_task_digests", "task_digests"):
+        if source in watermark:
+            values = watermark[source]
+            require(isinstance(values, (list, tuple, set)) and len(values) <= MAX_ARCHIVE_RECORDS
+                    and all(isinstance(item, str) and HEX.fullmatch(item) for item in values)
+                    and len(set(values)) == len(values), "invalid archive watermark required identities")
+            target = "delivery_ids" if "delivery" in source else "task_digests"
+            required.setdefault(target, set()).update(values)
     present = watermark.get("present", watermark.get("expected_present"))
     if present is not None:
         require(isinstance(present, bool), "invalid archive watermark presence")
     return {"present": present, "numeric": numeric,
             "digests": {key: watermark[key] for key in ("database_sha256", "sha256", "marker_sha256")
                         if key in watermark},
-            "identity": watermark.get("database_identity")}
+            "identity": watermark.get("database_identity"),
+            "required_delivery_ids": required.get("delivery_ids", set()),
+            "required_task_digests": required.get("task_digests", set())}
 
 
-def _check_archive_watermark(watermark, summary, *, database_identity=None, database_sha256=None):
+def _check_archive_watermark(watermark, summary, *, database_identity=None, database_sha256=None,
+                             identities=None):
     wm = _archive_watermark(watermark)
     if wm is None:
         return
@@ -488,9 +501,14 @@ def _check_archive_watermark(watermark, summary, *, database_identity=None, data
     if wm["present"] is False and present:
         raise InventoryError("receipt archive unexpectedly present")
     if not present:
-        if any(wm["numeric"].values()) or wm["digests"] or wm["identity"] is not None:
+        if (any(wm["numeric"].values()) or wm["digests"] or wm["identity"] is not None
+                or wm["required_delivery_ids"] or wm["required_task_digests"]):
             raise InventoryError("receipt archive missing despite trusted watermark")
         return
+    if identities is not None:
+        require(wm["required_delivery_ids"] <= identities.get("delivery_ids", set())
+                and wm["required_task_digests"] <= identities.get("task_digests", set()),
+                "receipt archive lost records present in trusted watermark")
     for key, floor in wm["numeric"].items():
         actual = summary.get(key)
         if actual is None and key == "archive_bytes":
@@ -552,7 +570,7 @@ def _archive(reader, spool, *, watermark=None):
               "archive_bytes": before.st_size,
               "database_identity": {"device": before.st_dev, "inode": before.st_ino, "uid": before.st_uid}}
     _check_archive_watermark(watermark, result, database_identity=result["database_identity"],
-                             database_sha256=database_sha256)
+                             database_sha256=database_sha256, identities=identities)
     reader.archive_ids = identities
     return result
 

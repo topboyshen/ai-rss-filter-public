@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
+import tarfile
 from pathlib import Path
 import subprocess
 import sys
@@ -189,17 +191,66 @@ def test_signed_legacy_delivery_queue_restart_duplicate_and_candidate_negative(
     assert list(spool.glob("*.json")) == []
 
 
+BASE_SHA = "2575e188dab20db112223790076bb5edd5c5250e"
+
+
+def _extract_baseline_source(tmp_path):
+    """Materialize the real public baseline from this checkout's Git history."""
+    root = Path(__file__).resolve().parents[1]
+    archive = subprocess.run(["git", "-C", str(root), "archive", BASE_SHA],
+                             capture_output=True, check=True, timeout=60)
+    destination = tmp_path / "baseline-2575e18"
+    destination.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as bundle:
+        for member in bundle.getmembers():
+            target = (destination / member.name).resolve()
+            assert target.is_relative_to(destination.resolve()), "unsafe baseline archive member"
+        bundle.extractall(destination)
+    return destination
+
+
 def _run_worker(env, *args, expect=0):
     script = Path(__file__).with_name("cross_version_worker.py")
+    cwd = Path(env.get("AI_FILTER_SOURCE_ROOT", Path(__file__).resolve().parents[1]))
     result = subprocess.run([sys.executable, "-B", str(script), *args],
-                            cwd=Path(__file__).resolve().parents[1], env=env,
+                            cwd=cwd, env=env,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == expect, (result.returncode, result.stdout, result.stderr)
     return result.stdout.strip()
 
 
+
+def _baseline_write_and_candidate_recover(tmp_path, baseline_env, env, old_entries,
+                                          scores, notifications, queued_files, inflight_files, inspect):
+    old_body = _payload(old_entries)
+    old_delivery = hashlib.sha256(old_body).hexdigest()
+    # Real 2575e18 baseline app writes the accepted receipt and pending queue.
+    first_path = tmp_path / "first.json"
+    first_path.write_bytes(old_body)
+    first = json.loads(_run_worker(baseline_env, "ingest", str(first_path)))
+    assert first["status_code"] == 202 and first["json"]["status"] == "received"
+    assert first["delivery_id"] == old_delivery
+    assert len(queued_files()) == 1 and scores() == 0 and notifications() == 0
+    observed = inspect()
+    assert observed["pending"] == 1
+    accepted = [row for row in observed["receipts"] if row["delivery_id"] == old_delivery]
+    assert len(accepted) == 1 and accepted[0]["status"] == "accepted"
+    # Baseline process claims and exits abruptly; candidate process takes over.
+    _run_worker(baseline_env, "claim_crash", "60", expect=9)
+    assert len(inflight_files()) == 1 and scores() == 0
+    _run_worker(env, "complete", "10000")
+    observed = inspect()
+    assert observed["pending"] == observed["inflight"] == observed["dead_letter"] == 0
+    completed = [row for row in observed["receipts"] if row["delivery_id"] == old_delivery]
+    assert len(completed) == 1 and completed[0]["status"] == "completed"
+    assert len(observed["receipts"]) == 1
+    assert scores() == 2
+    return old_delivery
+
+
 def test_baseline_process_ingest_and_candidate_process_takeover_with_interruptions(tmp_path, cfg):  # noqa: F811
     from db import database
+    baseline_source = _extract_baseline_source(tmp_path)
     db_path = str(database.DB_PATH)
     spool = tmp_path / "spool"
     spool.mkdir(mode=0o700)
@@ -212,6 +263,7 @@ def test_baseline_process_ingest_and_candidate_process_takeover_with_interruptio
         "MINIFLUX_WEBHOOK_SECRET": SECRET, "WEBHOOK_SPOOL_DIR": str(spool),
         "SCORE_LOG": str(score_log), "NOTIFY_LOG": str(notify_log), "FEED_URL": FEED,
     }
+    baseline_env = {**env, "AI_FILTER_SOURCE_ROOT": str(baseline_source)}
     def scores():
         return len(score_log.read_text().splitlines()) if score_log.exists() else 0
     def notifications():
@@ -230,18 +282,8 @@ def test_baseline_process_ingest_and_candidate_process_takeover_with_interruptio
         return json.loads(_run_worker(env, "inspect"))
 
     old_entries = _legacy_entries()
-    first, first_path = ingest(old_entries, "first")
-    assert first["status_code"] == 202 and first["json"]["status"] == "received"
-    assert len(queued_files()) == 1 and scores() == 0 and notifications() == 0
-
-    # Baseline process claims and exits abruptly before processing; candidate process takes over.
-    _run_worker(env, "claim_crash", "60", expect=9)
-    assert len(inflight_files()) == 1 and scores() == 0
-    _run_worker(env, "complete")
-    observed = inspect()
-    assert observed["pending"] == observed["inflight"] == observed["dead_letter"] == 0
-    assert len(observed["receipts"]) == 1 and observed["receipts"][0]["status"] == "completed"
-    assert scores() == 2
+    _baseline_write_and_candidate_recover(tmp_path, baseline_env, env, old_entries,
+                                           scores, notifications, queued_files, inflight_files, inspect)
     baseline = _counts()
     assert baseline["news_cache"] == baseline["events"] == 2
     assert len(_cache_rows()) == len(_evidence_rows()) == 2

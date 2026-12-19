@@ -55,15 +55,15 @@ def storage(tmp_path):
     return {"spool": spool, "journal": journal, "db": db, "spec": spec, "store": store}
 
 
-def _real_archive(storage, *, aliases=0, cleanup=False, mutate=None):
+def _real_archive(storage, *, aliases=0, cleanup=False, mutate=None, tag=b""):
     spool = storage["spool"]
     store = receipt_module.ReceiptStore(spool)
     task = {"feed_url": "https://example.invalid/archive", "entries": [{"id": 7}]}
-    primary, _ = store.accept(b"archive-primary-body", task, strategy="archive", revision="r1",
+    primary, _ = store.accept(tag + b"archive-primary-body", task, strategy="archive", revision="r1",
                               accepted_at=100.0)
     alias_records = []
     for index in range(aliases):
-        alias, _ = store.accept(f"archive-alias-{index}".encode(), task,
+        alias, _ = store.accept(f"archive-alias-{index}".encode() + tag, task,
                                 strategy="archive", revision="r1", accepted_at=100.0)
         alias_records.append(alias)
     store.update_status(primary["delivery_id"], status="completed", completion={
@@ -392,3 +392,25 @@ def test_archive_decompression_budget_is_cumulative_and_bounded(storage, monkeyp
     monkeypatch.setattr(drain, "MAX_ARCHIVE_DECOMPRESSED_BYTES", 8)
     with pytest.raises(drain.InventoryError, match="decompression budget"):
         _sample(storage)
+
+
+def test_archive_watermark_rejects_growth_that_loses_required_old_records(storage):
+    root, marker, database = _archive(storage, aliases=1)
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            "SELECT delivery_id,task_digest FROM tombstones ORDER BY delivery_id").fetchall()
+    assert len(rows) == 2
+    required = {"present": True, "objects": 1, "tombstones": 1,
+                "required_delivery_ids": [rows[0][0]]}
+    # Rebuild an archive whose counts grew but the required old record identity vanished.
+    import shutil
+    shutil.rmtree(root)
+    marker.unlink()
+    _real_archive(storage, aliases=2, tag=b"new-")
+    database = root / "receipts.sqlite3"
+    assert _sample(storage, archive_watermark={"present": True, "objects": 3})
+    with pytest.raises(drain.InventoryError, match="lost records"):
+        _sample(storage, archive_watermark=required)
+    with pytest.raises(drain.InventoryError, match="lost records"):
+        _sample(storage, archive_watermark={**required,
+                                            "required_task_digests": [hashlib.sha256(b"absent").hexdigest()]})

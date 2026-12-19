@@ -14,9 +14,10 @@ import sys
 import time
 from types import SimpleNamespace
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+ROOT = Path(os.environ.get("AI_FILTER_SOURCE_ROOT") or Path(__file__).resolve().parents[1]).resolve()
+if str(ROOT) in sys.path:
+    sys.path.remove(str(ROOT))
+sys.path.insert(0, str(ROOT))
 
 from core import processor  # noqa: E402
 from db import database  # noqa: E402
