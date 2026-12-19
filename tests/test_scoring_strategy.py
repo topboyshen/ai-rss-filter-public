@@ -26,6 +26,19 @@ from utils.helpers import FeedEntry, strategy_cache_key
 config_module = importlib.import_module("core.config")
 
 
+def _asset_mapping(mapped_theme):
+    """Return a fresh synthetic asset mapping for each caller."""
+    return {
+        "mapped_theme": mapped_theme,
+        "backtest_symbol": None,
+        "mapping_confidence": 0.0,
+        "mapping_relevance": 0.0,
+        "expected_gap": None,
+        "security_candidates": [],
+        "market_references": [],
+    }
+
+
 def test_fast_pass_require_and_exclude():
     cfg = {
         "fast_pass": {
@@ -548,15 +561,7 @@ def test_safe_neutral_cache_cannot_be_laundered_into_similarity_export(
         "公司日常经营信息更新",
         "https://example.com/new-independent-score",
     )
-    mapping = {
-        "mapped_theme": "公司经营",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("公司经营")
     with patch("core.processor.map_article_to_assets", return_value=mapping):
         result, reason = process_entry(
             entry,
@@ -786,15 +791,7 @@ def test_process_entry_rescores_instead_of_copying_polluted_similarity(
         "流动性改善",
         "看多",
     )
-    mapping = {
-        "mapped_theme": "宏观政策",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("宏观政策")
 
     with (
         patch("core.processor.DB.get_cached_entry", return_value=None),
@@ -824,15 +821,7 @@ def test_process_entry_labels_local_fallback_instead_of_llm_success(
         (4.2, "本地规则", "本地规则评分", "⚖️"),
         backend_name="fallback_local",
     )
-    mapping = {
-        "mapped_theme": "本地规则",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("本地规则")
 
     with (
         patch("core.processor.DB.get_cached_entry", return_value=None),
@@ -899,15 +888,7 @@ def test_safe_neutral_resolution_freezes_same_cache_and_ledger_path(
         "央行发布日常市场信息",
         f"https://example.com/{expected_path}",
     )
-    mapping = {
-        "mapped_theme": "其他",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("其他")
 
     with (
         patch("core.processor.DB.get_cached_entry", return_value=None),
@@ -986,15 +967,7 @@ def test_safe_neutral_skips_stage_laundering_hints_and_time_weight(
         "流动性改善利好权益资产",
         "看多",
     )
-    mapping = {
-        "mapped_theme": "其他",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("其他")
     monkeypatch.setattr(
         "core.processor._match_fast_pass",
         lambda *_args, **_kwargs: (
@@ -1060,15 +1033,7 @@ def test_safe_neutral_is_never_emitted_or_counted_at_low_threshold(
         "公司发布日常经营信息",
         "https://example.com/low-threshold-safe-neutral",
     )
-    mapping = {
-        "mapped_theme": "其他",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("其他")
 
     with (
         patch("core.processor.DB.get_cached_entry", return_value=None),
@@ -1150,15 +1115,7 @@ def test_empty_semantic_resolution_keeps_existing_stage2_path(
         "央行发布流动性安排",
         "https://example.com/unchanged-stage2-path",
     )
-    mapping = {
-        "mapped_theme": "宏观政策",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("宏观政策")
 
     with (
         patch("core.processor.DB.get_cached_entry", return_value=None),
@@ -1282,15 +1239,7 @@ def test_explicit_quality_repair_passed_path_preserves_identity_and_summary():
     scorer = _quality_gate_scorer(
         (8.0, "宏观政策", "流动性改善利好权益资产", "📈")
     )
-    mapping = {
-        "mapped_theme": "宏观政策",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("宏观政策")
     with (
         patch("core.processor.DB.get_cached_entry", return_value=_quarantined_cache_row()),
         patch("core.processor.DB.record_score"),
@@ -1333,15 +1282,7 @@ def test_explicit_quality_repair_skips_summary_model_under_production_config():
     scorer.summarize.side_effect = AssertionError(
         "quality repair must not regenerate the frozen summary"
     )
-    mapping = {
-        "mapped_theme": "宏观政策",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("宏观政策")
     cfg = _explicit_quality_repair_cfg()
     cfg.update({"generate_summary": True, "summary_min_score": 7.0})
 
@@ -1379,15 +1320,7 @@ def test_explicit_quality_repair_filtered_path_uses_atomic_cache_when_reject_cac
     scorer = _quality_gate_scorer(
         (4.0, "宏观政策", "影响有限但输出已修复", "⚖️")
     )
-    mapping = {
-        "mapped_theme": "宏观政策",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("宏观政策")
     with (
         patch("core.processor.DB.get_cached_entry", return_value=_quarantined_cache_row()),
         patch("core.processor.DB.record_score"),
@@ -1435,15 +1368,7 @@ def test_explicit_quality_repair_similarity_path_keeps_copy_semantics():
         "流动性改善利好权益资产",
         "看多",
     )
-    mapping = {
-        "mapped_theme": "宏观政策",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("宏观政策")
     with (
         patch("core.processor.DB.get_cached_entry", return_value=_quarantined_cache_row()),
         patch(
@@ -1614,15 +1539,7 @@ def test_concurrent_process_entries_keep_per_call_model_provenance(
         FeedEntry("concurrent A macro signal", "https://example.com/concurrent-a"),
         FeedEntry("concurrent B macro signal", "https://example.com/concurrent-b"),
     ]
-    mapping = {
-        "mapped_theme": "macro",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("macro")
 
     def run(entry):
         return process_entry(
@@ -1679,15 +1596,7 @@ def test_fast_pass_hint_records_bounded_tag_without_undefined_tier(
         (8.0, "宏观政策", "流动性改善利好权益资产", "📈"),
         backend_name="model-a",
     )
-    mapping = {
-        "mapped_theme": "宏观政策",
-        "backtest_symbol": None,
-        "mapping_confidence": 0.0,
-        "mapping_relevance": 0.0,
-        "expected_gap": None,
-        "security_candidates": [],
-        "market_references": [],
-    }
+    mapping = _asset_mapping("宏观政策")
     metrics = MagicMock()
 
     with (

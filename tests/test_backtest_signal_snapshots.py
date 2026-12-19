@@ -1196,10 +1196,9 @@ def test_safe_neutral_ledger_does_not_hide_substantive_legacy_population():
     assert stats["cohort_history"]["current_scored_signals"] == 0
 
 
-def test_cross_feed_cache_hit_atomically_upgrades_first_actionable_selection():
+def _prepare_cross_feed_cache_hit(link):
     database.init_db()
     now = int(datetime.now(TZ).timestamp())
-    link = "https://example.com/cross-feed"
     snapshot = _signal(
         link,
         available_at=now - 60,
@@ -1237,7 +1236,11 @@ def test_cross_feed_cache_hit_atomically_upgrades_first_actionable_selection():
             },
         ],
     }
-    entry = FeedEntry("算力订单增长", link)
+    return snapshot, cfg, FeedEntry("算力订单增长", link)
+
+
+def test_cross_feed_cache_hit_atomically_upgrades_first_actionable_selection():
+    snapshot, cfg, entry = _prepare_cross_feed_cache_hit("https://example.com/cross-feed")
 
     result, reason = process_entry(entry, [], "prompt", cfg, feed_url="feed-b")
 
@@ -1255,53 +1258,16 @@ def test_cross_feed_cache_hit_atomically_upgrades_first_actionable_selection():
     assert rows[0]["available_at"] > snapshot["available_at"]
     assert database.get_backtest_signal_stats("strategy-v1")["revision_count"] == 2
     # Repeated cache hits are idempotent instead of alternating feed-policy rows.
-    process_entry(FeedEntry("算力订单增长", link), [], "prompt", cfg, feed_url="feed-b")
+    process_entry(FeedEntry("算力订单增长", entry.link), [], "prompt", cfg, feed_url="feed-b")
     assert database.get_backtest_signal_stats("strategy-v1")["revision_count"] == 2
 
 
 def test_cross_feed_cache_hit_fails_closed_when_selection_revision_cannot_commit(
     monkeypatch,
 ):
-    database.init_db()
-    now = int(datetime.now(TZ).timestamp())
-    link = "https://example.com/cross-feed-write-failure"
-    snapshot = _signal(
-        link,
-        available_at=now - 60,
-        score=7.5,
-        selected=False,
-        aggregation_threshold=8.0,
+    _snapshot, cfg, entry = _prepare_cross_feed_cache_hit(
+        "https://example.com/cross-feed-write-failure",
     )
-    database.set_cached_entry(
-        link,
-        "[⭐7.5 📈 AI算力] 算力订单增长 💡需求改善",
-        "算力订单增长",
-        7.5,
-        "AI算力",
-        "需求改善",
-        feed_url="feed-a",
-        score_path="stage2",
-        strategy_version="strategy-v1",
-        direction="看多",
-        backtest_signal=snapshot,
-    )
-    cfg = {
-        "_blacklist_re": re.compile(r"$^"),
-        "threshold": {"pass": 7.0, "notify": 9.0, "similarity": 0.8},
-        "scoring_strategy_version": "strategy-v1",
-        "feeds": [
-            {
-                "url": "feed-a",
-                "pass_threshold": 8.0,
-                "aggregation_threshold": 8.0,
-            },
-            {
-                "url": "feed-b",
-                "pass_threshold": 7.0,
-                "aggregation_threshold": 7.0,
-            },
-        ],
-    }
     monkeypatch.setattr(
         database.DB,
         "update_cached_entry_origin",
@@ -1309,13 +1275,7 @@ def test_cross_feed_cache_hit_fails_closed_when_selection_revision_cannot_commit
     )
 
     with pytest.raises(OSError, match="disk full"):
-        process_entry(
-            FeedEntry("算力订单增长", link),
-            [],
-            "prompt",
-            cfg,
-            feed_url="feed-b",
-        )
+        process_entry(entry, [], "prompt", cfg, feed_url="feed-b")
 
     rows = database.get_backtest_signals(
         cutoff=0,
