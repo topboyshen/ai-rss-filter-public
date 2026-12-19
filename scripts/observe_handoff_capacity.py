@@ -148,6 +148,7 @@ def sample_receiver(spool, expected, *, seconds=3):
 def _receiver_locked(spool, expected, deadline, count, total, *, audit=None):
     directory = spool / "receipts"
     records, states, aliases, reserved = {}, {key: 0 for key in ("accepted", "completed", "terminal")}, {}, 0
+    accepted_primaries = set()
     for path in _files(directory, deadline, count, audit):
         if path.name in {"tasks", "alias-intents"}:
             receipt._private_directory(path)
@@ -158,6 +159,8 @@ def _receiver_locked(spool, expected, deadline, count, total, *, audit=None):
         reserved += record["_reserved_bytes"]
         require(reserved <= CAPACITY_BYTES, "receiver hard byte limit exceeded")
         states[record["status"]] += 1
+        if record["status"] == "accepted" and record["primary_delivery_id"] == key:
+            accepted_primaries.add(key)
         records[key] = {field: record[field] for field in (
             "delivery_id", "task_digest", "primary_delivery_id", "accepted_strategy", "accepted_revision")}
         if record.get("alias_intent_schema") == 1:
@@ -186,6 +189,7 @@ def _receiver_locked(spool, expected, deadline, count, total, *, audit=None):
         audit.receiver_task_digests = {row["task_digest"] for row in records.values()}
         audit.receiver_primary_ids = {key for key, row in records.items()
                                       if key == row["primary_delivery_id"]}
+        audit.receiver_accepted_primary_ids = accepted_primaries
     free = os.statvfs(spool)
     return {"records": len(records), "reserved_bytes": reserved, "states": states,
             "physical_free_bytes": free.f_bavail * free.f_frsize,

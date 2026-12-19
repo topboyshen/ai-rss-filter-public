@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import zlib
 
 import pytest
 
@@ -124,8 +125,8 @@ def _synthetic_archive(storage, *, payload=b"primary-payload"):
     return root, marker, database
 
 
-def _sample(storage, postgres=None):
-    with drain.locked_inventory(storage["spec"], postgres=postgres or _sender) as value:
+def _sample(storage, postgres=None, **kwargs):
+    with drain.locked_inventory(storage["spec"], postgres=postgres or _sender, **kwargs) as value:
         return value
 
 
@@ -292,4 +293,102 @@ def test_continuation_checker_and_independent_inventory_agree_on_real_and_corrup
     with pytest.raises(ValueError, match="archive"):
         cutover.inspect_spool(storage["spool"])
     with pytest.raises(drain.InventoryError):
+        _sample(storage)
+
+
+def test_completed_primary_with_accepted_alias_consistent_before_and_after_archive(storage):
+    from scripts import check_continuation_cutover as cutover
+    spool = storage["spool"]
+    store = receipt_module.ReceiptStore(spool)
+    task = {"feed_url": "https://example.invalid/alias", "entries": [{"id": 21}]}
+    primary, _ = store.accept(b"alias-primary-body", task, strategy="alias", revision="r1", accepted_at=100.0)
+    alias, _ = store.accept(b"alias-secondary-body", task, strategy="alias", revision="r1", accepted_at=100.0)
+    store.update_status(primary["delivery_id"], status="completed", completion={
+        "task_digest": primary["task_digest"], "terminal_count": 0, "entry_count": 1,
+        "next_entry_index": 1, "finished_at": 100.0})
+    before_inv = cutover.inspect_spool(spool)
+    before_sample = _sample(storage)
+    assert before_sample["storage_drained"] is True
+    assert "uncompleted_receipts" not in before_sample["blockers"]
+    assert before_inv["ok"] is True and before_inv["accepted"] == 0
+    archive = archive_module.Archive(store)
+    previous = os.environ.get("WEBHOOK_RECEIPT_ARCHIVE")
+    os.environ["WEBHOOK_RECEIPT_ARCHIVE"] = "1"
+    try:
+        archive.initialize()
+        archive.migrate([[primary["delivery_id"], alias["delivery_id"]]])
+    finally:
+        if previous is None:
+            os.environ.pop("WEBHOOK_RECEIPT_ARCHIVE", None)
+        else:
+            os.environ["WEBHOOK_RECEIPT_ARCHIVE"] = previous
+    after_inv = cutover.inspect_spool(spool)
+    assert after_inv["ok"] is True
+    with drain.locked_inventory(storage["spec"], postgres=_sender) as sampled:
+        assert sampled["storage_drained"] is True
+        assert sampled["archive"]["aliases"] == 1
+
+
+def test_archive_watermark_detects_dual_loss_old_snapshot_and_same_count_replacement(storage):
+    root, marker, database = _archive(storage, aliases=1)
+    archive = _sample(storage)["archive"]
+    watermark = {"present": True, "objects": 2, "tombstones": 2,
+                 "database_sha256": archive["database_sha256"],
+                 "database_identity": archive["database_identity"]}
+    assert _sample(storage, archive_watermark=watermark)["storage_drained"] is True
+    with pytest.raises(drain.InventoryError, match="watermark"):
+        _sample(storage, archive_watermark={**watermark, "tombstones": 3})
+    with pytest.raises(drain.InventoryError, match="same-count replacement"):
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            raw = connection.execute("SELECT payload FROM objects ORDER BY delivery_id LIMIT 1").fetchone()[0]
+            # Recompress the identical canonical record with another valid zlib stream.
+            decoded = zlib.decompress(raw)
+            replacement = zlib.compress(decoded, 1)
+            assert replacement != raw
+            connection.execute("UPDATE objects SET payload=? WHERE payload=?", (replacement, raw))
+            connection.commit()
+        os.chmod(database, 0o600)
+        _sample(storage, archive_watermark=watermark)
+    with pytest.raises(drain.InventoryError, match="missing"):
+        import shutil
+        shutil.rmtree(root)
+        marker.unlink()
+        _sample(storage, archive_watermark={"present": True, "tombstones": 2})
+
+
+def test_archive_missing_unique_index_and_wal_abnormal_database_are_zero_write(storage):
+    root, marker, database = _archive(storage)
+    before = {p.name: (p.stat().st_ino, hashlib.sha256(p.read_bytes()).hexdigest()) for p in root.iterdir()}
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        connection.execute("DROP INDEX object_task")
+        connection.commit()
+    os.chmod(database, 0o600)
+    before = {p.name: (p.stat().st_ino, hashlib.sha256(p.read_bytes()).hexdigest()) for p in root.iterdir()}
+    with pytest.raises(drain.InventoryError, match="unique index"):
+        _sample(storage)
+    after = {p.name: (p.stat().st_ino, hashlib.sha256(p.read_bytes()).hexdigest()) for p in root.iterdir()}
+    assert after == before
+    # Rebuild the real archive, then set WAL mode and verify no SQLite open/writes occur.
+    storage2 = storage
+    import shutil
+    shutil.rmtree(root)
+    marker.unlink()
+    _real_archive(storage2)
+    database = root / "receipts.sqlite3"
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.commit()
+    os.chmod(database, 0o600)
+    before = {p.name: (p.stat().st_ino, hashlib.sha256(p.read_bytes()).hexdigest()) for p in root.iterdir()}
+    with pytest.raises(drain.InventoryError):
+        _sample(storage)
+    after = {p.name: (p.stat().st_ino, hashlib.sha256(p.read_bytes()).hexdigest()) for p in root.iterdir()}
+    assert after == before
+
+
+def test_archive_decompression_budget_is_cumulative_and_bounded(storage, monkeypatch):
+    _archive(storage, aliases=2)
+    monkeypatch.setattr(drain, "MAX_ARCHIVE_DECOMPRESSED_BYTES", 8)
+    with pytest.raises(drain.InventoryError, match="decompression budget"):
         _sample(storage)

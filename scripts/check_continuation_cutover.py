@@ -172,7 +172,7 @@ def _inspect_receipts(directory: Path, counts: dict):
     return delivery_ids, task_digests
 
 
-def inspect_spool(directory: Path) -> dict:
+def inspect_spool(directory: Path, *, archive_watermark=None) -> dict:
     """Block all work, including old envelopes with no receipt or strategy."""
     if directory.absolute() != directory.resolve(strict=True):
         raise ValueError("use the physical spool directory")
@@ -196,7 +196,7 @@ def inspect_spool(directory: Path) -> dict:
     delivery_ids, task_digests = _inspect_receipts(directory / "receipts", counts)
     reader = inventory.Reader(5)
     try:
-        archive = inventory._archive(reader, directory)
+        archive = inventory._archive(reader, directory, watermark=archive_watermark)
         reader.verify_unchanged()
     except inventory.InventoryError as exc:
         raise ValueError("receipt archive inventory invalid") from exc
@@ -221,13 +221,17 @@ def main(argv=None) -> int:
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--spool-directory", type=Path, help="also require an idle physical WEBHOOK_SPOOL_DIR")
     parser.add_argument("--target-limit", type=int, default=store.MAX_RECORDS)
+    parser.add_argument("--archive-watermark", type=Path)
     args = parser.parse_args(argv)
     try:
         result = inspect_journal(args.directory, args.target_limit)
         if args.spool_directory is not None:
             if args.directory.samefile(args.spool_directory):
                 raise ValueError("journal and spool must be distinct")
-            result["spool"] = inspect_spool(args.spool_directory)
+            watermark = None
+            if args.archive_watermark is not None:
+                watermark = json.loads(args.archive_watermark.read_bytes())
+            result["spool"] = inspect_spool(args.spool_directory, archive_watermark=watermark)
             result["blockers"].extend(result["spool"]["blockers"])
             result["ok"] = not result["blockers"]
     except (OSError, ValueError, RuntimeError, TypeError, OverflowError, receipts.ReceiptError) as exc:

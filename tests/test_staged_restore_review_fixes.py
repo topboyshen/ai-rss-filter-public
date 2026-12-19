@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -30,7 +32,7 @@ def _controls(tmp_path, monkeypatch):
         "CAP_CONFIG": tmp_path / "cap-config.json",
         "CAP_LATCH": tmp_path / "STOP",
         "CAP_GATE": tmp_path / "gate",
-        "CAP_STATUS": tmp_path / "cap-status.json",
+        "CAP_STATUS": tmp_path / "status.json",
     }
     for name, value in paths.items():
         monkeypatch.setattr(restore, name, value)
@@ -60,6 +62,16 @@ def _controls(tmp_path, monkeypatch):
 
     monkeypatch.setattr(restore, "collect_outbox_observation", observe_feeds)
     monkeypatch.setattr(restore, "set_feeds", set_feeds)
+    def inspect_sender(args, **kwargs):
+        assert args[:2] == ["inspect", restore.SENDER]
+        return json.dumps([{"Config": {"Env": [
+            "WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
+            "Mounts": [{"Type": "bind", "Source": str(paths["CAP_GATE"].parent),
+                        "Destination": "/run/ai-filter-capacity", "RW": False}]}])
+    monkeypatch.setattr(restore, "docker_output", inspect_sender)
+    heartbeat = {"session": "test-session", "pid": os.getpid(), "boot_id": restore._boot_id(),
+                 "proc_start": restore._proc_start(os.getpid()), "monotonic": time.monotonic()}
+    _private_json(state_dir / ".watch-heartbeat.json", heartbeat)
     return {**paths, "delivery": delivery, "calls": calls}
 
 
@@ -70,7 +82,7 @@ def test_abort_confirms_actual_controls_and_records_delivery(tmp_path, monkeypat
     assert s["status"] == "stopped" and s["stop"]["confirmed"] is True
     assert s["stop"]["states"] == {"config": "confirmed", "latch": "confirmed",
                                    "gate": "confirmed", "feeds": "confirmed",
-                                   "status": "confirmed"}
+                                   "status": "confirmed", "sender": "confirmed"}
     assert json.loads(c["CAP_CONFIG"].read_text())["mode"] == "closed"
     assert json.loads(c["CAP_LATCH"].read_text())["reasons"] == ["synthetic_stop"]
     gate_text = c["CAP_GATE"].read_text()
@@ -80,6 +92,8 @@ def test_abort_confirms_actual_controls_and_records_delivery(tmp_path, monkeypat
     assert alert["confirmed"] is True and alert["status"] == "stopped"
     assert alert["action"] == "gate closed, STOP latch set, all feeds disabled; no auto-resume"
     assert s["stop"]["delivery"]["states"] == {"acked": 2}
+    assert s["stop"]["sender_runtime"]["valid"] is True
+    assert s["stop"]["sender"]["produce_allowed"] is False
 
 
 @pytest.mark.parametrize("failure", [
@@ -180,7 +194,8 @@ def test_watch_does_not_exit_zero_while_stop_is_unconfirmed(tmp_path, monkeypatc
     monkeypatch.setattr(restore, "abort", fake_abort)
     monkeypatch.setattr(restore.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(restore, "log", lambda message: None)
-    assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times)) == 0
+    with pytest.raises(StopIteration):
+        restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
     assert calls == [("budget_anomaly", 100), ("budget_anomaly", 115)]
 
 
@@ -246,6 +261,7 @@ def test_stop_intent_persists_and_reconcile_avoids_duplicate_mutations(tmp_path,
     monkeypatch.setattr(restore, "read_budget", lambda now, limits: {"ok": True, "ratio": 0.1})
     monkeypatch.setattr(restore, "log", lambda message: None)
     monkeypatch.setattr(restore.time, "time", lambda: 1000)
+    restore._write_watch_heartbeat("test-session")
     real_atomic_json = restore.atomic_json
     def tracking_atomic_json(path, value, mode=0o600):
         if Path(path) == cap_config:
@@ -408,7 +424,8 @@ def test_continuous_observation_completes_with_bounded_samples(tmp_path, monkeyp
     monkeypatch.setattr(restore.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(restore, "collect_metrics", lambda st, now: metric(outbox={"enabled_feeds": [101]}))
     times = iter([100, 110, 120, 130])
-    assert restore.watch(small_plan, poll_seconds=15, now_fn=lambda: next(times)) == 0
+    with pytest.raises(StopIteration):
+        restore.watch(small_plan, poll_seconds=15, now_fn=lambda: next(times))
     saved = json.loads(state_path.read_text())
     assert saved["status"] == "complete"
     assert saved["stage_observed_seconds"] == 30
@@ -498,12 +515,16 @@ def test_abort_rejects_concurrent_stale_capacity_gate_publication(tmp_path, monk
     monkeypatch.setattr(capacity, "CONFIG", c["CAP_CONFIG"])
     report = metric()["capacity"]
     report.update(requested="open", proposed="open", level="OK", sampled_at=200, reasons=[])
+    seen = []
     def disable(*args):
         c["delivery"].update(enabled_feeds=[], states={"inflight": 1}, pending_inflight=1)
         capacity.publish(report)
+        status = json.loads(c["CAP_STATUS"].read_text())
+        seen.append((c["CAP_GATE"].read_bytes(), status["gate"], status["level"], status["latched"]))
     monkeypatch.setattr(restore, "set_feeds", disable)
     s = state()
     result = restore.abort(s, "synthetic_stop", 200, metric())
+    assert seen and seen[0] == (b"v1 200 closed\n", "closed", "STOP", True)
     assert c["CAP_GATE"].read_bytes() == b"v1 200 closed\n"
     assert result is True and s["status"] == "stopped"
     assert s["stop"]["blocking"]["inflight"] == {
@@ -572,3 +593,205 @@ def test_controller_lock_is_exclusive(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="another restore controller"):
             with restore.controller_lock():
                 pass
+
+
+@pytest.mark.parametrize("fault", ["alert", "state"])
+def test_stop_evidence_write_failure_is_never_reported_confirmed(tmp_path, monkeypatch, fault):
+    c = _controls(tmp_path, monkeypatch)
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    real = restore.atomic_json
+    target = c["ALERT_PATH"] if fault == "alert" else c["STATE_PATH"]
+    def broken(path, value, mode=0o600):
+        if Path(path) == target:
+            raise OSError("synthetic evidence write failure")
+        return real(path, value, mode)
+    monkeypatch.setattr(restore, "atomic_json", broken)
+    s = state()
+    s["resume_intent"] = {"operation_id": "e" * 64, "stage": 1}
+    assert restore.abort(s, "synthetic_stop", 200, metric()) is False
+    assert s["status"] == restore.STOP_UNCONFIRMED
+    assert s["stop"]["confirmed"] is False
+    assert s["stop"]["evidence_persisted"] is False
+    assert "resume_intent" in s
+    assert s["stop"]["containment_confirmed"] is True
+    if fault == "state":
+        alert = json.loads(c["ALERT_PATH"].read_text())
+        assert alert["confirmed"] is False and alert["status"] == restore.STOP_UNCONFIRMED
+    else:
+        assert not c["ALERT_PATH"].exists()
+
+
+@pytest.mark.parametrize("case", ["unconfigured", "wrong_mount", "rw_mount", "file_mount", "time_skew"])
+def test_sender_runtime_or_status_time_mismatch_keeps_stop_unconfirmed(tmp_path, monkeypatch, case):
+    c = _controls(tmp_path, monkeypatch)
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    gate_path = str(c["CAP_GATE"])
+    if case == "time_skew":
+        status = json.loads(c["CAP_STATUS"].read_text())
+        status["sampled_at"] = 150
+        _private_json(c["CAP_STATUS"], status)
+    def inspect_sender(args, **kwargs):
+        env = [] if case == "unconfigured" else ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]
+        if case == "file_mount":
+            mounts = [{"Type": "bind", "Source": gate_path,
+                       "Destination": "/run/ai-filter-capacity/gate", "RW": False}]
+        else:
+            source = str(Path(gate_path).parent) if case != "wrong_mount" else str(tmp_path / "other")
+            mounts = [{"Type": "bind", "Source": source,
+                       "Destination": "/run/ai-filter-capacity", "RW": case == "rw_mount"}]
+        return json.dumps([{"Config": {"Env": env}, "Mounts": mounts}])
+    monkeypatch.setattr(restore, "docker_output", inspect_sender)
+    s = state()
+    assert restore.abort(s, "sender_check", 200, metric()) is False
+    assert s["status"] == restore.STOP_UNCONFIRMED
+    if case != "time_skew":
+        assert s["stop"]["blocking"]["claims_blocked"] is False
+    if case == "unconfigured":
+        assert s["stop"]["states"]["sender"] == "failed"
+        assert s["stop"]["sender_runtime"]["error"] == "sender_gate_unconfigured"
+    elif case == "time_skew":
+        assert s["stop"]["states"]["status"] == "failed"
+
+
+def test_resume_refuses_without_an_active_supervisor(tmp_path, monkeypatch):
+    c = _controls(tmp_path, monkeypatch)
+    plan_path = tmp_path / "plan.json"
+    restore.atomic(plan_path, (json.dumps(plan()) + "\n").encode(), 0o600)
+    sha = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    s = state()
+    s.update({"status": "stopped", "stage": 1, "stopped_at": 990, "stop_reason": "capacity_stop",
+              "approved_plan_sha256": sha, "approved_held": 7, "approved_held_count": 7,
+              "quarantine_sha256": "a" * 64})
+    _private_json(c["STATE_PATH"], s)
+    (c["STATE_DIR"] / ".watch-heartbeat.json").unlink()
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    with pytest.raises(RuntimeError, match="no active staged restore supervisor"):
+        restore.resume_restore(plan(), now=200, plan_path=plan_path)
+    saved = json.loads(c["STATE_PATH"].read_text())
+    assert saved["status"] == "stopped" and "resume_intent" not in saved
+    assert json.loads(c["CAP_CONFIG"].read_text())["mode"] == "open"
+
+
+def test_watch_singleton_is_exclusive(tmp_path, monkeypatch):
+    _controls(tmp_path, monkeypatch)
+    with restore.watch_singleton():
+        with pytest.raises(RuntimeError, match="another restore watcher"):
+            with restore.watch_singleton():
+                pass
+
+
+def test_watch_takes_over_persisted_resume_intent_without_operator(tmp_path, monkeypatch):
+    c = _controls(tmp_path, monkeypatch)
+    p = plan()
+    sha = hashlib.sha256(json.dumps(p).encode()).hexdigest()
+    s = state()
+    s.update({
+        "status": restore.RESUMING, "stage": 1, "stopped_at": 990, "stop_reason": "capacity_stop",
+        "stage_started_at": 900, "stage_samples": 3, "samples": 12,
+        "approved_plan_sha256": sha, "approved_held": 7, "approved_held_count": 7,
+        "quarantine_sha256": "a" * 64, "stages_plan": p["stages"], "limits": p["limits"],
+        "resume_intent": {
+            "stage": 1, "operation_id": "f" * 64, "plan_sha256": sha,
+            "target_feeds": [101, 102], "requested_at": 1000, "phase": "intent_persisted",
+            "prior": {"stage": 1, "stop_reason": "capacity_stop", "stopped_at": 990},
+        },
+    })
+    _private_json(c["STATE_PATH"], s)
+    _private_json(c["CAP_STATUS"], {
+        "sampled_at": 1100, "level": "OK", "gate": "open", "reasons": [], "latched": False,
+        "active": 0, "held": 7, "held_approved": 7, "held_new": 0, "held_quarantine_ok": True,
+        "held_quarantine_sha256": "a" * 64, "archive_failures": 0,
+    })
+    _private_json(c["CAP_CONFIG"], {"mode": "open"})
+    _gate(c["CAP_GATE"], "open", 1100)
+    c["delivery"].update(enabled_feeds=[101, 102])
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    monkeypatch.setattr(restore, "read_budget", lambda *a: {"ok": True, "ratio": 0.01})
+    monkeypatch.setattr(restore.time, "sleep", lambda *a: None)
+    monkeypatch.setattr(restore.time, "time", lambda: 1100)
+    times = iter([1100])
+    with pytest.raises(StopIteration):
+        restore.watch(p, poll_seconds=0, now_fn=lambda: next(times))
+    saved = json.loads(c["STATE_PATH"].read_text())
+    assert saved["status"] == "observing" and saved["stage"] == 1
+    assert saved["enabled_feeds"] == [101, 102]
+    assert "resume_intent" not in saved and len(saved["resumes"]) == 1
+
+
+def test_approved_plan_change_after_restart_never_completes_or_advances(tmp_path, monkeypatch):
+    import copy as copy_module
+    c = _controls(tmp_path, monkeypatch)
+    approved = plan()
+    approved["stages"] = [{"stage": 1, "feeds": [101, 102], "observe_seconds": 259200}]
+    changed = copy_module.deepcopy(approved)
+    changed["stages"][0]["observe_seconds"] = 60
+    s = state()
+    _private_json(c["STATE_PATH"], s)
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    monkeypatch.setattr(restore, "collect_metrics",
+                        lambda st, n: (_ for _ in ()).throw(AssertionError("plan mismatch observed as valid")))
+    monkeypatch.setattr(restore.time, "sleep", lambda *a: None)
+    s.update({"status": "observing", "stage": 1, "stage_started_at": 100,
+              "stage_observed_seconds": 61, "stage_samples": 2, "stages_plan": approved["stages"],
+              "limits": approved["limits"]})
+    _private_json(c["STATE_PATH"], s)
+    times = iter([200])
+    with pytest.raises(StopIteration):
+        restore.watch(changed, poll_seconds=0, now_fn=lambda: next(times))
+    saved = json.loads(c["STATE_PATH"].read_text())
+    assert saved["status"] in {"stopped", restore.STOP_UNCONFIRMED}
+    assert saved["stage"] == 1 and saved["history"] == []
+    assert saved["stop"]["reason"] == "plan_changed"
+
+
+def test_clock_rollback_with_pause_and_replay_credits_at_most_fifteen_seconds():
+    s = state()
+    restore._reset_observation_timing(s, 100)
+    restore._account_valid_sample(s, 115)
+    restore._pause_observation(s, 100)
+    restore._account_valid_sample(s, 105)
+    restore._account_valid_sample(s, 115)
+    assert s["stage_observed_seconds"] <= 15
+    assert s["stage_clock_anomalies"] >= 1
+
+
+def test_watch_supervisor_closes_partially_crashed_resume_without_operator(tmp_path, monkeypatch):
+    c = _controls(tmp_path, monkeypatch)
+    p = plan()
+    sha = hashlib.sha256(json.dumps(p).encode()).hexdigest()
+    s = state()
+    s.update({
+        "status": restore.RESUMING, "stage": 1, "stopped_at": 990, "stop_reason": "capacity_stop",
+        "approved_plan_sha256": sha, "approved_held": 7, "approved_held_count": 7,
+        "quarantine_sha256": "a" * 64, "stages_plan": p["stages"], "limits": p["limits"],
+        "resume_intent": {
+            "stage": 1, "operation_id": "a" * 64, "plan_sha256": sha,
+            "target_feeds": [101, 102], "requested_at": 1000, "phase": "intent_persisted",
+            "prior": {"stage": 1, "stop_reason": "capacity_stop", "stopped_at": 990},
+        },
+    })
+    _private_json(c["STATE_PATH"], s)
+    _private_json(c["CAP_STATUS"], {
+        "sampled_at": 1100, "level": "STOP", "gate": "closed", "reasons": ["operator_review"],
+        "latched": True, "active": 0, "held": 7, "held_approved": 7, "held_new": 0,
+        "held_quarantine_ok": True, "held_quarantine_sha256": "a" * 64, "archive_failures": 0,
+    })
+    c["delivery"].update(enabled_feeds=[101])  # partial resume state must not pass
+    monkeypatch.setattr(restore, "log", lambda *a: None)
+    monkeypatch.setattr(restore, "read_budget", lambda *a: {"ok": True, "ratio": 0.01})
+    monkeypatch.setattr(restore.time, "sleep", lambda *a: None)
+    times = iter([1100])
+    with pytest.raises(StopIteration):
+        restore.watch(p, poll_seconds=0, now_fn=lambda: next(times))
+    saved = json.loads(c["STATE_PATH"].read_text())
+    assert saved["status"] in {"stopped", restore.STOP_UNCONFIRMED}
+    assert "resume_intent" not in saved and len(saved.get("failed_resumes", [])) == 1
+    assert saved["failed_resumes"][0]["outcome"] == "stopped_confirmed"
+    assert c["delivery"]["enabled_feeds"] == []
+    assert json.loads(c["CAP_CONFIG"].read_text())["mode"] == "closed"
+
+
+def test_staged_restore_service_restarts_after_any_unexpected_exit():
+    unit = (Path(__file__).resolve().parents[1] / "ops/systemd/ai-filter-staged-restore.service").read_text()
+    assert "Restart=always" in unit
+    assert "ExecStart=/usr/bin/python3.11 -I -B /usr/local/libexec/ai-filter/staged_restore.py --watch" in unit

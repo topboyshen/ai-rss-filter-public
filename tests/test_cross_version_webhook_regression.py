@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -186,3 +187,124 @@ def test_signed_legacy_delivery_queue_restart_duplicate_and_candidate_negative(
     assert len(_cache_rows()) == 5 and len(_evidence_rows()) == 5
     assert after["backtest_signals"] > baseline["backtest_signals"]
     assert list(spool.glob("*.json")) == []
+
+
+def _run_worker(env, *args, expect=0):
+    script = Path(__file__).with_name("cross_version_worker.py")
+    result = subprocess.run([sys.executable, "-B", str(script), *args],
+                            cwd=Path(__file__).resolve().parents[1], env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == expect, (result.returncode, result.stdout, result.stderr)
+    return result.stdout.strip()
+
+
+def test_baseline_process_ingest_and_candidate_process_takeover_with_interruptions(tmp_path, cfg):  # noqa: F811
+    from db import database
+    db_path = str(database.DB_PATH)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    score_log = tmp_path / "scores.log"
+    notify_log = tmp_path / "notifications.log"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1", "AI_FILTER_DB_PATH": db_path,
+        "MINIFLUX_WEBHOOK_SECRET": SECRET, "WEBHOOK_SPOOL_DIR": str(spool),
+        "SCORE_LOG": str(score_log), "NOTIFY_LOG": str(notify_log), "FEED_URL": FEED,
+    }
+    def scores():
+        return len(score_log.read_text().splitlines()) if score_log.exists() else 0
+    def notifications():
+        return len(notify_log.read_text().splitlines()) if notify_log.exists() else 0
+    def ingest(entries, name):
+        body = _payload(entries)
+        path = tmp_path / (name + ".json")
+        path.write_bytes(body)
+        payload = json.loads(_run_worker(env, "ingest", str(path)))
+        return payload, path
+    def queued_files():
+        return sorted(spool.glob("*.json"))
+    def inflight_files():
+        return sorted((spool / "inflight").glob("*.json"))
+    def inspect():
+        return json.loads(_run_worker(env, "inspect"))
+
+    old_entries = _legacy_entries()
+    first, first_path = ingest(old_entries, "first")
+    assert first["status_code"] == 202 and first["json"]["status"] == "received"
+    assert len(queued_files()) == 1 and scores() == 0 and notifications() == 0
+
+    # Baseline process claims and exits abruptly before processing; candidate process takes over.
+    _run_worker(env, "claim_crash", "60", expect=9)
+    assert len(inflight_files()) == 1 and scores() == 0
+    _run_worker(env, "complete")
+    observed = inspect()
+    assert observed["pending"] == observed["inflight"] == observed["dead_letter"] == 0
+    assert len(observed["receipts"]) == 1 and observed["receipts"][0]["status"] == "completed"
+    assert scores() == 2
+    baseline = _counts()
+    assert baseline["news_cache"] == baseline["events"] == 2
+    assert len(_cache_rows()) == len(_evidence_rows()) == 2
+
+    # Completed duplicate in a separate candidate process does not enqueue or rescore.
+    duplicated, _ = ingest(old_entries, "duplicate")
+    assert duplicated["status_code"] == 202 and duplicated["json"]["status"] == "duplicate"
+    assert queued_files() == [] and scores() == 2 and _counts() == baseline
+
+    # Compatible refresh keeps identity and does not rescore.
+    compatible_entries = [dict(entry, content=entry["content"] + "。兼容刷新。") for entry in old_entries]
+    refreshed, _ = ingest(compatible_entries, "compatible")
+    assert refreshed["status_code"] == 202 and refreshed["json"]["status"] == "received"
+    _run_worker(env, "complete")
+    assert scores() == 2 and _counts() == baseline
+
+    # Interrupt after first business write + durable progress checkpoint.
+    interrupted_entries = [
+        dict(old_entries[0], id=811, hash="hash-interrupt-811", title="合成中断甲公司披露", content="合成中断正文甲"),
+        dict(old_entries[1], id=812, hash="hash-interrupt-812", title="合成中断乙公司公告", content="合成中断正文乙"),
+    ]
+    _ingest_payload, _ = ingest(interrupted_entries, "interrupted")
+    before = scores()
+    _run_worker(env, "progress_crash", "5000", expect=9)
+    assert scores() == before + 1 and len(inflight_files()) == 1
+    _run_worker(env, "complete", "10000")
+    assert scores() == before + 2 and queued_files() == [] and inflight_files() == []
+    after_progress = _counts()
+    assert after_progress["news_cache"] == baseline["news_cache"] + 2
+    assert after_progress["events"] == baseline["events"] + 2
+    assert len(_cache_rows()) == len(_evidence_rows()) == 4
+
+    # Interrupt after all business writes/checkpoints, before completion receipt.
+    final_entries = [dict(old_entries[0], id=821, hash="hash-final-821", title="合成完成前中断", content="合成完成前正文")]
+    ingest(final_entries, "before_complete")
+    before = scores()
+    _run_worker(env, "before_complete_crash", "5000", expect=9)
+    assert scores() == before + 1 and len(inflight_files()) == 1
+    _run_worker(env, "complete", "10000")
+    assert scores() == before + 1
+    after_complete = _counts()
+    assert after_complete["news_cache"] == after_progress["news_cache"] + 1
+    assert after_complete["events"] == after_progress["events"] + 1
+
+    # Candidate identity drift must score as a distinct delivery.
+    changed_entries = [dict(entry, id=entry["id"] + 100, hash=entry["hash"] + "-candidate")
+                       for entry in old_entries]
+    ingest(changed_entries, "changed")
+    before = scores()
+    _run_worker(env, "complete")
+    assert scores() == before + 2
+    final_counts = _counts()
+    assert final_counts["news_cache"] == after_complete["news_cache"] + 2
+    assert final_counts["events"] == after_complete["events"] + 2
+    assert final_counts["backtest_signals"] >= after_complete["backtest_signals"]
+    assert len(_cache_rows()) == len(_evidence_rows()) == final_counts["news_cache"]
+
+    # Invalid signature in a fresh process never enqueues or changes scoring/storage.
+    bad_path = tmp_path / "bad-signature.json"
+    bad_path.write_bytes(_payload(old_entries))
+    before_receipts = inspect()
+    bad = json.loads(_run_worker(env, "ingest", str(bad_path), "0" * 64))
+    assert bad["status_code"] == 401
+    assert inspect() == before_receipts and scores() == before + 2
+    assert notifications() == 0
+    assert all(receipt["status"] == "completed" for receipt in inspect()["receipts"])

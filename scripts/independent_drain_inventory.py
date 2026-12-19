@@ -29,6 +29,8 @@ MAX_FILES = 24000
 MAX_BYTES = 272 * 1024**2
 MAX_SINGLE = 8 * 1024**2
 MAX_ARCHIVE_BYTES = 2 * 1024**3
+MAX_ARCHIVE_RECORDS = 65536
+MAX_ARCHIVE_DECOMPRESSED_BYTES = 512 * 1024**2
 ARCHIVE_DIRECTORY = "receipt-archive"
 ARCHIVE_MARKER = ".receipt-archive-v1"
 ARCHIVE_MAGIC = b"webhook-receipt-archive-v1\n"
@@ -242,11 +244,48 @@ def _archive_completed(record):
     return finished
 
 
-def _archive_object_records(connection):
-    """Decompress and validate every archived record plus its tombstone identity."""
-    records = {}
-    for sha256, payload, delivery, task in connection.execute(
-            "SELECT sha256,payload,delivery_id,task_digest FROM objects"):
+def _archive_index_columns(connection, index):
+    rows = connection.execute(f'PRAGMA index_xinfo("{index}")').fetchall()
+    return tuple(row[2] for row in rows if row[5] == 1)
+
+
+def _validate_archive_indexes(connection):
+    """Require the runtime archive's unique and lookup indexes exactly."""
+    def indexes(table):
+        return connection.execute(f'PRAGMA index_list("{table}")').fetchall()
+    def has(table, columns, *, unique=False, partial=None):
+        for row in indexes(table):
+            name, is_unique, is_partial = row[1], row[2], row[4]
+            if is_unique == unique and (partial is None or bool(is_partial) == partial) \
+                    and _archive_index_columns(connection, name) == tuple(columns):
+                return True
+        return False
+    require(has("objects", ("sha256",), unique=True)
+            and has("objects", ("delivery_id",), unique=True)
+            and has("objects", ("task_digest",))
+            and has("tombstones", ("delivery_id",), unique=True)
+            and has("tombstones", ("task_digest",), unique=True, partial=True),
+            "receipt archive required unique index missing")
+    partial_sql = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='tombstones' "
+        "AND lower(replace(replace(sql, char(10), ' '), char(9), ' ')) LIKE '%where delivery_id=primary_delivery_id%'"
+    ).fetchone()
+    require(partial_sql is not None, "receipt archive primary task unique index missing")
+
+
+def _archive_object_records(connection, reader):
+    """Stream bounded decompression and validate every archived record and alias."""
+    total_bytes, records, primaries = 0, 0, {}
+    query = """
+        SELECT o.sha256,o.payload,o.delivery_id,o.task_digest,
+               t.task_digest,t.primary_delivery_id,t.completed_at,t.archive_ref
+        FROM objects o JOIN tombstones t
+          ON t.delivery_id=o.delivery_id AND t.task_digest=o.task_digest AND t.archive_ref=o.sha256
+        ORDER BY CASE WHEN t.delivery_id=t.primary_delivery_id THEN 0 ELSE 1 END, t.delivery_id
+    """
+    for sha256, payload, delivery, task, t_task, primary, completed_at, archive_ref in connection.execute(query):
+        require(time.monotonic() <= reader.deadline and records < MAX_ARCHIVE_RECORDS,
+                "receipt archive validation deadline or record budget")
         require(isinstance(payload, bytes) and 0 < len(payload) <= receipt_format.MAX_RECORD_BYTES + 65536,
                 "receipt archive payload invalid")
         decoder = zlib.decompressobj()
@@ -254,39 +293,65 @@ def _archive_object_records(connection):
             raw = decoder.decompress(payload, receipt_format.MAX_RECORD_BYTES + 1)
         except zlib.error as exc:
             raise InventoryError("receipt archive decompression failed") from exc
+        total_bytes += len(raw)
         require(decoder.eof and not decoder.unused_data
                 and len(raw) <= receipt_format.MAX_RECORD_BYTES
+                and total_bytes <= MAX_ARCHIVE_DECOMPRESSED_BYTES
                 and hashlib.sha256(raw).hexdigest() == sha256,
-                "receipt archive payload hash mismatch")
+                "receipt archive payload hash mismatch or decompression budget")
         try:
             record = receipt_format._validate(receipt_format._decode(raw), delivery)
         except Exception as exc:
             raise InventoryError("receipt archive record invalid") from exc
-        require(isinstance(record, dict) and record.get("task_digest") == task
+        require(isinstance(record, dict) and record.get("task_digest") == task == t_task
+                and record.get("primary_delivery_id") == primary
+                and archive_ref == hashlib.sha256(raw).hexdigest()
                 and receipt_format._encode_record(record) == raw,
                 "receipt archive record identity mismatch")
-        records[delivery] = record
-    require(len(records) == connection.execute("SELECT count(*) FROM objects").fetchone()[0],
-            "receipt archive duplicate object identity")
-    for delivery, task, primary, completed_at, archive_ref in connection.execute(
-            "SELECT delivery_id,task_digest,primary_delivery_id,completed_at,archive_ref FROM tombstones"):
-        record = records.get(delivery)
-        require(record is not None and record.get("task_digest") == task
-                and record.get("primary_delivery_id") == primary
-                and archive_ref == hashlib.sha256(receipt_format._encode_record(record)).hexdigest(),
-                "receipt archive tombstone identity mismatch")
-        if primary == delivery:
-            require(_archive_completed(record) == completed_at, "receipt archive completion conflict")
+        if delivery == primary:
+            require(delivery not in primaries, "receipt archive duplicate primary identity")
+            task_hash = hashlib.sha256(json.dumps(record.get("task"), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            primaries[delivery] = (
+                record.get("task_digest"), _archive_completed(record), task_hash,
+                record.get("accepted_strategy"), record.get("accepted_revision"),
+            )
+            require(completed_at == primaries[delivery][1], "receipt archive completion conflict")
         else:
-            original = records.get(primary)
-            require(original is not None and original.get("primary_delivery_id") == primary
-                    and original.get("task_digest") == task
-                    and record.get("status") == "accepted" and "completion" not in record
-                    and _archive_completed(original) == completed_at
-                    and all(record[key] == original[key]
-                            for key in ("task", "accepted_strategy", "accepted_revision")),
+            original = primaries.get(primary)
+            require(original is not None and record.get("status") == "accepted"
+                    and "completion" not in record and original[0] == task
+                    and completed_at == original[1]
+                    and hashlib.sha256(json.dumps(record.get("task"), sort_keys=True, separators=(",", ":")).encode()).hexdigest() == original[2]
+                    and record.get("accepted_strategy") == original[3]
+                    and record.get("accepted_revision") == original[4],
                     "receipt archive alias conflict")
-    return records
+        records += 1
+    require(records == connection.execute("SELECT count(*) FROM tombstones").fetchone()[0],
+            "receipt archive object/tombstone identity mismatch")
+    return records, primaries
+
+
+def _archive_header(database):
+    """Reject WAL-mode or malformed SQLite headers before any SQLite open/write side effect."""
+    try:
+        fd = os.open(database, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise InventoryError("receipt archive header unavailable") from exc
+    try:
+        before = os.fstat(fd)
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and before.st_uid == os.getuid() and stat.S_IMODE(before.st_mode) == 0o600
+                and 0 < before.st_size <= MAX_ARCHIVE_BYTES, "unsafe receipt archive database")
+        data = os.read(fd, 100)
+        after = os.fstat(fd)
+        require(len(data) == 100 and before.st_size >= 100
+                and (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns),
+                "receipt archive header changed")
+    finally:
+        os.close(fd)
+    require(data[:16] == b"SQLite format 3\x00" and data[18:20] == b"\x01\x01",
+            "receipt archive WAL or invalid SQLite header")
 
 
 def _archive_database_summary(database, reader):
@@ -368,7 +433,8 @@ def _archive_database_summary(database, reader):
             )
         """).fetchone()[0]
         require(primary_bad == 0 and alias_bad == 0, "receipt archive duplicate identity")
-        records = _archive_object_records(connection)
+        _validate_archive_indexes(connection)
+        records, primary_meta = _archive_object_records(connection, reader)
         if cleanup:
             manifest, digest = connection.execute(
                 "SELECT manifest, sha256 FROM cleanup WHERE singleton=1").fetchone()
@@ -378,10 +444,10 @@ def _archive_database_summary(database, reader):
                     "receipt archive cleanup watermark invalid")
         summary = {"schema_version": version, "journal_mode": journal_mode, "objects": objects,
                    "tombstones": tombstones, "aliases": aliases, "cleanup_pending": cleanup}
-        identities = {"delivery_ids": set(records),
-                      "task_digests": {record["task_digest"] for record in records.values()},
-                      "primary_ids": {delivery for delivery, record in records.items()
-                                      if record.get("primary_delivery_id") == delivery}}
+        identities = {"delivery_ids": {row[0] for row in connection.execute("SELECT delivery_id FROM tombstones")},
+                      "task_digests": {row[0] for row in connection.execute("SELECT DISTINCT task_digest FROM tombstones")},
+                      "primary_ids": set(primary_meta),
+                      "object_count": records}
         return summary, identities
     except sqlite3.Error as error:
         raise InventoryError("receipt archive unavailable or corrupt") from error
@@ -390,16 +456,74 @@ def _archive_database_summary(database, reader):
             connection.close()
 
 
-def _archive(reader, spool):
+def _archive_watermark(watermark):
+    """Normalize an optional independently trusted archive high-water mark."""
+    if watermark is None:
+        return None
+    require(isinstance(watermark, dict) and watermark, "invalid archive watermark")
+    allowed = {"present", "expected_present", "objects", "tombstones", "archive_bytes",
+               "database_sha256", "sha256", "marker_sha256", "database_identity"}
+    require(set(watermark) <= allowed, "invalid archive watermark fields")
+    numeric = {}
+    for key in ("objects", "tombstones", "archive_bytes"):
+        if key in watermark:
+            require(type(watermark[key]) is int and watermark[key] >= 0, "invalid archive watermark count")
+            numeric[key] = watermark[key]
+    present = watermark.get("present", watermark.get("expected_present"))
+    if present is not None:
+        require(isinstance(present, bool), "invalid archive watermark presence")
+    return {"present": present, "numeric": numeric,
+            "digests": {key: watermark[key] for key in ("database_sha256", "sha256", "marker_sha256")
+                        if key in watermark},
+            "identity": watermark.get("database_identity")}
+
+
+def _check_archive_watermark(watermark, summary, *, database_identity=None, database_sha256=None):
+    wm = _archive_watermark(watermark)
+    if wm is None:
+        return
+    present = bool(summary.get("present"))
+    if wm["present"] is True and not present:
+        raise InventoryError("receipt archive missing despite trusted watermark")
+    if wm["present"] is False and present:
+        raise InventoryError("receipt archive unexpectedly present")
+    if not present:
+        if any(wm["numeric"].values()) or wm["digests"] or wm["identity"] is not None:
+            raise InventoryError("receipt archive missing despite trusted watermark")
+        return
+    for key, floor in wm["numeric"].items():
+        actual = summary.get(key)
+        if actual is None and key == "archive_bytes":
+            actual = summary.get("database_bytes")
+        require(isinstance(actual, int) and actual >= floor,
+                "receipt archive watermark regressed or old snapshot")
+    equal_counts = all(summary.get(key) == value for key, value in wm["numeric"].items()
+                       if key in ("objects", "tombstones"))
+    for key, expected in wm["digests"].items():
+        if key == "marker_sha256":
+            require(summary.get("marker_sha256") == expected, "receipt archive marker differs from watermark")
+        elif key in ("database_sha256", "sha256"):
+            # A grown archive may legitimately have a new digest; an equal-count
+            # replacement, or a digest-only watermark, must match exactly.
+            if not wm["numeric"] or equal_counts:
+                require(database_sha256 == expected, "receipt archive same-count replacement detected")
+    if wm["identity"] is not None and database_identity is not None and equal_counts:
+        require(database_identity == wm["identity"], "receipt archive identity replaced")
+
+
+def _archive(reader, spool, *, watermark=None):
     """Independently validate the optional archived-receipt store under the spool lock."""
     root = spool / ARCHIVE_DIRECTORY
     marker = spool / ARCHIVE_MARKER
     root_present = os.path.lexists(root)
     marker_present = os.path.lexists(marker)
     if not root_present and not marker_present:
+        absent = {"present": False, "tombstones": 0, "objects": 0, "aliases": 0,
+                  "cleanup_pending": 0, "schema_version": None, "marker": False}
+        _check_archive_watermark(watermark, absent)
         reader.archive_ids = {"delivery_ids": set(), "task_digests": set(), "primary_ids": set()}
-        return {"present": False, "tombstones": 0, "objects": 0, "aliases": 0,
-                "cleanup_pending": 0, "schema_version": None, "marker": False}
+        reader.archive = absent
+        return absent
     require(root_present and marker_present, "incomplete receipt archive storage")
     directory_identity(root)
     require(not marker.is_symlink() and reader.read(marker, 64) == ARCHIVE_MAGIC,
@@ -414,6 +538,7 @@ def _archive(reader, spool):
             and 0 < before.st_size <= MAX_ARCHIVE_BYTES, "unsafe receipt archive database")
     for suffix in ("-journal", "-wal", "-shm"):
         require(not os.path.lexists(str(database) + suffix), "unexpected receipt archive sidecar")
+    _archive_header(database)
     database_sha256 = reader.fingerprint_file(database)
     summary, identities = _archive_database_summary(database, reader)
     require(not any(os.path.lexists(str(database) + suffix)
@@ -421,13 +546,18 @@ def _archive(reader, spool):
             "receipt archive sidecar appeared during inventory")
     require(Reader._signature(database.lstat())[:7] == Reader._signature(before)[:7],
             "inventory file changed")
+    result = {**summary, "present": True, "marker": True,
+              "marker_sha256": hashlib.sha256(ARCHIVE_MAGIC).hexdigest(),
+              "database_sha256": database_sha256, "database_bytes": before.st_size,
+              "archive_bytes": before.st_size,
+              "database_identity": {"device": before.st_dev, "inode": before.st_ino, "uid": before.st_uid}}
+    _check_archive_watermark(watermark, result, database_identity=result["database_identity"],
+                             database_sha256=database_sha256)
     reader.archive_ids = identities
-    return {**summary, "present": True, "marker": True,
-            "marker_sha256": hashlib.sha256(ARCHIVE_MAGIC).hexdigest(),
-            "database_sha256": database_sha256, "archive_bytes": before.st_size}
+    return result
 
 
-def _queue(reader, spool):
+def _queue(reader, spool, *, watermark=None):
     counts = {"queue_pending": 0, "queue_inflight": 0, "terminal_pending": 0,
               "archive_pending": 0, "retained_dead_letters": 0}
     reader.queue_digests = set()
@@ -449,7 +579,7 @@ def _queue(reader, spool):
             counts["archive_pending"] += int("archive_pending" in value)
         else:
             raise InventoryError("unknown or incomplete spool artifact")
-    archive = _archive(reader, spool)
+    archive = _archive(reader, spool, watermark=watermark)
     reader.archive = archive
     counts["archive_cleanup_pending"] = archive["cleanup_pending"]
     for path in reader.entries(spool / "inflight"):
@@ -611,7 +741,7 @@ def sender_blockers(sender):
 
 
 @contextmanager
-def locked_inventory(spec, *, postgres=None, seconds=5):
+def locked_inventory(spec, *, postgres=None, seconds=5, archive_watermark=None):
     """Acquire real storage locks, independently read, and retain locks in yield.
 
     ``postgres`` must be an actual bound DB sampler in the combined driver;
@@ -621,6 +751,8 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
     reader = Reader(seconds)
     require(isinstance(spec, dict) and set(spec) == {"spool", "journal", "database", "identities"},
             "invalid inventory specification")
+    if archive_watermark is not None:
+        _archive_watermark(archive_watermark)
     spool, journal, database = (Path(spec[k]) for k in ("spool", "journal", "database"))
     identities = spec["identities"]
     require(set(identities) == {"spool", "journal", "database"}, "missing inventory identities")
@@ -637,7 +769,7 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
         locks = retain_journal_locks(reader, journal, retain)
         states, again = _journal(reader, journal)
         require(sorted(again) == sorted(locks), "journal lock inventory changed")
-        counts = _queue(reader, spool)
+        counts = _queue(reader, spool, watermark=archive_watermark)
         receiver = capacity._receiver_locked(spool, identities["spool"], reader.deadline, [0], [0], audit=reader)
         archive_ids = getattr(reader, "archive_ids", None)
         if archive_ids:
@@ -651,7 +783,10 @@ def locked_inventory(spec, *, postgres=None, seconds=5):
         publication = _publication(reader, database, identities["database"])
         blockers = [key for key, count in counts.items() if count and key != "retained_dead_letters"]
         blockers += ["journal_" + key for key in continuations.ACTIVE_STATES if states[key]]
-        if receiver["states"]["accepted"]:
+        accepted_primaries = getattr(reader, "receiver_accepted_primary_ids", None)
+        unfinished_receipts = (len(accepted_primaries) if accepted_primaries is not None
+                               else receiver["states"]["accepted"])
+        if unfinished_receipts:
             blockers.append("uncompleted_receipts")
         if publication["input"] != publication["published"]:
             blockers.append("publication_not_caught_up")

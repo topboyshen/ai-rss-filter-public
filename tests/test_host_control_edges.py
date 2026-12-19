@@ -211,6 +211,7 @@ def _prepare_restore_paths(tmp_path, monkeypatch, status=None, latch_content=b'{
     monkeypatch.setattr(restore, "CAP_GATE", tmp_path / "gate")
     monkeypatch.setattr(restore, "CAP_STATUS", cap_status_path)
     monkeypatch.setattr(restore, "MINIFLUX_COMPOSE", compose)
+    restore._write_watch_heartbeat("test-session")
     return state_dir, state_path, plan_path, cap_config, cap_status_path, latch, alert
 
 
@@ -323,37 +324,44 @@ def test_watch_terminal_waiting_advance_and_main(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(restore, "CAP_LATCH", tmp_path / "STOP")
     monkeypatch.setattr(restore, "CAP_GATE", tmp_path / "gate")
     monkeypatch.setattr(restore, "ALERT_PATH", state_dir / "stopped.json")
+    monkeypatch.setattr(restore.time, "sleep", lambda _s: None)
 
-    class StopLoop(Exception):
-        pass
+    def once():
+        times = iter([100])
+        try:
+            return restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
+        except StopIteration:
+            return 0
 
-    monkeypatch.setattr(restore.time, "sleep", lambda _s: (_ for _ in ()).throw(StopLoop()))
-    with pytest.raises(StopLoop):
-        restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100)
-
+    assert once() == 0  # no state yet: supervisor stays alive
     state_path.write_text("{bad json", encoding="utf-8")
-    with pytest.raises(StopLoop):
-        restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100)
-
+    assert once() == 0
     restore.atomic_json(state_path, {"status": "complete"}, 0o600)
-    assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100) == 0
+    assert once() == 0
     restore.atomic_json(state_path, {"status": "bogus"}, 0o600)
-    assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100) == 0
+    assert once() == 0
 
     observing = {
         "schema": restore.SCHEMA, "status": "observing", "stage": 1,
         "approved_held_count": 7, "limits": dict(restore.DEFAULT_LIMITS),
         "enabled_feeds": [101, 102], "stage_started_at": 0, "stage_samples": 0,
         "stage_observed_seconds": 300, "last_observation_at": 1000,
+        "observation_anchor_at": 1000,
         "stage_peaks": {}, "consecutive": {}, "recent_503": [], "samples": 0,
         "last_check_at": 0, "last_log_check_at": -1, "history": [],
     }
     restore.atomic_json(state_path, observing, 0o600)
-    monkeypatch.setattr(restore, "collect_metrics", lambda state, now: {"capacity": {}, "outbox": {}, "budget": {}})
+    monkeypatch.setattr(restore, "collect_metrics", lambda state, now: {
+        "capacity": {"level": "OK", "gate": "open", "reasons": [], "sampled_at": 1000},
+        "outbox": {"enabled_feeds": [101, 102], "held": 7, "states": {}, "pending_inflight": 0,
+                   "max_active_attempts": 0},
+        "budget": {"ok": True, "ratio": 0.1, "within_limits": True}})
     monkeypatch.setattr(restore, "update_observation", lambda plan, state, metric, now: None)
     calls = []
     monkeypatch.setattr(restore, "advance_stage", lambda plan, state, now: calls.append(now) or "complete")
-    assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 1000) == 0
+    times = iter([1000])
+    with pytest.raises(StopIteration):
+        restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
     assert calls == [1000]
 
     monkeypatch.setattr(restore, "load_plan", lambda: plan())
@@ -374,8 +382,6 @@ def test_watch_terminal_waiting_advance_and_main(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(restore, "watch", lambda p: 0)
     monkeypatch.setattr(sys, "argv", ["staged_restore.py", "--watch"])
     assert restore.main() == 0
-
-
 def _receipt_header(delivery_id, task_digest, reserved=1024, padding=100):
     line = (f'{{"_reserved_bytes":{reserved},"delivery_id":"{delivery_id}",'
             f'"task_digest":"{task_digest}","primary_delivery_id":"{delivery_id}",\n').encode()

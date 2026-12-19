@@ -182,10 +182,15 @@ def test_abort_closes_gate_latch_and_disables_feeds():
             enabled["ids"] = sorted(ids)
             return enabled["ids"]
         s = state()
+        def inspect_sender(args, **kwargs):
+            return json.dumps([{"Config": {"Env": ["WEBHOOK_OUTBOX_CAPACITY_GATE=/run/ai-filter-capacity/gate"]},
+                                "Mounts": [{"Type": "bind", "Source": str(root),
+                                            "Destination": "/run/ai-filter-capacity", "RW": False}]}])
         with patch.object(restore, "STATE_DIR", root), patch.object(restore, "STATE_PATH", state_file), \
                 patch.object(restore, "ALERT_PATH", alert_file), \
                 patch.object(restore, "CAP_CONFIG", cap_config), patch.object(restore, "CAP_LATCH", latch), \
                 patch.object(restore, "CAP_GATE", gate), patch.object(restore, "CAP_STATUS", status), \
+                patch.object(restore, "docker_output", side_effect=inspect_sender), \
                 patch.object(restore, "collect_outbox_observation", side_effect=observe), \
                 patch.object(restore, "set_feeds", side_effect=set_feeds):
             assert restore.abort(s, "new_held", 200, metric()) is True
@@ -239,7 +244,8 @@ def test_watch_tolerates_one_sample_error_and_extends_stage_window():
                 patch.object(restore, "abort", side_effect=fake_abort), \
                 patch.object(restore, "log", side_effect=lambda msg: events.append(("log", msg))), \
                 patch.object(restore.time, "sleep", return_value=None):
-            assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times)) == 0
+            with pytest.raises(StopIteration):
+                restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
         assert events[-1] == ("abort", "test_stop")
         logs = [msg for kind, msg in events if kind == "log"]
         assert any("CAPACITY_SAMPLE_UNAVAILABLE stage=1 errors=1" in msg for msg in logs)
@@ -271,7 +277,8 @@ def test_watch_two_consecutive_sample_errors_abort_without_latch_misdiagnosis():
                 patch.object(restore, "abort", side_effect=fake_abort), \
                 patch.object(restore, "log", side_effect=lambda msg: events.append(("log", msg))), \
                 patch.object(restore.time, "sleep", return_value=None):
-            assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times)) == 0
+            with pytest.raises(StopIteration):
+                restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
         assert ("abort", "capacity_observation_failed") in events
         saved = json.loads(state_path.read_text())
         assert saved["capacity_observation_errors"] == 2
@@ -312,6 +319,7 @@ def test_resume_refuses_dirty_held_and_keeps_latch():
                 patch.object(restore, "CAP_LATCH", latch), \
                 patch.object(restore, "collect_outbox_observation", return_value={"held": 7, "enabled_feeds": []}), \
                 patch.object(restore, "read_budget", return_value={"ok": True, "ratio": 0.1}):
+            restore._write_watch_heartbeat("test-session")
             with pytest.raises(ValueError, match="quarantine not clean"):
                 restore.resume_restore(plan(), now=1000, plan_path=plan_path)
         assert latch.exists()
@@ -375,6 +383,7 @@ def test_resume_restarts_stage_window_and_preserves_history():
                 patch.object(restore, "wait_gate_open", side_effect=wait_gate), \
                 patch.object(restore, "set_feeds", side_effect=feeds), \
                 patch.object(restore, "log", side_effect=lambda msg: calls.append(("log", msg))):
+            restore._write_watch_heartbeat("test-session")
             result = restore.resume_restore(plan(), now=1000, plan_path=plan_path)
         assert not latch.exists()
         assert json.loads(cap_config.read_text())["mode"] == "open"
@@ -508,6 +517,7 @@ def test_watch_budget_observation_error_aborts_immediately():
             restore.atomic_json(state_path, st, 0o600)
             return True
 
+        times = iter([100])
         with patch.object(restore, "STATE_DIR", Path(d)), \
                 patch.object(restore, "STATE_PATH", state_path), \
                 patch.object(restore, "collect_metrics",
@@ -515,6 +525,7 @@ def test_watch_budget_observation_error_aborts_immediately():
                 patch.object(restore, "abort", side_effect=fake_abort), \
                 patch.object(restore, "log", side_effect=lambda msg: None), \
                 patch.object(restore.time, "sleep", return_value=None):
-            assert restore.watch(plan(), poll_seconds=0, now_fn=lambda: 100) == 0
+            with pytest.raises(StopIteration):
+                restore.watch(plan(), poll_seconds=0, now_fn=lambda: next(times))
         assert events == ["budget_anomaly"]
         assert json.loads(state_path.read_text())["status"] == "stopped"
