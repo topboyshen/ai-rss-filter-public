@@ -55,6 +55,9 @@ docker build -f deploy/frontend/Dockerfile -t ai-filter-frontend:gray-example .
   img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self';
   form-action 'self'; frame-ancestors 'none'`。无运行期外部字体、分析脚本、内联脚本或密钥。
 - 不修改全站 CORS、旧管理端 CSP 或登录托管；旧登录与 `/dashboard/*` 留在受保护来源。
+- 当前不启用 nginx `proxy_cache` 或请求合并；前端 `homeClient` 保留 `cache: "no-store"`，
+  ETag/304 与短 `Cache-Control` 仅验证接口语义，不代表轮询复用共享缓存。后续若启用共享缓存，需另行实测
+  同键并发回源次数、故障不缓存、模块过期与北京时间零点边界。
 
 ## 旧入口与运行时配置
 
