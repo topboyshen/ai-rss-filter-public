@@ -566,11 +566,8 @@ def _render_rule_pool_details(
     )
 
 
-def _render_cards(entries: list[dict], *, reading: bool = False) -> str:
-    """将条目列表渲染为 HTML 卡片"""
-    if not entries:
-        return ""
-
+def _prepare_renderable_entries(entries: list[dict]) -> list[dict]:
+    """Normalize card entries once for HTML and the public JSON projection."""
     renderable = []
     for entry in entries:
         # Public cards may display model-derived ``tag``/``logic``, but those
@@ -587,6 +584,15 @@ def _render_cards(entries: list[dict], *, reading: bool = False) -> str:
             enriched.get("raw_title", ""), enriched.get("title", "")
         )
         renderable.append({**enriched, "title": title, "_reading_title": reading_title})
+    return renderable
+
+
+def _render_cards(entries: list[dict], *, reading: bool = False) -> str:
+    """将条目列表渲染为 HTML 卡片"""
+    return _render_prepared_cards(_prepare_renderable_entries(entries), reading=reading)
+
+
+def _render_prepared_cards(renderable: list[dict], *, reading: bool = False) -> str:
     if not renderable:
         return ""
 
@@ -615,19 +621,55 @@ def _render_cards(entries: list[dict], *, reading: bool = False) -> str:
     return "".join(cards)
 
 
+def _public_card_link(raw_link: str) -> str:
+    if raw_link.startswith("jin10://") or not raw_link:
+        return "https://www.jin10.com/"
+    return safe_http_url(raw_link)
+
+
+def _card_level(score: float) -> str:
+    if score >= 8.5:
+        return "强信号"
+    if score >= 7.5:
+        return "关注"
+    return "观察"
+
+
+def _card_selection_reason(score: float, selection_threshold) -> str:
+    if score >= REALTIME_STRONG_SCORE:
+        return f"统一强信号 ≥{REALTIME_STRONG_SCORE:.1f}"
+    try:
+        return f"源门槛 ≥{float(selection_threshold):.1f}"
+    except (TypeError, ValueError):
+        return "重点观察"
+
+
+def _card_direction(entry: dict) -> str:
+    return normalize_direction(entry.get("direction", ""), text=entry.get("title", ""))
+
+
+def _card_time_timestamp(entry: dict):
+    return entry.get("time", 0) or entry.get("created_at", 0)
+
+
+def _card_display_title(entry: dict, title: str) -> str:
+    return preferred_news_title(title=entry.get("_reading_title", title))
+
+
 def _render_one_card(e: dict, *, reading: bool = False) -> str:
     """Share trusted metadata and rule-pool construction across both layouts."""
     from services.news_mentions import render_title_mentions
 
     selection_threshold = e.get("_selection_threshold")
     score = float(e.get("importance_score", e.get("score", 0)) or 0)
-    direction = normalize_direction(e.get("direction", ""), text=e.get("title", ""))
+    direction = _card_direction(e)
+    level = _card_level(score)
     if score >= 8.5:
-        accent, badge_bg, level = "#f87171", "rgba(248,113,113,.13)", "强信号"
+        accent, badge_bg = "#f87171", "rgba(248,113,113,.13)"
     elif score >= 7.5:
-        accent, badge_bg, level = "#fbbf24", "rgba(251,191,36,.13)", "关注"
+        accent, badge_bg = "#fbbf24", "rgba(251,191,36,.13)"
     else:
-        accent, badge_bg, level = "#94a3b8", "rgba(148,163,184,.13)", "观察"
+        accent, badge_bg = "#94a3b8", "rgba(148,163,184,.13)"
     direction_color = (
         "#f87171" if direction == "看多"
         else "#60a5fa" if direction == "看空"
@@ -649,19 +691,10 @@ def _render_one_card(e: dict, *, reading: bool = False) -> str:
         and (str(e.get("assets") or "").strip() or str(e.get("sectors") or "").strip())
     )
     tag = _normalize_tag(mapped_theme) if has_trusted_mapping else ""
-    if raw_link.startswith("jin10://") or not raw_link:
-        link = "https://www.jin10.com/"
-    else:
-        link = safe_http_url(raw_link)
-    time_ts = e.get("time", 0) or e.get("created_at", 0)
+    link = _public_card_link(raw_link)
+    time_ts = _card_time_timestamp(e)
     time_str = _card_ingest_time_label(time_ts)
-    if score >= REALTIME_STRONG_SCORE:
-        selection_reason = f"统一强信号 ≥{REALTIME_STRONG_SCORE:.1f}"
-    else:
-        try:
-            selection_reason = f"源门槛 ≥{float(selection_threshold):.1f}"
-        except (TypeError, ValueError):
-            selection_reason = "重点观察"
+    selection_reason = _card_selection_reason(score, selection_threshold)
     meta = " · ".join(
         [str(x) for x in (source, level, selection_reason, time_str,
                          _neutral_evidence_note(e), score_contract_label(e)) if x]
@@ -685,7 +718,7 @@ def _render_one_card(e: dict, *, reading: bool = False) -> str:
     rule_pool_html = title_mentions_html + rule_pool_html
     if reading:
         return render_news_card(
-            title=preferred_news_title(title=e.get("_reading_title", title)), link=link,
+            title=_card_display_title(e, title), link=link,
             source=source, time_label=time_str, score=score, direction=direction,
             selection_reason=selection_reason, level=level, evidence_note=_neutral_evidence_note(e),
             duplicate_note=duplicate_note, rule_pool_html=rule_pool_html,
@@ -1309,10 +1342,10 @@ def published_realtime_ingestion_coverage(html: str) -> tuple[str, str]:
     return _insert_realtime_ingestion_coverage(html, state, text)
 
 
-def render_realtime_card(
-    *, feed_url: str | None = None, min_score: float | None = None, strict: bool = False,
-) -> str:
-    """Render the news card, raising on SQLite errors for last-good publication."""
+def _realtime_reading_selection(
+    *, feed_url: str | None, min_score: float | None, strict: bool,
+) -> tuple[list[dict], int, int, float | None]:
+    """Load and select home news once for the HTML card and JSON projection."""
     cfg = load_config()
     # 按源过滤时仅用 DB；未配置或 disabled 的来源请求直接 fail closed。
     request_feed_cfg = _enabled_feed_config(cfg, feed_url) if feed_url else {}
@@ -1383,8 +1416,33 @@ def render_realtime_card(
     from services.news_mentions import attach_title_mentions
 
     selected = attach_title_mentions(selected)
+    return selected, fresh_count, fallback_count, min_score
+
+
+def render_realtime_card(
+    *, feed_url: str | None = None, min_score: float | None = None, strict: bool = False,
+) -> str:
+    """Render the news card, raising on SQLite errors for last-good publication."""
+    selected, fresh_count, fallback_count, min_score = _realtime_reading_selection(
+        feed_url=feed_url, min_score=min_score, strict=strict,
+    )
     cards_html = _render_cards(selected, reading=True)
     return _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score)
+
+
+def render_realtime_card_with_home() -> tuple[str, dict]:
+    """Render the default homepage card and keep the same prepared inputs."""
+    selected, fresh_count, fallback_count, min_score = _realtime_reading_selection(
+        feed_url=None, min_score=None, strict=True,
+    )
+    renderable = _prepare_renderable_entries(selected)
+    cards_html = _render_prepared_cards(renderable, reading=True)
+    html = _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score)
+    return html, {
+        "entries": renderable,
+        "fresh_count": fresh_count,
+        "fallback_count": fallback_count,
+    }
 
 
 def _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score):

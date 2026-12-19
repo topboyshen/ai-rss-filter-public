@@ -1058,6 +1058,7 @@ def _source_views(
             "same_link_previous": previous_claim,
             "published_label": _published_label(item),
             "observed_label": f"入库 {_clock_label(item['observed_at'])}",
+            "observed_at": int(item["observed_at"]),
         })
     return views, max(0, len(chosen) - MAX_SOURCES_PER_ITEM)
 

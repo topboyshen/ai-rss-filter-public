@@ -1,7 +1,7 @@
 {% macro event_change(item) -%}
 <article class="event-radar-summary-item" data-event-id="{{ item.event_id }}" data-block="{{ item.block }}">
   <div class="event-radar-summary-top">
-    <span class="event-radar-summary-type{% if item.correction_kind %} is-correction{% endif %}">{% if item.correction_kind == 'request' %}要求澄清／问询 · 非否认{% elif item.correction_kind == 'denial' %}澄清／更正线索{% elif item.block == 'pending' %}待验证{% elif item.block == 'advanced' %}推进{% else %}新增{% endif %}</span>
+    <span class="event-radar-summary-type{% if item.correction_kind %} is-correction{% endif %}">{{ item.block_label }}</span>
   </div>
   <h4 class="event-radar-summary-title">{% if dashboard_origin %}<a href="{{ dashboard_origin }}/dashboard/events?event_id={{ item.event_id|urlencode }}&amp;tab=overview#event-detail" target="_blank" rel="noopener noreferrer">{{ item.title or '未命名事件' }}</a>{% else %}{{ item.title or '未命名事件' }}{% endif %}</h4>
   <p class="event-radar-summary-change">{{ item.change }}</p>
