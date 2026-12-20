@@ -511,6 +511,87 @@ describe("HomeFeedController", () => {
     expect(feed.state.snapshot!.response.as_of).toBe(current.as_of)
   })
 
+  it("keeps the displayed edition time after repeated expiry of an unconfirmed edition", async () => {
+    const current = readyHomeResponse()
+    const next = updatedHomeResponse()
+    const expired = updatedHomeResponse()
+    expired.modules.news.state = "stale"
+    expired.modules.briefing.state = "stale"
+    expired.modules.event_changes.state = "stale"
+    const feed = makeFeed(new ScriptedSource([
+      ok(current),
+      ok(next),
+      ok(expired),
+      ok(expired),
+      { kind: "network", message: "offline" },
+    ]))
+
+    await feed.refresh({ force: true })
+    await feed.refresh({ force: true })
+    expect(feed.state.pending?.response.as_of).toBe(next.as_of)
+    for (let poll = 0; poll < 2; poll += 1) {
+      await feed.refresh({ force: true })
+      const shown = feed.state.snapshot!.response
+      expect(shown.modules.news.state).toBe("stale")
+      expect(shown.modules.news.data).toEqual(current.modules.news.data)
+      expect(shown.modules.news.generated_at).toBe(current.modules.news.generated_at)
+      expect(shown.as_of).toBe(current.as_of)
+      expect(feed.state.pending).toBeNull()
+    }
+    expect(feed.applyPending()).toBe(false)
+    await feed.refresh({ force: true })
+    expect(feed.state.error?.kind).toBe("network")
+    expect(retainedNotice(feed.state.snapshot!, feed.state.error)).toContain("15:29")
+  })
+
+  it("holds a new ready body for confirmation after a missing module first returns stale", async () => {
+    const missing = updatedHomeResponse()
+    missing.modules.news = { state: "unavailable", data: null, generated_at: null, ingestion_state: null }
+    const recovered = updatedHomeResponse()
+    recovered.modules.news = { ...readyHomeResponse().modules.news, state: "stale" }
+    const next = updatedHomeResponse()
+    const feed = makeFeed(new ScriptedSource([ok(missing), ok(recovered), ok(next)]))
+
+    await feed.refresh({ force: true })
+    expect(feed.state.snapshot!.response.modules.news.data).toBeNull()
+    await feed.refresh({ force: true })
+    expect(feed.state.snapshot!.response.modules.news.state).toBe("stale")
+    expect(feed.state.snapshot!.response.modules.news.data?.items).toHaveLength(6)
+    expect(feed.state.pending).toBeNull()
+
+    await feed.refresh({ force: true })
+    const shown = feed.state.snapshot!.response.modules.news
+    expect(shown.data).toEqual(recovered.modules.news.data)
+    expect(shown.generated_at).toBe(recovered.modules.news.generated_at)
+    expect(feed.state.pending?.response.modules.news.data?.items).toHaveLength(7)
+    expect(feed.applyPending()).toBe(true)
+    expect(feed.state.snapshot!.response.modules.news.data).toEqual(next.modules.news.data)
+    expect(feed.state.snapshot!.response.modules.news.generated_at).toBe(next.modules.news.generated_at)
+    expect(feed.state.pending).toBeNull()
+  })
+
+  it("does not borrow an unadopted stale module time when previewing or applying pending content", async () => {
+    const current = readyHomeResponse()
+    const withPending = updatedHomeResponse()
+    withPending.modules.event_changes.state = "stale"
+    const feed = makeFeed(new ScriptedSource([ok(current), ok(withPending)]))
+    feed.start()
+    await flush()
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(feed.state.pending?.response.modules.news.data?.items).toHaveLength(7)
+    expect(feed.state.pending?.response.as_of).toBe("2026-12-18T15:36:05+08:00")
+    expect(feed.state.snapshot!.response.as_of).toBe(current.as_of)
+
+    expect(feed.applyPending()).toBe(true)
+    const applied = feed.state.snapshot!.response
+    expect(applied.modules.news.generated_at).toBe("2026-12-18T15:36:05+08:00")
+    expect(applied.modules.event_changes.state).toBe("stale")
+    expect(applied.modules.event_changes.generated_at).toBe(current.modules.event_changes.generated_at)
+    expect(applied.as_of).toBe("2026-12-18T15:36:05+08:00")
+    expect(applied.as_of).not.toBe(withPending.as_of)
+  })
+
   it("does not offer a new version when only event cutoff and timestamps advance", async () => {
     const emptyCurrent = emptyHomeResponse()
     const emptyNext = emptyHomeResponse()
