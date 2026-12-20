@@ -65,12 +65,10 @@ interface PendingModule {
 }
 
 interface DisplayedEdition {
-  asOf: string | null
   modules: Record<ModuleKey, StoredModule>
 }
 
 interface PendingEdition {
-  asOf: string | null
   modules: Partial<Record<ModuleKey, PendingModule>>
 }
 
@@ -120,7 +118,38 @@ function displayedFromResponse(response: HomeResponse): DisplayedEdition {
       contentKey: moduleContentKey(key, source.data),
     }
   }
-  return { asOf: response.as_of, modules }
+  return { modules }
+}
+
+function editionAsOf(
+  latest: HomeResponse,
+  modules: Record<ModuleKey, HomeModule<unknown>>,
+): string | null {
+  const allAdoptedReady = MODULE_KEYS.every((key) => {
+    const status = latest.modules[key]
+    const shown = modules[key]
+    return (
+      status.state === "ready" &&
+      status.data !== null &&
+      status.generated_at !== null &&
+      shown.state === "ready" &&
+      shown.data !== null &&
+      shown.generated_at === status.generated_at
+    )
+  })
+  if (allAdoptedReady && latest.as_of) return latest.as_of
+  let bestTime = 0
+  let best: string | null = null
+  for (const key of MODULE_KEYS) {
+    const shown = modules[key]
+    if (shown.state === "unavailable" || shown.data === null || !shown.generated_at) continue
+    const stamp = parseTime(shown.generated_at)
+    if (stamp > bestTime) {
+      bestTime = stamp
+      best = shown.generated_at
+    }
+  }
+  return best ?? latest.as_of ?? null
 }
 
 /**
@@ -263,7 +292,6 @@ export class HomeFeedController {
       if (moduleContentKey(key, latest.data) !== pending.contentKey) continue
       validKeys.push(key)
     }
-    const pendingAsOf = this.pendingEdition.asOf
     this.pendingEdition = null
     this.state.pending = null
     if (validKeys.length === 0) return false
@@ -286,7 +314,6 @@ export class HomeFeedController {
       stored.data = latest.data
       stored.generatedAt = latest.generated_at
     }
-    this.displayed.asOf = pendingAsOf ?? this.displayed.asOf
     this.syncPublicState(this.now(), true)
     return true
   }
@@ -355,7 +382,7 @@ export class HomeFeedController {
     }
     return {
       schema_version: 1,
-      as_of: this.displayed.asOf ?? this.latest.as_of ?? null,
+      as_of: editionAsOf(this.latest, modules),
       modules: modules as unknown as HomeModules,
     }
   }
@@ -397,7 +424,7 @@ export class HomeFeedController {
     }
     return {
       schema_version: 1,
-      as_of: pendingEdition.asOf ?? this.displayed.asOf ?? this.latest.as_of ?? null,
+      as_of: editionAsOf(this.latest, modules),
       modules: modules as unknown as HomeModules,
     }
   }
@@ -478,7 +505,12 @@ export class HomeFeedController {
         for (const key of MODULE_KEYS) {
           const next = incoming.modules[key]
           const shown = this.displayed.modules[key]
-          if (shown.data === null && next.state === "ready" && next.data !== null) {
+          if (
+            shown.data === null &&
+            next.data !== null &&
+            (next.state === "ready" || next.state === "stale") &&
+            parseTime(next.generated_at) > 0
+          ) {
             shown.data = next.data
             shown.generatedAt = next.generated_at
             shown.contentKey = moduleContentKey(key, next.data)
@@ -486,7 +518,7 @@ export class HomeFeedController {
         }
         this.latest = incoming
         const hasNextPending = Object.keys(nextPending).length > 0
-        this.pendingEdition = hasNextPending ? { asOf: incoming.as_of, modules: nextPending } : null
+        this.pendingEdition = hasNextPending ? { modules: nextPending } : null
         if (!hadPending && !hasNextPending) {
           for (const key of MODULE_KEYS) {
             const next = incoming.modules[key]
@@ -496,7 +528,6 @@ export class HomeFeedController {
             shown.data = next.data
             shown.generatedAt = next.generated_at
           }
-          this.displayed.asOf = incoming.as_of ?? this.displayed.asOf
         }
         this.syncPublicState(now, true)
         return true
