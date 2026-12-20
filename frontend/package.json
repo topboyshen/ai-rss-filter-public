@@ -10,13 +10,19 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build && node scripts/write-build-info.mjs",
-    "preview": "vite preview",
+    "build": "vue-tsc --noEmit && vite build && node scripts/write-build-info.mjs --mode mock",
+    "preview": "vite preview --outDir dist-mock",
     "typecheck": "vue-tsc --noEmit",
     "lint": "eslint .",
     "test:unit": "vitest run",
     "test:e2e": "playwright test",
-    "check:bundle": "node scripts/check-bundle-size.mjs"
+    "check:bundle": "node scripts/check-bundle-size.mjs --dir dist-api",
+    "build:api": "vue-tsc --noEmit && vite build --mode api && node scripts/write-build-info.mjs --mode api",
+    "verify:release-build": "node scripts/check-release-build.mjs --dir dist-api",
+    "preview:mock": "vite preview --outDir dist-mock",
+    "preview:api": "vite preview --outDir dist-api",
+    "check:bundle:mock": "node scripts/check-bundle-size.mjs --dir dist-mock",
+    "smoke:release": "node scripts/smoke-release-build.mjs"
   },
   "dependencies": {
     "vue": "3.5.48",

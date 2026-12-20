@@ -4,7 +4,7 @@ import { router } from "./router"
 import { initTheme } from "./composables/theme"
 import { installRouteMemory } from "./composables/routeMemory"
 import { isMockDataSource } from "./lib/config"
-import { initScenario, readScenarioFromLocation } from "./api/synthetic/session"
+import { initScenario, readScenarioFromLocation } from "@/api/synthetic/session"
 import "./styles/main.css"
 
 initTheme()

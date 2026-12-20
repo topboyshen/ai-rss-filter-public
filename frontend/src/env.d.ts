@@ -9,3 +9,4 @@ interface ImportMetaEnv {
 interface ImportMeta {
   readonly env: ImportMetaEnv
 }
+declare const __AI_FILTER_MOCK__: boolean

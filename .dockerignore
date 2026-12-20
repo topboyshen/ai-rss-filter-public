@@ -10,3 +10,9 @@ secrets/
 docker-compose*.bak
 htmlcov
 *.md
+
+# Frontend build context must not inherit host dependencies or build outputs.
+frontend/node_modules
+frontend/dist
+frontend/dist-api
+frontend/dist-mock

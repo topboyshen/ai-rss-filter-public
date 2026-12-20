@@ -1,0 +1,30 @@
+# Isolated gray overlay sample only. Do not apply to production.
+# Use on a disposable checkout/stack with an isolated snapshot directory:
+#   docker compose -f docker-compose.yml \
+#     -f deploy/frontend/docker-compose.gray.example.yml \
+#     --env-file deploy/frontend/.env.gray.example config
+services:
+  ai-filter-worker:
+    environment:
+      # Explicitly mapped in the isolated template; default remains off.
+      AI_FILTER_HOME_PROJECTION: "${AI_FILTER_HOME_PROJECTION:-0}"
+
+  ai-filter-frontend:
+    image: "${FRONTEND_IMAGE_REF:?set an immutable frontend image reference}"
+    # Share the main stack's explicit network so nginx can resolve and proxy
+    # the API service name, including after the API container is recreated.
+    depends_on:
+      ai-filter-api:
+        condition: service_healthy
+    networks:
+      - ai-net
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8088}:8080"
+    restart: "no"

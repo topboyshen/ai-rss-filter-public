@@ -48,13 +48,32 @@ jobs:
       - name: Unit tests
         run: npm run test:unit
 
-      - name: Build and bundle budget
+      - name: API release build, verification and bundle budget
         run: |
-          npm run build
+          npm run build:api
+          npm run verify:release-build
           npm run check:bundle
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium firefox webkit
+
+      - name: API release browser smoke
+        run: npm run smoke:release
+
+      - name: Mock build and verify output separation
+        run: |
+          api_digest=$(node -e "console.log(JSON.parse(require('fs').readFileSync('dist-api/build-info.json','utf8')).artifact_digest)")
+          npm run build
+          node -e "const fs=require('fs'); const a=JSON.parse(fs.readFileSync('dist-api/build-info.json','utf8')); const b=JSON.parse(fs.readFileSync('dist-mock/build-info.json','utf8')); if (a.artifact_digest !== process.argv[1]) throw new Error('api digest changed after mock build'); if (a.data_source !== 'api' || b.data_source !== 'mock') throw new Error('build mode mismatch');" "$api_digest"
+          npm run verify:release-build
+
+      - name: Reject conflicting VITE_DATA_SOURCE in API mode
+        run: |
+          if VITE_DATA_SOURCE=mock npx vite build --mode api > /tmp/api-conflict.log 2>&1; then
+            echo "conflicting VITE_DATA_SOURCE unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -q "conflicts with Vite mode" /tmp/api-conflict.log
 
       - name: End-to-end tests (desktop Chromium/Firefox, mobile Chromium/WebKit)
         run: npm run test:e2e

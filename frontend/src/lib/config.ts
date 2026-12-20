@@ -10,7 +10,7 @@ export interface FooterLink {
 export interface PublicConfig {
   /** Existing research entry (reports, event selections, quality page). */
   researchUrl: string | null
-  /** Existing public event entry. Batch 01 uses the in-app synthetic demo. */
+  /** Existing public event entry; mock builds use the in-app demo instead. */
   eventsExternalUrl: string | null
   /** Existing ICP / filing links, rendered in normal document flow at page end. */
   footerLinks: FooterLink[]
@@ -67,7 +67,8 @@ export function resolvePublicConfig(): PublicConfig {
 
 export const publicConfig: PublicConfig = resolvePublicConfig()
 
+export const MOCK_MODE = __AI_FILTER_MOCK__
+
 export function isMockDataSource(): boolean {
-  const env = (import.meta.env ?? {}) as Record<string, unknown>
-  return env.VITE_DATA_SOURCE !== "api"
+  return MOCK_MODE
 }
