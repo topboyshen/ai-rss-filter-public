@@ -127,11 +127,18 @@ describe("TodayPage retained state and event links", () => {
     next.modules.event_changes.data!.stale = true
     const withdrawn = updatedHomeResponse()
     withdrawn.modules.news.state = "stale"
+    withdrawn.modules.briefing.state = "stale"
     withdrawn.modules.event_changes.state = "stale"
+    const withdrawnRepeat = updatedHomeResponse()
+    withdrawnRepeat.modules.news.state = "stale"
+    withdrawnRepeat.modules.briefing.state = "stale"
+    withdrawnRepeat.modules.event_changes.state = "stale"
     const steps: HomeFetchResult[] = [
       { kind: "ok", response: current, receivedAt: 1 },
       { kind: "ok", response: next, receivedAt: 2 },
       { kind: "ok", response: withdrawn, receivedAt: 3 },
+      { kind: "ok", response: withdrawnRepeat, receivedAt: 4 },
+      { kind: "network", message: "offline" },
     ]
     const source: HomeSource = { fetchHome: async () => steps.shift() ?? { kind: "aborted" } }
     const feed = new HomeFeedController({ source })
@@ -160,6 +167,25 @@ describe("TodayPage retained state and event links", () => {
     expect(page.get('[data-testid="edition-stamp"]').text()).toContain("15:29")
     expect(page.text()).not.toContain("松野电气完成配电改造项目首批设备交付")
     expect(notices.text()).toContain("快讯数据已过期")
+    expect(banner.find('[data-testid="update-notice"]').exists()).toBe(false)
+    expect(window.scrollY).toBe(240)
+
+    // Repeated expiry must not move the displayed edition to the unadopted time.
+    await feed.refresh({ force: true })
+    await flushPromises()
+    expect(page.get('[data-testid="edition-stamp"]').text()).toContain("15:29")
+    expect(page.get('[data-testid="edition-stamp"]').text()).not.toContain("15:36")
+    expect(notices.text()).toContain("快讯数据已过期")
+    expect(banner.find('[data-testid="update-notice"]').exists()).toBe(false)
+    expect(window.scrollY).toBe(240)
+    expect(page.text()).not.toContain("松野电气完成配电改造项目首批设备交付")
+
+    // A later network failure retains the original displayed edition time.
+    await feed.refresh({ force: true })
+    await flushPromises()
+    expect(page.get('[data-testid="edition-stamp"]').text()).toContain("15:29")
+    expect(notices.get('[data-testid="retained-notice"]').text()).toContain("无法连接数据服务")
+    expect(notices.get('[data-testid="retained-notice"]').text()).toContain("12 月 18 日 15:29")
     expect(banner.find('[data-testid="update-notice"]').exists()).toBe(false)
     expect(window.scrollY).toBe(240)
   })
