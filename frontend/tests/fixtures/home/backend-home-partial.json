@@ -1,0 +1,73 @@
+{
+  "as_of": "2026-12-19T10:00:00+08:00",
+  "modules": {
+    "briefing": {
+      "data": {
+        "period_hours": 24,
+        "themes": [
+          {
+            "articles": [
+              {
+                "first_seen_at": "2026-12-19T09:30:00+08:00",
+                "source": "news.example",
+                "title": "澄川材料披露储能新线试产进度，量产时间仍待确认",
+                "url": "https://news.example/Annual%20Report.pdf"
+              }
+            ],
+            "direction": "中性",
+            "importance": 8.3,
+            "source_confirmation": "两条报道分别涉及试产和招标，转载关系未核验。",
+            "theme_display_name": "储能项目进展"
+          }
+        ]
+      },
+      "generated_at": "2026-12-19T10:00:00+08:00",
+      "ingestion_state": null,
+      "state": "ready"
+    },
+    "event_changes": {
+      "data": {
+        "corrections": [],
+        "cutoff": "2026-12-19T09:59:50+08:00",
+        "data_state": "ok",
+        "data_state_label": "",
+        "highlights": [
+          {
+            "background_note": "",
+            "block": "new",
+            "block_label": "新增",
+            "change": "首次出现",
+            "companies": [
+              "澄川材料"
+            ],
+            "correction_kind": "",
+            "event_id": "11111111-1111-4111-8111-111111111111",
+            "latest_at": "2026-12-19T09:30:00+08:00",
+            "priority": 8.7,
+            "sources": [
+              {
+                "observed_at": "2026-12-19T09:28:00+08:00",
+                "publisher": "news.example",
+                "url": "https://news.example/Annual%20Report.pdf"
+              }
+            ],
+            "title": "澄川材料披露储能新线试产进度，量产时间仍待确认"
+          }
+        ],
+        "report_date": "2026-12-19",
+        "stale": false,
+        "week": "2026-12-14"
+      },
+      "generated_at": "2026-12-19T10:00:00+08:00",
+      "ingestion_state": "complete",
+      "state": "ready"
+    },
+    "news": {
+      "data": null,
+      "generated_at": null,
+      "ingestion_state": null,
+      "state": "unavailable"
+    }
+  },
+  "schema_version": 1
+}

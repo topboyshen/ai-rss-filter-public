@@ -98,6 +98,7 @@ class _RenderedCard:
     generated_at: str
     strategy_version: str | None = None
     mapping_version: str | None = None
+    home_source: dict[str, Any] | None = None
 
 
 @dataclass
@@ -802,7 +803,6 @@ def snapshot_max_age_seconds() -> float:
     permanently disabled by configuration.
     """
     import math
-    from core.config import load_config
 
     raw = str(os.environ.get("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS") or "").strip()
     if raw:
@@ -813,7 +813,12 @@ def snapshot_max_age_seconds() -> float:
         if math.isfinite(candidate) and candidate > 0:
             return max(60.0, min(candidate, 86400.0))
     try:
-        value = float(load_config().get("staleness_warn_seconds") or 0)
+        # Reuse the validated runtime configuration; do not reload YAML or
+        # recompute strategy fingerprints on every read.  ``config.reload()``
+        # publishes a reloaded configuration atomically for this process.
+        from core.config import cfg as runtime_cfg
+
+        value = float(runtime_cfg().get("staleness_warn_seconds") or 0)
     except Exception:
         value = 0.0
     if not math.isfinite(value) or value <= 0:
@@ -870,26 +875,115 @@ def _render_model_quality_card() -> _RenderedCard:
 def _render_card(card: str) -> _RenderedCard:
     if card == "model_quality":
         return _render_model_quality_card()
+    from services.home_snapshots import home_projections_enabled
+
+    projections = home_projections_enabled()
+    home_source: dict[str, Any] | None = None
     try:
         if card == "briefing":
-            from services.briefing import render_default_briefing_card
+            if projections:
+                from services.briefing import render_default_briefing_card_with_home
 
-            html = render_default_briefing_card()
+                html, home_source = render_default_briefing_card_with_home()
+            else:
+                from services.briefing import render_default_briefing_card
+
+                html = render_default_briefing_card()
         elif card == "realtime":
-            from sse_engine import render_realtime_card
+            if projections:
+                from sse_engine import render_realtime_card_with_home
 
-            html = render_realtime_card(strict=True)
+                html, home_source = render_realtime_card_with_home()
+            else:
+                from sse_engine import render_realtime_card
+
+                html = render_realtime_card(strict=True)
         elif card == "event_radar":
-            from services.event_home_digest import render_home_event_card
+            if projections:
+                from services.event_home_digest import render_home_event_card_with_home
 
-            html, _ = render_home_event_card()
+                html, coverage_state, digest = render_home_event_card_with_home()
+                home_source = {"digest": digest, "ingestion_state": coverage_state}
+            else:
+                from services.event_home_digest import render_home_event_card
+
+                html, _ = render_home_event_card()
         else:
             raise DashboardSnapshotValidationError("unknown dashboard card")
     except DashboardSnapshotError:
         raise
     except Exception as exc:
         raise DashboardSnapshotBuildError(f"{card} render failed") from exc
-    return _RenderedCard(html=_validated_html(html), generated_at=_utc_now())
+    return _RenderedCard(
+        html=_validated_html(html), generated_at=_utc_now(), home_source=home_source
+    )
+
+
+def _home_projection_skew(module: str, envelope: dict[str, Any], snapshot_dir, db_path) -> int | None:
+    from services.home_snapshots import read_home_module_snapshot
+
+    existing = read_home_module_snapshot(
+        module, snapshot_dir=snapshot_dir, db_path=db_path,
+        expected_release_version=envelope["release_version"],
+    )
+    if existing is None:
+        return None
+    html_stamp = _parse_timestamp(envelope["generated_at"], "generated_at")
+    json_stamp = _parse_timestamp(existing["module_payload"]["generated_at"], "generated_at")
+    return max(0, int((html_stamp - json_stamp).total_seconds()))
+
+
+def _publish_home_projection(
+    card: str,
+    rendered: _RenderedCard,
+    envelope: dict[str, Any],
+    *,
+    ingestion_state: str | None,
+    snapshot_dir: str | os.PathLike[str] | None = None,
+    db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    from services.home_projection import CARD_HOME_MODULES, project_home_module
+    from services.home_snapshots import home_projections_enabled, write_home_module_snapshot
+
+    if not home_projections_enabled():
+        return {}
+    module = CARD_HOME_MODULES.get(card)
+    if module is None:
+        return {}
+    if card == "event_radar" and isinstance(rendered.home_source, dict):
+        ingestion_state = rendered.home_source.get("ingestion_state")
+    report: dict[str, Any] = {"module": module, "status": "ok", "error": None, "skew_seconds": 0}
+    try:
+        payload = project_home_module(
+            card, rendered.home_source,
+            generated_at=envelope["generated_at"], ingestion_state=ingestion_state,
+        )
+        write_home_module_snapshot(
+            module, payload,
+            generated_at=envelope["generated_at"],
+            published_at=envelope["published_at"],
+            release_version=envelope["release_version"],
+            snapshot_html_sha256=envelope["html_sha256"],
+            snapshot_dir=snapshot_dir, db_path=db_path,
+        )
+    except Exception as exc:
+        report["status"] = "failed"
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        report["phase"] = getattr(exc, "phase", "before_replace")
+        report["artifact_state"] = (
+            "new_visible_unconfirmed"
+            if getattr(exc, "replaced", False) is True
+            else "previous_preserved"
+        )
+        report["skew_seconds"] = _home_projection_skew(module, envelope, snapshot_dir, db_path)
+        logger.error(
+            "Home projection publication failed for card=%s error_type=%s "
+            "artifact_state=%s phase=%s retained_skew_seconds=%s",
+            card, type(exc).__name__, report["artifact_state"], report["phase"],
+            report["skew_seconds"],
+        )
+        logger.debug("Home projection failure detail", exc_info=True)
+    return report
 
 
 def _recent_model_quality_snapshot(directory: Path, contract: tuple[str, str]) -> dict | None:
@@ -932,23 +1026,33 @@ def _build_one_dashboard_snapshot(
     *,
     snapshot_dir: str | os.PathLike[str] | None = None,
     db_path: str | os.PathLike[str] | None = None,
+    projection_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if card not in CARD_NAMES:
         raise DashboardSnapshotValidationError("unknown dashboard card")
     if card != "model_quality":
         rendered = _render_card(card)
         html = rendered.html
+        ingestion_state: str | None = None
         if card == "realtime":
             from sse_engine import prepend_realtime_ingestion_coverage
 
-            html, _ = prepend_realtime_ingestion_coverage(html)
-        return write_dashboard_snapshot(
+            html, ingestion_state = prepend_realtime_ingestion_coverage(html)
+        envelope = write_dashboard_snapshot(
             card,
             html,
             generated_at=rendered.generated_at,
             snapshot_dir=snapshot_dir,
             db_path=db_path,
         )
+        report = _publish_home_projection(
+            card, rendered, envelope,
+            ingestion_state=ingestion_state,
+            snapshot_dir=snapshot_dir, db_path=db_path,
+        )
+        if projection_report is not None and report:
+            projection_report.update(report)
+        return envelope
 
     snapshot_directory = _snapshot_directory(snapshot_dir, db_path=db_path)
     invalidation_before = _capture_model_quality_invalidation(snapshot_directory)
@@ -1049,12 +1153,15 @@ def _build_dashboard_cards(
         "deferred": [],
         "errors": {},
     }
+    projection_reports: dict[str, dict[str, Any]] = {}
     for card in cards:
+        report: dict[str, Any] = {}
         try:
             _build_one_dashboard_snapshot(
                 card,
                 snapshot_dir=snapshot_dir,
                 db_path=db_path,
+                projection_report=report,
             )
         except DashboardSnapshotSupersededError as exc:
             # This is normal optimistic-concurrency control: retain last-good
@@ -1068,4 +1175,24 @@ def _build_dashboard_cards(
             result["errors"][card] = f"{type(exc).__name__}: {exc}"
         else:
             result["ok"].append(card)
+            if report.get("module"):
+                projection_reports[str(report["module"])] = report
+    if projection_reports:
+        result["home_projection"] = {
+            "ok": sorted(m for m, r in projection_reports.items() if r.get("status") == "ok"),
+            "failed": sorted(
+                m for m, r in projection_reports.items() if r.get("status") == "failed"
+            ),
+            "errors": {
+                m: r.get("error") for m, r in projection_reports.items()
+                if r.get("status") == "failed"
+            },
+            "skew_seconds": {
+                m: r.get("skew_seconds") for m, r in projection_reports.items()
+            },
+            "artifact_state": {
+                m: r.get("artifact_state") for m, r in projection_reports.items()
+                if r.get("status") == "failed"
+            },
+        }
     return result

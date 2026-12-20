@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from functools import lru_cache
-import ipaddress
 import logging
 from pathlib import Path
 import re
@@ -16,14 +15,14 @@ import sqlite3
 import time
 from typing import Any, Callable
 import unicodedata
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader
 
 from core.briefing_copies import display_copy_key
 from db.database import get_read_only_connection
 from services import event_daily_report as daily
-from services.event_radar_query import EventRadarUnavailableError, _safe_external_url
+from services.event_radar_query import EventRadarUnavailableError
 from services.navigation_origins import dashboard_origin
 from utils.helpers import plain_text_from_markup
 
@@ -118,61 +117,31 @@ def _select_distinct_items(
 
 
 def _sensitive_query_key(key: str) -> bool:
-    # parse_qsl decodes one layer already. Reject still-encoded keys after a
-    # bounded extra decode instead of risking disclosure through odd encodings.
-    for _ in range(3):
-        decoded = unquote(key)
-        if decoded == key:
-            break
-        key = decoded
-    if "%" in key:
-        return True
-    normalized = re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", key).casefold())
-    return normalized in {"key", "sig", "auth"} or any(
-        word in normalized for word in (
-            "apikey", "accesskey", "token", "authorization", "password", "passwd",
-            "secret", "signature", "credential", "session", "jwt", "bearer",
-        )
-    )
+    from services.public_content import sensitive_query_key
+
+    return sensitive_query_key(key)
 
 
 def _public_article_url(value: object) -> str:
-    """Stricter public-card URL boundary; never change global URL semantics.
+    from services.public_content import public_article_url
 
-    No DNS/network lookup occurs. Private address literals and local hostnames
-    are rejected, as are credential-bearing parameters. Safe query identities
-    (including CLS ai_filter_item) remain byte-for-byte intact.
-    """
-    url = _safe_external_url(value)
-    if not url:
-        return ""
-    try:
-        parsed = urlsplit(url)
-        host = (parsed.hostname or "").casefold().rstrip(".")
-        if "%" in host or not host:
-            return ""
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            if (
-                "." not in host
-                or host.endswith((".localhost", ".local", ".internal", ".lan", ".home", ".localdomain"))
-                or re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*", host)
-            ):
-                return ""
-        else:
-            if not address.is_global:
-                return ""
-        for component in (parsed.query, parsed.fragment):
-            parameters = parse_qsl(component.replace(";", "&"), keep_blank_values=True, max_num_fields=256)
-            if any(_sensitive_query_key(key) for key, _value in parameters):
-                return ""
-    except (ValueError, UnicodeError):
-        return ""
-    return url
+    return public_article_url(value)
 
 
-def _public_source(source: dict[str, Any]) -> dict[str, str]:
+def public_change_label(block: str, correction_kind: str) -> str:
+    """Share the existing home-card change label without changing HTML."""
+    if correction_kind == "request":
+        return "要求澄清／问询 · 非否认"
+    if correction_kind == "denial":
+        return "澄清／更正线索"
+    if block == "pending":
+        return "待验证"
+    if block == "advanced":
+        return "推进"
+    return "新增"
+
+
+def _public_source(source: dict[str, Any]) -> dict[str, Any]:
     """Expose only the safe article link and source-bound display fields.
 
     source_name can be a private feed URL; never expose it on the public card.
@@ -187,6 +156,7 @@ def _public_source(source: dict[str, Any]) -> dict[str, str]:
         "observed_label": str(source.get("observed_label") or ""),
         "published_label": str(source.get("published_label") or ""),
         "correction_kind": str(source.get("correction_kind") or ""),
+        "observed_at": source.get("observed_at"),
     }
 
 
@@ -197,7 +167,7 @@ def _public_item(item: dict[str, Any]) -> dict[str, Any]:
         "event_id": item["event_id"],
         "title": source.get("claim_text") or "原文标题不可用",
         "block": item["block"],
-        "block_label": daily.BLOCK_LABELS[item["block"]],
+        "block_label": public_change_label(item["block"], item["correction_kind"]),
         "correction_kind": item["correction_kind"],
         "change": item["change"],
         "background_note": item.get("background_note", ""),
@@ -330,6 +300,7 @@ def _build_home_event_digest(conn: sqlite3.Connection, now: int, checkpoint: Cal
     checkpoint("materialize", selected=len(primary_source_ids))
     daily._materialize_daily_blocks(
         conn, selected, candidates, members, metadata["cutoff"], primary_source_ids=primary_source_ids,
+        include_source_observed_at=True,
     )
     for block in selected:
         for item in block["entries"]:
@@ -411,8 +382,7 @@ def load_home_event_digest(*, now: int | None = None) -> dict[str, Any]:
     return result
 
 
-def render_home_event_card() -> tuple[str, str]:
-    """Render the default event digest and its coverage state for Web and Worker."""
+def _render_home_event_card_parts() -> tuple[str, str, dict[str, Any]]:
     from services.ingestion_status import read_refresh_coverage
 
     digest = load_home_event_digest()
@@ -421,4 +391,15 @@ def render_home_event_card() -> tuple[str, str]:
         digest=digest, dashboard_origin=dashboard_origin(),
         coverage_state=coverage_state, coverage_text=coverage_text,
     )
+    return html, coverage_state, digest
+
+
+def render_home_event_card() -> tuple[str, str]:
+    """Render the default event digest and its coverage state for Web and Worker."""
+    html, coverage_state, _digest = _render_home_event_card_parts()
     return html, coverage_state
+
+
+def render_home_event_card_with_home() -> tuple[str, str, dict[str, Any]]:
+    """Same single digest/coverage read, also returning the pre-render digest."""
+    return _render_home_event_card_parts()
