@@ -415,3 +415,25 @@ def test_zero_active_does_not_clear_historical_partial():
     assert "上轮结束时待续评" not in text
     assert "仍有条目待评分或续评" not in text
     assert "采集完整度" not in text
+
+
+def test_mixed_failed_and_deferred_has_no_contradictory_absence_claim():
+    attempt = {
+        **_attempt(), "succeeded_sources": 18, "partial_sources": 1, "failed_sources": 1,
+        "rss_overflow_pending": 1, "rss_overflow_unadmitted": 0,
+        "failures": [
+            {"source": "A", "error": "RSS获取失败: timeout phase=http"},
+            {"source": "B", "error": "采集或评分未完整完成: rss_overflow_pending=1"},
+        ],
+        "score_continuations": {
+            "attempted": 0, "completed": 0, "deferred": 0, "errors": 0,
+            "terminal_unscored": 0,
+            "remaining": {"active": 1, "due": 1, "total": 1, "terminal": 0},
+        },
+    }
+    state, text = describe_refresh_coverage(attempt)
+    assert state == "incomplete"
+    assert "抓取/解析失败 1 源" in text
+    assert "上轮有条目延后评分" in text
+    assert "上轮结束时待续评 1 条" in text
+    assert "未记录抓取/解析失败" not in text

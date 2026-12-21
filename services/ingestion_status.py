@@ -245,14 +245,14 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
     pending_evidence = bool(deferred or overflow or active or continued_deferred)
     if (status == "partial" and pending_evidence
             and not (deferred_unadmitted or overflow_unadmitted or terminal or errors)):
-        prefix = (
-            "已采待评：上轮抓取未见失败记录" if failed == 0
-            else "已采待评：未记录抓取/解析失败"
+        label = (
+            "已采待评：上轮抓取未见失败记录，上轮有条目延后评分" if failed == 0
+            else "已采待评：上轮有条目延后评分"
         )
         if active > 0:
-            text += f"；{prefix}；上轮有条目延后评分（上轮结束时待续评 {active} 条）"
+            text += f"；{label}（上轮结束时待续评 {active} 条）"
         else:
-            text += f"；{prefix}；上轮有条目延后评分"
+            text += f"；{label}"
     # Never expose upstream errors or the writer's feed-URL name fallback.
     if private_names:
         detail = "、".join(failure_names) + "（另有来源名不可公开）" if failure_names else "来源名不可公开，详情暂不可用"

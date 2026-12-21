@@ -1521,7 +1521,11 @@ def _terminal_outcomes(envelope: dict) -> list[dict]:
         if not isinstance(strategy, str) or not strategy.strip() or not link:
             raise ValueError("missing terminal identity")
         key = hashlib.sha256(f"{link.strip()}\0{strategy.strip()}".encode()).hexdigest()
-        if row.get("article_key") != key or row.get("outcome") != webhook_tasks.SCORE_TERMINAL_UNSCORED_REASON:
+        outcome = row.get("outcome")
+        if row.get("article_key") != key or outcome not in (
+            webhook_tasks.SCORE_TERMINAL_UNSCORED_REASON,
+            webhook_tasks.SCORE_MISSING_VERDICT_REASON,
+        ):
             raise ValueError("mismatched terminal identity")
         indexes.add(index)
     return rows

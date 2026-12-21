@@ -714,3 +714,121 @@ def test_invalid_daily_budget_does_not_spend_webhook_retries(terminal_batch, mon
     outcome = webhook._execute_claimed_spooled_task(path, envelope)
     _finish(webhook, path, envelope, outcome)
     assert outcome is True and len(calls) == 1 and not _pending_files(webhook)
+
+
+def test_completed_missing_verdict_first_article_does_not_starve_later_score(terminal_batch):
+    p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
+    before = _terminal(p, state="completed")
+    assert webhook._persist_webhook_task(task) == "stored"
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome == webhook._WEBHOOK_PARTIAL and outcome is not True
+    persisted = webhook._load_spooled_task(path)
+    assert persisted["next_entry_index"] == 2
+    row, = persisted["terminal_unscored"]
+    assert row["entry_index"] == 0
+    assert row["article_key"] == store.identity(p.cfg["scoring_strategy_version"], LINK)[2]
+    assert row["strategy_version"] == p.cfg["scoring_strategy_version"]
+    assert row["outcome"] == processor.SCORE_MISSING_VERDICT_REASON
+    assert persisted["progress"] == {"passed": 1, "filtered": 0, "terminal_unscored": 1}
+    assert _record(p.cfg) == before and _rows() == ([], [])
+    cache, signals = _rows(LATER)
+    assert len(cache) == len(signals) == 1
+    assert signals[0]["score"] == 8.0 and signals[0]["selected"] == 1
+    assert len(p.calls) == 1
+    diagnostics = _processing_rows()
+    assert len(diagnostics) == 2
+    assert diagnostics[0]["state"] == "error" and diagnostics[0]["outcome"] == "error"
+    assert diagnostics[0]["error_type"] == "ContinuationCompletedWithoutVerdict"
+    assert diagnostics[0]["signal_key"] is None
+    assert diagnostics[1]["state"] == "completed" and diagnostics[1]["signal_key"] is not None
+    _finish(webhook, path, envelope, outcome)
+    archived = _archived_partial(webhook, task)
+    assert archived["last_error"] == webhook._WEBHOOK_PARTIAL
+    assert archived["terminal_unscored"] == persisted["terminal_unscored"]
+    assert len(p.calls) == 1 and _record(p.cfg) == before
+
+
+def test_completed_missing_verdict_checkpoint_crash_restarts_at_second_entry_once(
+    terminal_batch, monkeypatch,
+):
+    p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
+    before = _terminal(p, state="completed")
+    assert webhook._persist_webhook_task(task) == "stored"
+    path, envelope = _claim(webhook)
+    real_persist = webhook._persist_claim_progress
+
+    def crash(*args, **kwargs):
+        if kwargs.get("terminal_outcome"):
+            assert real_persist(*args, **kwargs)
+            raise SystemExit("simulated worker crash at missing-verdict checkpoint")
+        return real_persist(*args, **kwargs)
+
+    monkeypatch.setattr(webhook, "_persist_claim_progress", crash)
+    with pytest.raises(SystemExit, match="missing-verdict checkpoint"):
+        webhook._execute_claimed_spooled_task(path, envelope)
+    persisted = webhook._load_spooled_task(path)
+    assert persisted["next_entry_index"] == 1 and len(persisted["terminal_unscored"]) == 1
+    assert p.calls == [] and _rows() == _rows(LATER) == ([], [])
+    monkeypatch.setattr(webhook, "_persist_claim_progress", real_persist)
+    _restart_claim(webhook, path)
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome == webhook._WEBHOOK_PARTIAL
+    _finish(webhook, path, envelope, outcome)
+    _archived_partial(webhook, task)
+    assert len(p.calls) == 1 and len(_rows(LATER)[1]) == 1
+    rows = _processing_rows()
+    assert len([row for row in rows if row["error_type"] == "ContinuationCompletedWithoutVerdict"]) == 1
+    assert len([row for row in rows if row["outcome"] == "scored"]) == 1
+    assert _record(p.cfg) == before and _rows() == ([], [])
+
+
+def test_completed_missing_verdict_checkpoint_failure_never_skips_to_later_entry(
+    terminal_batch, monkeypatch,
+):
+    p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
+    before = _terminal(p, state="completed")
+    assert webhook._persist_webhook_task(task) == "stored"
+    path, envelope = _claim(webhook)
+    real_write = webhook._atomic_write
+
+    def disk_failure(*_args, **_kwargs):
+        raise OSError("simulated journal disk failure")
+
+    monkeypatch.setattr(webhook, "_atomic_write", disk_failure)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome is False
+    persisted = webhook._load_spooled_task(path)
+    assert persisted.get("next_entry_index", 0) == 0
+    assert persisted.get("terminal_unscored", []) == []
+    assert p.calls == [] and _rows() == _rows(LATER) == ([], [])
+    assert _record(p.cfg) == before
+    monkeypatch.setattr(webhook, "_atomic_write", real_write)
+    _finish(webhook, path, envelope, outcome)
+    _clear_owner_memory(webhook)
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome == webhook._WEBHOOK_PARTIAL
+    _finish(webhook, path, envelope, outcome)
+    _archived_partial(webhook, task)
+    assert len(p.calls) == 1 and len(_rows(LATER)[1]) == 1
+    assert _record(p.cfg) == before and _rows() == ([], [])
+
+
+def test_unexpected_webhook_entry_exception_is_not_swallowed(terminal_batch, monkeypatch):
+    p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
+    assert webhook._persist_webhook_task(task) == "stored"
+    path, envelope = _claim(webhook)
+
+    def crash(*_args, **_kwargs):
+        raise RuntimeError("synthetic unexpected scoring failure")
+
+    monkeypatch.setattr(webhook_tasks, "process_entry", crash)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome is False
+    persisted = webhook._load_spooled_task(path)
+    assert persisted.get("next_entry_index", 0) == 0
+    assert persisted.get("terminal_unscored", []) == []
+    assert p.calls == [] and _rows() == ([], [])
+    _finish(webhook, path, envelope, outcome)

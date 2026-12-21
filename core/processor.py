@@ -99,6 +99,7 @@ _transport_pending_writes: dict = {}
 # sweeps save it for a later natural refresh; webhook spools retain their entry.
 SCORE_DEFERRED_REASON = "score_deferred"
 SCORE_TERMINAL_UNSCORED_REASON = "score_terminal_unscored"
+SCORE_MISSING_VERDICT_REASON = "missing_cached_verdict"
 
 
 class ScoringTransportRetryable(Exception):
