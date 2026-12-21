@@ -53,7 +53,7 @@ def _processing_rows():
 
 
 @pytest.mark.parametrize("terminal", [
-    "expired", "exhausted", "contract_changed", "invalid", "completed",
+    "expired", "exhausted", "contract_changed", "invalid",
 ])
 def test_real_terminal_processing_records_unscored_error_without_calls(pipeline, terminal):  # noqa: F811
     state = pipeline
@@ -71,6 +71,27 @@ def test_real_terminal_processing_records_unscored_error_without_calls(pipeline,
         assert row["state"] == "error"
         assert row["outcome"] == processor.SCORE_TERMINAL_UNSCORED_REASON
         assert row["error_type"] == ""  # No fabricated exception.
+        assert row["model_attempts"] == row["result_returned"] == 0
+        assert row["signal_key"] is row["score"] is row["score_path"] is None
+        assert row["aggregation_selected"] is None and row["signal_association"] == "none"
+
+
+def test_real_completed_processing_without_verdict_is_error_without_calls(pipeline):  # noqa: F811
+    state = pipeline
+    before = _terminal_record(state.cfg, "completed")
+    for _ in range(2):
+        with pytest.raises(processor.natural_scoring.ContinuationCompletedWithoutVerdict):
+            processor.process_entry(
+                _entry(), [], PROMPT, state.cfg, scorer=state.scorer, feed_url=FEED,
+            )
+    rows = _processing_rows()
+    assert len(rows) == 2 and state.calls == []
+    assert _rows() == ([], [])
+    assert _record(state.cfg) == before
+    for row in rows:
+        assert row["state"] == "error"
+        assert row["outcome"] == "error"
+        assert row["error_type"] == "ContinuationCompletedWithoutVerdict"
         assert row["model_attempts"] == row["result_returned"] == 0
         assert row["signal_key"] is row["score"] is row["score_path"] is None
         assert row["aggregation_selected"] is None and row["signal_association"] == "none"

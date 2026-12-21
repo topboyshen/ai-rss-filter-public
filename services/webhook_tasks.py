@@ -13,13 +13,15 @@ from typing import Any
 from core.article_identity import per_item_link, shared_section_urls
 from core.config import config
 from core.processor import (
-    SCORE_DEFERRED_REASON, SCORE_TERMINAL_UNSCORED_REASON, _coerce_entry_epoch, process_entry,
+    SCORE_DEFERRED_REASON, SCORE_MISSING_VERDICT_REASON,
+    SCORE_TERMINAL_UNSCORED_REASON, _coerce_entry_epoch, process_entry,
 )
 from core.prompts import resolve_prompt
 from core.scorer import Scorer
 from core.user_feedback import resolve_scoring_contract
 from db.database import DB
 from services.news_processing_trace import processing_origin
+from services.natural_scoring import ContinuationCompletedWithoutVerdict
 from utils.environment import bounded_env_int
 from utils.helpers import clean_html, plain_text_from_markup
 
@@ -122,15 +124,18 @@ def _record_webhook_feed_health(
         logger.error("[Webhook] Failed to update feed_health: %s", e)
 
 
-def _checkpoint_terminal_entry(callback, entry_index, link, cfg, passed, filtered) -> None:
+def _checkpoint_terminal_entry(
+    callback, entry_index, link, cfg, passed, filtered, *,
+    outcome=SCORE_TERMINAL_UNSCORED_REASON,
+) -> None:
     if callback is None:
-        raise RuntimeError("terminal entry requires a durable batch checkpoint")
+        raise RuntimeError("negative entry requires a durable batch checkpoint")
     strategy = str(cfg.get("scoring_strategy_version") or "").strip()
     callback(entry_index + 1, passed, filtered, terminal_outcome={
         "entry_index": entry_index,
         "article_key": hashlib.sha256(f"{link.strip()}\0{strategy}".encode()).hexdigest(),
         "strategy_version": strategy,
-        "outcome": SCORE_TERMINAL_UNSCORED_REASON,
+        "outcome": outcome,
         "recorded_at": time.time(),
     })
 
@@ -149,6 +154,17 @@ def _finish_webhook_batch(feed_url, feed_name, passed, filtered, terminal) -> bo
     logger.info("[Webhook] Batch done: %d passed, %d filtered, %d terminal from %s",
                 passed, filtered, terminal, feed_url)
     return _WEBHOOK_PARTIAL if terminal else True
+
+
+def _process_webhook_entry(wrapper, process_kwargs, progress, entry_index, link, cfg, passed, filtered):
+    try:
+        return process_entry(wrapper, **process_kwargs), False
+    except ContinuationCompletedWithoutVerdict:
+        _checkpoint_terminal_entry(
+            progress.checkpoint, entry_index, link, cfg, passed, filtered,
+            outcome=SCORE_MISSING_VERDICT_REASON,
+        )
+        return (None, SCORE_MISSING_VERDICT_REASON), True
 
 
 @dataclass(frozen=True)
@@ -228,7 +244,13 @@ def score_webhook_batch(
                 }
                 if accepts_coordination_deadline:
                     process_kwargs["coordination_deadline"] = deadline
-                scored_entry, reason = process_entry(wrapper, **process_kwargs)
+                outcome, missing_verdict = _process_webhook_entry(
+                    wrapper, process_kwargs, progress, entry_index, link, cfg,
+                    passed_count, filtered_count)
+            scored_entry, reason = outcome
+            if missing_verdict:
+                terminal_count += 1
+                continue
 
             if reason == SCORE_DEFERRED_REASON:
                 retry_at = getattr(wrapper, "score_budget_retry_at", None)

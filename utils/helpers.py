@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Optional, Dict, Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, ProxyHandler, build_opener
 
 # 4xx 是永久失败，重试不会改变结果；只有超时与限流值得再试。
@@ -27,6 +27,12 @@ class _FeedFetchTrace:
     family: int | None = None
     dns_errno: int | None = None
     http_status: int | None = None
+    attempts: int = 0
+    max_attempts: int = 0
+    attempt_timeout: float | None = None
+    last_error: str = ""
+    last_phase: str = ""
+    last_http_status: int | None = None
 
     def mark_phase(self, phase, *, family=None, dns_errno=None, http_status=None):
         self.phase = phase
@@ -39,6 +45,46 @@ class _FeedFetchTrace:
 _FEED_FETCH_TRACE: ContextVar[_FeedFetchTrace | None] = ContextVar(
     "feed_fetch_trace", default=None,
 )
+
+
+def _attach_fetch_diagnostic(exc, trace, started, timeout, attempts_used, max_attempts):
+    """Attach a bounded, URL-free diagnostic to the final fetch exception."""
+    if isinstance(exc, TimeoutError):
+        kind = "timeout"
+    elif isinstance(exc, HTTPError):
+        kind = "http_error"
+    elif isinstance(exc, PermissionError):
+        kind = "permission"
+    elif isinstance(exc, URLError):
+        kind = "connection"
+    else:
+        kind = "error"
+    try:
+        elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+    except Exception:
+        elapsed_ms = None
+    status = trace.last_http_status
+    if status is None and isinstance(exc, HTTPError):
+        status = exc.code
+    diag = {
+        "kind": kind,
+        "phase": trace.last_phase or trace.phase or "request",
+        "attempt": attempts_used,
+        "max_attempts": max_attempts,
+        "retries": max(0, attempts_used - 1),
+        "timeout_seconds": timeout,
+        "attempt_timeout_seconds": trace.attempt_timeout,
+        "elapsed_ms": elapsed_ms,
+        "http_status": status,
+        "family": trace.family,
+        "dns_errno": trace.dns_errno,
+        "error_type": type(exc).__name__,
+    }
+    try:
+        setattr(exc, "ai_filter_fetch_diag", diag)
+    except Exception:
+        pass
+    return diag
 
 
 @contextmanager
@@ -578,6 +624,126 @@ def extract_tag_from_title(title: str) -> Optional[str]:
     return m.group(1).strip() if m else None
 
 
+def _set_response_socket_timeout(resp, remaining):
+    """Best-effort deadline timeout for real or HTTPResponse-like objects."""
+    seen = set()
+
+    def walk(obj, depth):
+        if obj is None or depth > 6 or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if hasattr(obj, "settimeout"):
+            try:
+                obj.settimeout(max(0.001, remaining))
+            except Exception:
+                pass
+        for name in ("fp", "raw", "_sock", "sock", "_ds", "_file"):
+            try:
+                walk(getattr(obj, name, None), depth + 1)
+            except Exception:
+                pass
+
+    walk(resp, 0)
+
+
+def _read_response_body(resp, max_feed_bytes, deadline):
+    """Read a body while enforcing the shared wall deadline."""
+    if not hasattr(resp, "readinto"):
+        # Minimal response stubs expose only read(); HTTPResponse supports
+        # bounded chunked reads through readinto below.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        _set_response_socket_timeout(resp, remaining)
+        payload = resp.read(max_feed_bytes + 1)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
+        if len(payload) > max_feed_bytes:
+            raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+        return payload
+    chunks = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        _set_response_socket_timeout(resp, remaining)
+        limit = max_feed_bytes + 1 - total
+        if limit <= 0:
+            raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+        try:
+            read_chunk = getattr(resp, "read1", None)
+            size = min(65536, limit)
+            chunk = read_chunk(size) if callable(read_chunk) else resp.read(size)
+        except OSError as exc:
+            if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+                raise TimeoutError("timed out") from exc
+            raise
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_feed_bytes:
+            raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _fetch_once(target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout, deadline=None):
+    """One pinned fetch attempt; connection, headers and body share deadline."""
+    from routes.security import (
+        PinnedHTTPHandler,
+        PinnedHTTPSHandler,
+        ValidatingRedirectHandler,
+        pin_request_target,
+    )
+
+    mark_feed_fetch_phase("request")
+    # An environment proxy would perform a fresh, untrusted DNS lookup and
+    # defeat address pinning. Feed fetches therefore always use a direct
+    # connection through the pinned handlers.
+    handlers = [
+        ProxyHandler({}),
+        PinnedHTTPHandler(policy_cfg),
+        PinnedHTTPSHandler(policy_cfg),
+        ValidatingRedirectHandler(policy_cfg),
+    ]
+    opener = build_opener(*handlers)
+    req = Request(target_url, headers=headers)
+    if deadline is not None:
+        setattr(req, "_ai_filter_fetch_deadline", deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        open_timeout = (
+            attempt_timeout if remaining >= attempt_timeout - 0.001
+            else max(0.001, min(attempt_timeout, remaining))
+        )
+    else:
+        open_timeout = attempt_timeout
+    pin_request_target(req, policy_cfg)
+    try:
+        with opener.open(req, timeout=open_timeout) as resp:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+            trace = _FEED_FETCH_TRACE.get()
+            if trace is not None:
+                trace.mark_phase("body", http_status=getattr(resp, "status", None))
+            if deadline is None:
+                payload = resp.read(max_feed_bytes + 1)
+                if len(payload) > max_feed_bytes:
+                    raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+                return payload
+            return _read_response_body(resp, max_feed_bytes, deadline)
+    except PermissionError:
+        raise
+    except OSError as exc:
+        if deadline is not None and time.monotonic() >= deadline and not isinstance(exc, TimeoutError):
+            raise TimeoutError("timed out") from exc
+        raise
+
+
 def fetch_feed(
     target_url: str,
     timeout: int,
@@ -585,19 +751,16 @@ def fetch_feed(
     backoff_base: float = 2.0,
     cfg: Optional[dict] = None,
 ) -> bytes:
-    """拉取 RSS 字节。失败时按 max_attempts 重试（超时、连接错误等）。
+    """拉取 RSS 字节；timeout 是单次 HTTP 拉取总预算，快速失败在预算内重试。
 
-    Initial and redirect targets use the single policy in ``routes.security``.
-    A missing config is intentionally fail-closed.
+    The budget covers address connect, TLS, headers, body reads and retry
+    backoff for one call (including its redirect chain). Multi-request
+    publisher adapters call fetch once per request, so this is not an overall
+    adapter deadline. Initial and redirect targets use the policy in
+    ``routes.security``. A missing config is intentionally fail-closed.
     """
     import os
     import time as _time
-    from routes.security import (
-        PinnedHTTPHandler,
-        PinnedHTTPSHandler,
-        ValidatingRedirectHandler,
-        pin_request_target,
-    )
 
     if max_attempts < 1:
         max_attempts = 1
@@ -619,52 +782,82 @@ def fetch_feed(
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
 
-    def _do_fetch():
-        mark_feed_fetch_phase("request")
-        # An environment proxy would perform a fresh, untrusted DNS lookup and
-        # defeat address pinning. Feed fetches therefore always use a direct
-        # connection through the pinned handlers.
-        handlers = [
-            ProxyHandler({}),
-            PinnedHTTPHandler(policy_cfg),
-            PinnedHTTPSHandler(policy_cfg),
-            ValidatingRedirectHandler(policy_cfg),
-        ]
-        opener = build_opener(*handlers)
-        req = Request(target_url, headers=headers)
-        pin_request_target(req, policy_cfg)
-        with opener.open(req, timeout=timeout) as resp:
-            trace = _FEED_FETCH_TRACE.get()
-            if trace is not None:
-                trace.mark_phase("body", http_status=getattr(resp, "status", None))
-            payload = resp.read(max_feed_bytes + 1)
-            if len(payload) > max_feed_bytes:
-                raise ValueError(
-                    f"feed response exceeds {max_feed_bytes} byte limit"
+    # ``timeout`` is the total single-source fetch budget, not a fresh budget
+    # for every retry.  A full timeout therefore stops retries; fast transient
+    # failures can still retry within the same budget.  The caller's whole-round
+    # and per-source limits remain in force.
+    existing_trace = _FEED_FETCH_TRACE.get()
+    trace = existing_trace if existing_trace is not None else _FeedFetchTrace()
+    trace_token = None if existing_trace is not None else _FEED_FETCH_TRACE.set(trace)
+    try:
+        budget = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else 10.0
+        started = _time.monotonic()
+        deadline = started + budget
+        trace.max_attempts = max_attempts
+        trace.attempt_timeout = budget
+        last_err: Optional[Exception] = None
+        attempts_used = 0
+        for attempt in range(max_attempts):
+            remaining = deadline - _time.monotonic()
+            if attempt > 0 and remaining <= 0:
+                break
+            attempt_timeout = (
+                budget if remaining >= budget - 0.001
+                else max(0.001, min(budget, remaining)) if remaining > 0
+                else budget
+            )
+            trace.attempts = attempt + 1
+            trace.attempt_timeout = attempt_timeout
+            trace.phase = "request"
+            trace.family = None
+            trace.dns_errno = None
+            trace.http_status = None
+            try:
+                return _fetch_once(
+                    target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout, deadline
                 )
-            return payload
-
-    last_err: Optional[Exception] = None
-    for attempt in range(max_attempts):
-        try:
-            return _do_fetch()
-        except PermissionError:
-            # Policy failures cannot become valid through retry/backoff.
-            raise
-        except HTTPError as e:
-            if e.code not in _RETRYABLE_HTTP_STATUS and not 500 <= e.code < 600:
-                # A 404/403 will answer the same way next time.
+            except PermissionError as e:
+                attempts_used = attempt + 1
+                trace.last_error = type(e).__name__
+                trace.last_phase = trace.phase
+                trace.last_http_status = trace.http_status
+                _attach_fetch_diagnostic(e, trace, started, budget, attempts_used, max_attempts)
+                # Policy failures cannot become valid through retry/backoff.
                 raise
-            last_err = e
-        except Exception as e:
-            last_err = e
-        if attempt == max_attempts - 1:
-            break
-        # 抖动把同时失败的多个源错开，避免同一秒集体重试。
-        _time.sleep(backoff_base * (attempt + 1) * random.uniform(0.5, 1.0))
-    if last_err:
-        raise last_err
-    raise RuntimeError("fetch_feed: no attempts")
+            except HTTPError as e:
+                if e.code not in _RETRYABLE_HTTP_STATUS and not 500 <= e.code < 600:
+                    attempts_used = attempt + 1
+                    trace.last_error = type(e).__name__
+                    trace.last_phase = trace.phase
+                    trace.last_http_status = e.code
+                    _attach_fetch_diagnostic(e, trace, started, budget, attempts_used, max_attempts)
+                    # A 404/403 will answer the same way next time.
+                    raise
+                last_err = e
+            except Exception as e:
+                last_err = e
+            attempts_used = attempt + 1
+            trace.last_error = type(last_err).__name__
+            trace.last_phase = trace.phase
+            trace.last_http_status = trace.http_status
+            if attempt == max_attempts - 1:
+                break
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                break
+            delay = backoff_base * (attempt + 1) * random.uniform(0.5, 1.0)
+            if delay >= remaining:
+                # A backoff that cannot fit the remaining budget is not waited.
+                break
+            # 抖动把同时失败的多个源错开，避免同一秒集体重试。
+            _time.sleep(delay)
+        if last_err:
+            _attach_fetch_diagnostic(last_err, trace, started, budget, attempts_used or 1, max_attempts)
+            raise last_err
+        raise RuntimeError("fetch_feed: no attempts")
+    finally:
+        if trace_token is not None:
+            _FEED_FETCH_TRACE.reset(trace_token)
 
 def clean_html(html_text: str) -> str:
     """移除 HTML 标签和实体，返回纯文本；对严重污染的 HTML 返回空字符串"""

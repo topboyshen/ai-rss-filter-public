@@ -26,7 +26,7 @@ test("简报缺失：其他模块继续阅读", async ({ page }) => {
 test("采集不完整与无采集任务：状态标签不写成完整", async ({ page }) => {
   await openReadyToday(page)
   await selectScenario(page, "partial")
-  await expect(page.getByTestId("notice-ingestion-incomplete")).toContainText("最近采集不完整")
+  await expect(page.getByTestId("notice-ingestion-incomplete")).toContainText("上轮抓取或评分未全部完成")
   await expect(page.getByTestId("edition-stamp")).toContainText("部分采集")
   await expect(page.getByTestId("edition-stamp")).not.toContainText("采集完整")
 

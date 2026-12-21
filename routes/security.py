@@ -4,6 +4,7 @@ AI-Filter 安全工具模块：SSRF 防护、请求限速、API 密钥验证、W
 import hashlib
 import hmac
 import http.client
+import io
 import ipaddress
 import os
 import socket
@@ -355,11 +356,144 @@ def _request_pinned_addresses(
     return tuple(str(address) for address in addresses)
 
 
+def _remaining(deadline):
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("timed out")
+    return remaining
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    def __init__(self, sock):
+        self._sock = sock
+        self._closed = False
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        return self._sock.recv_into(buffer)
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._sock._decref()
+        super().close()
+
+
+class _DeadlineSocket:
+    """Socket proxy: every blocking call is capped by the shared deadline."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+        self._base_timeout = sock.gettimeout()
+        self._io_refs = 0
+        self._closed = False
+
+    def _remaining(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        return remaining
+
+    def _arm(self):
+        remaining = self._remaining()
+        base = self._base_timeout
+        if isinstance(base, (int, float)) and base > 0:
+            remaining = min(remaining, base)
+        self._sock.settimeout(max(0.001, remaining))
+
+    def _check_after(self):
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError("timed out")
+
+    def settimeout(self, value):
+        self._base_timeout = value
+        if value is None:
+            try:
+                self._sock.settimeout(max(0.001, self._remaining()))
+            except Exception:
+                pass
+        else:
+            try:
+                self._sock.settimeout(value)
+            except Exception:
+                pass
+
+    def gettimeout(self):
+        return self._base_timeout
+
+    def connect(self, address):
+        self._arm()
+        result = self._sock.connect(address)
+        self._check_after()
+        return result
+
+    def sendall(self, data, *args, **kwargs):
+        self._arm()
+        result = self._sock.sendall(data, *args, **kwargs)
+        self._check_after()
+        return result
+
+    def send(self, data, *args, **kwargs):
+        self._arm()
+        result = self._sock.send(data, *args, **kwargs)
+        self._check_after()
+        return result
+
+    def recv(self, bufsize, flags=0):
+        self._arm()
+        result = self._sock.recv(bufsize, flags)
+        self._check_after()
+        return result
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        self._arm()
+        if nbytes:
+            result = self._sock.recv_into(buffer, nbytes, flags)
+        elif flags:
+            result = self._sock.recv_into(buffer, flags=flags)
+        else:
+            result = self._sock.recv_into(buffer)
+        self._check_after()
+        return result
+
+    def makefile(self, mode="r", buffering=None, encoding=None, errors=None, newline=None):
+        if "r" not in mode or "b" not in mode:
+            return self._sock.makefile(mode, buffering, encoding, errors, newline)
+        self._io_refs += 1
+        raw = _DeadlineRawIO(self)
+        if buffering == 0:
+            return raw
+        return io.BufferedReader(raw, buffer_size=buffering or io.DEFAULT_BUFFER_SIZE)
+
+    def _decref(self):
+        self._io_refs = max(0, self._io_refs - 1)
+        if self._closed and self._io_refs == 0:
+            self._sock.close()
+
+    def close(self):
+        self._closed = True
+        if self._io_refs == 0:
+            self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _supports_deadline_wrapper(sock) -> bool:
+    return hasattr(sock, "recv_into") and hasattr(sock, "gettimeout")
+
+
 def _connect_pinned_addresses(
     addresses: tuple[str, ...],
     port: int,
     timeout,
     source_address=None,
+    deadline=None,
 ):
     last_error: OSError | None = None
     for address in addresses:
@@ -368,8 +502,19 @@ def _connect_pinned_addresses(
         mark_feed_fetch_phase("connect", family=parsed.version)
         sock = None
         try:
+            remaining = _remaining(deadline)
             sock = socket.socket(family, socket.SOCK_STREAM)
-            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            if deadline is not None:
+                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and isinstance(timeout, (int, float)):
+                    tolerance = min(0.1, max(0.005, timeout * 0.01))
+                    effective = (
+                        timeout if remaining >= timeout - tolerance
+                        else max(0.001, min(timeout, remaining))
+                    )
+                else:
+                    effective = max(0.001, remaining)
+                sock.settimeout(effective)
+            elif timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
                 sock.settimeout(timeout)
             if source_address:
                 sock.bind(source_address)
@@ -379,6 +524,8 @@ def _connect_pinned_addresses(
             # Connect the numeric sockaddr directly. No resolver is involved
             # after policy validation, including for an IP-looking hostname.
             sock.connect(destination)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
             return sock
         except OSError as exc:
             if sock is not None:
@@ -390,25 +537,33 @@ def _connect_pinned_addresses(
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host, *, pinned_addresses, **kwargs):
+    def __init__(self, host, *, pinned_addresses, deadline=None, **kwargs):
         self._pinned_addresses = tuple(pinned_addresses)
+        self._deadline = deadline
         super().__init__(host, **kwargs)
 
     def connect(self):
         if self._tunnel_host:
             raise OSError("HTTP proxy tunneling is disabled for feed fetches")
-        self.sock = _connect_pinned_addresses(
+        raw = _connect_pinned_addresses(
             self._pinned_addresses,
             self.port,
             self.timeout,
             self.source_address,
+            deadline=self._deadline,
+        )
+        self.sock = (
+            _DeadlineSocket(raw, self._deadline)
+            if self._deadline is not None and _supports_deadline_wrapper(raw)
+            else raw
         )
         mark_feed_fetch_phase("http")
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host, *, pinned_addresses, context=None, **kwargs):
+    def __init__(self, host, *, pinned_addresses, deadline=None, context=None, **kwargs):
         self._pinned_addresses = tuple(pinned_addresses)
+        self._deadline = deadline
         # A default client context enforces CA and hostname validation. The
         # original hostname remains self.host and is passed as TLS SNI below.
         context = context or ssl.create_default_context()
@@ -422,16 +577,25 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             self.port,
             self.timeout,
             self.source_address,
+            deadline=self._deadline,
         )
         mark_feed_fetch_phase("tls")
         try:
-            self.sock = self._context.wrap_socket(
+            remaining = _remaining(self._deadline)
+            if self._deadline is not None and _supports_deadline_wrapper(raw_socket):
+                raw_socket.settimeout(max(0.001, remaining))
+            wrapped = self._context.wrap_socket(
                 raw_socket,
                 server_hostname=self.host,
             )
         except Exception:
             raw_socket.close()
             raise
+        self.sock = (
+            _DeadlineSocket(wrapped, self._deadline)
+            if self._deadline is not None and _supports_deadline_wrapper(wrapped)
+            else wrapped
+        )
         mark_feed_fetch_phase("http")
 
 
@@ -442,6 +606,7 @@ class PinnedHTTPHandler(urllib.request.HTTPHandler):
 
     def http_open(self, req):  # type: ignore[override]
         addresses = _request_pinned_addresses(req, self._cfg)
+        deadline = getattr(req, "_ai_filter_fetch_deadline", None)
         mark_feed_fetch_phase("request")
 
         def connection(host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
@@ -449,6 +614,7 @@ class PinnedHTTPHandler(urllib.request.HTTPHandler):
                 host,
                 timeout=timeout,
                 pinned_addresses=addresses,
+                deadline=deadline,
                 **kwargs,
             )
 
@@ -462,6 +628,7 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
     def https_open(self, req):  # type: ignore[override]
         addresses = _request_pinned_addresses(req, self._cfg)
+        deadline = getattr(req, "_ai_filter_fetch_deadline", None)
         mark_feed_fetch_phase("request")
 
         def connection(host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
@@ -469,6 +636,7 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
                 host,
                 timeout=timeout,
                 pinned_addresses=addresses,
+                deadline=deadline,
                 **kwargs,
             )
 
@@ -497,6 +665,9 @@ class ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         if redirected is not None:
             setattr(redirected, _PINNED_ADDRESSES_ATTR, addresses)
             setattr(redirected, _PINNED_URL_ATTR, redirected.full_url)
+            deadline = getattr(req, "_ai_filter_fetch_deadline", None)
+            if deadline is not None:
+                setattr(redirected, "_ai_filter_fetch_deadline", deadline)
         return redirected
 
 

@@ -65,7 +65,7 @@ def fetch_env(monkeypatch):
 
 
 def _fetch(**kwargs):
-    return helpers.fetch_feed(FEED_URL, timeout=1, cfg=CFG, **kwargs)
+    return helpers.fetch_feed(FEED_URL, timeout=30, cfg=CFG, **kwargs)
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 410, 451])

@@ -79,7 +79,8 @@ def test_partial_source_distinguishes_missing_rows_and_pending_scoring():
 
     assert state == "incomplete" and "19/20" in text
     assert "部分完成 1 源" in text and "未识别内容 2 条" in text and "待评分 3 条" in text
-    assert "抓取／处理失败 0 源" in text and "华尔街见闻全球" in text
+    assert "已采待评" in text and "华尔街见闻全球" in text
+    assert "抓取／处理失败" not in text
 
 
 def test_only_partial_sources_remain_usable_but_cannot_claim_complete():
@@ -349,3 +350,90 @@ def test_real_refresh_writer_url_fallback_is_not_a_public_publisher_name(tmp_pat
     assert "最近采集：1/2" in body and "来源名不可公开" in body
     assert "synthetic-secret" not in body and "internal.invalid" not in body
     assert "普通公司0发布例行公告" in body
+
+
+def test_overflow_only_partial_is_described_as_collected_pending_not_fetch_failure():
+    result = {
+        **_attempt(),
+        "succeeded_sources": 14, "partial_sources": 6, "failed_sources": 0,
+        "rss_overflow_pending": 88, "rss_overflow_unadmitted": 0,
+        "failures": [
+            {"source": name, "error": "采集或评分未完整完成: rss_overflow_pending=8, rss_overflow_unadmitted=0"}
+            for name in ("同花顺7x24", "36氪快讯", "华尔街见闻·实时", "格隆汇",
+                         "华尔街见闻·A股实时", "上交所公告")
+        ],
+        "score_continuations": {
+            "attempted": 0, "completed": 0, "deferred": 0, "errors": 0,
+            "terminal_unscored": 0,
+            "remaining": {"active": 88, "due": 88, "total": 3614, "terminal": 3526},
+        },
+    }
+    state, text = describe_refresh_coverage(result)
+    assert state == "incomplete"
+    assert "部分完成 6 源" in text and "超出本轮评分上限 88 条" in text
+    assert "待续作 88 条" in text and "已采待评" in text
+    assert "上轮有条目延后评分（上轮结束时待续评 88 条）" in text
+    assert "仍有条目待评分或续评" not in text
+    assert "部分完成来源：同花顺7x24" in text
+    assert "抓取/解析失败" not in text and "异常源" not in text
+    assert "上轮结束时" in text
+
+
+def test_fetch_failure_and_processing_failure_are_not_called_pending():
+    fetch_attempt = {
+        **_attempt(), "succeeded_sources": 19, "partial_sources": 0, "failed_sources": 1,
+        "failures": [{"source": "格隆汇", "error": "RSS获取失败: timeout phase=http attempt=1/3"}],
+    }
+    state, text = describe_refresh_coverage(fetch_attempt)
+    assert state == "incomplete" and "抓取/解析失败 1 源" in text and "异常源：格隆汇" in text
+    assert "已采待评" not in text
+
+    processing_attempt = {
+        **_attempt(), "succeeded_sources": 19, "partial_sources": 0, "failed_sources": 1,
+        "failures": [{"source": "合成来源", "error": "条目处理全部失败: 1/1; ValueError"}],
+    }
+    state, text = describe_refresh_coverage(processing_attempt)
+    assert state == "incomplete" and "条目处理失败 1 源" in text
+    assert "抓取/解析失败" not in text and "已采待评" not in text
+
+
+def test_zero_active_does_not_clear_historical_partial():
+    result = {
+        **_attempt(), "succeeded_sources": 19, "partial_sources": 1, "failed_sources": 0,
+        "score_deferred_entries": 1,
+        "failures": [{"source": "合成来源", "error": "采集或评分未完整完成: score_deferred=1"}],
+        "score_continuations": {
+            "attempted": 0, "completed": 0, "deferred": 0, "errors": 0,
+            "terminal_unscored": 0,
+            "remaining": {"active": 0, "due": 0, "total": 1, "terminal": 0},
+        },
+    }
+    state, text = describe_refresh_coverage(result)
+    assert state == "incomplete"
+    assert "待评分 1 条" in text and "已采待评" in text
+    assert "上轮有条目延后评分" in text
+    assert "上轮结束时待续评" not in text
+    assert "仍有条目待评分或续评" not in text
+    assert "采集完整度" not in text
+
+
+def test_mixed_failed_and_deferred_has_no_contradictory_absence_claim():
+    attempt = {
+        **_attempt(), "succeeded_sources": 18, "partial_sources": 1, "failed_sources": 1,
+        "rss_overflow_pending": 1, "rss_overflow_unadmitted": 0,
+        "failures": [
+            {"source": "A", "error": "RSS获取失败: timeout phase=http"},
+            {"source": "B", "error": "采集或评分未完整完成: rss_overflow_pending=1"},
+        ],
+        "score_continuations": {
+            "attempted": 0, "completed": 0, "deferred": 0, "errors": 0,
+            "terminal_unscored": 0,
+            "remaining": {"active": 1, "due": 1, "total": 1, "terminal": 0},
+        },
+    }
+    state, text = describe_refresh_coverage(attempt)
+    assert state == "incomplete"
+    assert "抓取/解析失败 1 源" in text
+    assert "上轮有条目延后评分" in text
+    assert "上轮结束时待续评 1 条" in text
+    assert "未记录抓取/解析失败" not in text
