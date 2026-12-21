@@ -30,6 +30,10 @@ class ContinuationTerminalUnscored(Exception):
     """No final score is available and this identity cannot be resumed."""
 
 
+class ContinuationCompletedWithoutVerdict(Exception):
+    """A completed identity has no reusable verdict; keep it as an error."""
+
+
 @dataclass
 class _Session:
     record: object = None
@@ -221,6 +225,8 @@ def before_score(cfg=None):
         session.scored = True
         return
     data = session.record.data
+    if data["state"] == "completed":
+        raise ContinuationCompletedWithoutVerdict("completed identity has no reusable verdict")
     if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
     if time.time() - data["created_at"] >= store.TTL_SECONDS:
@@ -266,6 +272,8 @@ def before_uncommitted_work():
     if session is None or session.record is None:
         return
     data = session.record.data
+    if data["state"] == "completed":
+        raise ContinuationCompletedWithoutVerdict("completed identity has no reusable verdict")
     if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
     if time.time() - data["created_at"] >= store.TTL_SECONDS:

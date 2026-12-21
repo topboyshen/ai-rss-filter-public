@@ -99,12 +99,12 @@ export function buildStatusNotices(
       .map((key) => response.modules[key].generated_at)
       .filter((value): value is string => Boolean(value))
       .sort()
-    const dataTime = stamps.length > 0 ? formatShortDateTime(stamps[stamps.length - 1]!) : null
+    const snapshotTime = stamps.length > 0 ? formatShortDateTime(stamps[stamps.length - 1]!) : null
     notices.push({
       id: "ingestion-incomplete",
       tone: "info",
-      text: dataTime
-        ? `上轮抓取或评分未全部完成（数据时间 ${dataTime}）。快照生成时间只代表本版发布时间。`
+      text: snapshotTime
+        ? `上轮抓取或评分未全部完成（快照生成时间 ${snapshotTime}，只代表本版发布时间）。`
         : "上轮抓取或评分未全部完成；当前只有上轮汇总，无法区分抓取失败与待评分。",
     })
   }

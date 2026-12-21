@@ -624,8 +624,74 @@ def extract_tag_from_title(title: str) -> Optional[str]:
     return m.group(1).strip() if m else None
 
 
-def _fetch_once(target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout):
-    """One pinned fetch attempt with the reviewed SSRF/TLS policy."""
+def _set_response_socket_timeout(resp, remaining):
+    """Best-effort deadline timeout for real or HTTPResponse-like objects."""
+    seen = set()
+
+    def walk(obj, depth):
+        if obj is None or depth > 6 or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if hasattr(obj, "settimeout"):
+            try:
+                obj.settimeout(max(0.001, remaining))
+            except Exception:
+                pass
+        for name in ("fp", "raw", "_sock", "sock", "_ds", "_file"):
+            try:
+                walk(getattr(obj, name, None), depth + 1)
+            except Exception:
+                pass
+
+    walk(resp, 0)
+
+
+def _read_response_body(resp, max_feed_bytes, deadline):
+    """Read a body while enforcing the shared wall deadline."""
+    if not hasattr(resp, "readinto"):
+        # Minimal response stubs expose only read(); HTTPResponse supports
+        # bounded chunked reads through readinto below.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        _set_response_socket_timeout(resp, remaining)
+        payload = resp.read(max_feed_bytes + 1)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
+        if len(payload) > max_feed_bytes:
+            raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+        return payload
+    chunks = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        _set_response_socket_timeout(resp, remaining)
+        limit = max_feed_bytes + 1 - total
+        if limit <= 0:
+            raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+        try:
+            read_chunk = getattr(resp, "read1", None)
+            size = min(65536, limit)
+            chunk = read_chunk(size) if callable(read_chunk) else resp.read(size)
+        except OSError as exc:
+            if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+                raise TimeoutError("timed out") from exc
+            raise
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_feed_bytes:
+            raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _fetch_once(target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout, deadline=None):
+    """One pinned fetch attempt; connection, headers and body share deadline."""
     from routes.security import (
         PinnedHTTPHandler,
         PinnedHTTPSHandler,
@@ -645,15 +711,37 @@ def _fetch_once(target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout
     ]
     opener = build_opener(*handlers)
     req = Request(target_url, headers=headers)
+    if deadline is not None:
+        setattr(req, "_ai_filter_fetch_deadline", deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        open_timeout = (
+            attempt_timeout if remaining >= attempt_timeout - 0.001
+            else max(0.001, min(attempt_timeout, remaining))
+        )
+    else:
+        open_timeout = attempt_timeout
     pin_request_target(req, policy_cfg)
-    with opener.open(req, timeout=attempt_timeout) as resp:
-        trace = _FEED_FETCH_TRACE.get()
-        if trace is not None:
-            trace.mark_phase("body", http_status=getattr(resp, "status", None))
-        payload = resp.read(max_feed_bytes + 1)
-        if len(payload) > max_feed_bytes:
-            raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
-        return payload
+    try:
+        with opener.open(req, timeout=open_timeout) as resp:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+            trace = _FEED_FETCH_TRACE.get()
+            if trace is not None:
+                trace.mark_phase("body", http_status=getattr(resp, "status", None))
+            if deadline is None:
+                payload = resp.read(max_feed_bytes + 1)
+                if len(payload) > max_feed_bytes:
+                    raise ValueError(f"feed response exceeds {max_feed_bytes} byte limit")
+                return payload
+            return _read_response_body(resp, max_feed_bytes, deadline)
+    except PermissionError:
+        raise
+    except OSError as exc:
+        if deadline is not None and time.monotonic() >= deadline and not isinstance(exc, TimeoutError):
+            raise TimeoutError("timed out") from exc
+        raise
 
 
 def fetch_feed(
@@ -663,10 +751,13 @@ def fetch_feed(
     backoff_base: float = 2.0,
     cfg: Optional[dict] = None,
 ) -> bytes:
-    """拉取 RSS 字节；timeout 是单源总预算，快速失败在预算内重试。
+    """拉取 RSS 字节；timeout 是单次 HTTP 拉取总预算，快速失败在预算内重试。
 
-    Initial and redirect targets use the single policy in ``routes.security``.
-    A missing config is intentionally fail-closed.
+    The budget covers address connect, TLS, headers, body reads and retry
+    backoff for one call (including its redirect chain). Multi-request
+    publisher adapters call fetch once per request, so this is not an overall
+    adapter deadline. Initial and redirect targets use the policy in
+    ``routes.security``. A missing config is intentionally fail-closed.
     """
     import os
     import time as _time
@@ -712,7 +803,7 @@ def fetch_feed(
                 break
             attempt_timeout = (
                 budget if remaining >= budget - 0.001
-                else max(0.05, min(budget, remaining)) if remaining > 0
+                else max(0.001, min(budget, remaining)) if remaining > 0
                 else budget
             )
             trace.attempts = attempt + 1
@@ -722,7 +813,9 @@ def fetch_feed(
             trace.dns_errno = None
             trace.http_status = None
             try:
-                return _fetch_once(target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout)
+                return _fetch_once(
+                    target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout, deadline
+                )
             except PermissionError as e:
                 attempts_used = attempt + 1
                 trace.last_error = type(e).__name__
@@ -749,10 +842,15 @@ def fetch_feed(
             trace.last_http_status = trace.http_status
             if attempt == max_attempts - 1:
                 break
-            if deadline - _time.monotonic() <= 0:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                break
+            delay = backoff_base * (attempt + 1) * random.uniform(0.5, 1.0)
+            if delay >= remaining:
+                # A backoff that cannot fit the remaining budget is not waited.
                 break
             # 抖动把同时失败的多个源错开，避免同一秒集体重试。
-            _time.sleep(backoff_base * (attempt + 1) * random.uniform(0.5, 1.0))
+            _time.sleep(delay)
         if last_err:
             _attach_fetch_diagnostic(last_err, trace, started, budget, attempts_used or 1, max_attempts)
             raise last_err

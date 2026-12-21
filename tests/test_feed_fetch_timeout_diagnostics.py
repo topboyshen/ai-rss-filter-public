@@ -72,7 +72,12 @@ def test_full_timeout_consumes_single_source_budget_and_reports_phase(monkeypatc
 def test_fast_retryable_failure_still_retries_inside_budget(monkeypatch):
     clock = {"now": 100.0, "calls": [], "sleeps": []}
     monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(time, "sleep", lambda seconds: clock["sleeps"].append(seconds))
+
+    def sleep(seconds):
+        clock["sleeps"].append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(time, "sleep", sleep)
 
     class FlakyOpener:
         def __init__(self):
@@ -174,7 +179,12 @@ def test_slow_source_failure_does_not_skip_other_sources_in_round(monkeypatch):
 def test_consecutive_timeouts_are_bounded_and_next_natural_fetch_recovers(monkeypatch):
     clock = {"now": 100.0, "calls": [], "sleeps": [], "mode": "slow"}
     monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(time, "sleep", lambda seconds: clock["sleeps"].append(seconds))
+
+    def sleep(seconds):
+        clock["sleeps"].append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(time, "sleep", sleep)
 
     class ControlledOpener:
         def open(self, _req, timeout):
@@ -222,3 +232,249 @@ def test_body_read_timeout_reports_body_phase(monkeypatch):
         helpers.fetch_feed(FEED_URL, timeout=20, max_attempts=3, cfg=CFG)
     assert failure.value.ai_filter_fetch_diag["phase"] == "body"
     assert len(clock["calls"]) == 1
+
+
+def test_open_and_body_share_one_deadline(monkeypatch):
+    clock = {"now": 100.0, "calls": [], "sleeps": []}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
+    def sleep(seconds):
+        clock["sleeps"].append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(time, "sleep", sleep)
+
+    class SlowStagedResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self, _limit=None):
+            clock["now"] += 19.0
+            return b"<rss/>"
+
+    class Opener:
+        def open(self, _req, timeout):
+            clock["calls"].append(timeout)
+            clock["now"] += 19.0
+            return SlowStagedResponse()
+
+    _install_transport(monkeypatch, Opener())
+    with pytest.raises(TimeoutError) as failure:
+        helpers.fetch_feed(FEED_URL, timeout=20, max_attempts=3, cfg=CFG)
+    assert failure.value.ai_filter_fetch_diag["phase"] == "body"
+    assert clock["calls"] == [20.0]
+    assert clock.get("sleeps", []) == []
+
+
+def test_backoff_that_does_not_fit_remaining_budget_is_not_waited(monkeypatch):
+    clock = {"now": 100.0, "calls": [], "sleeps": []}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
+    def sleep(seconds):
+        clock["sleeps"].append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(time, "sleep", sleep)
+
+    class NearDeadlineOpener:
+        def open(self, _req, timeout):
+            clock["calls"].append(timeout)
+            clock["now"] += 19.9
+            raise urllib.error.HTTPError(FEED_URL, 503, "busy", {}, None)
+
+    _install_transport(monkeypatch, NearDeadlineOpener())
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        helpers.fetch_feed(FEED_URL, timeout=20, max_attempts=3, backoff_base=2.0, cfg=CFG)
+    assert len(clock["calls"]) == 1
+    assert clock["sleeps"] == []
+    assert failure.value.ai_filter_fetch_diag["attempt"] == 1
+    assert failure.value.ai_filter_fetch_diag["elapsed_ms"] == 19900
+
+
+def test_socketpair_slow_headers_and_body_respects_total_budget(monkeypatch):
+    import http.client
+    import socket
+    import threading
+
+    client, server = socket.socketpair()
+
+    def serve():
+        try:
+            server.settimeout(2)
+            time.sleep(0.32)
+            server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+            time.sleep(0.32)
+            server.sendall(b"<rss>")
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    class SocketPairOpener:
+        def open(self, _req, timeout):
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            return response
+
+    _install_transport(monkeypatch, SocketPairOpener())
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            helpers.fetch_feed(FEED_URL, timeout=0.5, max_attempts=1, cfg=CFG)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.68, elapsed
+    finally:
+        thread.join(timeout=1)
+        for sock in (client, server):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def test_deadline_socket_enforces_cumulative_headers_and_body_time():
+    import http.client
+    import socket
+    import threading
+
+    from routes.security import _DeadlineSocket
+
+    client, server = socket.socketpair()
+
+    def serve():
+        try:
+            time.sleep(0.32)
+            server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+            time.sleep(0.32)
+            server.sendall(b"<rss>")
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    deadline = started + 0.5
+    sock = _DeadlineSocket(client, deadline)
+    response = http.client.HTTPResponse(sock)
+    try:
+        with pytest.raises(TimeoutError):
+            response.begin()
+            response.read(5)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.68, elapsed
+    finally:
+        response.close()
+        sock.close()
+        thread.join(timeout=1)
+        try:
+            server.close()
+        except OSError:
+            pass
+
+
+def test_multi_address_connect_shares_remaining_deadline(monkeypatch):
+    from routes import security
+
+    clock = {"now": 100.0, "timeouts": []}
+
+    class FakeSocket:
+        def __init__(self, *_args):
+            self.timeout = None
+
+        def settimeout(self, value):
+            self.timeout = value
+            clock["timeouts"].append(value)
+
+        def connect(self, _destination):
+            clock["now"] += min(19.5, self.timeout or 19.5)
+            if clock["now"] >= 120.0:
+                raise TimeoutError("timed out")
+            raise OSError("first address failed")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(security.socket, "socket", lambda *_a: FakeSocket())
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    with pytest.raises(OSError):
+        security._connect_pinned_addresses(
+            ("192.0.2.1", "192.0.2.2"), 443, 20.0, deadline=120.0
+        )
+    assert len(clock["timeouts"]) == 2
+    assert clock["timeouts"][0] == 20.0
+    assert 0 < clock["timeouts"][1] <= 0.5
+    assert clock["now"] <= 120.0
+
+
+def test_deadline_socket_proxy_caps_every_io_method(monkeypatch):
+    from routes.security import _DeadlineSocket
+
+    clock = {"now": 100.0, "timeouts": [], "closed": False, "advance": 0.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
+    class FakeSocket:
+        def gettimeout(self):
+            return 5.0
+
+        def settimeout(self, value):
+            clock["timeouts"].append(value)
+
+        def connect(self, address):
+            clock["now"] += clock["advance"]
+            return address
+
+        def sendall(self, data):
+            clock["now"] += clock["advance"]
+            return None
+
+        def send(self, data):
+            clock["now"] += clock["advance"]
+            return len(data)
+
+        def recv(self, size, flags=0):
+            clock["now"] += clock["advance"]
+            return b"x"[:size]
+
+        def recv_into(self, buffer, nbytes=0, flags=0):
+            clock["now"] += clock["advance"]
+            buffer[0] = ord("x")
+            return 1
+
+        def makefile(self, *args, **kwargs):
+            return b"file"
+
+        def fileno(self):
+            return 42
+
+        def close(self):
+            clock["closed"] = True
+
+    fake = FakeSocket()
+    sock = _DeadlineSocket(fake, 105.0)
+    assert sock.gettimeout() == 5.0
+    sock.settimeout(None)
+    sock.settimeout(3.0)
+    assert sock.fileno() == 42
+    assert sock.connect(("192.0.2.1", 80)) == ("192.0.2.1", 80)
+    sock.sendall(b"a")
+    assert sock.send(b"b") == 1
+    assert sock.recv(1) == b"x"
+    buf = bytearray(1)
+    assert sock.recv_into(buf) == 1
+    assert sock.recv_into(buf, 1) == 1
+    assert sock.recv_into(buf, 0, 1) == 1
+    assert sock.makefile("w") == b"file"
+    raw = sock.makefile("rb", buffering=0)
+    assert raw.readinto(buf) == 1
+    raw.close()
+    buffered = sock.makefile("rb")
+    buffered.close()
+    sock.close()
+    assert clock["closed"] is True
+    clock["advance"] = 10.0
+    with pytest.raises(TimeoutError):
+        sock.recv(1)

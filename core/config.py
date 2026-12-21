@@ -26,7 +26,8 @@ DEFAULTS = {
     # 0 表示关闭；Dashboard 页面自动重载间隔（秒）
     "dashboard_auto_refresh_seconds": 0,
     "similarity_window_hours": 72,
-    # 单源 HTTP 拉取总时间预算（秒）；重试共享该预算，完整超时后不再重试。
+    # 单次 HTTP 拉取总时间预算（秒）；连接、TLS、响应头、正文与重试退避共享。
+    # 多请求发布方适配器按每次请求分别计时，不承诺整个适配器的总耗时上限。
     "rss_timeout": 10,
     # 单源 HTTP 拉取最大尝试次数（含首次，在总预算内）；连接抖动时有效；>=2
     "rss_max_fetch_attempts": 3,

@@ -372,6 +372,8 @@ def test_overflow_only_partial_is_described_as_collected_pending_not_fetch_failu
     assert state == "incomplete"
     assert "部分完成 6 源" in text and "超出本轮评分上限 88 条" in text
     assert "待续作 88 条" in text and "已采待评" in text
+    assert "上轮有条目延后评分（上轮结束时待续评 88 条）" in text
+    assert "仍有条目待评分或续评" not in text
     assert "部分完成来源：同花顺7x24" in text
     assert "抓取/解析失败" not in text and "异常源" not in text
     assert "上轮结束时" in text
@@ -409,4 +411,7 @@ def test_zero_active_does_not_clear_historical_partial():
     state, text = describe_refresh_coverage(result)
     assert state == "incomplete"
     assert "待评分 1 条" in text and "已采待评" in text
+    assert "上轮有条目延后评分" in text
+    assert "上轮结束时待续评" not in text
+    assert "仍有条目待评分或续评" not in text
     assert "采集完整度" not in text

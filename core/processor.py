@@ -2588,12 +2588,7 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
             continue
         stats["total"] += 1
-        if reason == "completed":
-            # The journal says this identity completed, but no reusable DB
-            # verdict was found by the reread. Do not mislabel it as a terminal
-            # unscored failure; keep the missing verdict visible as an error.
-            _feed_result_stats("missing_cached_verdict", None, stats, passed_entries, scores)
-        elif reason in natural_scoring.store.TERMINAL_STATES:
+        if reason in natural_scoring.store.TERMINAL_STATES:
             stats["score_terminal_unscored"] += 1
         else:
             _feed_result_stats(reason, result, stats, passed_entries, scores)
