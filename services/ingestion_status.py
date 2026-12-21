@@ -132,6 +132,41 @@ def _continuation_gaps(attempt: dict) -> tuple[int, int, int, int] | None:
     return values if all(type(value) is int and value >= 0 for value in values) else None
 
 
+def _classify_failures(attempt: dict) -> tuple[int, int, list[str], list[str], bool]:
+    """Classify failure records without exposing raw error text or URLs."""
+    failures = attempt.get("failures")
+    failure_items = [item for item in failures if isinstance(item, dict)] if isinstance(failures, list) else []
+    fetch_failures = processing_failures = 0
+    failure_names: list[str] = []
+    partial_names: list[str] = []
+    private_names = False
+    for item in failure_items:
+        error = item.get("error")
+        source = item.get("source")
+        if isinstance(error, str) and error.startswith("采集或评分未完整完成"):
+            kind = "partial"
+        elif isinstance(error, str) and error.startswith(("RSS获取失败:", "RSS解析失败:")):
+            kind = "fetch"
+        elif isinstance(error, str) and error.startswith("条目处理全部失败"):
+            kind = "processing"
+        else:
+            kind = "unknown"
+        name = _public_source_name(source) if isinstance(source, str) else None
+        if isinstance(source, str) and name is None:
+            private_names = True
+        if kind == "partial":
+            if name and name not in partial_names and len(partial_names) < _PUBLIC_FAILURE_NAMES:
+                partial_names.append(name)
+            continue
+        if kind == "fetch":
+            fetch_failures += 1
+        elif kind == "processing":
+            processing_failures += 1
+        if name and name not in failure_names and len(failure_names) < _PUBLIC_FAILURE_NAMES:
+            failure_names.append(name)
+    return fetch_failures, processing_failures, failure_names, partial_names, private_names
+
+
 def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> tuple[str, str]:
     """Validate persisted counters before making a completeness claim."""
     if not isinstance(attempt, dict):
@@ -182,8 +217,22 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
     if partial:
         text += (f"；部分完成 {partial} 源（未识别内容 {unrecognized} 条、"
                  f"条目异常 {invalid} 条、待评分 {deferred} 条"
-                 f"、终止未评分 {terminal} 条）"
-                 f"，抓取／处理失败 {failed} 源")
+                 f"、终止未评分 {terminal} 条）")
+    fetch_failures, processing_failures, failure_names, partial_names, private_names = _classify_failures(attempt)
+    if failed:
+        if fetch_failures == failed:
+            text += f"；抓取/解析失败 {failed} 源"
+        elif processing_failures == failed:
+            text += f"；条目处理失败 {failed} 源"
+        else:
+            text += f"；未完整完成 {failed} 源"
+            classified = []
+            if fetch_failures:
+                classified.append(f"抓取/解析失败 {fetch_failures} 源")
+            if processing_failures:
+                classified.append(f"条目处理失败 {processing_failures} 源")
+            if classified:
+                text += "（" + "、".join(classified) + "）"
     if overflow:
         text += f"；超出本轮评分上限 {overflow} 条"
     if deferred_unadmitted or overflow_unadmitted:
@@ -191,25 +240,26 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
     if errors:
         text += f"；条目处理异常 {errors} 条"
     if continuation_gap:
-        text += (f"；续作批次：待续作 {active} 条，本批递延 {continued_deferred} 条"
+        text += (f"；续作批次（上轮结束时）：待续作 {active} 条，本批递延 {continued_deferred} 条"
                  f"、终止未评分 {continued_terminal} 条、执行异常 {continued_errors} 条")
-    failures = attempt.get("failures")
-    names = []
-    private_names = False
-    if isinstance(failures, list):
-        for item in failures[:50]:
-            if isinstance(item, dict) and isinstance(item.get("source"), str):
-                name = _public_source_name(item["source"])
-                if name is None:
-                    private_names = True
-                if name and name not in names:
-                    names.append(name)
+    pending_evidence = bool(deferred or overflow or active or continued_deferred)
+    if (status == "partial" and pending_evidence
+            and not (deferred_unadmitted or overflow_unadmitted or terminal or errors)):
+        if failed == 0:
+            text += "；已采待评：上轮抓取未见失败记录，仍有条目待评分或续评"
+        elif fetch_failures == 0:
+            text += "；已采待评：未记录抓取/解析失败，仍有条目待评分或续评"
     # Never expose upstream errors or the writer's feed-URL name fallback.
     if private_names:
-        detail = "、".join(names) + "（另有来源名不可公开）" if names else "来源名不可公开，详情暂不可用"
-    else:
-        detail = "、".join(names) if names else "未记录，详情暂不可用"
-    return "incomplete", text + f"；异常源：{detail}。页面快照新鲜不代表采集完整。"
+        detail = "、".join(failure_names) + "（另有来源名不可公开）" if failure_names else "来源名不可公开，详情暂不可用"
+        text += f"；异常源：{detail}"
+    elif failure_names:
+        text += f"；异常源：{'、'.join(failure_names)}"
+    elif failed:
+        text += "；异常源：未记录，详情暂不可用"
+    if partial_names:
+        text += f"；部分完成来源：{'、'.join(partial_names)}"
+    return "incomplete", text + "。页面快照新鲜不代表采集完整。"
 
 
 def read_refresh_coverage() -> tuple[str, str]:

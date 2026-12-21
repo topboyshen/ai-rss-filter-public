@@ -651,7 +651,7 @@ describe("HomeFeedController", () => {
     expect(held.modules.event_changes.data!.stale).toBe(true)
     expect(statusLabel(held)).toBe("部分采集")
     expect(buildStatusNotices(held).find((notice) => notice.id === "ingestion-incomplete")?.text)
-      .toContain("最近采集不完整")
+      .toContain("上轮抓取或评分未全部完成")
     expect(pendingNotice(feed.state.snapshot!, feed.state.pending!)).toBe("有 1 条新快讯，阅读位置已保留。")
 
     expect(feed.applyPending()).toBe(true)

@@ -156,7 +156,7 @@ describe("TodayPage retained state and event links", () => {
     await feed.refresh({ force: true })
     await flushPromises()
     expect(page.get('[data-testid="edition-stamp"]').text()).toContain("15:29")
-    expect(notices.get('[data-testid="notice-ingestion-incomplete"]').text()).toContain("最近采集不完整")
+    expect(notices.get('[data-testid="notice-ingestion-incomplete"]').text()).toContain("上轮抓取或评分未全部完成")
     expect(banner.get('[data-testid="update-notice"]').text()).toContain("有 1 条新快讯")
     expect(banner.get('[data-testid="apply-update"]').text()).toContain("查看新版")
     expect(window.scrollY).toBe(240)

@@ -246,3 +246,30 @@ def test_visible_but_unsynced_initial_journal_is_unconfirmed(monkeypatch, pipeli
     assert result["status"] == "partial" and result["score_deferred_unadmitted"] == 1
     assert _record(pipeline.cfg)["attempts"] == 1
     assert processor.natural_scoring.deferral_is_durable(pipeline.cfg, LINK)
+
+
+def test_completed_journal_without_db_verdict_is_not_terminal_unscored(monkeypatch, pipeline):  # noqa: F811
+    """A completed continuation tombstone with a missing DB verdict is unknown work."""
+    p = pipeline
+    assert p.run() == (None, processor.SCORE_DEFERRED_REASON)
+    _make_due(p.cfg)
+    p.control["mode"] = "recovered"
+    assert p.resume()["completed"] == 1
+    from db.database import get_connection
+
+    with get_connection() as connection:
+        connection.execute("DELETE FROM news_cache WHERE link=?", (LINK,))
+        connection.execute("DELETE FROM backtest_signals WHERE link=?", (LINK,))
+        connection.commit()
+    stats, recorded, _counts, items, cached = _real_refresh(monkeypatch, p)
+    p.cfg["feeds"][0]["max_entries"] = 1
+    p.cfg["_blacklist_re"] = re.compile("First")
+    items.insert(0, _entry(link=LINK + "/head", title="First"))
+    paid = len(p.calls)
+    result = refresh._execute_feed_refresh()
+    assert len(p.calls) == paid
+    assert stats[-1]["entry_errors"] == 1 and stats[-1]["score_terminal_unscored"] == 0
+    assert result["status"] == "partial"
+    assert result["entry_errors"] == 1 and result["score_terminal_unscored_entries"] == 0
+    assert result["rss_overflow_pending"] == 0
+    assert recorded[-1][1] is None and not cached

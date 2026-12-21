@@ -26,8 +26,9 @@ DEFAULTS = {
     # 0 表示关闭；Dashboard 页面自动重载间隔（秒）
     "dashboard_auto_refresh_seconds": 0,
     "similarity_window_hours": 72,
+    # 单源 HTTP 拉取总时间预算（秒）；重试共享该预算，完整超时后不再重试。
     "rss_timeout": 10,
-    # 单次源 HTTP 拉取最大尝试次数（含首次），连接抖动时有效；>=2
+    # 单源 HTTP 拉取最大尝试次数（含首次，在总预算内）；连接抖动时有效；>=2
     "rss_max_fetch_attempts": 3,
     # RSS/Atom 可被正常解析但连续无可用条目时，标记数据质量退化；不影响容器健康。
     "feed_health": {"empty_degraded_after": 3},

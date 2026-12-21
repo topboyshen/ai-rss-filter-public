@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Dict, Any, Tuple, Optional
 from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
 from zoneinfo import ZoneInfo
 
 import feedparser
@@ -134,6 +135,35 @@ def _is_internal_jin10_feed(target_url: str) -> bool:
         and (parsed.hostname or "").lower() in _INTERNAL_WEB_HOSTS
         and parsed.path.rstrip("/") == "/jin10/rss"
     )
+
+
+def _format_fetch_error(exc) -> str:
+    """Safe fetch diagnostic: distinguish request/phase/retry from XML parsing."""
+    diag = getattr(exc, "ai_filter_fetch_diag", None)
+    if isinstance(diag, dict):
+        parts = [str(diag.get("kind") or type(exc).__name__)]
+        if diag.get("phase"):
+            parts.append(f"phase={diag['phase']}")
+        if diag.get("attempt"):
+            parts.append(f"attempt={diag['attempt']}/{diag.get('max_attempts', diag['attempt'])}")
+        if diag.get("http_status") is not None:
+            parts.append(f"http_status={diag['http_status']}")
+        if diag.get("timeout_seconds") is not None:
+            try:
+                parts.append(f"timeout={float(diag['timeout_seconds']):g}s")
+            except (TypeError, ValueError):
+                pass
+        if diag.get("elapsed_ms") is not None:
+            parts.append(f"elapsed={diag['elapsed_ms']}ms")
+        detail = " ".join(parts)
+    else:
+        kind = "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__
+        text = str(exc).strip().replace("\n", " ")
+        if text.startswith("CSRC fetch "):
+            detail = text
+        else:
+            detail = f"{kind}: {text}" if text else kind
+    return f"RSS获取失败: {detail[:100]}"
 
 
 def _load_feed_bytes(target_url: str, cfg: dict, timeout: int, attempts: int) -> bytes:
@@ -2558,7 +2588,12 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
             continue
         stats["total"] += 1
-        if reason in natural_scoring.store.TERMINAL_STATES:
+        if reason == "completed":
+            # The journal says this identity completed, but no reusable DB
+            # verdict was found by the reread. Do not mislabel it as a terminal
+            # unscored failure; keep the missing verdict visible as an error.
+            _feed_result_stats("missing_cached_verdict", None, stats, passed_entries, scores)
+        elif reason in natural_scoring.store.TERMINAL_STATES:
             stats["score_terminal_unscored"] += 1
         else:
             _feed_result_stats(reason, result, stats, passed_entries, scores)
@@ -2623,6 +2658,41 @@ def _distinct_feed_results(passed_entries):
     return [entry for _, entry in best.values()]
 
 
+def _load_feed_document(target_url, feed_name, cfg, stats):
+    """Fetch and parse one feed, keeping fetch and XML errors distinct."""
+    rss_start = time.time()
+    attempts = max(1, int(cfg.get("rss_max_fetch_attempts", 3) or 1))
+    try:
+        raw = _load_feed_bytes(target_url, cfg, cfg.get("rss_timeout", 10), attempts)
+    except Exception as e:
+        fetch_failure = (
+            getattr(e, "ai_filter_fetch_diag", None) is not None
+            or isinstance(e, (TimeoutError, HTTPError, URLError, OSError, PermissionError))
+        )
+        if fetch_failure:
+            error_msg = _format_fetch_error(e)
+            logger.warning("Feed fetch failed [%s]: %s", feed_name, error_msg)
+        else:
+            error_msg = f"RSS解析失败: {str(e)[:100]}"
+            logger.warning("Feed parse failed [%s]: %s", feed_name, error_msg)
+        DB.update_feed_health(target_url, feed_name, 0, False, 0, 0, None, error_msg)
+        return None, None, error_msg, 0
+    try:
+        feed = feedparser.parse(raw)
+        valid_entries, entry_counts = _feed_entry_accounting(feed)
+        stats.update(entry_counts)
+        from services.publisher_feeds import publisher_source_coverage
+
+        stats.update(publisher_source_coverage(feed))
+        rss_duration = int((time.time() - rss_start) * 1000)
+        return feed, valid_entries, None, rss_duration
+    except Exception as e:
+        error_msg = f"RSS解析失败: {str(e)[:100]}"
+        logger.warning("Feed parse failed [%s]: %s", feed_name, error_msg)
+        DB.update_feed_health(target_url, feed_name, 0, False, 0, 0, None, error_msg)
+        return None, None, error_msg, 0
+
+
 def process_feed(
     target_url: str,
     prompt_text: Optional[str] = None,
@@ -2659,23 +2729,10 @@ def process_feed(
     passed_entries = []
     scores = []
 
-    try:
-        rss_start = time.time()
-        attempts = max(1, int(cfg.get("rss_max_fetch_attempts", 3) or 1))
-        raw = _load_feed_bytes(
-            target_url, cfg, cfg.get("rss_timeout", 10), attempts
-        )
-        feed = feedparser.parse(raw)
-        valid_entries, entry_counts = _feed_entry_accounting(feed)
-        stats.update(entry_counts)
-        from services.publisher_feeds import publisher_source_coverage
-
-        stats.update(publisher_source_coverage(feed))
-        rss_duration = int((time.time() - rss_start) * 1000)
-    except Exception as e:
-        error_msg = f"RSS解析失败: {str(e)[:100]}"
-        logger.warning("Feed fetch failed [%s]: %s", feed_name, error_msg)
-        DB.update_feed_health(target_url, feed_name, 0, False, 0, 0, None, error_msg)
+    feed, valid_entries, error_msg, rss_duration = _load_feed_document(
+        target_url, feed_name, cfg, stats
+    )
+    if error_msg is not None:
         return [], stats, error_msg, None
 
     recent_entries = DB.get_recent_entries(cfg=cfg)

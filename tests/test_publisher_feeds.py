@@ -281,7 +281,7 @@ def test_csrc_diagnostic_survives_processor_truncation_on_the_failure_path(monke
     )
 
     assert entries == []
-    assert error == (f"RSS解析失败: CSRC fetch stage=detail phase={fail_phase} "
+    assert error == (f"RSS获取失败: CSRC fetch stage=detail phase={fail_phase} "
                      f"family={family} errno=unknown http_status={status}")
     assert writes == [(route, "证监会新闻", 0, False, 0, 0, None, error)]
     assert error in caplog.text and "private" not in caplog.text and "secret.invalid" not in caplog.text
