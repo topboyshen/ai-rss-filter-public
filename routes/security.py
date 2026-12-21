@@ -506,7 +506,11 @@ def _connect_pinned_addresses(
             sock = socket.socket(family, socket.SOCK_STREAM)
             if deadline is not None:
                 if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and isinstance(timeout, (int, float)):
-                    effective = timeout if remaining >= timeout - 0.001 else max(0.001, min(timeout, remaining))
+                    tolerance = min(0.1, max(0.005, timeout * 0.01))
+                    effective = (
+                        timeout if remaining >= timeout - tolerance
+                        else max(0.001, min(timeout, remaining))
+                    )
                 else:
                     effective = max(0.001, remaining)
                 sock.settimeout(effective)
