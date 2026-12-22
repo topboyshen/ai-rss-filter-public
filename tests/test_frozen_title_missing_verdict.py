@@ -87,7 +87,9 @@ def test_ambiguous_title_pending_continuation_is_tombstoned_and_restart_safe(
     assert first["attempted"] == 1 and first["missing_verdict"] == 1
     assert first["terminal_unscored"] == 1 and first["completed"] == first["errors"] == 0
     saved = _record(p.cfg)
-    assert saved["state"] == "missing_verdict" and "payload" not in saved
+    assert saved["state"] == "invalid" and "payload" not in saved
+    assert saved["stop_reason"] == "missing_cached_verdict"
+    assert saved["stop_detail"] == "ambiguous_title"
     assert saved["attempts"] == 0
     assert len(p.calls) == paid and _rows() == rows and notices == []
     assert "ambiguous_title" in caplog.text and LINK not in caplog.text
@@ -163,7 +165,9 @@ def test_missing_verdict_first_entry_does_not_block_later_entry_or_repeat_effect
     assert result["succeeded_sources"] == 0 and result["partial_sources"] == 1
     assert stats[-1]["missing_cached_verdict"] == 1
     assert stats[-1]["passed"] == 1 and stats[-1]["entry_errors"] == 1
-    assert _record(p.cfg)["state"] == "missing_verdict"
+    isolated = _record(p.cfg)
+    assert isolated["state"] == "invalid"
+    assert isolated["stop_reason"] == "missing_cached_verdict"
     cache, signals = _rows(LATER)
     assert len(cache) == len(signals) == 1
     assert len(_rows()[1]) == 1 and _rows()[0] == []

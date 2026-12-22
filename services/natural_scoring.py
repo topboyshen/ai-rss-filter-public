@@ -22,6 +22,7 @@ DEFERRED = "score_deferred"
 MISSING_VERDICT_REASON = "missing_cached_verdict"
 TERMINAL_UNSCORED = "score_terminal_unscored"
 _active = ContextVar("natural_score_continuation", default=None)
+_last_head_deferral = ContextVar("last_head_deferral", default=None)
 
 
 class ContinuationDeferred(Exception):
@@ -34,6 +35,10 @@ class ContinuationTerminalUnscored(Exception):
 
 class ContinuationCompletedWithoutVerdict(Exception):
     """A completed identity has no reusable verdict; keep it as an error."""
+
+
+class ContinuationIsolationFailed(Exception):
+    """A deterministic missing verdict could not be durably isolated."""
 
 
 class CommittedVerdictUnavailable(ValueError):
@@ -51,6 +56,7 @@ class _Session:
     initial_attempts: int = 0
     awaiting_admission: bool = False
     budget_retry_at: float | None = None
+    missing_verdict_reason: str = ""
 
 
 def _payload(entry, prompt, feed_url, few_shot_context):
@@ -202,24 +208,164 @@ def _finish_record(record, outcome, session):
     record.save(data)
 
 
-def _isolate_missing_verdict(record, strategy, link, capture):
+def note_missing_verdict_reason(reason):
+    session = _active.get()
+    if session is not None:
+        session.missing_verdict_reason = str(reason or "")
+
+
+def missing_verdict_error_needed(link, strategy):
+    """Deduplicate repeated diagnostics only for an unchanged completed record."""
+    session = _active.get()
+    try:
+        completed = (
+            session is not None and session.record is not None
+            and session.record.data.get("state") == "completed"
+        )
+    except Exception:
+        completed = False
+    if not completed:
+        return True
+    try:
+        from db import news_processing
+        return not news_processing.has_recorded_error(
+            str(link or ""), str(strategy or ""), "CommittedVerdictUnavailable",
+        )
+    except Exception:
+        return True
+
+
+def _verified_missing_verdict(record, before):
+    try:
+        stored = store._read(record.path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ContinuationIsolationFailed("missing-verdict readback failed") from exc
+    if not store.is_missing_verdict(stored):
+        raise ContinuationIsolationFailed("missing-verdict marker absent")
+    if stored["state"] == "commit_pending":
+        if not stored.get("manual_review"):
+            raise ContinuationIsolationFailed("manual review not marked")
+    elif stored["state"] != store.MISSING_VERDICT_STATE:
+        raise ContinuationIsolationFailed("missing-verdict state not isolated")
+    fields = ["attempts"]
+    if before.get("state") == "commit_pending" or before.get("frozen_result") is not None:
+        fields.extend(("frozen_result", "payload"))
+    for field in fields:
+        if stored.get(field) != before.get(field):
+            raise ContinuationIsolationFailed("frozen input changed during isolation")
+
+
+def _isolate_missing_verdict(record, strategy, link, capture, reason=""):
     """Persist one deterministic title-binding failure without scoring again."""
+    detail = str(reason or "")
     if record is not None:
+        data = record.data
+        if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
+            if data["state"] == "completed" or store.is_missing_verdict(data):
+                return
+            raise ContinuationIsolationFailed("record is already terminal")
         try:
-            store.stop_record(record, "missing_verdict", time.time())
-        except OSError:
-            logger.warning("[NaturalContinuation] missing-verdict isolation failed")
-        return
+            changed = store.stop_record(
+                record, "missing_verdict", time.time(), detail=detail,
+            )
+            if not changed:
+                raise ContinuationIsolationFailed("missing-verdict change rejected")
+            _verified_missing_verdict(record, data)
+            return
+        except ContinuationIsolationFailed:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise ContinuationIsolationFailed("missing-verdict persistence failed") from exc
     if not capture:
         return
     try:
-        outcome = store.record_missing_verdict(strategy, link)
+        outcome = store.record_missing_verdict(strategy, link, detail)
         if outcome == "active":
             with store.locked_record(strategy, link) as existing:
-                if existing is not None:
-                    store.stop_record(existing, "missing_verdict", time.time())
+                if existing is None:
+                    raise ContinuationIsolationFailed("missing-verdict record missing")
+                return _isolate_missing_verdict(
+                    existing, strategy, link, capture, reason=detail,
+                )
+        if outcome not in {"stored", "duplicate"}:
+            raise ContinuationIsolationFailed("missing-verdict record not stored")
+        with store.locked_record(strategy, link) as existing:
+            if existing is None:
+                raise ContinuationIsolationFailed("missing-verdict record cannot be read back")
+            stored = existing.data
+            if store.is_missing_verdict(stored):
+                return
+            if stored["state"] == "completed":
+                return
+            raise ContinuationIsolationFailed("missing-verdict record not isolated")
+    except ContinuationIsolationFailed:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise ContinuationIsolationFailed("missing-verdict record unavailable") from exc
+
+
+def _lock_failure_detail(strategy, link, exc):
+    if isinstance(exc, store.ContinuationBusy):
+        return "storage_busy"
+    if isinstance(exc, store.ContinuationInvalid):
+        try:
+            key = store.identity(str(strategy or ""), str(link or ""))[2]
+            quarantine = store._quarantine_path(store.journal_directory() / f"{key}.json")
+            if quarantine.exists():
+                return "journal_quarantined"
+        except OSError:
+            pass
+        return "journal_invalid"
+    if isinstance(exc, OSError):
+        return "storage_unavailable"
+    return ""
+
+
+def _head_deferral_detail(strategy, link, attempted=""):
+    try:
+        with store.locked_record(str(strategy or ""), str(link or "")) as record:
+            if record is None:
+                return attempted or "unknown"
+            if record.data["state"] in store.ACTIVE_STATES | {"completed"}:
+                try:
+                    record.confirm()
+                except OSError:
+                    return attempted or "storage_unavailable"
+                return ""
+            return attempted or "unknown"
+    except store.ContinuationBusy:
+        return "storage_busy"
+    except store.ContinuationInvalid as exc:
+        return _lock_failure_detail(strategy, link, exc)
     except OSError:
-        logger.warning("[NaturalContinuation] missing-verdict record unavailable")
+        return "storage_unavailable"
+
+
+def record_head_unadmitted(cfg, link, feed_url):
+    """Record the final non-durable outcome once from the processor boundary."""
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    stored = _last_head_deferral.get()
+    detail = ""
+    if (isinstance(stored, tuple) and len(stored) == 3
+            and stored[0] == strategy and stored[1] == str(link or "")):
+        detail = stored[2]
+    try:
+        _last_head_deferral.set(None)
+    except Exception:
+        pass
+    final = _head_deferral_detail(strategy, link, detail)
+    if final:
+        overflow_reconciliation.record_unadmitted(
+            strategy, link, feed_url,
+            overflow_reconciliation.reason_code("head", final),
+        )
+
+
+def clear_head_deferral():
+    try:
+        _last_head_deferral.set(None)
+    except Exception:
+        pass
 
 
 def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, capture=False):
@@ -231,16 +377,18 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
     """
     strategy, link = str(cfg.get("scoring_strategy_version") or ""), str(entry.link)
     arrival = entry
+    clear_head_deferral()
     if not strategy or not link:
         return run(entry, prompt, feed_url, few_shot_context)
     session = _Session()
     token = _active.set(session)
     initial = None
     invoking = False
+    attempt_detail = ""
     try:
         with store.locked_record(strategy, link) as record:
             session.record = record
-            if record is not None and record.data["state"] == "missing_verdict":
+            if record is not None and store.is_missing_verdict(record.data):
                 return None, MISSING_VERDICT_REASON
             if record is not None and record.data.get("payload"):
                 saved = record.data["payload"]
@@ -257,12 +405,16 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                     arrival.score_budget_retry_at = retry_at
             if record is not None:
                 if outcome[1] == MISSING_VERDICT_REASON:
-                    _isolate_missing_verdict(record, strategy, link, capture)
+                    _isolate_missing_verdict(
+                        record, strategy, link, capture, session.missing_verdict_reason,
+                    )
                     return outcome
                 _finish_record(record, outcome, session)
                 return outcome
         if outcome[1] == MISSING_VERDICT_REASON:
-            _isolate_missing_verdict(None, strategy, link, capture)
+            _isolate_missing_verdict(
+                None, strategy, link, capture, session.missing_verdict_reason,
+            )
             return outcome
         if capture and outcome[1] == DEFERRED:
             try:
@@ -273,26 +425,22 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                     return_details=True,
                 )
             except store.ContinuationBusy:
-                overflow_reconciliation.record_unadmitted(
-                    strategy, link, feed_url, overflow_reconciliation.reason_code("head", "storage_busy"),
-                )
+                attempt_detail = "storage_busy"
                 raise
             except OSError:
-                overflow_reconciliation.record_unadmitted(
-                    strategy, link, feed_url, overflow_reconciliation.reason_code("head", "storage_unavailable"),
-                )
+                attempt_detail = "storage_unavailable"
                 raise
             result = admitted.get("outcome", "") if isinstance(admitted, dict) else str(admitted)
             reason = admitted.get("reason", "") if isinstance(admitted, dict) else ""
             if result in {"stored", "duplicate"}:
                 overflow_reconciliation.note_event(strategy, link, "admitted", feed_url=feed_url)
             else:
-                detail = {
-                    "full": "journal_full", "invalid": reason or "journal_invalid",
+                attempt_detail = {
+                    "full": "capacity_full", "invalid": reason or "journal_invalid",
+                    "unadmitted": reason or "storage_unavailable",
+                    "active": reason or "existing_active",
                 }.get(result, reason or "unknown")
-                overflow_reconciliation.record_unadmitted(
-                    strategy, link, feed_url, overflow_reconciliation.reason_code("head", detail),
-                )
+                _last_head_deferral.set((strategy, link, attempt_detail))
                 logger.warning("[NaturalContinuation] admission=%s; remains deferred", result)
         return outcome
     except ContinuationTerminalUnscored:
@@ -300,6 +448,10 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
     except (ContinuationDeferred, OSError) as exc:
         if invoking and session.record is None and isinstance(exc, OSError):
             raise
+        if not attempt_detail and session.record is None and not invoking:
+            attempt_detail = _lock_failure_detail(strategy, link, exc)
+        if attempt_detail:
+            _last_head_deferral.set((strategy, link, attempt_detail))
         # Never include original text, model messages, credentials or the URL.
         logger.warning("[NaturalContinuation] unavailable=%s; remains deferred", type(exc).__name__)
         return None, DEFERRED
@@ -490,14 +642,22 @@ def resume_continuations(cfg, *, run_entry):
     if not strategy and not store.journal_directory().exists():
         return result
     terminal_counts = {}
+    terminalized = []
     try:
-        jobs = store.pending(strategy, terminal_counts=terminal_counts, confirm_committed=_committed_identities)
+        jobs = store.pending(
+            strategy, terminal_counts=terminal_counts,
+            confirm_committed=_committed_identities, terminalized=terminalized,
+        )
     except (OSError, ValueError):
         logger.warning("[NaturalContinuation] pending journal unavailable")
         result["terminal_unscored"] = sum(terminal_counts.values())
         result["errors"] = 1
         return result
     result["terminal_unscored"] = sum(terminal_counts.values())
+    for old_strategy, old_link, old_feed in terminalized:
+        overflow_reconciliation.note_event(
+            old_strategy, old_link, "terminal_unscored", feed_url=old_feed,
+        )
     enabled = {
         DB.canonical_feed_url(cfg, str(feed["url"]))
         for feed in cfg.get("feeds", []) if feed.get("enabled", True) and feed.get("url")
@@ -509,6 +669,10 @@ def resume_continuations(cfg, *, run_entry):
                 with store.locked_record(strategy, job["link"]) as record:
                     if record and store.stop_record(record, "contract_changed", time.time()):
                         result["terminal_unscored"] += 1
+                        overflow_reconciliation.note_event(
+                            strategy, job["link"], "terminal_unscored",
+                            feed_url=saved["feed_url"],
+                        )
                 continue
             result["attempted"] += 1
             with processing_origin("natural_continuation", current_refresh_id()):

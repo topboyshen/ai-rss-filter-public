@@ -350,6 +350,12 @@ def _strategy_code_digest() -> str:
 def _strategy_code_fingerprint() -> str:
     """Keep audited scoring-neutral code changes on the existing strategy."""
     digest = _strategy_code_digest()
+    # Post-deploy P0-A/P0-B verification-only reconciliation and missing-title
+    # isolation leave normal scoring inputs, routing, normalization, thresholds
+    # and outputs unchanged. Keep the audited baseline fingerprint only for the
+    # exact full digest; any source edit falls through to its own prefix.
+    if digest == "2d934cc16c289592663a894054515e138c3a179f4ef6168fa7f16efae5a6d206":
+        return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict
     # leave model inputs and scoring unchanged. Match all 256 bits.
     if digest == "186b75606b5fc2deff542bc07dbde2055a218f02c60cb6004ccf5a2260f00904":

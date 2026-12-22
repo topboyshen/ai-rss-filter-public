@@ -2,7 +2,7 @@
   "core/asset_mapping.py:map_article_to_assets": 174,
   "core/briefing_assembly.py:assemble_briefing_candidates": 140,
   "core/digest_engine.py:aggregate_themes": 185,
-  "core/processor.py:process_feed": 148,
+  "core/processor.py:process_feed": 147,
   "core/scorer.py:_parse_score_result_with_detail": 173,
   "db/database.py:_event_core_startup_preflight": 125,
   "db/database.py:_init_backtest_signals": 147,

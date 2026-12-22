@@ -32,7 +32,13 @@ MAX_ATTEMPTS = 3
 TTL_SECONDS = 24 * 60 * 60
 TOMBSTONE_RETENTION_SECONDS = 7 * TTL_SECONDS
 ACTIVE_STATES = frozenset({"pending", "running", "commit_pending"})
-TERMINAL_STATES = frozenset({"completed", "expired", "contract_changed", "exhausted", "invalid", "missing_verdict"})
+TERMINAL_STATES = frozenset({"completed", "expired", "contract_changed", "exhausted", "invalid"})
+MISSING_VERDICT_STATE = "invalid"
+MISSING_VERDICT_STOP_REASON = "missing_cached_verdict"
+MISSING_VERDICT_DETAILS = frozenset({
+    "missing_cached_verdict", "ambiguous_title", "missing_title", "future_title_only",
+    "invalid_title_snapshot", "missing_event", "unverifiable_verdict", "invalid_score",
+})
 _PAYLOAD_KEYS = frozenset({
     "title", "link", "summary", "prompt", "feed_url", "few_shot_context", "published",
     "published_parsed", "updated_parsed",
@@ -191,6 +197,14 @@ def _validate(data, *, key=None) -> dict:
         or data["manual_review"] not in ("contract_changed", "expired")
     ):
         raise ContinuationInvalid("invalid manual review marker")
+    if "stop_reason" in data:
+        if data["stop_reason"] != MISSING_VERDICT_STOP_REASON:
+            raise ContinuationInvalid("unknown stop reason")
+        if data["state"] not in TERMINAL_STATES and not data.get("manual_review"):
+            raise ContinuationInvalid("stop reason requires terminal isolation")
+    if "stop_detail" in data:
+        if "stop_reason" not in data or data["stop_detail"] not in MISSING_VERDICT_DETAILS:
+            raise ContinuationInvalid("invalid stop detail")
     if data["state"] in ACTIVE_STATES:
         _payload(data.get("payload"))
         if "link" in data["payload"] and data["payload"]["link"] != link:
@@ -408,7 +422,8 @@ class _Admissions:
                 existing = _read(target)
             except ContinuationInvalid:
                 return "invalid", "journal_invalid"
-            if data["state"] in {"exhausted", "missing_verdict"} and existing["state"] in ACTIVE_STATES:
+            if (data["state"] == "exhausted"
+                    or data.get("stop_reason") == MISSING_VERDICT_STOP_REASON) and existing["state"] in ACTIVE_STATES:
                 return "active", "existing_active"
             return "duplicate", f"existing_{existing['state']}"
         locks = self.directory / ".locks"
@@ -485,14 +500,30 @@ def record_exhaustion(strategy: str, link: str) -> str:
         return batch.insert(data)
 
 
-def record_missing_verdict(strategy: str, link: str) -> str:
-    """Isolate one deterministic title-binding failure without granting a score."""
+def is_missing_verdict(data) -> bool:
+    """Whether a record is isolated for a bounded historical title-binding failure."""
+    return isinstance(data, dict) and data.get("stop_reason") == MISSING_VERDICT_STOP_REASON
+
+
+def _missing_verdict_detail(reason) -> str:
+    reason = str(reason or "").strip()
+    return reason if reason in MISSING_VERDICT_DETAILS else "missing_cached_verdict"
+
+
+def record_missing_verdict(strategy: str, link: str, reason: str = "") -> str:
+    """Isolate one deterministic title-binding failure in a rollback-safe format.
+
+    The stored state is an existing terminal state that older releases already
+    understand, with the missing-verdict reason kept in independent fields.
+    """
     strategy, link, key = identity(strategy, link)
     now = _now()
     data = _validate({
         "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
         "created_at": now, "updated_at": now, "next_attempt_at": now,
-        "attempts": 0, "state": "missing_verdict",
+        "attempts": 0, "state": MISSING_VERDICT_STATE,
+        "stop_reason": MISSING_VERDICT_STOP_REASON,
+        "stop_detail": _missing_verdict_detail(reason),
     }, key=key)
     with _admissions() as batch:
         return batch.insert(data)
@@ -538,12 +569,23 @@ def enqueue_overflow(strategy: str, payloads: dict[str, dict], *, initial_attemp
     return outcomes
 
 
-def stop_record(record: Record, state: str, now: float) -> bool:
+def stop_record(record: Record, state: str, now: float, *, detail: str = "") -> bool:
     """Stop automatic work without discarding a decision awaiting a database commit."""
     data = record.data
     if data["state"] in TERMINAL_STATES or data.get("manual_review"):
         return False
-    if data["state"] == "commit_pending" and "frozen_result" in data:
+    if state == "missing_verdict":
+        data["stop_reason"] = MISSING_VERDICT_STOP_REASON
+        data["stop_detail"] = _missing_verdict_detail(detail)
+        if data["state"] == "commit_pending" and "frozen_result" in data:
+            # Older releases accept these two manual-review markers only. The
+            # independent stop fields below preserve the exact missing-verdict
+            # reason without changing the rollback-safe state machine.
+            data["manual_review"] = "contract_changed"
+            logger.warning("[NaturalContinuation] frozen write requires manual review (missing verdict)")
+        else:
+            data["state"] = MISSING_VERDICT_STATE
+    elif data["state"] == "commit_pending" and "frozen_result" in data:
         data["manual_review"] = state
         logger.warning("[NaturalContinuation] frozen write requires manual review (%s)", state)
     else:
@@ -635,7 +677,8 @@ def _read_for_pending(path, now, terminal_counts) -> dict | None:
         return None
 
 
-def pending(strategy, *, limit=20, now=None, terminal_counts=None, confirm_committed=None) -> list[dict]:
+def pending(strategy, *, limit=20, now=None, terminal_counts=None, confirm_committed=None,
+            terminalized=None) -> list[dict]:
     """Return at most 20 due, same-contract records; expiry never renews a budget."""
     if isinstance(strategy, dict):
         strategy = strategy.get("scoring_strategy_version")
@@ -664,8 +707,14 @@ def pending(strategy, *, limit=20, now=None, terminal_counts=None, confirm_commi
         if terminal:
             try:
                 changed = _terminalize(data["strategy_version"], data["link"], terminal, now)
-                if changed and terminal_counts is not None:
-                    terminal_counts[terminal] = terminal_counts.get(terminal, 0) + 1
+                if changed:
+                    if terminal_counts is not None:
+                        terminal_counts[terminal] = terminal_counts.get(terminal, 0) + 1
+                    if terminalized is not None:
+                        terminalized.append((
+                            data["strategy_version"], data["link"],
+                            (data.get("payload") or {}).get("feed_url", ""),
+                        ))
             except ContinuationBusy:
                 pass
             continue
@@ -687,7 +736,10 @@ def overview(strategy, *, now=None) -> dict:
     if not isinstance(strategy, str) or not strategy.strip():
         raise ContinuationInvalid("current strategy is required")
     strategy, now = strategy.strip(), _now(now)
-    result = {"total": 0, "active": 0, "due": 0, "terminal": 0, "manual_review": 0}
+    result = {
+        "total": 0, "active": 0, "due": 0, "terminal": 0, "manual_review": 0,
+        "missing_verdict": 0,
+    }
     result.update({state: 0 for state in sorted(TERMINAL_STATES)})
     directory = journal_directory()
     for path in _paths(directory):
@@ -696,6 +748,8 @@ def overview(strategy, *, now=None) -> dict:
         except FileNotFoundError:
             continue
         result["total"] += 1
+        if is_missing_verdict(data):
+            result["missing_verdict"] += 1
         if data["state"] in TERMINAL_STATES:
             result["terminal"] += 1
             result[data["state"]] += 1

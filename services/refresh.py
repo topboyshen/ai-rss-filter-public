@@ -128,7 +128,7 @@ def run_continuations_batch(cfg, *, refresh_id=None):
     tracker = overflow_reconciliation.current()
     owns_tracker = tracker is None
     if owns_tracker:
-        tracker = overflow_reconciliation.start(str(cfg.get("scoring_strategy_version") or ""))
+        tracker = overflow_reconciliation.safe_start(str(cfg.get("scoring_strategy_version") or ""))
     try:
         batch_id = refresh_id or uuid.uuid4().hex
         with capture_llm_calls() as continuation_calls:
@@ -138,7 +138,7 @@ def run_continuations_batch(cfg, *, refresh_id=None):
         return continuations
     finally:
         if owns_tracker:
-            tracker.close()
+            overflow_reconciliation.safe_close(tracker)
 
 
 def _refresh_one_feed(feed, cfg, name):
@@ -207,7 +207,7 @@ def _execute_feed_refresh():
     enabled_feeds = [feed for feed in feeds if feed.get("enabled", True)]
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
-    tracker = overflow_reconciliation.start(str(cfg.get("scoring_strategy_version") or ""))
+    tracker = overflow_reconciliation.safe_start(str(cfg.get("scoring_strategy_version") or ""))
     succeeded_sources = partial_sources = source_unrecognized = source_invalid = 0
     source_entries = usable_entries = score_deferred = score_terminal_unscored = 0
     totals = dict.fromkeys((
@@ -277,7 +277,7 @@ def _execute_feed_refresh():
             "score_terminal_unscored_entries": score_terminal_unscored,
             "failures": failures,
             "score_continuations": continuations,
-            "overflow_reconciliation": tracker.flush(),
+            "overflow_reconciliation": overflow_reconciliation.safe_flush(tracker),
             **totals,
         }
         # The source pull can be complete while scoring is still queued.  Keep
@@ -310,7 +310,7 @@ def _execute_feed_refresh():
             logger.error("[Refresh] failed: no enabled source completed successfully")
         return result
     finally:
-        tracker.close()
+        overflow_reconciliation.safe_close(tracker)
         logger.info("[Refresh] 全部完成")
 
 

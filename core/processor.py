@@ -2277,7 +2277,11 @@ def _traced_process_entry(entry, recent_entries, prompt_text, cfg, scorer, **kwa
                 str(cfg.get("scoring_strategy_version") or ""), str(entry.link or ""), str(exc)
             )
         except natural_scoring.CommittedVerdictUnavailable as exc:
-            trace["error_type"] = type(exc).__name__
+            natural_scoring.note_missing_verdict_reason(exc.reason)
+            if natural_scoring.missing_verdict_error_needed(entry.link, cfg.get("scoring_strategy_version")):
+                trace["error_type"] = type(exc).__name__
+            else:
+                trace["skip_record"] = True
             logger.warning("[Score] frozen verdict title unavailable (%s); entry isolated", exc.reason)
             outcome = None, SCORE_MISSING_VERDICT_REASON
         trace["result"] = outcome
@@ -2705,6 +2709,14 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
     return _reuse_cached_entry(ctx, cached, meta)
 
 
+def _finish_head_deferral(cfg, link, target_url, stats):
+    if natural_scoring.deferral_is_durable(cfg, link):
+        natural_scoring.clear_head_deferral()
+        return
+    stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
+    natural_scoring.record_head_unadmitted(cfg, link, DB.canonical_feed_url(cfg, target_url))
+
+
 def _feed_result_stats(reason, result_entry, stats, passed_entries, scores):
     if unfinished := _unfinished_score_stat(reason):
         stats[unfinished] += 1
@@ -2848,9 +2860,8 @@ def process_feed(
                 continue
 
             _feed_result_stats(reason, result_entry, stats, passed_entries, scores)
-            if (reason == SCORE_DEFERRED_REASON and persist_deferred
-                    and not natural_scoring.deferral_is_durable(cfg, e["link"])):
-                stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
+            if reason == SCORE_DEFERRED_REASON and persist_deferred:
+                _finish_head_deferral(cfg, e["link"], target_url, stats)
     stats["api_calls"] = llm_calls.total
     _record_feed_overflow(
         tail, prompt_text, cfg, target_url, stats, passed_entries, scores, capture=persist_deferred,
