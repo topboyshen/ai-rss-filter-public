@@ -1,0 +1,51 @@
+# Independent Phase 1A example config. It is not loaded by production.
+version: 1
+sources:
+  - name: example-edge-cases
+    listing_url: https://news.example.com/news/index.html
+    sample_html: listing_edge_cases.html
+    encoding: utf-8
+    timezone: Asia/Shanghai
+    item_selector: "ul.story-list > li.story"
+    title_selector: "h3.story-title"
+    link_selector: "a.story-link"
+    time_selector: "time"
+    time_attribute: "datetime"
+    time_format: "%Y-%m-%d %H:%M:%S"
+    channel_title: "示例新闻列表"
+    channel_description: "Scrapling 静态列表探针合成样本"
+  - name: example-gb18030
+    listing_url: https://news.example.com/gb/listing.html
+    sample_html: listing_gb18030.html
+    encoding: gb18030
+    timezone: Asia/Shanghai
+    item_selector: "div.news-list li"
+    title_selector: "span.title"
+    link_selector: "a"
+    time_selector: "span.time"
+    time_format: "%Y-%m-%d %H:%M"
+    channel_title: "示例中文编码列表"
+    channel_description: "Scrapling 静态列表探针 GB18030 合成样本"
+  - name: example-over-limit
+    listing_url: https://news.example.com/many/index.html
+    sample_html: listing_over_limit.html
+    encoding: utf-8
+    timezone: UTC
+    item_selector: "ul.items > li"
+    title_selector: "a.item-title"
+    link_selector: "a.item-title"
+    time_selector: "time"
+    time_format: "%Y-%m-%dT%H:%M:%S"
+    channel_title: "示例超限列表"
+    channel_description: "Scrapling 静态列表探针超限合成样本"
+  - name: example-empty
+    listing_url: https://news.example.com/empty/index.html
+    sample_html: listing_empty.html
+    encoding: utf-8
+    timezone: UTC
+    item_selector: "ul.story-list > li.story"
+    title_selector: "h3.story-title"
+    link_selector: "a.story-link"
+    time_selector: "time"
+    channel_title: "示例空列表"
+    channel_description: "Scrapling 静态列表探针空页合成样本"
