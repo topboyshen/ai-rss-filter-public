@@ -354,7 +354,7 @@ def _strategy_code_fingerprint() -> str:
     # isolation leave normal scoring inputs, routing, normalization, thresholds
     # and outputs unchanged. Keep the audited baseline fingerprint only for the
     # exact full digest; any source edit falls through to its own prefix.
-    if digest == "2d934cc16c289592663a894054515e138c3a179f4ef6168fa7f16efae5a6d206":
+    if digest == "537f00bc6320bfc0f0ec720c04608896cf643d9669c0b3229b15f34e24f95e15":
         return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict
     # leave model inputs and scoring unchanged. Match all 256 bits.

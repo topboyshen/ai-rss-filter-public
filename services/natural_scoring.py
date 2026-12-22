@@ -263,7 +263,11 @@ def _isolate_missing_verdict(record, strategy, link, capture, reason=""):
         if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
             if data["state"] == "completed" or store.is_missing_verdict(data):
                 return
-            raise ContinuationIsolationFailed("record is already terminal")
+            try:
+                record.confirm()
+            except OSError as exc:
+                raise ContinuationIsolationFailed("terminal confirmation failed") from exc
+            return
         try:
             changed = store.stop_record(
                 record, "missing_verdict", time.time(), detail=detail,
@@ -359,6 +363,7 @@ def record_head_unadmitted(cfg, link, feed_url):
             strategy, link, feed_url,
             overflow_reconciliation.reason_code("head", final),
         )
+    return bool(final)
 
 
 def clear_head_deferral():

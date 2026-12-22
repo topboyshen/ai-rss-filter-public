@@ -312,7 +312,7 @@ def _apply_record(record, event, now, *, reappeared):
 def _evict_rank(item):
     key, record = item
     # Drop already recovered records before unresolved ones, oldest first.
-    return (record["status"] in RECOVERED_STATUSES, record["updated_at"], key)
+    return (record["status"] not in RECOVERED_STATUSES, record["updated_at"], key)
 
 
 def _trim_records(records):
@@ -622,7 +622,9 @@ class RoundTracker:
             "untracked_identities_exact": not self._untracked_keys_truncated,
             **prior,
             "state_persisted": persisted,
-            "tracking_complete": bool(persisted and state_status in {"ok", "missing"} and not self._degraded),
+            "tracking_complete": bool(persisted and state_status in {"ok", "missing"} and not self._degraded
+                                      and not untracked_keys and not untracked_occ
+                                      and not self._untracked_keys_truncated),
             "state_read_status": state_status,
             "registry_reset": bool(reset),
             "registry": registry,

@@ -2710,11 +2710,8 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
 
 
 def _finish_head_deferral(cfg, link, target_url, stats):
-    if natural_scoring.deferral_is_durable(cfg, link):
-        natural_scoring.clear_head_deferral()
-        return
-    stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
-    natural_scoring.record_head_unadmitted(cfg, link, DB.canonical_feed_url(cfg, target_url))
+    if natural_scoring.record_head_unadmitted(cfg, link, DB.canonical_feed_url(cfg, target_url)):
+        stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
 
 
 def _feed_result_stats(reason, result_entry, stats, passed_entries, scores):

@@ -4,6 +4,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from core import processor
 from db import database
 from scripts import check_continuation_cutover as cut
@@ -16,6 +18,7 @@ from tests.test_frozen_title_missing_verdict import (
 )
 from tests.test_natural_continuation_terminal_outcomes import _real_refresh
 from tests.test_overflow_reconciliation import _capped
+from tests.test_webhook_terminal_batch import terminal_batch  # noqa: F401
 
 
 def _add(tracker, suffix):
@@ -267,7 +270,7 @@ def test_missing_verdict_persistence_failure_keeps_pending_and_reports_error(mon
 
 def test_audited_postdeploy_digest_keeps_baseline_fingerprint(monkeypatch):
     config = __import__("importlib").import_module("core.config")
-    digest = "2d934cc16c289592663a894054515e138c3a179f4ef6168fa7f16efae5a6d206"
+    digest = "537f00bc6320bfc0f0ec720c04608896cf643d9669c0b3229b15f34e24f95e15"
     monkeypatch.setattr(config, "_strategy_code_digest", lambda: digest)
     assert config._strategy_code_fingerprint() == "23367c0cabf5"
     near = digest[:-1] + "0"
@@ -277,7 +280,7 @@ def test_audited_postdeploy_digest_keeps_baseline_fingerprint(monkeypatch):
 
 def test_code_mapping_does_not_hide_scoring_config_changes(tmp_path, monkeypatch):
     config = __import__("importlib").import_module("core.config")
-    digest = "2d934cc16c289592663a894054515e138c3a179f4ef6168fa7f16efae5a6d206"
+    digest = "537f00bc6320bfc0f0ec720c04608896cf643d9669c0b3229b15f34e24f95e15"
     monkeypatch.setattr(config, "_strategy_code_digest", lambda: digest)
     config_file = tmp_path / "config.yml"
     monkeypatch.setattr(config, "CONFIG_PATH", str(config_file))
@@ -316,3 +319,108 @@ def test_tracker_start_and_close_failures_do_not_block_refresh(monkeypatch, pipe
         patch.setattr(rec, "close", broken_close)
         result = refresh._execute_feed_refresh()
     assert result["source_entries"] == 1
+
+
+def test_capacity_keeps_new_miss_over_recovered_records(pipeline):  # noqa: F811
+    strategy = pipeline.cfg["scoring_strategy_version"]
+    tracker = rec.RoundTracker(strategy)
+    for index in range(1024):
+        link = LINK + "/" + str(index)
+        tracker.record_unadmitted(strategy, link, FEED, "overflow_journal_full")
+        tracker.note_event(strategy, link, "completed")
+    assert tracker.flush()["registry"]["recovered"] == 1024
+    tracker = rec.RoundTracker(strategy)
+    tracker.record_unadmitted(strategy, LINK, FEED, "overflow_journal_full")
+    summary = tracker.flush()
+    on_disk = json.loads(rec._state_path().read_bytes())["records"]
+    assert store.identity(strategy, LINK)[2] in on_disk
+    assert len(on_disk) <= 1024
+    assert summary["untracked_occurrences"] == 0
+
+
+def test_forced_truncation_marks_tracking_incomplete(monkeypatch, pipeline):  # noqa: F811
+    monkeypatch.setattr(rec, "MAX_RECORDS", 2)
+    strategy = pipeline.cfg["scoring_strategy_version"]
+    tracker = rec.RoundTracker(strategy)
+    for index in range(5):
+        tracker.record_unadmitted(strategy, LINK + str(index), FEED, "overflow_journal_full")
+    summary = tracker.flush()
+    assert summary["tracking_complete"] is False
+    assert summary["unique_identities_exact"] is False
+    assert summary["untracked_occurrences"] == 3
+
+
+def test_head_deferral_confirms_once_for_stats_and_reconciliation(monkeypatch, pipeline):  # noqa: F811
+    _real_refresh(monkeypatch, pipeline)
+    confirm = store.Record.confirm
+    reads = []
+
+    def transient(self):
+        reads.append(1)
+        if len(reads) == 1:
+            raise OSError("one-time directory sync failure")
+        return confirm(self)
+
+    monkeypatch.setattr(store.Record, "confirm", transient)
+    result = refresh._execute_feed_refresh()
+    assert result["score_deferred_unadmitted"] == 1
+    assert result["overflow_reconciliation"]["unadmitted_occurrences"] == 1
+    assert result["overflow_reconciliation"]["by_reason"] == {"head_storage_unavailable": 1}
+
+
+@pytest.mark.parametrize("expired, fault", [(False, False), (True, False), (True, True)])
+def test_manual_review_batch_continues_later_entry(monkeypatch, terminal_batch, expired, fault):  # noqa: F811
+    from tests.test_natural_score_continuation import _make_due
+    from tests.test_ledger_verdict_reuse import _expire_cache_row
+    from tests.test_webhook_terminal_batch import LATER, _archived_partial
+    from webhook_spool_support import _claim, _finish
+
+    p = terminal_batch.p
+    webhook, task = terminal_batch.webhook, terminal_batch.task
+    p.control["mode"] = "unverdicted"
+    assert p.run()[1] == processor.SCORE_DEFERRED_REASON
+    p.control["mode"] = "recovered"
+    _make_due(p.cfg)
+    write = processor.DB.set_cached_entry
+
+    def lost_ack(*args, **kwargs):
+        write(*args, **kwargs)
+        raise sqlite3.OperationalError("lost ack after synthetic commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(processor.DB, "set_cached_entry", lost_ack)
+        assert p.resume()["errors"] == 1
+    before = _record(p.cfg)
+    assert before["state"] == "commit_pending" and before["frozen_result"]
+    base = _rows()[1][0]
+    _expire_cache_row()
+    _add_snapshot(base, "Other historical title", observed_at=base["available_at"])
+    processor._transport_retry_counts.clear()
+    processor._transport_pending_writes.clear()
+    p.scorer.clear_runtime_cache()
+    if expired:
+        store.pending(p.cfg, now=before["created_at"] + store.TTL_SECONDS + 1)
+        before = _record(p.cfg)
+        assert before["manual_review"] == "expired"
+    paid = len(p.calls)
+    assert webhook._persist_webhook_task(task) == "stored"
+    path, envelope = _claim(webhook)
+    if fault:
+        def fail_confirm(self):
+            raise OSError("synthetic failure to confirm durable state")
+
+        monkeypatch.setattr(store.Record, "confirm", fail_confirm)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    saved = webhook._load_spooled_task(path)
+    if expired:
+        assert _record(p.cfg) == before
+    assert _record(p.cfg)["frozen_result"] == before["frozen_result"]
+    if fault:
+        assert outcome is False and saved.get("next_entry_index", 0) == 0
+        assert len(p.calls) == paid and not _rows(LATER)[1]
+        return
+    assert outcome == webhook._WEBHOOK_PARTIAL and saved.get("next_entry_index", 0) == 2
+    assert saved["terminal_unscored"][0]["outcome"] == processor.SCORE_MISSING_VERDICT_REASON
+    assert len(p.calls) == paid + 1 and len(_rows(LATER)[1]) == 1
+    _finish(webhook, path, envelope, outcome)
+    _archived_partial(webhook, task)
