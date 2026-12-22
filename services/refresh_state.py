@@ -117,6 +117,8 @@ def deferred_only_partial(
         return False
     if int(continuation.get("terminal_unscored") or 0) != 0:
         return False
+    if int(continuation.get("missing_verdict") or 0) != 0:
+        return False
     remaining = continuation.get("remaining")
     active = int(remaining.get("active") or 0) if isinstance(remaining, dict) else 0
     return bool(

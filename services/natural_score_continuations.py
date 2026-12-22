@@ -32,7 +32,7 @@ MAX_ATTEMPTS = 3
 TTL_SECONDS = 24 * 60 * 60
 TOMBSTONE_RETENTION_SECONDS = 7 * TTL_SECONDS
 ACTIVE_STATES = frozenset({"pending", "running", "commit_pending"})
-TERMINAL_STATES = frozenset({"completed", "expired", "contract_changed", "exhausted", "invalid"})
+TERMINAL_STATES = frozenset({"completed", "expired", "contract_changed", "exhausted", "invalid", "missing_verdict"})
 _PAYLOAD_KEYS = frozenset({
     "title", "link", "summary", "prompt", "feed_url", "few_shot_context", "published",
     "published_parsed", "updated_parsed",
@@ -396,33 +396,42 @@ class _Admissions:
         self.remaining = None
         self.lock_slots = 0
 
-    def insert(self, data):
+    def insert_detail(self, data):
         key = data["article_key"]
         target = self.directory / f"{key}.json"
-        _check_quarantine(target)
+        try:
+            _check_quarantine(target)
+        except ContinuationInvalid:
+            return "invalid", "quarantined"
         if os.path.lexists(target):
-            existing = _read(target)
-            if data["state"] == "exhausted" and existing["state"] in ACTIVE_STATES:
-                return "active"
-            return "duplicate"
+            try:
+                existing = _read(target)
+            except ContinuationInvalid:
+                return "invalid", "journal_invalid"
+            if data["state"] in {"exhausted", "missing_verdict"} and existing["state"] in ACTIVE_STATES:
+                return "active", "existing_active"
+            return "duplicate", f"existing_{existing['state']}"
         locks = self.directory / ".locks"
         if self.remaining is None:
             # A failed inventory must not trigger another full scan per item.
             self.remaining = 0
-            if data["state"] == "exhausted":
-                available = _available_records(self.directory, terminal=True)
-            else:
-                available = _available_records(self.directory)
+            try:
+                if data["state"] in TERMINAL_STATES:
+                    available = _available_records(self.directory, terminal=True)
+                else:
+                    available = _available_records(self.directory)
+            except ContinuationInvalid:
+                return "invalid", "journal_invalid"
             if available:
                 _private_directory(locks)
                 self.lock_slots = MAX_RECORDS - sum(1 for _ in locks.iterdir())
                 self.remaining = available
         if not self.remaining:
-            return "full"
+            return "full", "capacity_full"
         lock_path = locks / f"{key}.lock"
         if not os.path.lexists(lock_path):
             if self.lock_slots <= 0:
-                return "full"
+                return "full", "capacity_full"
             self.lock_slots -= 1  # A failed initial write can leave the lock file.
         with _lock(lock_path):
             try:
@@ -431,7 +440,10 @@ class _Admissions:
                 # Even an fsync error after replace consumes a physical slot.
                 if os.path.lexists(target):
                     self.remaining -= 1
-        return "stored"
+        return "stored", "stored"
+
+    def insert(self, data):
+        return self.insert_detail(data)[0]
 
 
 @contextmanager
@@ -442,14 +454,22 @@ def _admissions():
         yield _Admissions(directory)
 
 
-def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retry_at=None) -> str:
+def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retry_at=None,
+            return_details: bool = False):
     """Freeze new input once; full/invalid never truncate or overwrite work."""
     try:
         data = _pending_record(strategy, link, payload, initial_attempts, retry_at=retry_at)
-        with _admissions() as batch:
-            return batch.insert(data)
     except ContinuationInvalid:
-        return "invalid"
+        outcome, reason = "invalid", "invalid_payload"
+    else:
+        try:
+            with _admissions() as batch:
+                outcome, reason = batch.insert_detail(data)
+        except ContinuationInvalid:
+            outcome, reason = "invalid", "journal_invalid"
+    if return_details:
+        return {"outcome": outcome, "reason": reason}
+    return outcome
 
 
 def record_exhaustion(strategy: str, link: str) -> str:
@@ -465,28 +485,56 @@ def record_exhaustion(strategy: str, link: str) -> str:
         return batch.insert(data)
 
 
-def enqueue_overflow(strategy: str, payloads: dict[str, dict], *, initial_attempts=None) -> dict[str, str]:
+def record_missing_verdict(strategy: str, link: str) -> str:
+    """Isolate one deterministic title-binding failure without granting a score."""
+    strategy, link, key = identity(strategy, link)
+    now = _now()
+    data = _validate({
+        "schema": SCHEMA, "article_key": key, "strategy_version": strategy, "link": link,
+        "created_at": now, "updated_at": now, "next_attempt_at": now,
+        "attempts": 0, "state": "missing_verdict",
+    }, key=key)
+    with _admissions() as batch:
+        return batch.insert(data)
+
+
+def enqueue_overflow(strategy: str, payloads: dict[str, dict], *, initial_attempts=None,
+                     return_details: bool = False):
     """Admit one feed's unseen inputs. Each identity commits independently."""
     records, outcomes = {}, {}
+    def _outcome(link, outcome, reason):
+        outcomes[link] = {"outcome": outcome, "reason": reason} if return_details else outcome
     for link, payload in payloads.items():
         try:
             records[link] = _pending_record(strategy, link, payload, (initial_attempts or {}).get(link, 0))
         except ContinuationInvalid:
-            outcomes[link] = "invalid"
+            _outcome(link, "invalid", "invalid_payload")
     if not records:
         return outcomes
     try:
         with _admissions() as batch:
             for link, data in records.items():
                 try:
-                    outcomes[link] = batch.insert(data)
+                    outcome, reason = batch.insert_detail(data)
+                except ContinuationBusy:
+                    outcome, reason = "unadmitted", "storage_busy"
                 except ContinuationInvalid:
-                    outcomes[link] = "invalid"
+                    outcome, reason = "invalid", "journal_invalid"
                 except OSError:
-                    outcomes[link] = "unadmitted"
+                    outcome, reason = "unadmitted", "storage_unavailable"
+                _outcome(link, outcome, reason)
+    except ContinuationBusy:
+        for link in records:
+            if link not in outcomes:
+                _outcome(link, "unadmitted", "storage_busy")
+    except ContinuationInvalid:
+        for link in records:
+            if link not in outcomes:
+                _outcome(link, "unadmitted", "journal_invalid")
     except OSError:
         for link in records:
-            outcomes.setdefault(link, "unadmitted")
+            if link not in outcomes:
+                _outcome(link, "unadmitted", "storage_unavailable")
     return outcomes
 
 

@@ -70,7 +70,7 @@ from core.prompts import prompt_name_for_body, resolve_prompt
 from core.asset_mapping import get_mapping_version, map_article_to_assets
 from core.notifier import prepare_telegram_notice, send_telegram_notification
 from core.user_feedback import resolve_scoring_contract
-from services import natural_scoring
+from services import natural_scoring, overflow_reconciliation
 
 logger = logging.getLogger(__name__)
 # Time windows in config (time_weight / quiet_mode) are Beijing wall-clock.
@@ -99,7 +99,11 @@ _transport_pending_writes: dict = {}
 # sweeps save it for a later natural refresh; webhook spools retain their entry.
 SCORE_DEFERRED_REASON = "score_deferred"
 SCORE_TERMINAL_UNSCORED_REASON = "score_terminal_unscored"
-SCORE_MISSING_VERDICT_REASON = "missing_cached_verdict"
+SCORE_MISSING_VERDICT_REASON = natural_scoring.MISSING_VERDICT_REASON
+_TITLE_BINDING_MISSING_REASONS = frozenset({
+    "ambiguous_title", "missing_title", "future_title_only",
+    "invalid_title_snapshot", "missing_event",
+})
 
 
 class ScoringTransportRetryable(Exception):
@@ -1215,6 +1219,24 @@ def _ledger_filter_reason(link, strategy, pass_threshold):
     return None
 
 
+def _ledger_missing_reason(verdict):
+    """Return a bounded diagnostic code without exposing article text."""
+    path = normalize_score_path(verdict.get("score_path"))
+    if path not in RECOGNIZED_SCORE_PATHS:
+        return "unrecognized_score_path"
+    if path == "similarity" or bool(verdict.get("is_similarity_copy")):
+        return "unverifiable_verdict"
+    if path in NON_SUBSTANTIVE_SCORE_PATHS or path in {"parse_error", "quality_quarantine"}:
+        return "unverifiable_verdict"
+    score = verdict.get("score")
+    if type(score) not in (int, float) or not 0 <= score <= 10:
+        return "invalid_score"
+    status = str(verdict.get("title_status") or "")
+    if status in _TITLE_BINDING_MISSING_REASONS:
+        return status
+    return "unverifiable_verdict"
+
+
 def _ledger_verdict_outcome(ctx, verdict):
     """Classify one frozen ledger verdict; reuse never scores or delivers.
 
@@ -2147,6 +2169,16 @@ def _defer_unverdicted_safe_neutral(ctx, result) -> None:
     raise ScoringTransportRetryable(key[1], attempt)
 
 
+def _observe_entry_outcome(cfg, entry, feed_url, outcome):
+    try:
+        overflow_reconciliation.observe_outcome(
+            str(cfg.get("scoring_strategy_version") or ""),
+            getattr(entry, "link", ""), outcome[1], feed_url=feed_url,
+        )
+    except Exception:
+        logger.warning("[OverflowReconciliation] entry outcome not tracked")
+
+
 def process_entry(
     entry,
     recent_entries: list,
@@ -2181,10 +2213,12 @@ def process_entry(
         with _entry_link_single_flight(
             getattr(entry, "link", ""), coordination_deadline
         ), coordination_deadline_scope(coordination_deadline):
-            return natural_scoring.run_with_continuation(
+            outcome = natural_scoring.run_with_continuation(
                 entry, prompt_text, cfg, DB.canonical_feed_url(cfg, feed_url),
                 few_shot_context, run, capture=persist_deferred,
             )
+            _observe_entry_outcome(cfg, entry, feed_url, outcome)
+            return outcome
     except ScoringTransportRetryable as exc:
         # Only the link-lock acquisition reaches this boundary. Scoring and
         # flight retryables are converted by _traced_process_entry above.
@@ -2198,10 +2232,12 @@ def process_entry(
             natural_scoring.note_deferred_attempt(attempt)
             return None, SCORE_DEFERRED_REASON
 
-        return natural_scoring.run_with_continuation(
+        outcome = natural_scoring.run_with_continuation(
             entry, prompt_text, cfg, DB.canonical_feed_url(cfg, feed_url),
             few_shot_context, defer_without_scoring, capture=True,
         )
+        _observe_entry_outcome(cfg, entry, feed_url, outcome)
+        return outcome
 
 
 def _record_terminal_outcome(strategy, link, cause):
@@ -2240,6 +2276,10 @@ def _traced_process_entry(entry, recent_entries, prompt_text, cfg, scorer, **kwa
             outcome = _record_terminal_outcome(
                 str(cfg.get("scoring_strategy_version") or ""), str(entry.link or ""), str(exc)
             )
+        except natural_scoring.CommittedVerdictUnavailable as exc:
+            trace["error_type"] = type(exc).__name__
+            logger.warning("[Score] frozen verdict title unavailable (%s); entry isolated", exc.reason)
+            outcome = None, SCORE_MISSING_VERDICT_REASON
         trace["result"] = outcome
         return outcome
 
@@ -2397,8 +2437,11 @@ def _reuse_committed_verdict(ctx):
     _clear_transport_retry(ctx)
     outcome = _ledger_verdict_outcome(ctx, verdict)
     if outcome[1] == "missing_cached_verdict":
-        # An error leaves any pending continuation intact, while a normal
-        # result would close it even though its ledger row is unreadable.
+        reason = _ledger_missing_reason(verdict)
+        if reason in _TITLE_BINDING_MISSING_REASONS:
+            raise natural_scoring.CommittedVerdictUnavailable(reason)
+        # An unreadable score/path stays an ordinary error: it is not a
+        # deterministic title-binding failure and must not be isolated as one.
         raise ValueError("committed score lacks a verifiable verdict")
     return outcome
 
@@ -2443,6 +2486,9 @@ def _new_feed_stats() -> dict:
         "similarity_hits": 0, "blacklist_hits": 0,
         "fast_pass_hits": 0, "api_calls": 0, "entry_errors": 0,
         "duration_ms": 0, "score_deferred": 0, "score_terminal_unscored": 0,
+        "missing_cached_verdict": 0, "head_entries": 0,
+        "rss_overflow_unique_entries": 0, "rss_overflow_duplicate_entries": 0,
+        "rss_overflow_admitted_pending": 0,
         "source_unrecognized": 0, "source_invalid": 0,
         "source_entries": 0, "usable_entries": 0,
     }
@@ -2461,9 +2507,11 @@ def feed_processing_complete(stats: dict, error=None) -> bool:
 def _feed_health_warning(stats, entry_count, error):
     warnings = []
     if stats["entry_errors"]:
+        detail = error or (
+            "committed verdict unavailable" if stats.get("missing_cached_verdict") else "unknown error"
+        )
         warnings.append((
-            f"部分条目处理失败: {stats['entry_errors']}/{entry_count}; "
-            f"{error or 'unknown error'}"
+            f"部分条目处理失败: {stats['entry_errors']}/{entry_count}; {detail}"
         )[:300])
     if stats["source_unrecognized"]:
         warnings.append(f"来源内容缺口: {stats['source_unrecognized']}条未识别")
@@ -2478,6 +2526,10 @@ def _feed_health_warning(stats, entry_count, error):
         warnings.append(f"待评分: {stats['score_deferred']}条，其中{stats.get('score_deferred_unadmitted', 0)}条尚未确认入队，未计入过滤")
     if stats.get("score_terminal_unscored", 0):
         warnings.append(f"终止未评分: {stats['score_terminal_unscored']}条，不再续作，未计入过滤")
+    if stats.get("missing_cached_verdict", 0):
+        warnings.append(
+            f"缺结论隔离: {stats['missing_cached_verdict']}条，未计入过滤或完成，不自动重评"
+        )
     return "; ".join(warnings)[:500] or None
 
 
@@ -2503,11 +2555,14 @@ def _plan_feed_batch(valid_entries, target_url, cfg, stats):
     entries = valid_entries[:max_entries]
     seen = {e["link"] for e in entries}
     tail = []
+    stats["head_entries"] = len(entries)
     stats["rss_overflow_seen"] = len(valid_entries) - len(entries)
     for item in valid_entries[max_entries:]:
         if item["link"] not in seen:
             seen.add(item["link"])
             tail.append(item)
+    stats["rss_overflow_unique_entries"] = len(tail)
+    stats["rss_overflow_duplicate_entries"] = max(0, stats["rss_overflow_seen"] - len(tail))
     return entries, link_cache, tail
 
 
@@ -2527,18 +2582,22 @@ def _admit_feed_overflow(cfg, submissions):
             if guards.enter_context(_entry_link_single_flight(link, wait=False)):
                 ready[link] = payload
         if not ready:
-            return {}
+            return {}, {}
         with _transport_retry_lock:
             attempts = {
                 link: _transport_retry_counts.get((strategy, link), _TransportRetry()).attempts
                 for link in ready
             }
-        return natural_scoring.admit_overflow(cfg, ready, initial_attempts=attempts)
+        details = {}
+        states = natural_scoring.admit_overflow(
+            cfg, ready, initial_attempts=attempts, details=details,
+        )
+        return states, details
 
 
 def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
     """Keep database reads outside the journal's batched admission lock."""
-    outcomes, submissions, unresolved = {}, {}, []
+    outcomes, submissions, unresolved, details = {}, {}, [], {}
     for item in tail:
         try:
             result, reason = _reuse_feed_tail_entry(item, cfg, source)
@@ -2549,13 +2608,16 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
             state = natural_scoring.overflow_state(
                 item, prompt, cfg, source, str(cfg.get("_few_shot_context") or ""),
                 capture=capture, source_rejection=rejected, submissions=submissions,
+                details=details,
             )
             unresolved.append((item, state, rejected))
         except Exception:
             logger.exception("Overflow entry read failed")
             outcomes[item["link"]] = (None, "missing_cached_verdict")
 
-    admitted = _admit_feed_overflow(cfg, submissions) if submissions else {}
+    admitted, admission_details = (
+        _admit_feed_overflow(cfg, submissions) if submissions else ({}, {})
+    )
     # A scorer can commit independently between the first read and admission.
     for item, state, rejected in unresolved:
         try:
@@ -2568,6 +2630,17 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
         except Exception:
             logger.exception("Overflow verdict recheck failed")
             outcomes[item["link"]] = (None, "missing_cached_verdict")
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    for item in tail:
+        result, reason = outcomes[item["link"]]
+        if reason == "unadmitted":
+            detail = details.get(item["link"]) or admission_details.get(item["link"]) or "unknown"
+            overflow_reconciliation.record_unadmitted(
+                strategy, item["link"], source,
+                overflow_reconciliation.reason_code("overflow", detail),
+            )
+        else:
+            overflow_reconciliation.observe_outcome(strategy, item["link"], reason, feed_url=source)
     if capture:
         for link, (_, reason) in outcomes.items():
             if reason in ("cache", "filtered", "similarity", "quality_quarantine"):
@@ -2587,6 +2660,7 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
         if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
             stats["rss_overflow_pending"] += 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
+            stats["rss_overflow_admitted_pending"] += int(reason != "unadmitted")
             continue
         stats["total"] += 1
         if reason in natural_scoring.store.TERMINAL_STATES:
@@ -2613,7 +2687,10 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
             pass_threshold=_pass_threshold_for_feed(cfg, feed_url),
             strategy_version=strategy, prompt_name="",
         )
-        return _ledger_verdict_outcome(ctx, verdict)
+        outcome = _ledger_verdict_outcome(ctx, verdict)
+        if outcome[1] == SCORE_MISSING_VERDICT_REASON:
+            logger.warning("[Score] frozen verdict missing (%s); overflow isolated", _ledger_missing_reason(verdict))
+        return outcome
     raw_title, summary, reason = _normalize_entry_source(entry, cfg)
     if reason:
         return None, reason
@@ -2633,6 +2710,7 @@ def _feed_result_stats(reason, result_entry, stats, passed_entries, scores):
         stats[unfinished] += 1
     elif reason == "missing_cached_verdict":
         stats["entry_errors"] += 1
+        stats["missing_cached_verdict"] = stats.get("missing_cached_verdict", 0) + 1
     elif reason == "blacklist":
         stats["blacklist_hits"] += 1
     elif reason == "similarity":
