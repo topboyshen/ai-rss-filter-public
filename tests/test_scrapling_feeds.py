@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import io
 import json
 import logging
@@ -13,24 +14,20 @@ import xml.etree.ElementTree as ET
 import feedparser
 import pytest
 
-pytest.importorskip(
-    "scrapling.parser", reason="Phase 1A probe requires optional scrapling==0.5.4"
-)
-
-from scripts import probe_scrapling_feed as probe  # noqa: E402
-from services.publisher_feeds import publisher_source_coverage  # noqa: E402
+from scripts import probe_scrapling_feed as probe
+from services.publisher_feeds import publisher_source_coverage
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "scrapling"
 CONFIG = FIXTURES / "sources.example.yaml"
 
 EDGE_LINKS = [
-    "https://news.example.com/articles/1.html?story=alpha&from=list",
+    "https://news.example.com/articles/1.html?article=1",
     "https://news.example.com/articles/2.html",
     "https://news.example.com/articles/3.html?article=3&token=SECRET_TOKEN_VALUE",
-    "https://news.example.com/articles/10.html?ref=rel",
+    "https://news.example.com/articles/10.html?article=10",
 ]
-EDGE_TITLE = '公司 发布 新产品 & <测试> "引号" \'单引号\''
+EDGE_TITLE = '公司发布 新产品 & <测试> "引号" \'单引号\''
 
 
 def _sources():
@@ -175,7 +172,7 @@ def test_gb18030_sample_decodes_with_explicit_encoding_and_timezone():
     assert result.matched == 2
     assert result.valid == 2
     assert [item.title for item in result.items] == [
-        "央行 发布 最新报告",
+        "央行发布最新报告",
         "市场快讯",
     ]
     assert [item.link for item in result.items] == [
@@ -186,7 +183,7 @@ def test_gb18030_sample_decodes_with_explicit_encoding_and_timezone():
     assert result.items[1].published.isoformat() == "2026-12-21T16:45:00+08:00"
 
     parsed = feedparser.parse(probe.build_rss(source, result))
-    assert parsed.entries[0].title == "央行 发布 最新报告"
+    assert parsed.entries[0].title == "央行发布最新报告"
     assert parsed.entries[0].published.endswith("+0800")
     assert parsed.entries[1].link == "https://news.example.com/gb-articles/2.html"
 
@@ -387,6 +384,147 @@ def test_unparseable_time_is_omitted_not_invented():
     assert not parsed.entries[0].get("published")
 
 
+def test_tracking_variants_share_identity_and_do_not_consume_limit():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="",
+        time_attribute="",
+        time_format="",
+    )
+    variants = "".join(
+        f'<li><a href="/post?id=1&amp;utm_source={number}">Article one</a></li>'
+        for number in range(8)
+    )
+    page = f'<ul>{variants}<li><a href="/post?id=2">Article two</a></li></ul>'
+    result = probe.parse_listing(page.encode(), source)
+    assert (result.valid, result.duplicate, result.over_limit) == (2, 7, 0)
+    entries = feedparser.parse(probe.build_rss(source, result)).entries
+    expected = [
+        "https://news.example.com/post?id=1",
+        "https://news.example.com/post?id=2",
+    ]
+    assert [entry.link for entry in entries] == expected
+    assert [entry.id for entry in entries] == expected
+
+
+def test_identity_preserves_path_case_and_non_tracking_query():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="",
+        time_attribute="",
+        time_format="",
+    )
+    page = (
+        '<ul><li><a href="/Story/AbC?ID=9&amp;utm_medium=x&amp;from=feed">One</a></li>'
+        '<li><a href="/story/abc?ID=9">Two</a></li></ul>'
+    )
+    result = probe.parse_listing(page.encode(), source)
+    assert result.valid == 2 and result.duplicate == 0
+    assert [item.link for item in result.items] == [
+        "https://news.example.com/Story/AbC?ID=9",
+        "https://news.example.com/story/abc?ID=9",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("time_format", "raw"),
+    [("%H:%M", "12:30"), ("%m-%d %H:%M", "12-22 09:30")],
+)
+def test_partial_timestamp_is_omitted_not_1900(time_format, raw):
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="time",
+        time_attribute="",
+        time_format=time_format,
+    )
+    page = f'<ul><li><a href="/article">News</a><time>{raw}</time></li></ul>'
+    result = probe.parse_listing(page.encode(), source)
+    xml = ET.fromstring(probe.build_rss(source, result))
+    assert xml.find("channel/item/pubDate") is None
+    assert result.valid == result.missing_time == 1
+
+
+def test_wrong_declared_encoding_fails_instead_of_valid_replacement_text():
+    gb = _sources()["example-gb18030"]
+    bad = replace(gb, encoding="utf-8")
+    with pytest.raises(probe.ProbeError, match="encoding invalid"):
+        probe.run_probe(bad)
+
+
+def test_inline_formatting_keeps_words_and_significant_spaces():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="",
+        time_attribute="",
+        time_format="",
+    )
+    html = (
+        '<li><a href="/story">中<span>国</span>银行 2<em>0</em>26 '
+        '<b>AI</b> news</a></li>'
+    )
+    result = probe.parse_listing(html.encode(), source)
+    assert result.items[0].title == "中国银行 2026 AI news"
+
+
+def test_listing_self_link_and_broken_absolute_link_are_unrecognized():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="",
+        time_attribute="",
+        time_format="",
+    )
+    html = (
+        '<ul><li><a href="./index.html#top">Top</a></li>'
+        '<li><a href="https://">Broken</a></li>'
+        '<li><a href="/article">Story</a></li></ul>'
+    )
+    result = probe.parse_listing(html.encode(), source)
+    assert (result.valid, result.unrecognized, result.duplicate) == (1, 2, 0)
+    assert result.items[0].link == "https://news.example.com/article"
+
+
+def test_same_listing_path_with_article_identity_query_is_kept():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="",
+        time_attribute="",
+        time_format="",
+    )
+    html = '<ul><li><a href="/news/index.html?article=7">Story</a></li></ul>'
+    result = probe.parse_listing(html.encode(), source)
+    assert result.valid == 1 and result.unrecognized == 0
+    assert result.items[0].link == (
+        "https://news.example.com/news/index.html?article=7"
+    )
+
+
+def test_direct_string_input_obeys_two_mib_limit():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="",
+        time_attribute="",
+        time_format="",
+    )
+    page = '<ul><li><a href="/a">x</a></li></ul>'
+    oversized = page + " " * (probe.MAX_HTML_BYTES + 1)
+    with pytest.raises(probe.ProbeError, match="exceeds size limit"):
+        probe.parse_listing(oversized, source)
+
+
 def test_cli_reports_counts_writes_rss_and_keeps_logs_safe(tmp_path, capsys, caplog):
     output = tmp_path / "feed.xml"
     with caplog.at_level(logging.INFO, logger=probe.__name__):
@@ -422,7 +560,8 @@ def test_cli_reports_counts_writes_rss_and_keeps_logs_safe(tmp_path, capsys, cap
         "CRED_MARKER",
         "RAW_HTML_MARKER",
         "HTML_ATTRIBUTE_SECRET",
-        "?story=",
+        "article=1",
+        "utm_source",
         "news.example.com",
     ):
         assert forbidden not in logs
@@ -451,6 +590,17 @@ def test_cli_returns_nonzero_for_invalid_selector_without_html(tmp_path, capsys)
     assert captured.out == ""
     assert "invalid CSS selector" in captured.err
     assert "<li>" not in captured.err
+
+
+def test_cli_returns_nonzero_for_wrong_declared_encoding(tmp_path, capsys):
+    gb = _sources()["example-gb18030"]
+    config_path = _write_temp_config(
+        tmp_path, gb.sample_path.read_bytes(), encoding="utf-8"
+    )
+    assert probe.main(["--config", str(config_path)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "encoding invalid" in captured.err
 
 
 def test_run_probe_defaults_to_local_sample_and_live_uses_declared_endpoint(
@@ -648,15 +798,21 @@ def test_probe_script_avoids_pipeline_models_database_and_push_paths():
     source_path = ROOT / "scripts" / "probe_scrapling_feed.py"
     source = source_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
-    imported = set()
+    roots = set()
+    modules = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
+            for alias in node.names:
+                roots.add(alias.name.split(".")[0])
+                modules.add(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert imported.isdisjoint(
+            roots.add(node.module.split(".")[0])
+            modules.add(node.module)
+            if node.module == "core":
+                for alias in node.names:
+                    modules.add(f"core.{alias.name}")
+    assert roots.isdisjoint(
         {
-            "core",
             "db",
             "routes",
             "services",
@@ -668,5 +824,8 @@ def test_probe_script_avoids_pipeline_models_database_and_push_paths():
             "subprocess",
         }
     )
+    assert {name for name in modules if name == "core" or name.startswith("core.")} == {
+        "core.article_identity"
+    }
     assert "process_feed" not in source
     assert "git push" not in source

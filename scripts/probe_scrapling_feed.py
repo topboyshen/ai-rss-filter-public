@@ -29,6 +29,7 @@ import yaml
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.article_identity import canonical_article_url  # noqa: E402
 from scrapling.parser import Selector  # noqa: E402
 from utils.helpers import fetch_feed  # noqa: E402
 
@@ -46,6 +47,7 @@ DEFAULT_CONFIG = (
 )
 _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 _OFFSET_TZ = re.compile(r"([+-])(\d{2}):?(\d{2})\Z")
+_TIME_DIRECTIVE = re.compile(r"%(?:[-_0^#]*\d*)?([A-Za-z%])")
 
 
 class ProbeError(Exception):
@@ -271,8 +273,25 @@ def _stable_article_url(raw: object, listing_url: str, allowed_host: str) -> str
         not value
         or value.startswith("#")
         or "\\" in value
+        or "\ufffd" in value
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
     ):
+        raise ValueError("article link invalid")
+    try:
+        raw_parts = urlsplit(value)
+        raw_port = raw_parts.port
+    except ValueError:
+        raise ValueError("article link invalid") from None
+    if raw_parts.scheme:
+        if (
+            raw_parts.scheme != "https"
+            or not raw_parts.hostname
+            or raw_port not in {None, 443}
+            or raw_parts.username is not None
+            or raw_parts.password is not None
+        ):
+            raise ValueError("article link invalid")
+    elif value.startswith("//") and not raw_parts.hostname:
         raise ValueError("article link invalid")
     try:
         parsed = urlsplit(urljoin(listing_url, value))
@@ -293,17 +312,24 @@ def _stable_article_url(raw: object, listing_url: str, allowed_host: str) -> str
     if not path.startswith("/"):
         raise ValueError("article link invalid")
     netloc = _host_netloc(allowed_host)
-    return urlunsplit(("https", netloc, path, parsed.query, ""))
+    validated = urlunsplit(("https", netloc, path, parsed.query, ""))
+    if canonical_article_url(validated) == canonical_article_url(listing_url):
+        raise ValueError("article link invalid")
+    return canonical_article_url(validated)
+
+
+def _element_text(element: Selector) -> str:
+    return _clean_text(
+        element.get_all_text(separator="", strip=False, valid_values=False)
+    )
 
 
 def _extract_title(row: Selector, source: SourceConfig) -> str:
     candidates = _css(row, source.title_selector)
     if not candidates:
         raise ValueError("article title missing")
-    title = _clean_text(
-        candidates[0].get_all_text(separator=" ", strip=True)
-    )
-    if not title:
+    title = _element_text(candidates[0])
+    if not title or "\ufffd" in title:
         raise ValueError("article title missing")
     return title
 
@@ -318,11 +344,27 @@ def _extract_link(row: Selector, source: SourceConfig) -> str:
     return _stable_article_url(str(href), source.listing_url, source.allowed_host)
 
 
+def _format_has_complete_date(time_format: str) -> bool:
+    tokens = [match.group(1) for match in _TIME_DIRECTIVE.finditer(time_format)]
+    has_year = any(token in {"Y", "y", "G", "g"} for token in tokens)
+    has_month = any(token in {"m", "b", "B"} for token in tokens)
+    has_day = "d" in tokens
+    has_day_of_year = "j" in tokens
+    has_iso_week = "V" in tokens and ("u" in tokens or "w" in tokens)
+    has_locale_date = any(token in {"c", "x"} for token in tokens)
+    return has_locale_date or (
+        has_year
+        and ((has_month and has_day) or has_day_of_year or has_iso_week)
+    )
+
+
 def _parse_article_datetime(
     raw: str, tz: tzinfo, time_format: str
 ) -> datetime | None:
     try:
         if time_format:
+            if not _format_has_complete_date(time_format):
+                return None
             value = datetime.strptime(raw, time_format)
         else:
             value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -341,22 +383,41 @@ def _extract_time(row: Selector, source: SourceConfig) -> datetime | None:
         return None
     element = candidates[0]
     if source.time_attribute:
-        raw = element.attrib.get(source.time_attribute)
+        text = _clean_text(element.attrib.get(source.time_attribute))
     else:
-        raw = element.get_all_text(separator=" ", strip=True)
-    text = _clean_text(raw)
+        text = _element_text(element)
     if not text:
         return None
     return _parse_article_datetime(text, source.tz, source.time_format)
 
 
+def _validate_listing_input(html: bytes | str, source: SourceConfig) -> bytes | str:
+    if isinstance(html, (bytes, bytearray)):
+        payload = bytes(html)
+        if len(payload) > MAX_HTML_BYTES:
+            raise ProbeError("listing response exceeds size limit")
+        try:
+            payload.decode(source.encoding, errors="strict")
+        except (UnicodeDecodeError, LookupError):
+            raise ProbeError("listing encoding invalid") from None
+        return payload
+    if isinstance(html, str):
+        try:
+            size = len(html.encode(source.encoding, errors="strict"))
+        except (UnicodeEncodeError, LookupError):
+            raise ProbeError("listing encoding invalid") from None
+        if size > MAX_HTML_BYTES:
+            raise ProbeError("listing response exceeds size limit")
+        return html
+    raise ProbeError("listing HTML could not be parsed")
+
+
 def parse_listing(html: bytes | str, source: SourceConfig) -> ParseResult:
     """Parse one listing page into bounded, classified article items."""
-    if isinstance(html, (bytes, bytearray)) and len(html) > MAX_HTML_BYTES:
-        raise ProbeError("listing response exceeds size limit")
+    checked_html = _validate_listing_input(html, source)
     try:
         document = Selector(
-            content=html,
+            content=checked_html,
             url=source.listing_url,
             encoding=source.encoding,
             adaptive=False,
