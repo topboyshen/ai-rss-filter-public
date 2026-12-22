@@ -80,8 +80,11 @@ def get_article_sources(link: str) -> List[Dict[str, Any]]:
         return [dict(row) for row in rows]
 
 
-def _frozen_signal_title(conn, link: str, strategy: str, event_id: str) -> str:
-    """Require one publisher title already frozen when the base score was available."""
+def _frozen_signal_title(conn, link: str, strategy: str, event_id: str) -> tuple[str, str]:
+    """Return one title frozen at decision time, or a bounded diagnostic code."""
+    if not event_id:
+        return "", "missing_event"
+    prefix = ARTICLE_CLAIM_PREFIX + "*"
     rows = conn.execute(
         "SELECT e.claim_key, e.claim_text, e.snapshot_text, e.snapshot_hash "
         "FROM backtest_signals AS base JOIN event_evidence AS e "
@@ -90,18 +93,28 @@ def _frozen_signal_title(conn, link: str, strategy: str, event_id: str) -> str:
         "AND base.revision_key = 'base' AND e.observed_at <= base.available_at "
         "AND e.created_at <= base.available_at AND e.source_type = 'article' "
         "AND e.mapping_id IS NULL AND e.claim_key GLOB ? LIMIT 2",
-        (link, strategy, event_id, ARTICLE_CLAIM_PREFIX + "*"),
+        (link, strategy, event_id, prefix),
     ).fetchall()
     # Identical articles may share a URL across strategies. Neither the latest
     # headline nor the text in a new delivery disambiguates earlier snapshots.
-    if len(rows) != 1:
-        return ""
+    if len(rows) > 1:
+        return "", "ambiguous_title"
+    if not rows:
+        later = conn.execute(
+            "SELECT 1 FROM event_evidence AS e JOIN backtest_signals AS base "
+            "ON e.event_id = base.event_id AND e.source_uri = base.link "
+            "WHERE base.link = ? AND base.strategy_version = ? AND base.event_id = ? "
+            "AND base.revision_key = 'base' AND e.source_type = 'article' "
+            "AND e.mapping_id IS NULL AND e.claim_key GLOB ? LIMIT 1",
+            (link, strategy, event_id, prefix),
+        ).fetchone()
+        return "", "future_title_only" if later else "missing_title"
     key, claim, title, digest = rows[0]
     if not title or title != claim or title != normalize_evidence_text(title):
-        return ""
+        return "", "invalid_title_snapshot"
     if digest != snapshot_digest(title) or key != ARTICLE_CLAIM_PREFIX + digest:
-        return ""
-    return title
+        return "", "invalid_title_snapshot"
+    return title, "unique"
 
 
 def get_latest_signal_verdict(
@@ -129,7 +142,7 @@ def get_latest_signal_verdict(
         if row is None:
             return None
         verdict = dict(row)
-        verdict["raw_title"] = _frozen_signal_title(
+        verdict["raw_title"], verdict["title_status"] = _frozen_signal_title(
             conn, normalized, strategy, row["event_id"],
         )
     verdict["score_path"] = normalize_score_path(verdict.get("score_path"))

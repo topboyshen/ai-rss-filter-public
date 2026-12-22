@@ -48,6 +48,7 @@ _PUBLIC_ATTEMPT_INTS = (
 )
 _PUBLIC_CONTINUATION_INTS = (
     "attempted", "completed", "deferred", "terminal_unscored", "errors",
+    "missing_verdict",
 )
 _PUBLIC_REMAINING_INTS = ("total", "active", "due", "terminal")
 _PUBLIC_FAILURE_NAMES = 50

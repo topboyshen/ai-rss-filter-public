@@ -144,8 +144,7 @@ def test_uncertain_title_blocks_display_and_rescoring(pipeline, fault):  # noqa:
                     f"INSERT INTO event_evidence VALUES ({','.join('?' * len(row))})", tuple(row.values()),
                 )
         conn.commit()
-    with pytest.raises(ValueError, match="committed score lacks a verifiable verdict"):
-        p.run(persist=False)
+    assert p.run(persist=False) == (None, "missing_cached_verdict")
     assert processor._feed_overflow_outcome(
         _entry(), PROMPT, p.cfg, FEED, capture=False,
     ) == (None, "missing_cached_verdict")

@@ -16,6 +16,7 @@ from core.prompts import resolve_prompt
 from core.scorer import capture_llm_calls
 from core.processor import process_feed, process_entry, build_rss_xml
 from services.natural_scoring import remaining_overview, resume_continuations
+from services import overflow_reconciliation
 from services.queue_live_state import live_overview
 from services.refresh_state import (
     deferred_only_partial,
@@ -124,12 +125,20 @@ def run_continuations_batch(cfg, *, refresh_id=None):
     entry point so a deferral created near the end of a round does not have to
     wait for the next full refresh.
     """
-    batch_id = refresh_id or uuid.uuid4().hex
-    with capture_llm_calls() as continuation_calls:
-        with processing_origin("natural_continuation", batch_id):
-            continuations = resume_continuations(cfg, run_entry=process_entry)
-    continuations["api_calls"] = continuation_calls.total
-    return continuations
+    tracker = overflow_reconciliation.current()
+    owns_tracker = tracker is None
+    if owns_tracker:
+        tracker = overflow_reconciliation.safe_start(str(cfg.get("scoring_strategy_version") or ""))
+    try:
+        batch_id = refresh_id or uuid.uuid4().hex
+        with capture_llm_calls() as continuation_calls:
+            with processing_origin("natural_continuation", batch_id):
+                continuations = resume_continuations(cfg, run_entry=process_entry)
+        continuations["api_calls"] = continuation_calls.total
+        return continuations
+    finally:
+        if owns_tracker:
+            overflow_reconciliation.safe_close(tracker)
 
 
 def _refresh_one_feed(feed, cfg, name):
@@ -198,11 +207,14 @@ def _execute_feed_refresh():
     enabled_feeds = [feed for feed in feeds if feed.get("enabled", True)]
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
+    tracker = overflow_reconciliation.safe_start(str(cfg.get("scoring_strategy_version") or ""))
     succeeded_sources = partial_sources = source_unrecognized = source_invalid = 0
     source_entries = usable_entries = score_deferred = score_terminal_unscored = 0
     totals = dict.fromkeys((
         "entry_errors", "score_deferred_unadmitted", "rss_overflow_seen",
-        "rss_overflow_pending", "rss_overflow_unadmitted",
+        "rss_overflow_unique_entries", "rss_overflow_duplicate_entries",
+        "rss_overflow_admitted_pending", "missing_cached_verdict",
+        "head_entries", "rss_overflow_pending", "rss_overflow_unadmitted",
     ), 0)
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
@@ -265,6 +277,7 @@ def _execute_feed_refresh():
             "score_terminal_unscored_entries": score_terminal_unscored,
             "failures": failures,
             "score_continuations": continuations,
+            "overflow_reconciliation": overflow_reconciliation.safe_flush(tracker),
             **totals,
         }
         # The source pull can be complete while scoring is still queued.  Keep
@@ -297,6 +310,7 @@ def _execute_feed_refresh():
             logger.error("[Refresh] failed: no enabled source completed successfully")
         return result
     finally:
+        overflow_reconciliation.safe_close(tracker)
         logger.info("[Refresh] 全部完成")
 
 

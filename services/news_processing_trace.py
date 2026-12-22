@@ -126,7 +126,7 @@ def _processing_row(state):
     outcome = str(result[1] or "") if has_result else "unknown"
     error_type = state.get("error_type", "")
     status = (
-        "error" if error_type or outcome == "score_terminal_unscored"
+        "error" if error_type or outcome in {"score_terminal_unscored", "missing_cached_verdict"}
         else "deferred" if outcome == "score_deferred" else "completed"
     )
     return {
@@ -171,7 +171,7 @@ def trace_news_processing(entry, cfg, feed_url):
                 _ACTIVE_PROCESSING.reset(token)
             except Exception:
                 logger.warning("[NewsProcessing] execution context cleanup unavailable")
-        if initialized:
+        if initialized and not state.get("skip_record"):
             try:
                 from db.database import DB
 

@@ -21,7 +21,9 @@ from core.scorer import Scorer
 from core.user_feedback import resolve_scoring_contract
 from db.database import DB
 from services.news_processing_trace import processing_origin
-from services.natural_scoring import ContinuationCompletedWithoutVerdict
+from services.natural_scoring import (
+    CommittedVerdictUnavailable, ContinuationCompletedWithoutVerdict,
+)
 from utils.environment import bounded_env_int
 from utils.helpers import clean_html, plain_text_from_markup
 
@@ -158,13 +160,20 @@ def _finish_webhook_batch(feed_url, feed_name, passed, filtered, terminal) -> bo
 
 def _process_webhook_entry(wrapper, process_kwargs, progress, entry_index, link, cfg, passed, filtered):
     try:
-        return process_entry(wrapper, **process_kwargs), False
-    except ContinuationCompletedWithoutVerdict:
+        outcome = process_entry(wrapper, **process_kwargs)
+    except (ContinuationCompletedWithoutVerdict, CommittedVerdictUnavailable):
         _checkpoint_terminal_entry(
             progress.checkpoint, entry_index, link, cfg, passed, filtered,
             outcome=SCORE_MISSING_VERDICT_REASON,
         )
         return (None, SCORE_MISSING_VERDICT_REASON), True
+    if outcome[1] == SCORE_MISSING_VERDICT_REASON:
+        _checkpoint_terminal_entry(
+            progress.checkpoint, entry_index, link, cfg, passed, filtered,
+            outcome=SCORE_MISSING_VERDICT_REASON,
+        )
+        return outcome, True
+    return outcome, False
 
 
 @dataclass(frozen=True)

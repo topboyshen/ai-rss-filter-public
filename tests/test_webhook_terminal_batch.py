@@ -9,6 +9,7 @@ import pytest
 
 from services import webhook_tasks
 from core import processor
+from db import database
 from services import natural_score_continuations as store
 from tests.test_natural_score_continuation import (
     FEED, LINK, PROMPT, SUMMARY, TITLE, _make_due, _record, _rows,
@@ -832,3 +833,45 @@ def test_unexpected_webhook_entry_exception_is_not_swallowed(terminal_batch, mon
     assert persisted.get("terminal_unscored", []) == []
     assert p.calls == [] and _rows() == ([], [])
     _finish(webhook, path, envelope, outcome)
+
+
+def test_ambiguous_title_is_checkpointed_terminal_and_later_entry_scores(terminal_batch):
+    p, webhook, task = terminal_batch.p, terminal_batch.webhook, terminal_batch.task
+    p.control["mode"] = "recovered"
+    scored, reason = p.run(persist=False)
+    assert scored is not None and reason == "scored"
+    with database.get_connection() as connection:
+        connection.execute("DELETE FROM news_cache WHERE link=?", (LINK,))
+        connection.commit()
+        base = dict(connection.execute(
+            "SELECT * FROM backtest_signals WHERE link=? ORDER BY id DESC LIMIT 1", (LINK,),
+        ).fetchone())
+        database._record_article_evidence(
+            connection, event_id=base["event_id"], link=LINK,
+            raw_title="second historical publisher headline", feed_url=FEED,
+            summary="", announcement_at=None, observed_at=base["available_at"],
+        )
+        connection.commit()
+    p.scorer.clear_runtime_cache()
+    paid = len(p.calls)
+    assert webhook._persist_webhook_task(task) == "stored"
+    path, envelope = _claim(webhook)
+    outcome = webhook._execute_claimed_spooled_task(path, envelope)
+    assert outcome == webhook._WEBHOOK_PARTIAL and outcome is not True
+    persisted = webhook._load_spooled_task(path)
+    assert persisted["next_entry_index"] == 2
+    row, = persisted["terminal_unscored"]
+    assert row["outcome"] == processor.SCORE_MISSING_VERDICT_REASON
+    assert row["article_key"] == store.identity(p.cfg["scoring_strategy_version"], LINK)[2]
+    assert persisted["progress"] == {"passed": 1, "filtered": 0, "terminal_unscored": 1}
+    cache, signals = _rows(LATER)
+    assert len(cache) == len(signals) == 1
+    assert len(p.calls) == paid + 1
+    assert len(_rows()[1]) == 1 and _rows()[0] == []
+    _finish(webhook, path, envelope, outcome)
+    archived = _archived_partial(webhook, task)
+    assert archived["terminal_unscored"] == persisted["terminal_unscored"]
+    diagnostics = _processing_rows()
+    failed = [row for row in diagnostics if row["error_type"] == "CommittedVerdictUnavailable"]
+    assert len(failed) == 1 and failed[0]["outcome"] == "error"
+    assert diagnostics[-1]["state"] == "completed" and diagnostics[-1]["signal_key"] is not None

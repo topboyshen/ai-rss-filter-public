@@ -188,6 +188,30 @@ def _link_completed_signal(conn, deadline: float, values: dict) -> None:
         )
 
 
+def has_recorded_error(link: str, strategy: str, error_type: str, *, budget_seconds: float = 0.1) -> bool:
+    """Read-only dedupe check for one deterministic diagnostic; failure means no proof."""
+    from db.database import DB_PATH, _backtest_signal_key
+
+    deadline = time.monotonic() + max(0.01, float(budget_seconds))
+    conn = None
+    try:
+        article_key = _backtest_signal_key(str(link or "").strip(), str(strategy or "").strip())
+        if not article_key:
+            return False
+        conn = _connection(DB_PATH, deadline, readonly=True)
+        row = _execute(
+            conn, deadline,
+            "SELECT 1 FROM news_processing_logs "
+            "WHERE article_key = ? AND strategy_version = ? AND error_type = ? LIMIT 1",
+            (article_key, str(strategy or "").strip(), str(error_type or "")),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+    finally:
+        _safe_close(conn)
+
+
 def record_news_processing(row: Mapping[str, Any]) -> bool:
     """Try one diagnostic insert within one 200ms lock/SQL deadline.
 
