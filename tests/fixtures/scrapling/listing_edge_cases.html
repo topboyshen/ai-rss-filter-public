@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Scrapling edge cases</title>
+  <!-- RAW_HTML_MARKER_SHOULD_NOT_LOG -->
+</head>
+<body>
+  <div class="raw-html-marker" data-secret="HTML_ATTRIBUTE_SECRET">RAW_HTML_MARKER_SHOULD_NOT_LOG</div>
+  <ul class="story-list">
+    <li class="story">
+      <h3 class="story-title">公司<span>发布</span> <strong>新产品</strong> &amp; &lt;测试&gt; &quot;引号&quot; &#39;单引号&#39;</h3>
+      <a class="story-link" href="../articles/1.html?article=1#top">详情一</a>
+      <time datetime="2026-12-22 09:30:00">22 Dec 09:30</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">第二条新闻</h3>
+      <a class="story-link" href="/articles/2.html">详情二</a>
+    </li>
+    <li class="story">
+      <h3 class="story-title">重复链接新闻</h3>
+      <a class="story-link" href="https://news.example.com/articles/1.html?article=1&amp;utm_source=review#comments">重复</a>
+      <time datetime="2026-12-22 09:30:00">duplicate</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">第三条新闻</h3>
+      <a class="story-link" href="https://news.example.com/articles/3.html?article=3&amp;token=SECRET_TOKEN_VALUE">详情三</a>
+      <time datetime="2026-12-21 18:05:00">21 Dec 18:05</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">越界主机</h3>
+      <a class="story-link" href="https://evil.example.net/articles/4.html">越界</a>
+      <time datetime="2026-12-22 09:00:00">time</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">后缀欺骗主机</h3>
+      <a class="story-link" href="https://news.example.com.evil.test/articles/5.html">越界</a>
+      <time datetime="2026-12-22 09:00:00">time</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">不安全协议</h3>
+      <a class="story-link" href="http://news.example.com/articles/6.html">http</a>
+      <time datetime="2026-12-22 09:00:00">time</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">携带凭据</h3>
+      <a class="story-link" href="https://user:CRED_MARKER@news.example.com/articles/7.html">凭据</a>
+      <time datetime="2026-12-22 09:00:00">time</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">异常端口</h3>
+      <a class="story-link" href="https://news.example.com:8443/articles/8.html">端口</a>
+      <time datetime="2026-12-22 09:00:00">time</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">   </h3>
+      <a class="story-link" href="/articles/9.html">缺标题</a>
+      <time datetime="2026-12-22 09:00:00">time</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">缺少链接</h3>
+      <a class="story-link" href="">空链接</a>
+      <time datetime="2026-12-22 09:00:00">time</time>
+    </li>
+    <li class="story">
+      <h3 class="story-title">相对路径新闻</h3>
+      <a class="story-link" href="../articles/10.html?article=10">详情十</a>
+      <time datetime="2026-12-20 07:00:00">20 Dec 07:00</time>
+    </li>
+  </ul>
+</body>
+</html>
