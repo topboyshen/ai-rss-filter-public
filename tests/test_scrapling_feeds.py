@@ -474,6 +474,47 @@ def test_inline_formatting_keeps_words_and_significant_spaces():
     assert result.items[0].title == "中国银行 2026 AI news"
 
 
+def test_explicit_line_breaks_preserve_word_and_datetime_boundaries():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="time",
+        time_attribute="",
+        time_format="%Y-%m-%d %H:%M",
+    )
+    html = (
+        '<ul><li><a href="/article">AI<br>news</a>'
+        '<time>2026-12-22<br>09:30</time></li></ul>'
+    )
+    result = probe.parse_listing(html.encode(), source)
+    assert result.valid == 1 and result.missing_time == 0
+    assert result.items[0].title == "AI news"
+    assert result.items[0].published.isoformat() == "2026-12-22T09:30:00+08:00"
+
+
+def test_ipv6_literal_listing_url_is_rejected_explicitly():
+    with pytest.raises(probe.ProbeError, match="invalid source configuration"):
+        _source(listing_url="https://[2001:db8::1]/news/index.html")
+
+
+def test_ipv6_article_link_is_unrecognized_for_domain_listing():
+    source = _source(
+        item_selector="li",
+        title_selector="a",
+        link_selector="a",
+        time_selector="",
+        time_attribute="",
+        time_format="",
+    )
+    html = (
+        '<ul><li><a href="https://[2001:db8::1]/article?id=2">'
+        "IPv6 article</a></li></ul>"
+    )
+    result = probe.parse_listing(html.encode(), source)
+    assert result.valid == 0 and result.unrecognized == 1
+
+
 def test_listing_self_link_and_broken_absolute_link_are_unrecognized():
     source = _source(
         item_selector="li",

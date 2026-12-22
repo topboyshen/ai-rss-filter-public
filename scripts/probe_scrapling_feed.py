@@ -48,6 +48,10 @@ DEFAULT_CONFIG = (
 _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 _OFFSET_TZ = re.compile(r"([+-])(\d{2}):?(\d{2})\Z")
 _TIME_DIRECTIVE = re.compile(r"%(?:[-_0^#]*\d*)?([A-Za-z%])")
+_TEXT_WITH_BREAK_XPATH = (
+    ".//text()[not(ancestor::script) and not(ancestor::style)] "
+    "| .//br[not(ancestor::script) and not(ancestor::style)]"
+)
 
 
 class ProbeError(Exception):
@@ -136,6 +140,7 @@ def _listing_url_parts(value: object) -> tuple[str, str]:
     if (
         parsed.scheme != "https"
         or not host
+        or ":" in host
         or port not in {None, 443}
         or parsed.username is not None
         or parsed.password is not None
@@ -319,9 +324,15 @@ def _stable_article_url(raw: object, listing_url: str, allowed_host: str) -> str
 
 
 def _element_text(element: Selector) -> str:
-    return _clean_text(
-        element.get_all_text(separator="", strip=False, valid_values=False)
-    )
+    if getattr(element, "tag", "") == "#text":
+        return _clean_text(element.get())
+    pieces = []
+    for node in element.xpath(_TEXT_WITH_BREAK_XPATH):
+        if node.tag == "br":
+            pieces.append(" ")
+        else:
+            pieces.append(str(node.get()))
+    return _clean_text("".join(pieces))
 
 
 def _extract_title(row: Selector, source: SourceConfig) -> str:
