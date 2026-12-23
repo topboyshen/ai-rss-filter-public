@@ -89,7 +89,21 @@ def _published_parsed_from_ts(ts) -> object:
         return None
 
 
-def _publication_metadata_map(rows_or_links) -> dict:
+def _metadata_sources(cfg, target_url: str) -> list[str]:
+    urls = []
+    if target_url and target_url != "all":
+        urls.append(target_url)
+        try:
+            urls.extend(DB.equivalent_feed_urls(cfg, target_url) or [])
+            canonical = DB.canonical_feed_url(cfg, target_url)
+            if canonical:
+                urls.append(canonical)
+        except Exception:
+            pass
+    return list(dict.fromkeys(str(url) for url in urls if url))
+
+
+def _publication_metadata_map(rows_or_links, feed_urls=None) -> dict | None:
     links = []
     for item in rows_or_links or []:
         if isinstance(item, str):
@@ -97,15 +111,19 @@ def _publication_metadata_map(rows_or_links) -> dict:
         elif item:
             links.append(str(item[0] or ""))
     try:
-        return DB.get_publication_metadata_by_links(links) or {}
+        return DB.get_publication_metadata_by_links(
+            links, feed_urls=feed_urls,
+        ) or {}
     except Exception as exc:
         logger.warning("Publication metadata read failed: %s", type(exc).__name__)
-        return {}
+        return None
 
 
 def _row_publication_meta(row, metadata_map, cfg, target_url="") -> dict | None:
+    if metadata_map is None:
+        return {"published_precision": "day", "published_at": None, "source_date": ""}
     link = str(row[0] or "")
-    meta = (metadata_map or {}).get(link)
+    meta = metadata_map.get(link)
     if isinstance(meta, dict):
         return meta
     if target_url and profiles.is_scrapling_feed_url(cfg, target_url):
@@ -138,7 +156,10 @@ def _cached_rss_has_item_dates(xml: str, cfg: dict | None = None, target_url: st
         ]
         if not undated or item_count - dated_count != len(undated):
             return False
-        metadata = _publication_metadata_map([entry.get("link", "") for entry in undated])
+        metadata = _publication_metadata_map(
+            [entry.get("link", "") for entry in undated],
+            feed_urls=_metadata_sources(cfg, target_url),
+        ) or {}
         for entry in undated:
             meta = metadata.get(str(entry.get("link") or ""))
             if not isinstance(meta, dict):
@@ -260,7 +281,9 @@ def _cached_feed_entry(row: tuple, *, observation: bool = False, metadata: dict 
 
 
 def _cached_public_entries(rows, cfg, target_url, *, observation=False):
-    meta_map = _publication_metadata_map(rows)
+    meta_map = _publication_metadata_map(
+        rows, feed_urls=_metadata_sources(cfg, target_url),
+    )
     return [
         _cached_feed_entry(
             row, observation=observation,
@@ -572,7 +595,9 @@ def _feed_from_cache(format_type: str, *, default_min_score: bool = False):
         logger.warning("Public feed cache read failed: %s", type(exc).__name__)
         return feed_unavailable_response()
     rows = _safe_public_rows(rows, context=f"/feed/{format_type}")
-    meta_map = _publication_metadata_map(rows)
+    meta_map = _publication_metadata_map(
+        rows, feed_urls=None if target_url == "all" else _metadata_sources(cfg, target_url),
+    )
     entries = [
         _feed_entry_from_cached_row(
             row, _row_publication_meta(row, meta_map, cfg, target_url)
@@ -768,7 +793,9 @@ def filter_rss():
         return feed_unavailable_response()
     rows = _safe_public_rows(raw_rows, context="/filter DB fallback")
     if raw_rows:
-        meta_map = _publication_metadata_map(rows)
+        meta_map = _publication_metadata_map(
+            rows, feed_urls=_metadata_sources(cfg, target_url),
+        )
         passed = [
             _feed_entry_from_cached_row(
                 row, _row_publication_meta(row, meta_map, cfg, target_url)
@@ -898,13 +925,18 @@ def _multi_source_warm_entries(urls: list, cfg: dict) -> tuple[list, list, bool,
                 complete = False
                 continue
             pending.append(url)
-    meta_map = _publication_metadata_map([row for row, _url in db_rows])
+    maps = {}
+    for url in {url for _row, url in db_rows}:
+        url_rows = [row for row, row_url in db_rows if row_url == url]
+        maps[url] = _publication_metadata_map(
+            url_rows, feed_urls=_metadata_sources(cfg, url),
+        )
     for row, url in sorted(
         db_rows, key=lambda item: (item[0][7] or 0, item[0][3] or 0), reverse=True,
     ):
         entries.append(
             _feed_entry_from_cached_row(
-                row, _row_publication_meta(row, meta_map, cfg, url)
+                row, _row_publication_meta(row, maps.get(url), cfg, url)
             )
         )
     return entries, pending, complete, available

@@ -68,7 +68,16 @@ def _entry_value(entry, key, default=None):
     return getattr(entry, key, default)
 
 
-def _payload(entry, prompt, feed_url, few_shot_context):
+def _uses_scrapling_journal(cfg, feed_url):
+    from utils import scrapling_profiles as profiles
+
+    return (
+        profiles.is_scrapling_endpoint_url(feed_url)
+        or profiles.is_scrapling_feed_url(cfg, feed_url)
+    )
+
+
+def _payload(entry, prompt, feed_url, few_shot_context, cfg=None):
     payload = {
         "title": str(entry.title), "link": str(entry.link),
         "summary": str(entry.get("summary", "") or ""),
@@ -76,14 +85,15 @@ def _payload(entry, prompt, feed_url, few_shot_context):
         "few_shot_context": few_shot_context,
     }
     precision = str(_entry_value(entry, "published_precision", "") or "").strip().lower()
-    for key in ("source_date", "published_precision"):
-        value = _entry_value(entry, key)
-        if isinstance(value, str) and value:
-            payload[key] = value
-    for key in ("published_at", "first_seen_at"):
-        value = _entry_value(entry, key)
-        if type(value) is int and value > 0:
-            payload[key] = value
+    if _uses_scrapling_journal(cfg, feed_url):
+        for key in ("source_date", "published_precision"):
+            value = _entry_value(entry, key)
+            if isinstance(value, str) and value:
+                payload[key] = value
+        for key in ("published_at", "first_seen_at"):
+            value = _entry_value(entry, key)
+            if type(value) is int and value > 0:
+                payload[key] = value
     if precision != "day":
         for key in ("published_parsed", "updated_parsed"):
             value = entry.get(key)
@@ -99,8 +109,9 @@ def overflow_state(
     """Stage unseen articles for one admission pass after resolving the feed."""
     strategy = str(cfg.get("scoring_strategy_version") or "")
     link = entry["link"]
+    isolated = _uses_scrapling_journal(cfg, feed_url)
     try:
-        with store.locked_record(strategy, link) as record:
+        with store.locked_record(strategy, link, isolated=isolated) as record:
             if record is not None:
                 return record.data["state"]
     except OSError as exc:
@@ -112,10 +123,12 @@ def overflow_state(
         return source_rejection
     if not capture:
         return "pending"
-    payload = _payload(entry, prompt, feed_url, few_shot_context)
+    payload = _payload(entry, prompt, feed_url, few_shot_context, cfg)
     if submissions is None:
         inner = {}
-        state = admit_overflow(cfg, {link: payload}, details=inner).get(link, "unadmitted")
+        state = admit_overflow(
+            cfg, {link: payload}, details=inner, isolated=isolated,
+        ).get(link, "unadmitted")
         if details is not None and state == "unadmitted":
             details[link] = inner.get(link, "unknown")
         return state
@@ -123,11 +136,17 @@ def overflow_state(
     return "unadmitted"  # Only the committed batch can change this to pending.
 
 
-def admit_overflow(cfg, submissions, *, initial_attempts=None, details=None):
+def admit_overflow(
+    cfg, submissions, *, initial_attempts=None, details=None, isolated=None,
+):
     """Handle a racing writer only after releasing the admission lock."""
     strategy = str(cfg.get("scoring_strategy_version") or "")
+    if isolated is None:
+        first = next(iter(submissions.values()), {})
+        isolated = _uses_scrapling_journal(cfg, first.get("feed_url", ""))
     outcomes = store.enqueue_overflow(
-        strategy, submissions, initial_attempts=initial_attempts, return_details=True,
+        strategy, submissions, initial_attempts=initial_attempts,
+        return_details=True, isolated=isolated,
     )
     states = {}
     for link, item in outcomes.items():
@@ -415,8 +434,9 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
     initial = None
     invoking = False
     attempt_detail = ""
+    isolated = _uses_scrapling_journal(cfg, feed_url)
     try:
-        with store.locked_record(strategy, link) as record:
+        with store.locked_record(strategy, link, isolated=isolated) as record:
             session.record = record
             if record is not None and store.is_missing_verdict(record.data):
                 return None, MISSING_VERDICT_REASON
@@ -425,7 +445,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                 entry, prompt = _entry(saved, link), saved["prompt"]
                 feed_url, few_shot_context = saved["feed_url"], saved.get("few_shot_context", "")
             elif capture:
-                initial = _payload(entry, prompt, feed_url, few_shot_context)
+                initial = _payload(entry, prompt, feed_url, few_shot_context, cfg)
             invoking = True
             outcome = run(entry, prompt, feed_url, few_shot_context)
             invoking = False
@@ -451,6 +471,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                 admitted = store.enqueue(
                     strategy, link, initial,
                     initial_attempts=session.initial_attempts if session.scored else 0,
+                    isolated=isolated,
                     **({"retry_at": session.budget_retry_at} if session.budget_retry_at else {}),
                     return_details=True,
                 )
@@ -502,7 +523,7 @@ def before_score(cfg=None):
         raise ContinuationCompletedWithoutVerdict("completed identity has no reusable verdict")
     if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
-    if time.time() - data["created_at"] >= store.TTL_SECONDS:
+    if store.effective_age(data, time.time()) >= store.TTL_SECONDS:
         store.stop_record(session.record, "expired", time.time())
         raise ContinuationTerminalUnscored("expired")
     if data["attempts"] >= store.MAX_ATTEMPTS:
@@ -549,7 +570,7 @@ def before_uncommitted_work():
         raise ContinuationCompletedWithoutVerdict("completed identity has no reusable verdict")
     if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
-    if time.time() - data["created_at"] >= store.TTL_SECONDS:
+    if store.effective_age(data, time.time()) >= store.TTL_SECONDS:
         store.stop_record(session.record, "expired", time.time())
         raise ContinuationTerminalUnscored("expired")
     if data["next_attempt_at"] > time.time():
@@ -659,6 +680,34 @@ def _committed_identities(identities):
     return confirmed
 
 
+def _configured_feed_sets(cfg):
+    from db.database import DB
+
+    enabled, configured = set(), set()
+    for feed in cfg.get("feeds", []) or []:
+        if not isinstance(feed, dict):
+            continue
+        url = str(feed.get("url") or "").strip()
+        if not url:
+            continue
+        canonical = DB.canonical_feed_url(cfg, url)
+        configured.add(canonical)
+        if feed.get("enabled", True):
+            enabled.add(canonical)
+    return configured, enabled
+
+
+def _sync_pause_state(cfg, now):
+    configured, enabled = _configured_feed_sets(cfg)
+    try:
+        store.sync_pause_state(
+            str(cfg.get("scoring_strategy_version") or ""),
+            enabled, configured - enabled, now=now,
+        )
+    except (OSError, ValueError):
+        logger.warning("[NaturalContinuation] pause state unavailable")
+
+
 def resume_continuations(cfg, *, run_entry):
     """One bounded batch; never fetch sources, create tasks or run extra rounds."""
     from db.database import DB
@@ -673,6 +722,7 @@ def resume_continuations(cfg, *, run_entry):
         return result
     terminal_counts = {}
     terminalized = []
+    _sync_pause_state(cfg, time.time())
     try:
         jobs = store.pending(
             strategy, terminal_counts=terminal_counts,
@@ -688,14 +738,13 @@ def resume_continuations(cfg, *, run_entry):
         overflow_reconciliation.note_event(
             old_strategy, old_link, "terminal_unscored", feed_url=old_feed,
         )
-    enabled = {
-        DB.canonical_feed_url(cfg, str(feed["url"]))
-        for feed in cfg.get("feeds", []) if feed.get("enabled", True) and feed.get("url")
-    }
+    configured, enabled = _configured_feed_sets(cfg)
     for job in jobs:
         saved = job["payload"]
         try:
             if saved["feed_url"] not in enabled:
+                if saved["feed_url"] in configured:
+                    continue
                 with store.locked_record(strategy, job["link"]) as record:
                     if record and store.stop_record(record, "contract_changed", time.time()):
                         result["terminal_unscored"] += 1
@@ -745,6 +794,7 @@ def remaining_overview(cfg):
     if not strategy and not store.journal_directory().exists():
         return None
     try:
+        _sync_pause_state(cfg, time.time())
         return store.overview(strategy)
     except OSError:
         logger.warning("[NaturalContinuation] remaining work could not be counted after feeds")

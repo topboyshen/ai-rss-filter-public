@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import feedparser
@@ -948,6 +948,7 @@ def test_unadmitted_continuation_keeps_batch_open_and_retries_without_fetch(harn
 
 
 def test_verify_audit_distinguishes_scored_deferred_unadmitted_unknown(harness, monkeypatch):
+    monkeypatch.setattr(scrapling, "MAX_OPEN_BATCH_AUDITS", 10)
     cfg = harness.cfg
     safe_feed = cfg["feeds"][0]
     state_path = scrapling.runtime_state_path()
@@ -970,10 +971,23 @@ def test_verify_audit_distinguishes_scored_deferred_unadmitted_unknown(harness, 
     )
     assert audit.confirmed is False
     assert audit.scored == audit.deferred == 0
-    assert audit.unadmitted == 1 and audit.unknown == 2
+    # Aggregate counters never guess which link was unadmitted.
+    assert audit.unadmitted == 0 and audit.unknown == 2
     assert dict(audit.statuses) == {
-        outcome.handoff.links[0]: "unadmitted",
+        outcome.handoff.links[0]: "unknown",
         outcome.handoff.links[1]: "unknown",
+    }
+    explicit = scrapling.verify_worker_batch(
+        cfg, source, outcome.handoff.batch_id, state_path,
+        now=clock["now"], confirm=True,
+        processing_stats={"link_outcomes": {
+            outcome.handoff.links[1]: "unadmitted",
+        }},
+    )
+    assert explicit.unadmitted == 1 and explicit.unknown == 1
+    assert dict(explicit.statuses) == {
+        outcome.handoff.links[0]: "unknown",
+        outcome.handoff.links[1]: "unadmitted",
     }
     snap = scrapling.state_snapshot(state_path, "safe-data")
     assert snap["open_batch_id"] == outcome.handoff.batch_id
@@ -1115,3 +1129,383 @@ def test_publication_metadata_validation_and_precision_precedence(harness):
     ):
         with pytest.raises(ValueError):
             processor._attach_publication_metadata(feedparser.FeedParserDict(), bad_meta)
+
+
+def _run_worker(h, rows=None, *, index=0):
+    cfg = h.cfg
+    feed = cfg["feeds"][index]
+    if rows is not None:
+        h.pages["safe-data"] = _safe_page(
+            [(key, "2026-12-22", title) for key, title in rows]
+        )
+    result = refresh._refresh_one_feed(feed, cfg, feed["name"])
+    h.clock["now"] += timedelta(minutes=30)
+    return result
+
+
+def test_r1_normal_filtered_batch_confirms_and_next_listing_collects(harness):
+    h = harness
+    assert _run_worker(h)[1:] == (None, None)
+    h.calls["score_value"] = 3.0
+    stats, error, incomplete = _run_worker(
+        h, [("filter01", "低于阈值过滤项")],
+    )
+    assert error is None and incomplete is None and stats["passed"] == 0
+    snap = scrapling.state_snapshot(scrapling.runtime_state_path(), "safe-data")
+    assert snap["counts"]["delivered"] == 1 and snap["open_batch_id"] is None
+    h.calls["score_value"] = 8.2
+    stats, error, incomplete = _run_worker(
+        h, [("next01", "后续正常新增")],
+    )
+    assert error is None and incomplete is None and stats["passed"] == 1
+    assert database.get_cached_entry("https://www.safe.gov.cn/test/next01.html")
+    assert len(h.calls["fetch"]) == 3
+    snap = scrapling.state_snapshot(scrapling.runtime_state_path(), "safe-data")
+    assert snap["counts"]["delivered"] == 2 and snap["open_batch_id"] is None
+
+
+def test_r1_similarity_filter_batch_confirms(harness):
+    h = harness
+    cfg = h.cfg
+    control_feed = cfg["feeds"][2]
+    same_title = "同一事件不同链接"
+    h.calls["control"] = _control_rss(
+        link="https://control.example.org/dated.html", title=same_title,
+    )
+    stats, error, incomplete = refresh._refresh_one_feed(
+        control_feed, cfg, control_feed["name"],
+    )
+    assert error is None and incomplete is None and stats["passed"] == 1
+    baseline = _run_worker(h)
+    assert baseline[1:] == (None, None)
+    h.pages["safe-data"] = _safe_page([("similar01", "2026-12-22", same_title)])
+    stats, error, incomplete = refresh._refresh_one_feed(
+        cfg["feeds"][0], cfg, cfg["feeds"][0]["name"],
+    )
+    assert error is None and incomplete is None
+    assert stats["similarity_hits"] == 1
+    snap = scrapling.state_snapshot(scrapling.runtime_state_path(), "safe-data")
+    assert snap["counts"]["delivered"] == 1 and snap["open_batch_id"] is None
+
+
+def test_r1_unadmitted_is_recorded_per_link_not_guessed_by_order(harness, monkeypatch):
+    h = harness
+    safe_feed = h.cfg["feeds"][0]
+    assert _run_worker(h)[1:] == (None, None)
+    h.pages["safe-data"] = _safe_page([
+        ("defer01", "2026-12-22", "延期文章"),
+        ("unadmit01", "2026-12-22", "未入队文章"),
+    ])
+    monkeypatch.setattr(continuation_store, "MAX_ACTIVE_RECORDS", 0)
+    monkeypatch.setattr(scrapling, "MAX_OPEN_BATCH_AUDITS", 10)
+    calls = {"n": 0}
+    def before_score(_cfg):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("synthetic entry failure")
+        if calls["n"] == 2:
+            raise processor.ScoringTransportRetryable(
+                "https://www.safe.gov.cn/test/unadmit01.html", 1,
+            )
+    monkeypatch.setattr(natural_scoring, "before_score", before_score)
+    stats, error, incomplete = refresh._refresh_one_feed(
+        safe_feed, h.cfg, safe_feed["name"],
+    )
+    assert error is None and incomplete
+    assert stats["entry_errors"] == 1
+    assert stats["score_deferred"] == 1 and stats["score_deferred_unadmitted"] == 1
+    first_link = "https://www.safe.gov.cn/test/defer01.html"
+    second_link = "https://www.safe.gov.cn/test/unadmit01.html"
+    assert stats["link_outcomes"] == {
+        first_link: "entry_error", second_link: "unadmitted",
+    }
+    outcome = scrapling.prepare_worker_round(
+        scrapling.authorize_configured_feed(h.cfg, SAFE),
+        state_path=scrapling.runtime_state_path(), now=h.clock["now"],
+    )
+    assert outcome.handoff is not None
+    assert outcome.handoff.links == (first_link, second_link)
+    # Per-link evidence: only the explicitly unadmitted second link is
+    # classified as such; the first link is not guessed from its position.
+    audit = scrapling.verify_worker_batch(
+        h.cfg, scrapling.authorize_configured_feed(h.cfg, SAFE),
+        outcome.handoff.batch_id, scrapling.runtime_state_path(),
+        now=h.clock["now"], confirm=True,
+        processing_stats={"link_outcomes": {
+            second_link: "unadmitted",
+        }},
+    )
+    assert audit.needs_review is False
+    assert dict(audit.statuses) == {
+        first_link: "unknown", second_link: "unadmitted",
+    }
+    assert audit.unadmitted_links == (second_link,)
+    assert audit.unknown_links == (first_link,)
+    # Aggregate counters alone never guess a per-link unadmitted status.
+    aggregate = scrapling.verify_worker_batch(
+        h.cfg, scrapling.authorize_configured_feed(h.cfg, SAFE),
+        outcome.handoff.batch_id, scrapling.runtime_state_path(),
+        now=h.clock["now"], confirm=True,
+        processing_stats={"score_deferred_unadmitted": 1},
+    )
+    assert aggregate.unadmitted == 0 and aggregate.unknown == 2
+
+
+def test_r1_metadata_mismatch_and_missing_verdict_do_not_confirm(harness, monkeypatch):
+    import sqlite3
+
+    h = harness
+    safe_feed = h.cfg["feeds"][0]
+    assert _run_worker(h)[1:] == (None, None)
+    link = "https://www.safe.gov.cn/test/audit-meta.html"
+    original_verify = scrapling.verify_worker_batch
+    fail = {"armed": True}
+    def interrupted(*args, **kwargs):
+        if fail["armed"]:
+            fail["armed"] = False
+            raise OSError("verification unavailable")
+        return original_verify(*args, **kwargs)
+    monkeypatch.setattr(scrapling, "verify_worker_batch", interrupted)
+    h.pages["safe-data"] = _safe_page([("audit-meta", "2026-12-22", "元数据审计")])
+    stats, error, _ = refresh._refresh_one_feed(safe_feed, h.cfg, safe_feed["name"])
+    assert error and scrapling.state_snapshot(
+        scrapling.runtime_state_path(), "safe-data",
+    )["open_batch_id"]
+    monkeypatch.setattr(scrapling, "verify_worker_batch", original_verify)
+    with database.get_connection() as conn:
+        conn.execute(
+            "UPDATE article_publication_metadata SET source_date='2026-12-21' "
+            "WHERE link=? AND feed_url=?", (link, SAFE),
+        )
+        conn.commit()
+    stats, error, incomplete = refresh._refresh_one_feed(
+        safe_feed, h.cfg, safe_feed["name"],
+    )
+    snap = scrapling.state_snapshot(scrapling.runtime_state_path(), "safe-data")
+    assert incomplete and "unknown=1" in incomplete
+    assert snap["counts"]["delivered"] == 0
+    with database.get_connection() as conn:
+        conn.execute(
+            "UPDATE article_publication_metadata SET source_date='2026-12-22' "
+            "WHERE link=? AND feed_url=?", (link, SAFE),
+        )
+        conn.commit()
+    stats, error, incomplete = refresh._refresh_one_feed(
+        safe_feed, h.cfg, safe_feed["name"],
+    )
+    assert error is None and incomplete is None
+    snap = scrapling.state_snapshot(scrapling.runtime_state_path(), "safe-data")
+    assert snap["counts"]["delivered"] == 1 and snap["open_batch_id"] is None
+    # Missing title evidence must never be accepted as a scored terminal.
+    h.pages["safe-data"] = _safe_page([("lost", "2026-12-22", "失真判定")])
+    h.clock["now"] += timedelta(minutes=30)
+    fail["armed"] = True
+    monkeypatch.setattr(scrapling, "verify_worker_batch", interrupted)
+    assert refresh._refresh_one_feed(safe_feed, h.cfg, safe_feed["name"])[1]
+    monkeypatch.setattr(scrapling, "verify_worker_batch", original_verify)
+    lost_link = "https://www.safe.gov.cn/test/lost.html"
+    with database.get_connection() as conn:
+        conn.execute("DELETE FROM news_cache WHERE link=?", (lost_link,))
+        conn.execute("DELETE FROM event_evidence WHERE source_uri=?", (lost_link,))
+        conn.commit()
+    stats, error, _ = refresh._refresh_one_feed(safe_feed, h.cfg, safe_feed["name"])
+    assert stats["missing_cached_verdict"] == 1
+    with sqlite3.connect(scrapling.runtime_state_path()) as conn:
+        status, summary = conn.execute(
+            "SELECT status, last_audit FROM batches WHERE source='safe-data' "
+            "ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    assert status == "open" and json.loads(summary)["scored"] == 0
+
+
+def test_r1_needs_review_is_bounded_and_repair_entry_requeues(harness, monkeypatch):
+    h = harness
+    safe_feed = h.cfg["feeds"][0]
+    assert _run_worker(h)[1:] == (None, None)
+    h.pages["safe-data"] = _safe_page([("review01", "2026-12-22", "待复核文章")])
+    source = scrapling.authorize_configured_feed(h.cfg, SAFE)
+    state_path = scrapling.runtime_state_path()
+    outcome = scrapling.prepare_worker_round(
+        source, state_path=state_path, now=h.clock["now"],
+    )
+    assert outcome.handoff is not None
+    first = scrapling.verify_worker_batch(
+        h.cfg, source, outcome.handoff.batch_id, state_path,
+        now=h.clock["now"], confirm=True,
+        processing_stats={"link_outcomes": {
+            outcome.handoff.links[0]: "unadmitted",
+        }},
+    )
+    assert not first.confirmed and not first.needs_review
+    second = scrapling.verify_worker_batch(
+        h.cfg, source, outcome.handoff.batch_id, state_path,
+        now=h.clock["now"], confirm=True,
+        processing_stats={"link_outcomes": {
+            outcome.handoff.links[0]: "unadmitted",
+        }},
+    )
+    assert not second.confirmed and second.needs_review
+    snap = scrapling.state_snapshot(state_path, "safe-data")
+    assert snap["open_batch_id"] is None
+    assert snap["unresolved"] == 1 and snap["needs_review_batches"] == 1
+    assert snap["counts"]["pending"] == 0
+    # A fresh listing is not blocked by the retired review batch.
+    monkeypatch.setattr(natural_scoring, "before_score", lambda _cfg: None)
+    h.pages["safe-data"] = _safe_page([
+        ("review01", "2026-12-22", "待复核文章"),
+        ("fresh01", "2026-12-22", "后续新增"),
+    ])
+    h.clock["now"] += timedelta(minutes=30)
+    stats, error, incomplete = refresh._refresh_one_feed(
+        safe_feed, h.cfg, safe_feed["name"],
+    )
+    assert error is None and incomplete is None and stats["passed"] == 1
+    assert database.get_cached_entry("https://www.safe.gov.cn/test/fresh01.html")
+    assert len(h.calls["fetch"]) == 3
+    # Explicit repair requeues the unresolved link without clearing evidence.
+    requeued = scrapling.requeue_unresolved(
+        source, state_path=state_path, now=h.clock["now"],
+    )
+    assert requeued == ("https://www.safe.gov.cn/test/review01.html",)
+    snap = scrapling.state_snapshot(state_path, "safe-data")
+    assert snap["counts"]["pending"] == 1
+    assert snap["needs_review_batches"] == 1
+    h.pages["safe-data"] = _safe_page([
+        ("review01", "2026-12-22", "待复核文章"),
+        ("fresh01", "2026-12-22", "后续新增"),
+    ])
+    h.clock["now"] += timedelta(minutes=30)
+    stats, error, incomplete = refresh._refresh_one_feed(
+        safe_feed, h.cfg, safe_feed["name"],
+    )
+    assert error is None and incomplete is None
+    assert database.get_cached_entry("https://www.safe.gov.cn/test/review01.html")
+
+
+def test_r1_pause_survives_ttl_restart_and_resumes_once(harness, monkeypatch):
+    import time as time_module
+    from types import SimpleNamespace
+
+    h = harness
+    cfg = h.cfg
+    safe_feed = cfg["feeds"][0]
+    assert _run_worker(h)[1:] == (None, None)
+    h.pages["safe-data"] = _safe_page([("pause01", "2026-12-22", "暂停续评文章")])
+    link = "https://www.safe.gov.cn/test/pause01.html"
+    clock = {"now": float(int(time_module.time()))}
+    monkeypatch.setattr(continuation_store, "time", SimpleNamespace(time=lambda: clock["now"]))
+    monkeypatch.setattr(natural_scoring, "time", SimpleNamespace(time=lambda: clock["now"]))
+    monkeypatch.setattr(continuation_store, "TTL_SECONDS", 60)
+    def defer(_cfg):
+        raise processor.ScoringTransportRetryable(link, 1)
+    monkeypatch.setattr(natural_scoring, "before_score", defer)
+    stats, error, incomplete = refresh._refresh_one_feed(safe_feed, cfg, safe_feed["name"])
+    assert error is None and incomplete and stats["score_deferred"] == 1
+    assert continuation_store.overview(cfg["scoring_strategy_version"])["active"] == 1
+    safe_feed["enabled"] = False
+    paused = refresh.run_continuations_batch(cfg)
+    assert paused["terminal_unscored"] == 0 and paused["attempted"] == 0
+    assert continuation_store.overview(cfg["scoring_strategy_version"])["active"] == 1
+    clock["now"] += 120
+    paused_late = refresh.run_continuations_batch(cfg)
+    assert paused_late["terminal_unscored"] == 0 and paused_late["attempted"] == 0
+    assert continuation_store.overview(cfg["scoring_strategy_version"])["active"] == 1
+    safe_feed["enabled"] = True
+    monkeypatch.setattr(natural_scoring, "before_score", lambda _cfg: None)
+    resumed = refresh.run_continuations_batch(cfg)
+    assert resumed["completed"] == 1 and resumed["terminal_unscored"] == 0
+    assert harness.calls["score"] == 1 and len(harness.calls["notify"]) == 1
+    row = database.get_cached_entry(link)
+    assert row is not None and row[7] == cfg["scoring_strategy_version"]
+    meta = database.get_publication_metadata_for_source(link, SAFE)
+    assert meta["source_date"] == "2026-12-22" and meta["published_precision"] == "day"
+    again = refresh.run_continuations_batch(cfg)
+    assert again["completed"] == 0 and harness.calls["score"] == 1
+    assert len(harness.calls["notify"]) == 1
+
+
+def test_r1_new_source_journal_is_isolated_from_old_rollback(harness, monkeypatch):
+    h = harness
+    cfg = h.cfg
+    safe_feed = cfg["feeds"][0]
+    assert _run_worker(h)[1:] == (None, None)
+    h.pages["safe-data"] = _safe_page([("iso01", "2026-12-22", "隔离续评文章")])
+    link = "https://www.safe.gov.cn/test/iso01.html"
+    def defer(_cfg):
+        raise processor.ScoringTransportRetryable(link, 1)
+    monkeypatch.setattr(natural_scoring, "before_score", defer)
+    assert refresh._refresh_one_feed(safe_feed, cfg, safe_feed["name"])[1:]
+    key = continuation_store.identity(cfg["scoring_strategy_version"], link)[2]
+    root = continuation_store.journal_directory()
+    assert not (root / f"{key}.json").exists()
+    assert (root / continuation_store.ISOLATED_DIRECTORY / f"{key}.json").exists()
+    # Old release reads only the root directory, so it cannot quarantine or
+    # terminally stop the isolated new-source continuation during rollback.
+    with continuation_store.locked_record(cfg["scoring_strategy_version"], link) as rec:
+        assert rec is not None and rec.data["state"] == "pending"
+        assert rec.data["payload"]["published_precision"] == "day"
+    # Old-source records remain visible to old code in the root with the old
+    # payload key set (no new metadata fields).
+    from utils import scrapling_profiles as profiles
+    old_feed = "https://legacy-old.example/rss"
+    assert not profiles.is_scrapling_endpoint_url(old_feed)
+    entry = feedparser.FeedParserDict(
+        title="旧源文章", link="https://legacy-old.example/a", summary="摘要",
+    )
+    payload = natural_scoring._payload(
+        entry, "prompt", old_feed, "", cfg,
+    )
+    assert "source_date" not in payload and "published_precision" not in payload
+    assert set(payload) <= {
+        "title", "link", "summary", "prompt", "feed_url", "few_shot_context",
+        "published", "published_parsed", "updated_parsed",
+    }
+
+
+def test_r1_fixed_migration_creates_publication_tables_idempotently(tmp_path, monkeypatch):
+    import time
+    from db import startup_migration_steps as steps
+
+    old_db = tmp_path / "old.db"
+    monkeypatch.setenv("AI_FILTER_DB_PATH", str(old_db))
+    monkeypatch.setattr(database, "DB_PATH", str(old_db))
+    database.init_db()
+    with database.get_connection() as conn:
+        conn.execute("DROP TABLE article_publication_metadata")
+        conn.execute("DROP TABLE article_terminal_decisions")
+        conn.commit()
+    with database.get_connection() as conn:
+        conn.execute("PRAGMA synchronous=FULL")
+        for step in steps.STEP_IDS:
+            conn.execute("BEGIN IMMEDIATE")
+            steps.apply_step(conn, step, now=int(time.time()))
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        steps.apply_step(conn, "base-tables", now=int(time.time()))
+        conn.commit()
+        tables = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert {"article_publication_metadata", "article_terminal_decisions"} <= tables
+        indexes = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+        assert {
+            "idx_article_publication_metadata_link",
+            "idx_article_terminal_decisions_link",
+        } <= indexes
+    link = "https://www.safe.gov.cn/test/migration-only.html"
+    database.set_cached_entry(
+        link, "[⭐8.5 📈 宏观] 合成记录", "合成记录", 8.5, "宏观", "测试",
+        "合成摘要", feed_url=SAFE, score_path="llm",
+        strategy_version="phase1c-test",
+        publication_metadata={
+            "source_date": "2026-12-22", "first_seen_at": int(time.time()),
+            "published_at": None, "published_precision": "day",
+        },
+    )
+    assert database.get_publication_metadata_for_source(link, SAFE)["published_at"] is None

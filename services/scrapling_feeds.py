@@ -50,6 +50,8 @@ RATE_LIMIT_JITTER_SECONDS = 60.0
 RATE_LIMIT_FAILURE_THRESHOLD = 3
 RATE_LIMIT_PAUSE_SECONDS = 3600.0
 STATE_SCHEMA_VERSION = 3
+MAX_OPEN_BATCH_AUDITS = 2
+MAX_OPEN_BATCH_AUDITS = 2
 
 
 @dataclass(frozen=True)
@@ -164,7 +166,9 @@ _REQUIRED_COLUMNS = {
     },
     "batch_items": {"batch_id", "source", "link", "position"},
 }
-_ALLOWED_ITEM_STATES = frozenset({"baseline", "pending", "delivered", "held"})
+_ALLOWED_ITEM_STATES = frozenset({
+    "baseline", "pending", "delivered", "held", "unresolved",
+})
 _STATE_LOCKS: dict[str, threading.Lock] = {}
 _STATE_LOCKS_GUARD = threading.Lock()
 
@@ -994,6 +998,8 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
             "counts": {"baseline": 0, "pending": 0, "delivered": 0, "held": 0},
             "held_reasons": {},
             "open_batch_id": None,
+            "unresolved": 0,
+            "needs_review_batches": 0,
             "consecutive_failures": 0,
             "last_attempt_at": None,
             "last_success_at": None,
@@ -1019,13 +1025,17 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
                 "paused_until": None,
             }
         counts = {name: 0 for name in ("baseline", "pending", "delivered", "held")}
+        unresolved_count = 0
         for state_name, count in conn.execute(
             "SELECT state, COUNT(*) FROM items WHERE source=? GROUP BY state",
             (source,),
         ):
-            if state_name not in counts:
+            if state_name == "unresolved":
+                unresolved_count = int(count)
+            elif state_name not in counts:
                 raise ProbeError("state file invalid")
-            counts[state_name] = int(count)
+            else:
+                counts[state_name] = int(count)
         reasons = {
             row[0]: int(row[1]) for row in conn.execute(
                 "SELECT held_reason, COUNT(*) FROM items "
@@ -1045,6 +1055,11 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
             "counts": counts,
             "held_reasons": reasons,
             "open_batch_id": open_row[0] if open_row else None,
+            "unresolved": unresolved_count,
+            "needs_review_batches": conn.execute(
+                "SELECT COUNT(*) FROM batches WHERE source=? AND status='needs_review'",
+                (source,),
+            ).fetchone()[0],
             "consecutive_failures": state["consecutive_failures"],
             "last_attempt_at": (
                 state["last_attempt_at"].isoformat()
@@ -1079,6 +1094,7 @@ class WorkerHandoff:
     links: tuple[str, ...]
     metadata: dict[str, dict[str, object]]
     resumed: bool = False
+    from_fetch: bool = False
 
 
 @dataclass(frozen=True)
@@ -1116,6 +1132,9 @@ class BatchAudit:
     pending_after: int
     unadmitted: int = 0
     statuses: tuple[tuple[str, str], ...] = ()
+    filtered: int = 0
+    unadmitted_links: tuple[str, ...] = ()
+    needs_review: bool = False
 
 
 def runtime_state_path() -> Path:
@@ -1278,7 +1297,7 @@ def _resume_open_handoff(source: SourceConfig, state_path) -> WorkerHandoff | No
                     source=source.name, batch_id=batch_id,
                     endpoint=source.listing_url, rss=payload,
                     rss_sha256=digest, links=links, metadata=metadata,
-                    resumed=True,
+                    resumed=True, from_fetch=False,
                 )
         finally:
             store.close()
@@ -1380,7 +1399,7 @@ def _scan_and_handoff(
                     source=source.name, batch_id=batch_id,
                     endpoint=source.listing_url, rss=rss,
                     rss_sha256=digest, links=links, metadata=metadata,
-                    resumed=False,
+                    resumed=False, from_fetch=True,
                 )
                 return WorkerRoundOutcome(
                     source.name, "handoff", matched=full.matched,
@@ -1422,7 +1441,7 @@ def _prepare_pending_handoff(
                     source=source.name, batch_id=batch_id,
                     endpoint=source.listing_url, rss=rss,
                     rss_sha256=digest, links=links, metadata=metadata,
-                    resumed=False,
+                    resumed=False, from_fetch=False,
                 )
         finally:
             store.close()
@@ -1508,27 +1527,66 @@ def prepare_worker_round(
     return result
 
 
-def _metadata_is_durable(cfg: dict, link: str, source: SourceConfig) -> bool:
+def _batch_expected(conn, source_name, links):
+    expected = {}
+    for link in links:
+        row = conn.execute(
+            "SELECT title, source_date, published_at, first_seen_at FROM items "
+            "WHERE source=? AND link=?",
+            (source_name, link),
+        ).fetchone()
+        if row is None or not isinstance(row[0], str) or not row[0].strip():
+            raise ProbeError("state file invalid")
+        published = _parse_state_dt(row[2])
+        seen = _parse_state_dt(row[3])
+        if seen is None:
+            raise ProbeError("state file invalid")
+        expected[link] = {
+            "title": row[0],
+            "source_date": row[1] or "",
+            "published_at": int(published.timestamp()) if published is not None else None,
+            "published_precision": "datetime" if published is not None else "day",
+            "first_seen_at": int(seen.timestamp()),
+        }
+    return expected
+
+
+def _metadata_matches_expected(meta, expected, *, include_first_seen=True):
+    if not isinstance(meta, dict) or not isinstance(expected, dict):
+        return False
+    if str(meta.get("source_date") or "") != str(expected.get("source_date") or ""):
+        return False
+    if meta.get("published_at") != expected.get("published_at"):
+        return False
+    if str(meta.get("published_precision") or "") != str(expected.get("published_precision") or ""):
+        return False
+    if include_first_seen and int(meta.get("first_seen_at") or 0) != int(expected.get("first_seen_at") or 0):
+        return False
+    return True
+
+
+def _metadata_is_durable(cfg, link, source, expected):
     from db import database as DB
 
     try:
         meta = DB.get_publication_metadata_for_source(link, source.listing_url)
     except Exception:
         return False
-    if not isinstance(meta, dict):
+    if not _metadata_matches_expected(meta, expected):
         return False
-    precision = str(meta.get("published_precision") or "")
-    published = meta.get("published_at")
-    if precision == "day":
-        source_date = str(meta.get("source_date") or "")
-        return (
-            published is None
-            and isinstance(meta.get("first_seen_at"), int)
-            and bool(source_date)
-        )
-    if precision == "datetime":
-        return isinstance(published, int) and published > 0
-    return bool(meta.get("first_seen_at"))
+    try:
+        sources = DB.get_article_sources(link)
+    except Exception:
+        return False
+    for row in sources or ():
+        if str((row or {}).get("feed_url") or "") != source.listing_url:
+            continue
+        try:
+            seen = int((row or {}).get("first_seen_at") or 0)
+        except (TypeError, ValueError):
+            return False
+        return seen == int(expected.get("first_seen_at") or 0)
+    return False
 
 
 def _continuation_metadata_matches(payload: dict, expected: dict) -> bool:
@@ -1536,17 +1594,17 @@ def _continuation_metadata_matches(payload: dict, expected: dict) -> bool:
         return False
     for key in ("source_date", "published_precision", "first_seen_at", "published_at"):
         wanted = expected.get(key)
-        got = payload.get(key)
         if key == "source_date" and not wanted:
-            if got not in (None, ""):
+            if payload.get(key) not in (None, ""):
                 return False
             continue
-        if got != wanted:
+        if payload.get(key) != wanted:
             return False
     return True
 
 
-def _deferred_proof(cfg: dict, link: str, expected: dict) -> bool:
+def _deferred_proof(cfg, link, source, expected):
+    from db import database as DB
     from services import natural_score_continuations as store
 
     strategy = str(cfg.get("scoring_strategy_version") or "")
@@ -1557,39 +1615,199 @@ def _deferred_proof(cfg: dict, link: str, expected: dict) -> bool:
             data = record.data
             if data.get("state") not in store.ACTIVE_STATES:
                 return False
-            if not _continuation_metadata_matches(data.get("payload"), expected):
+            payload = data.get("payload")
+            if not isinstance(payload, dict):
                 return False
+            canonical = DB.canonical_feed_url(cfg, source.listing_url)
+            if str(payload.get("feed_url") or "") not in {source.listing_url, canonical}:
+                return False
+            if str(payload.get("link") or "") != link:
+                return False
+            if str(payload.get("title") or "").strip() != str(expected.get("title") or "").strip():
+                return False
+            if not _continuation_metadata_matches(payload, expected):
+                return False
+            try:
+                existing = DB.get_publication_metadata_for_source(
+                    link, source.listing_url,
+                )
+            except Exception:
+                existing = None
+            if isinstance(existing, dict) and not _metadata_matches_expected(
+                existing, expected,
+            ):
+                return False
+            try:
+                relations = DB.get_article_sources(link)
+            except Exception:
+                relations = []
+            for row in relations or ():
+                if str((row or {}).get("feed_url") or "") == source.listing_url:
+                    if int((row or {}).get("first_seen_at") or 0) != int(
+                        expected.get("first_seen_at") or 0
+                    ):
+                        return False
             record.confirm()
             return True
     except Exception:
         return False
 
 
-def _link_durable_proof(
-    cfg: dict, link: str, source: SourceConfig, expected: dict,
-) -> str:
+def _valid_score_value(score):
+    return (
+        type(score) in (int, float) and 0.0 <= float(score) <= 10.0
+    )
+
+
+def _score_path_class(cfg, source, path, score, *, similarity_copy=False):
+    from db import database as DB
+    from scoring_provenance import (
+        NON_SUBSTANTIVE_SCORE_PATHS, RECOGNIZED_SCORE_PATHS, normalize_score_path,
+    )
+
+    normalized = normalize_score_path(path)
+    if normalized not in RECOGNIZED_SCORE_PATHS:
+        return ""
+    if normalized == "similarity" or similarity_copy:
+        return "filtered" if _valid_score_value(score) else ""
+    if normalized in NON_SUBSTANTIVE_SCORE_PATHS or normalized in {
+        "parse_error", "quality_quarantine",
+    }:
+        return "filtered"
+    if not _valid_score_value(score):
+        return ""
+    try:
+        threshold = float(DB.get_feed_thresholds(cfg, source.listing_url)["pass"])
+    except Exception:
+        return ""
+    return "filtered" if float(score) < threshold else "scored"
+
+
+def _verdict_class(cfg, source, verdict):
+    if not isinstance(verdict, dict):
+        return ""
+    if str(verdict.get("title_status") or "") != "unique":
+        return ""
+    if not str(verdict.get("raw_title") or "").strip():
+        return ""
+    return _score_path_class(
+        cfg, source, verdict.get("score_path"), verdict.get("score"),
+        similarity_copy=bool(verdict.get("is_similarity_copy")),
+    )
+
+
+def _terminal_proof(cfg, link, source, expected):
     from db import database as DB
 
     strategy = str(cfg.get("scoring_strategy_version") or "")
-    scored = False
+    try:
+        decision = DB.get_terminal_decision(link, strategy, source.listing_url)
+    except Exception:
+        decision = None
+    if decision is None:
+        return None
+    if str(decision.get("terminal_reason") or "") not in {
+        "blacklist", "filtered", "similarity",
+    }:
+        return "unknown"
+    if str(decision.get("raw_title") or "").strip() != str(
+        expected.get("title") or ""
+    ).strip():
+        return "unknown"
+    if not _metadata_matches_expected(decision, expected):
+        return "unknown"
+    if not _metadata_is_durable(cfg, link, source, expected):
+        return "unknown"
+    return "filtered"
+
+
+def _link_durable_proof(cfg, link, source, expected):
+    from db import database as DB
+
+    terminal = _terminal_proof(cfg, link, source, expected)
+    if terminal is not None:
+        return terminal
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    try:
+        verdict = DB.get_latest_signal_verdict(link, strategy)
+    except Exception:
+        return "unknown"
+    if verdict is not None:
+        classification = _verdict_class(cfg, source, verdict)
+        if not classification:
+            return "unknown"
+        if not _metadata_is_durable(cfg, link, source, expected):
+            return "unknown"
+        return classification
     try:
         cached = DB.get_cached_entry(link)
-        if (cached is not None and len(cached) > 7
-                and str(cached[7] or "") == strategy):
-            scored = True
     except Exception:
-        pass
-    if not scored:
-        try:
-            if DB.get_latest_signal_verdict(link, strategy) is not None:
-                scored = True
-        except Exception:
-            pass
-    if scored:
-        return "scored" if _metadata_is_durable(cfg, link, source) else "unknown"
-    if _deferred_proof(cfg, link, expected):
+        return "unknown"
+    if cached is not None and len(cached) > 8 and str(cached[7] or "") == strategy:
+        title = str(cached[0] or "").strip()
+        raw_title = str(cached[1] or "").strip()
+        if title and raw_title:
+            classification = _score_path_class(
+                cfg, source, cached[8], cached[2],
+            )
+            if classification:
+                if not _metadata_is_durable(cfg, link, source, expected):
+                    return "unknown"
+                return classification
+    if _deferred_proof(cfg, link, source, expected):
         return "deferred"
     return "unknown"
+
+
+def _classify_batch_links(cfg, links, source, expected, processing_stats):
+    outcomes = {}
+    if isinstance(processing_stats, dict):
+        raw = processing_stats.get("link_outcomes")
+        if isinstance(raw, dict):
+            outcomes = raw
+    proofs = {}
+    for link in links:
+        value = _link_durable_proof(
+            cfg, link, source, expected.get(link, {}),
+        )
+        if value == "unknown" and str(outcomes.get(link) or "") == "unadmitted":
+            value = "unadmitted"
+        proofs[link] = value
+    return proofs
+
+
+def _mark_needs_review_tx(
+    conn, source_name, batch_id, links, proofs, now_utc, *, attempts, summary,
+):
+    durable = {"scored", "filtered", "deferred"}
+    unresolved = []
+    for link in links:
+        value = proofs[link]
+        if value in durable:
+            conn.execute(
+                "UPDATE items SET state='delivered', pending_order=NULL "
+                "WHERE source=? AND link=? AND state='pending'",
+                (source_name, link),
+            )
+        else:
+            unresolved.append(link)
+            conn.execute(
+                "UPDATE items SET state='unresolved', pending_order=NULL, "
+                "held_reason=? WHERE source=? AND link=? AND state='pending'",
+                (
+                    "confirmation_unadmitted" if value == "unadmitted"
+                    else "confirmation_unknown",
+                    source_name, link,
+                ),
+            )
+    evidence = dict(summary)
+    evidence["needs_review"] = True
+    evidence["unresolved_links"] = unresolved
+    conn.execute(
+        "UPDATE batches SET status='needs_review', attempts=?, last_audit=? "
+        "WHERE batch_id=? AND source=? AND status='open'",
+        (attempts, json.dumps(evidence, sort_keys=True), batch_id, source_name),
+    )
 
 
 def verify_worker_batch(
@@ -1626,75 +1844,117 @@ def verify_worker_batch(
                 if (not digest or hashlib.sha256(payload).hexdigest() != digest
                         or payload != expected):
                     raise ProbeError("state file invalid")
-                expected_meta = _handoff_metadata(conn, source.name, links)
-                proofs = {
-                    link: _link_durable_proof(
-                        cfg, link, source, expected_meta.get(link, {})
-                    )
-                    for link in links
-                }
+                expected_meta = _batch_expected(conn, source.name, links)
+                proofs = _classify_batch_links(
+                    cfg, links, source, expected_meta, processing_stats,
+                )
                 scored = sum(1 for value in proofs.values() if value == "scored")
+                filtered = sum(1 for value in proofs.values() if value == "filtered")
                 deferred = sum(1 for value in proofs.values() if value == "deferred")
                 unknown_links = tuple(
                     link for link, value in proofs.items() if value == "unknown"
                 )
-                unadmitted_count = 0
-                if unknown_links and isinstance(processing_stats, dict):
-                    unadmitted_count = min(
-                        len(unknown_links),
-                        max(0, int(processing_stats.get("score_deferred_unadmitted", 0) or 0)),
-                    )
-                statuses = []
-                remaining_unadmitted = unadmitted_count
-                for link in links:
-                    value = proofs[link]
-                    if value == "unknown" and remaining_unadmitted > 0:
-                        value = "unadmitted"
-                        remaining_unadmitted -= 1
-                    statuses.append((link, value))
+                unadmitted_links = tuple(
+                    link for link, value in proofs.items() if value == "unadmitted"
+                )
+                unadmitted_count = len(unadmitted_links)
+                statuses = tuple(proofs.items())
+                base_audit = {
+                    "source": source.name, "batch_id": batch_id,
+                    "endpoint": source.listing_url, "rss_sha256": digest,
+                    "total": count, "scored": scored, "deferred": deferred,
+                    "unknown": len(unknown_links), "unknown_links": unknown_links,
+                }
                 if status == "delivered":
-                    audit = BatchAudit(
-                        source=source.name, batch_id=batch_id,
-                        endpoint=source.listing_url, rss_sha256=digest,
-                        total=count, scored=scored, deferred=deferred,
-                        unknown=0, unknown_links=(), confirmed=True,
-                        already_confirmed=True, attempts=int(attempts or 0),
+                    return BatchAudit(
+                        **base_audit, confirmed=True, already_confirmed=True,
+                        attempts=int(attempts or 0),
                         pending_after=_pending_count_conn(conn, source.name),
-                        unadmitted=0, statuses=tuple(statuses),
+                        unadmitted=unadmitted_count, statuses=statuses,
+                        filtered=filtered, unadmitted_links=unadmitted_links,
                     )
-                    return audit
                 attempts = int(attempts or 0) + 1
                 summary = {
-                    "total": count, "scored": scored, "deferred": deferred,
-                    "unadmitted": unadmitted_count,
+                    "total": count, "scored": scored, "filtered": filtered,
+                    "deferred": deferred, "unadmitted": unadmitted_count,
                     "unknown": len(unknown_links),
                 }
-                if confirm and not unknown_links:
+                needs_review = False
+                if confirm and not unknown_links and not unadmitted_links:
                     _confirm_open_batch_tx(
                         conn, source.name, batch_id, links, now_utc,
                         attempts=attempts, summary=summary,
                     )
                     confirmed = True
                 else:
-                    conn.execute(
-                        "UPDATE batches SET attempts=?, last_audit=? "
-                        "WHERE batch_id=? AND source=? AND status='open'",
-                        (
-                            attempts, json.dumps(summary, sort_keys=True),
-                            batch_id, source.name,
-                        ),
-                    )
                     confirmed = False
+                    if attempts >= MAX_OPEN_BATCH_AUDITS:
+                        needs_review = True
+                        _mark_needs_review_tx(
+                            conn, source.name, batch_id, links, proofs, now_utc,
+                            attempts=attempts, summary=summary,
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE batches SET attempts=?, last_audit=? "
+                            "WHERE batch_id=? AND source=? AND status='open'",
+                            (
+                                attempts, json.dumps(summary, sort_keys=True),
+                                batch_id, source.name,
+                            ),
+                        )
                 return BatchAudit(
-                    source=source.name, batch_id=batch_id,
-                    endpoint=source.listing_url, rss_sha256=digest,
-                    total=count, scored=scored, deferred=deferred,
-                    unknown=len(unknown_links), unknown_links=unknown_links,
-                    confirmed=confirmed, already_confirmed=False,
+                    **base_audit, confirmed=confirmed, already_confirmed=False,
                     attempts=attempts,
                     pending_after=_pending_count_conn(conn, source.name),
-                    unadmitted=unadmitted_count, statuses=tuple(statuses),
+                    unadmitted=unadmitted_count, statuses=statuses,
+                    filtered=filtered, unadmitted_links=unadmitted_links,
+                    needs_review=needs_review,
                 )
+        finally:
+            store.close()
+
+
+def requeue_unresolved(
+    source: SourceConfig, *, state_path, links=None, now: datetime | None = None,
+) -> tuple[str, ...]:
+    """Explicit repair entry: move unresolved items back to pending order."""
+    _require_now(now or datetime.now(timezone.utc))
+    wanted = None if links is None else {str(link) for link in links}
+    with _state_lock(state_path):
+        store = StateStore(state_path)
+        try:
+            with store.transaction() as conn:
+                state = _source_state(
+                    conn, source.name, create=False,
+                    listing_url=source.listing_url,
+                )
+                if state is None:
+                    return ()
+                rows = conn.execute(
+                    "SELECT link FROM items WHERE source=? AND state='unresolved' "
+                    "ORDER BY link",
+                    (source.name,),
+                ).fetchall()
+                selected = [
+                    row[0] for row in rows
+                    if wanted is None or row[0] in wanted
+                ]
+                sequence = state["next_pending_seq"]
+                for link in selected:
+                    sequence += 1
+                    conn.execute(
+                        "UPDATE items SET state='pending', held_reason='', "
+                        "pending_order=? WHERE source=? AND link=? "
+                        "AND state='unresolved'",
+                        (sequence, source.name, link),
+                    )
+                if selected:
+                    conn.execute(
+                        "UPDATE source_state SET next_pending_seq=? WHERE source=?",
+                        (sequence, source.name),
+                    )
+                return tuple(selected)
         finally:
             store.close()
 
@@ -1730,12 +1990,6 @@ def _confirm_open_batch_tx(
         )
         if cursor.rowcount != 1:
             raise ProbeError("state file invalid")
-    conn.execute(
-        "UPDATE source_state SET last_success_at=? WHERE source=?",
-        (now_utc.isoformat(), source),
-    )
-
-
 def record_worker_round_outcome(
     source: SourceConfig, status: str, *, state_path, now: datetime,
     random_source=None, policy: RateLimitPolicy | None = None,

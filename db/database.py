@@ -34,6 +34,7 @@ from db.article_queries import (
     get_publication_metadata,
     get_publication_metadata_by_links,
     get_publication_metadata_for_source,
+    get_terminal_decision,
 )
 from db.event_queries import (
     get_event_identity_for_link,
@@ -563,6 +564,7 @@ def init_db() -> None:
             _init_news_cache(cursor)
             _init_article_sources(cursor)
             _init_publication_metadata(cursor)
+            _init_terminal_decisions(cursor)
             _run_migrations(conn, cursor)
             init_event_core_schema(conn)
             init_event_report_indexes(conn)
@@ -882,6 +884,29 @@ def _init_publication_metadata(cursor) -> None:
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_article_publication_metadata_link "
         "ON article_publication_metadata(link)"
+    )
+
+
+def _init_terminal_decisions(cursor) -> None:
+    """Durable legal-filter terminal decisions for link-level confirmation."""
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS article_terminal_decisions (
+            link TEXT NOT NULL,
+            strategy_version TEXT NOT NULL,
+            feed_url TEXT NOT NULL,
+            terminal_reason TEXT NOT NULL,
+            raw_title TEXT NOT NULL,
+            source_date TEXT NOT NULL DEFAULT '',
+            first_seen_at INTEGER NOT NULL,
+            published_at INTEGER,
+            published_precision TEXT NOT NULL DEFAULT 'unknown',
+            decided_at INTEGER NOT NULL,
+            PRIMARY KEY (link, strategy_version, feed_url)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_article_terminal_decisions_link "
+        "ON article_terminal_decisions(link, strategy_version)"
     )
 
 
@@ -4840,6 +4865,112 @@ def upsert_publication_metadata(
                 raise
 
 
+def _record_article_observation_tx(
+    conn, link: str, feed_url: str, meta: Optional[Dict[str, Any]],
+    first_seen_at: Optional[int], observed_at: int,
+) -> Dict[str, Any]:
+    link = str(link or "").strip()
+    feed_url = str(feed_url or "").strip()
+    if not link or not feed_url:
+        raise ValueError("article observation requires link and feed_url")
+    normalized = _normalize_publication_metadata(meta)
+    seen = int(first_seen_at) if first_seen_at else (normalized or {}).get("first_seen_at")
+    if seen is None or int(seen) <= 0:
+        seen = int(observed_at)
+    seen = int(seen)
+    conn.execute(
+        "INSERT INTO article_sources (link, feed_url, first_seen_at, last_seen_at) "
+        "VALUES (?, ?, ?, ?) ON CONFLICT(link, feed_url) DO UPDATE SET "
+        "first_seen_at = MIN(article_sources.first_seen_at, excluded.first_seen_at), "
+        "last_seen_at = MAX(article_sources.last_seen_at, excluded.last_seen_at)",
+        (link, feed_url, seen, int(observed_at)),
+    )
+    if normalized is not None:
+        if normalized["first_seen_at"] is None:
+            normalized = dict(normalized, first_seen_at=seen)
+        _upsert_publication_metadata(conn, link, feed_url, normalized, int(observed_at))
+    return normalized or {}
+
+
+def record_article_observation(
+    link: str,
+    feed_url: str,
+    *,
+    publication_metadata: Optional[Dict[str, Any]] = None,
+    first_seen_at: Optional[int] = None,
+    observed_at: Optional[int] = None,
+) -> None:
+    """Persist source relation and publication metadata without touching scores."""
+    stamp = int(time.time()) if observed_at is None else int(observed_at)
+    with db_lock:
+        with get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _record_article_observation_tx(
+                    conn, link, feed_url, publication_metadata, first_seen_at, stamp,
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+
+def record_terminal_decision(
+    link: str,
+    feed_url: str,
+    strategy_version: str,
+    reason: str,
+    raw_title: str,
+    *,
+    publication_metadata: Optional[Dict[str, Any]] = None,
+    first_seen_at: Optional[int] = None,
+    decided_at: Optional[int] = None,
+) -> None:
+    """Persist one durable legal-filter terminal decision and its observation."""
+    link = str(link or "").strip()
+    feed_url = str(feed_url or "").strip()
+    strategy = str(strategy_version or "").strip()
+    reason = str(reason or "").strip()
+    title = str(raw_title or "").strip()
+    if not link or not feed_url or not strategy or not reason or not title:
+        raise ValueError("terminal decision requires identity and reason")
+    stamp = int(decided_at if decided_at is not None else time.time())
+    normalized = _normalize_publication_metadata(publication_metadata)
+    seen = first_seen_at or (normalized or {}).get("first_seen_at") or stamp
+    seen = int(seen)
+    source_date = (normalized or {}).get("source_date", "")
+    published = (normalized or {}).get("published_at")
+    precision = (normalized or {}).get("published_precision", "unknown")
+    with db_lock:
+        with get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _record_article_observation_tx(
+                    conn, link, feed_url, normalized, seen, stamp,
+                )
+                conn.execute(
+                    "INSERT INTO article_terminal_decisions(link, strategy_version, "
+                    "feed_url, terminal_reason, raw_title, source_date, first_seen_at, "
+                    "published_at, published_precision, decided_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(link, strategy_version, feed_url) DO UPDATE SET "
+                    "terminal_reason=excluded.terminal_reason, raw_title=excluded.raw_title, "
+                    "source_date=excluded.source_date, "
+                    "first_seen_at=MIN(article_terminal_decisions.first_seen_at, excluded.first_seen_at), "
+                    "published_at=excluded.published_at, "
+                    "published_precision=excluded.published_precision, "
+                    "decided_at=excluded.decided_at",
+                    (
+                        link, strategy, feed_url, reason, title, source_date,
+                        seen, published, precision, stamp,
+                    ),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+
 def _persist_cache_publication_metadata(
     conn, link, feed_url, publication_metadata, observed_at,
 ) -> None:
@@ -5898,7 +6029,10 @@ class DB:
     get_publication_metadata = staticmethod(get_publication_metadata)
     get_publication_metadata_by_links = staticmethod(get_publication_metadata_by_links)
     get_publication_metadata_for_source = staticmethod(get_publication_metadata_for_source)
+    get_terminal_decision = staticmethod(get_terminal_decision)
     upsert_publication_metadata = staticmethod(upsert_publication_metadata)
+    record_article_observation = staticmethod(record_article_observation)
+    record_terminal_decision = staticmethod(record_terminal_decision)
     get_latest_signal_score_path = staticmethod(get_latest_signal_score_path)
     get_latest_signal_score = staticmethod(get_latest_signal_score)
     get_latest_signal_verdict = staticmethod(get_latest_signal_verdict)

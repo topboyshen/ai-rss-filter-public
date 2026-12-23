@@ -203,6 +203,38 @@ def _scrapling_result_xml(passed, name, url, cfg):
     )
 
 
+def _cached_xml_entries(xml):
+    if not xml:
+        return []
+    try:
+        import feedparser
+        parsed = feedparser.parse(xml)
+        if getattr(parsed, "bozo", False):
+            return []
+        entries = []
+        for entry in parsed.entries:
+            link = str(entry.get("link") or "").strip()
+            if not link:
+                continue
+            entries.append(FeedEntry(
+                str(entry.get("title") or "未命名情报"), link,
+                str(entry.get("summary") or ""),
+                published_parsed=entry.get("published_parsed") or entry.get("updated_parsed"),
+            ))
+        return entries
+    except Exception:
+        return []
+
+
+def _merged_scrapling_result_xml(cached_xml, passed, name, url, cfg):
+    by_link = {}
+    for entry in _cached_xml_entries(cached_xml):
+        by_link[entry.link] = entry
+    for entry in passed:
+        by_link[entry.link] = entry
+    return _scrapling_result_xml(list(by_link.values()), name, url, cfg)
+
+
 def _enrich_scrapling_publication_metadata(passed, cfg):
     links = [str(getattr(entry, "link", "") or "") for entry in passed]
     try:
@@ -244,13 +276,9 @@ def _scrapling_window_entries(cfg, url):
     )
     if not rows:
         return [], set()
-    meta_map = {}
-    try:
-        meta_map = DB.get_publication_metadata_by_links(
-            [row[0] for row in rows]
-        ) or {}
-    except Exception:
-        meta_map = {}
+    meta_map = DB.get_publication_metadata_by_links(
+        [row[0] for row in rows], feed_urls=[url],
+    ) or {}
     entries = []
     for row in rows:
         link, title, raw_title, score, _tag, _logic, summary, created_at = row[:8]
@@ -261,7 +289,7 @@ def _scrapling_window_entries(cfg, url):
         elif precision == "datetime" and isinstance(meta.get("published_at"), int):
             published = time.gmtime(meta["published_at"])
         else:
-            published = time.gmtime(created_at) if created_at else None
+            published = None
         display_title = format_article_display_title(title, raw_title)
         entries.append(FeedEntry(
             display_title, link, summary or "", published_parsed=published,
@@ -328,6 +356,9 @@ def _scrapling_non_handoff_result(
     if status in {"baseline", "unchanged", "held"}:
         stats["total"] = int(outcome.matched or 0)
         stats["source_entries"] = int(outcome.matched or 0)
+        stats["scrapling_collection_performed"] = 1
+        stats["scrapling_delivery_only"] = 0
+        stats["scrapling_unconfirmed"] = 0
         stats["scrapling_held_historical"] = int(outcome.held_historical or 0)
         stats["scrapling_held_missing"] = int(outcome.held_missing or 0)
         stats["scrapling_held_invalid"] = int(outcome.held_invalid or 0)
@@ -349,6 +380,10 @@ def _scrapling_non_handoff_result(
 def _deliver_scrapling_handoff(
     cfg, name, url, source, state_path, stats, handoff, feed_start,
 ):
+    collected = bool(getattr(handoff, "from_fetch", False))
+    stats["scrapling_collection_performed"] = int(collected)
+    stats["scrapling_delivery_only"] = int(not collected)
+    stats["scrapling_unconfirmed"] = 0
     prompt = resolve_prompt(url, cfg)[1]
     try:
         passed, pstats, perror, _title = process_feed(
@@ -361,14 +396,19 @@ def _deliver_scrapling_handoff(
         logger.exception("[Refresh] Scrapling processing failed [%s]", name)
         stats.update({"total": len(handoff.links), "entry_errors": len(handoff.links)})
         error = f"scrapling processing failed: {type(exc).__name__}"
-        _record_scrapling_health(
-            url, name, (time.time() - feed_start) * 1000,
-            False, len(handoff.links), 0, error,
-        )
+        stats["scrapling_unconfirmed"] = 1
+        if collected:
+            _record_scrapling_health(
+                url, name, (time.time() - feed_start) * 1000,
+                False, len(handoff.links), 0, error,
+            )
         return stats, error, None
     stats = dict(pstats or stats)
     stats.setdefault("total", len(handoff.links))
     stats["scrapling_batch_id"] = handoff.batch_id
+    stats["scrapling_collection_performed"] = int(collected)
+    stats["scrapling_delivery_only"] = int(not collected)
+    stats["scrapling_unconfirmed"] = 0
     verify_error = None
     try:
         audit = scrapling.verify_worker_batch(
@@ -384,36 +424,49 @@ def _deliver_scrapling_handoff(
         verify_error = "scrapling verification unavailable"
     duration_ms = (time.time() - feed_start) * 1000
     if audit is None:
-        _record_scrapling_health(
-            url, name, duration_ms, False, stats["total"], 0, verify_error,
-        )
+        stats["scrapling_unconfirmed"] = 1
+        if collected:
+            _record_scrapling_health(
+                url, name, duration_ms, False, stats["total"], 0, verify_error,
+            )
         return stats, verify_error, None
     if not audit.confirmed:
         reason = (
             f"scrapling unconfirmed: scored={audit.scored} "
-            f"deferred={audit.deferred} unadmitted={audit.unadmitted} "
-            f"unknown={audit.unknown}"
+            f"filtered={audit.filtered} deferred={audit.deferred} "
+            f"unadmitted={audit.unadmitted} unknown={audit.unknown}"
         )
         stats["scrapling_unconfirmed"] = 1
-        _record_scrapling_health(
-            url, name, duration_ms, False, stats["total"], 0, reason,
-        )
+        if collected:
+            _record_scrapling_health(
+                url, name, duration_ms, False, stats["total"], 0, reason,
+            )
         if perror:
             return stats, perror, reason
         return stats, None, reason
-    try:
-        scrapling.record_worker_round_outcome(
-            source, "delta", state_path=state_path, now=_scrapling_now(),
-        )
-    except Exception:
-        logger.warning("[Refresh] Scrapling outcome update failed [%s]", name)
+    if collected:
+        try:
+            scrapling.record_worker_round_outcome(
+                source, "delta", state_path=state_path, now=_scrapling_now(),
+            )
+        except Exception:
+            logger.warning("[Refresh] Scrapling outcome update failed [%s]", name)
     incomplete = _incomplete_feed_reason(stats)
     if perror and not incomplete:
         incomplete = perror
     if not perror and not incomplete:
-        _enrich_scrapling_publication_metadata(passed, cfg)
         cache_url = _scrapling_cache_url(cfg, url)
-        xml = _scrapling_result_xml(passed, name, url, cfg)
+        if passed:
+            cached_xml = None
+            try:
+                cached_xml = get_cached(cache_url, cfg.get("cache_ttl", 600) or 600)
+            except Exception:
+                cached_xml = None
+            xml = _merged_scrapling_result_xml(
+                cached_xml, passed, name, url, cfg,
+            )
+        else:
+            xml = _scrapling_empty_xml(name, url, cfg)
         _write_scrapling_cache(cache_url, xml, name)
     health_error = None
     health_success = True
@@ -425,20 +478,22 @@ def _deliver_scrapling_handoff(
         health_error = incomplete or "scrapling processing incomplete"
     elif incomplete:
         health_error = incomplete
-    _record_scrapling_health(
-        url, name, duration_ms, health_success,
-        stats.get("total", 0), stats.get("passed", 0), health_error,
-    )
+    if collected:
+        _record_scrapling_health(
+            url, name, duration_ms, health_success,
+            stats.get("total", 0), stats.get("passed", 0), health_error,
+        )
     logger.info(
-        "[Refresh] Scrapling %s done in %.1fs | batch=%s total=%d passed=%d "
-        "deferred=%d unadmitted=%d unknown=%d error=%s",
-        name, time.time() - feed_start, handoff.batch_id,
+        "[Refresh] Scrapling %s done in %.1fs | batch=%s collection=%s "
+        "total=%d passed=%d scored=%d filtered=%d deferred=%d unadmitted=%d "
+        "unknown=%d error=%s",
+        name, time.time() - feed_start, handoff.batch_id, collected,
         stats.get("total", 0), stats.get("passed", 0),
-        audit.deferred, audit.unadmitted, audit.unknown,
+        audit.scored, audit.filtered, audit.deferred,
+        audit.unadmitted, audit.unknown,
         perror or incomplete or "None",
     )
     return stats, perror, incomplete
-
 
 def _refresh_scrapling_feed(feed, cfg, name):
     feed_start = time.time()
@@ -533,7 +588,9 @@ def _refresh_status(enabled, succeeded, partial, continuations):
 
 def _collection_complete(status, result, cfg):
     """A full source round, including bounded sampling, advances freshness."""
-    if result.get("scrapling_skipped_sources", 0):
+    if (result.get("scrapling_skipped_sources", 0)
+            or result.get("scrapling_delivery_only", 0)
+            or result.get("scrapling_unconfirmed", 0)):
         return False
     return status == "success" or (
         status == "partial"
@@ -576,14 +633,15 @@ def _execute_feed_refresh():
     started_at = int(time.time())
     refresh_id = uuid.uuid4().hex
     tracker = overflow_reconciliation.safe_start(str(cfg.get("scoring_strategy_version") or ""))
-    succeeded_sources = partial_sources = source_unrecognized = source_invalid = 0
-    scrapling_skipped_sources = 0
+    succeeded_sources = partial_sources = source_unrecognized = source_invalid = scrapling_skipped_sources = 0
     source_entries = usable_entries = score_deferred = score_terminal_unscored = 0
     totals = dict.fromkeys((
         "entry_errors", "score_deferred_unadmitted", "rss_overflow_seen",
         "rss_overflow_unique_entries", "rss_overflow_duplicate_entries",
         "rss_overflow_admitted_pending", "missing_cached_verdict",
         "head_entries", "rss_overflow_pending", "rss_overflow_unadmitted",
+        "scrapling_collection_performed", "scrapling_delivery_only",
+        "scrapling_unconfirmed",
     ), 0)
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
@@ -622,7 +680,6 @@ def _execute_feed_refresh():
         _record_remaining(cfg, continuations)
 
         _flush_refresh_stats()
-
         enabled_sources = len(enabled_feeds)
         failed_sources = enabled_sources - succeeded_sources - partial_sources
         status = _refresh_status(enabled_sources, succeeded_sources, partial_sources, continuations)

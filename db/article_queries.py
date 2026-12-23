@@ -100,21 +100,38 @@ def get_publication_metadata(link: str) -> Optional[Dict[str, Any]]:
     return _best_publication_row([_publication_row_dict(row) for row in rows])
 
 
-def get_publication_metadata_by_links(links: List[str]) -> Dict[str, Dict[str, Any]]:
-    """Resolve publication precision for a bounded batch of article links."""
+def get_publication_metadata_by_links(
+    links: List[str], feed_urls: Optional[List[str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Resolve publication precision for a bounded batch of article links.
+
+    When ``feed_urls`` is supplied, only observations from that exact source
+    set are considered. ``None`` means aggregate across all observed sources.
+    """
     uniq = [str(link or "").strip() for link in dict.fromkeys(links or [])]
     uniq = [link for link in uniq if link][:300]
     if not uniq:
         return {}
+    sources = None
+    if feed_urls is not None:
+        sources = [str(url or "").strip() for url in dict.fromkeys(feed_urls or [])]
+        sources = [url for url in sources if url][:64]
+        if not sources:
+            return {}
     placeholders = ",".join("?" for _ in uniq)
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     with locked_read_connection() as conn:
-        rows = conn.execute(
+        sql = (
             "SELECT link, feed_url, source_date, first_seen_at, published_at, "
             "published_precision FROM article_publication_metadata "
-            f"WHERE link IN ({placeholders})",
-            uniq,
-        ).fetchall()
+            f"WHERE link IN ({placeholders})"
+        )
+        params: List[Any] = list(uniq)
+        if sources is not None:
+            source_marks = ",".join("?" for _ in sources)
+            sql += f" AND feed_url IN ({source_marks})"
+            params.extend(sources)
+        rows = conn.execute(sql, params).fetchall()
     for row in rows:
         item = _publication_row_dict(row)
         grouped.setdefault(item["link"], []).append(item)
@@ -124,6 +141,39 @@ def get_publication_metadata_by_links(links: List[str]) -> Dict[str, Dict[str, A
         if best is not None:
             result[link] = best
     return result
+
+
+def get_terminal_decision(
+    link: str, strategy_version: str, feed_url: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read one durable legal-filter terminal decision for a link."""
+    normalized = str(link or "").strip()
+    strategy = str(strategy_version or "").strip()
+    if not normalized or not strategy:
+        return None
+    sql = (
+        "SELECT link, feed_url, strategy_version, terminal_reason, raw_title, "
+        "source_date, first_seen_at, published_at, published_precision, decided_at "
+        "FROM article_terminal_decisions WHERE link = ? AND strategy_version = ?"
+    )
+    params: List[Any] = [normalized, strategy]
+    if feed_url is not None:
+        sql += " AND feed_url = ?"
+        params.append(str(feed_url or "").strip())
+    sql += " ORDER BY decided_at DESC, feed_url ASC LIMIT 1"
+    with locked_read_connection() as conn:
+        row = conn.execute(sql, params).fetchone()
+    if not row:
+        return None
+    return {
+        "link": str(row[0] or ""), "feed_url": str(row[1] or ""),
+        "strategy_version": str(row[2] or ""),
+        "terminal_reason": str(row[3] or ""), "raw_title": str(row[4] or ""),
+        "source_date": str(row[5] or ""), "first_seen_at": int(row[6] or 0),
+        "published_at": int(row[7]) if row[7] is not None else None,
+        "published_precision": _publication_precision(row[8]),
+        "decided_at": int(row[9] or 0),
+    }
 
 
 def get_cached_entry(link: str) -> Optional[Tuple]:

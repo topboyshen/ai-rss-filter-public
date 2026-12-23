@@ -796,6 +796,31 @@ def _attach_publication_metadata(entry, meta: dict) -> None:
             pass
 
 
+def _record_terminal_decision(entry, cfg, feed_url, reason, raw_title) -> None:
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    if not strategy:
+        return
+    DB.record_terminal_decision(
+        entry.link,
+        feed_url,
+        strategy,
+        str(reason),
+        str(raw_title),
+        publication_metadata=_publication_metadata_for_entry(entry, cfg),
+        first_seen_at=_entry_first_seen(entry),
+        decided_at=int(time.time()),
+    )
+
+
+def _record_reused_observation(ctx) -> None:
+    DB.record_article_observation(
+        ctx.entry.link,
+        ctx.feed_url,
+        publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
+        first_seen_at=_entry_first_seen(ctx.entry),
+    )
+
+
 def _copy_publication_metadata(source, target) -> None:
     """Carry explicit precision fields to a frozen/reused entry."""
     meta = {
@@ -1185,9 +1210,10 @@ def _refresh_cached_entry_origin(
             if selection_upgrade is not None:
                 raise
     try:
-        DB.upsert_publication_metadata(
+        DB.record_article_observation(
             entry.link, feed_url,
             publication_metadata=_publication_metadata_for_entry(entry, cfg),
+            first_seen_at=_entry_first_seen(entry),
         )
     except Exception:
         # Worker batch confirmation separately audits metadata durability.
@@ -1432,26 +1458,31 @@ def _ledger_verdict_outcome(ctx, verdict):
     path = normalize_score_path(verdict.get("score_path"))
     if path not in RECOGNIZED_SCORE_PATHS:
         return None, "missing_cached_verdict"
+    raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
+    title_status = str(verdict.get("title_status") or "")
+    if title_status != "unique" or not raw_title:
+        return None, "missing_cached_verdict"
     if path == "similarity" or bool(verdict.get("is_similarity_copy")):
+        _record_reused_observation(ctx)
         return None, "similarity"
     if path in NON_SUBSTANTIVE_SCORE_PATHS or path in {
         "parse_error", "quality_quarantine",
     }:
+        _record_reused_observation(ctx)
         return None, "filtered"
     if type(score) not in (int, float) or not 0 <= score <= 10:
         # Keep an unreadable committed verdict visible in refresh metrics
         # without buying a second score for the same strategy identity.
         return None, "missing_cached_verdict"
     if score < ctx.pass_threshold:
+        _record_reused_observation(ctx)
         return None, "filtered"
-    raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
-    if not raw_title:
-        return None, "missing_cached_verdict"
     direction = normalize_direction(verdict.get("direction"), text=raw_title)
     event_id = str(verdict.get("event_id") or "").strip()
     event_version = int(verdict.get("event_version") or 0)
     # RSS readers also use publisher summaries and dates. Never carry fields
     # from a later delivery over to a historical decision.
+    _record_reused_observation(ctx)
     frozen = feedparser.FeedParserDict(
         link=ctx.entry.link, title=f"[⭐{score} {direction_emoji(direction)}] {raw_title}",
         ai_summary="", _raw_title=raw_title,
@@ -2500,6 +2531,8 @@ def _process_entry_phases(
     feed_url = DB.canonical_feed_url(cfg, feed_url)
     raw_title, source_summary, reason = _normalize_entry_source(entry, cfg)
     if reason:
+        if reason == "blacklist":
+            _record_terminal_decision(entry, cfg, feed_url, reason, raw_title)
         natural_scoring.before_source_rejection()
         return None, reason
     ctx = _EntryContext(
@@ -2688,7 +2721,7 @@ def _new_feed_stats() -> dict:
         "rss_overflow_unique_entries": 0, "rss_overflow_duplicate_entries": 0,
         "rss_overflow_admitted_pending": 0,
         "source_unrecognized": 0, "source_invalid": 0,
-        "source_entries": 0, "usable_entries": 0,
+        "source_entries": 0, "usable_entries": 0, "link_outcomes": {},
     }
 
 
@@ -2855,6 +2888,7 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
     outcomes = _resolve_feed_overflow(tail, prompt, cfg, source, capture)
     for item in tail:
         result, reason = outcomes[item["link"]]
+        stats["link_outcomes"][str(item.get("link") or "")] = reason
         if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
             stats["rss_overflow_pending"] += 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
@@ -2904,8 +2938,29 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
 
 
 def _finish_head_deferral(cfg, link, target_url, stats):
-    if natural_scoring.record_head_unadmitted(cfg, link, DB.canonical_feed_url(cfg, target_url)):
+    unadmitted = natural_scoring.record_head_unadmitted(
+        cfg, link, DB.canonical_feed_url(cfg, target_url),
+    )
+    if unadmitted:
         stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
+    return unadmitted
+
+
+def _note_entry_error(stats, entry):
+    stats["entry_errors"] += 1
+    stats["link_outcomes"][str(entry.get("link") or "")] = "entry_error"
+
+
+def _record_feed_entry_result(
+    cfg, entry, reason, result_entry, stats, passed_entries, scores,
+    target_url, persist_deferred,
+):
+    _feed_result_stats(reason, result_entry, stats, passed_entries, scores)
+    outcome = reason
+    if reason == SCORE_DEFERRED_REASON and persist_deferred:
+        if _finish_head_deferral(cfg, entry["link"], target_url, stats):
+            outcome = "unadmitted"
+    stats["link_outcomes"][str(entry.get("link") or "")] = outcome
 
 
 def _feed_result_stats(reason, result_entry, stats, passed_entries, scores):
@@ -3104,6 +3159,7 @@ def process_feed(
     # articles, stage-2 review, summaries, and backend failover while excluding
     # local/runtime-cache paths. ContextVar isolation keeps parallel feeds apart.
     with capture_llm_calls() as llm_calls:
+        # Record per-link outcomes for durable handoff verification.
         for e in entries:
             try:
                 result_entry, reason = process_entry(
@@ -3113,19 +3169,18 @@ def process_feed(
                     notify_threshold=notify_threshold, similarity_identity=similarity_identity,
                 )
             except EventCoreConflictError as exc:
-                stats["entry_errors"] += 1
+                _note_entry_error(stats, e)
                 error_msg = type(exc).__name__
                 logger.warning("Frozen score-path conflict (%s)", error_msg)
                 continue
             except Exception as exc:
-                stats["entry_errors"] += 1
+                _note_entry_error(stats, e)
                 error_msg = f"{type(exc).__name__}: {exc}"[:160]
                 logger.exception("Entry processing failed")
                 continue
 
-            _feed_result_stats(reason, result_entry, stats, passed_entries, scores)
-            if reason == SCORE_DEFERRED_REASON and persist_deferred:
-                _finish_head_deferral(cfg, e["link"], target_url, stats)
+            _record_feed_entry_result(cfg, e, reason, result_entry, stats,
+                                      passed_entries, scores, target_url, persist_deferred)
     stats["api_calls"] = llm_calls.total
     _record_feed_overflow(
         tail, prompt_text, cfg, target_url, stats, passed_entries, scores, capture=persist_deferred,

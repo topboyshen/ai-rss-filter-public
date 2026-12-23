@@ -365,8 +365,14 @@ def _strategy_code_fingerprint() -> str:
     # Phase 1C adds durable Scrapling worker handoff, read-side publication
     # precision metadata and natural continuation metadata fields. Those paths
     # never alter prompts, thresholds, normalization, scoring or outputs for
-    # existing sources; match the exact audited full digest only.
-    if digest == "b7da148077c1d06613f16b0ee1d83ebb929d283782f7c3d06b45b23c30609681":
+    # existing sources; match the exact audited full digests only. The second
+    # digest is the R1 revision adding durable terminal decisions/observations,
+    # per-link proof audit and pause-aware continuation isolation with identical
+    # existing-source scoring semantics.
+    if digest in {
+        "b7da148077c1d06613f16b0ee1d83ebb929d283782f7c3d06b45b23c30609681",
+        "d5f79f5ff865030f0293730859568e3fc4e78ce3c3de76a66b288c03619203c8",
+    }:
         return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict
     # leave model inputs and scoring unchanged. Match all 256 bits.

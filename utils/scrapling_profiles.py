@@ -124,10 +124,28 @@ def profile_for_source(source_id: object) -> dict | None:
     return dict(FIXED_SOURCES[source_id])
 
 
+_APPROVED_SOURCE_NAMES = {
+    "safe-data": "国家外汇管理局·数据解读",
+    "ndrc-notices": "国家发改委·政策通知",
+}
+_APPROVED_FEED_FIELDS = frozenset({
+    "name", "url", "enabled", "max_entries", "pass_threshold",
+    "aggregation_threshold", "notify_threshold", "irrelevance_floor",
+    "prompt", "tier", "type", "scrapling",
+})
+_APPROVED_TEXT = {"prompt": "macro", "tier": "official"}
+_APPROVED_NUMBERS = {
+    "pass_threshold": 5.0, "aggregation_threshold": 6.2,
+    "notify_threshold": 7.8, "irrelevance_floor": 6.5,
+}
+
+
 def validate_scrapling_feed(feed: object, *, require_enabled: bool = False) -> str:
-    """Validate one Scrapling feed, returning its fixed source id or raising ValueError."""
+    """Validate one fixed-template Scrapling feed and return its source id."""
     if not isinstance(feed, dict):
         raise ValueError("scrapling feed must be a mapping")
+    if set(feed) != _APPROVED_FEED_FIELDS:
+        raise ValueError("scrapling feed fields differ from approved template")
     if feed.get("type") != "scrapling":
         raise ValueError("scrapling feed type must be scrapling")
     scrapling = feed.get("scrapling")
@@ -146,12 +164,18 @@ def validate_scrapling_feed(feed: object, *, require_enabled: bool = False) -> s
         raise ValueError("scrapling feed enabled must be a boolean")
     if require_enabled and feed["enabled"] is not True:
         raise ValueError("scrapling feed is not enabled")
-    name = feed.get("name")
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("scrapling feed name is required")
-    max_entries = feed.get("max_entries", 8)
-    if type(max_entries) is not int or not 1 <= max_entries <= 8:
-        raise ValueError("scrapling feed max_entries must be 1..8")
+    if feed.get("name") != _APPROVED_SOURCE_NAMES[source_id]:
+        raise ValueError("scrapling feed name differs from approved template")
+    if type(feed.get("max_entries")) is not int or feed["max_entries"] != 8:
+        raise ValueError("scrapling feed max_entries must be 8")
+    for key, expected in _APPROVED_TEXT.items():
+        if feed.get(key) != expected:
+            raise ValueError("scrapling feed policy differs from approved template")
+    for key, expected in _APPROVED_NUMBERS.items():
+        value = feed.get(key)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or float(value) != expected):
+            raise ValueError("scrapling feed policy differs from approved template")
     return source_id
 
 

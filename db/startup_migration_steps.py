@@ -107,6 +107,8 @@ def _base(conn):
     db._init_app_meta(cursor)
     db._init_news_cache(cursor)
     db._init_article_sources(cursor)
+    db._init_publication_metadata(cursor)
+    db._init_terminal_decisions(cursor)
 
 
 def _news(conn, version):
@@ -164,9 +166,31 @@ def verify_final(conn):
     db.verify_integration_outbox_schema(conn)
     row = conn.execute("SELECT v FROM app_meta WHERE k='schema_version'").fetchone()
     require(row is not None and row[0] == "7", "news schema marker differs")
-    required = {"app_meta", "news_cache", "backtest_signals", "news_processing_logs", "llm_call_logs", "feed_health"}
+    required = {"app_meta", "news_cache", "backtest_signals", "news_processing_logs",
+                "llm_call_logs", "feed_health", "article_publication_metadata",
+                "article_terminal_decisions"}
     present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     require(required <= present, "startup schema incomplete")
+    columns = {
+        "article_publication_metadata": {"link", "feed_url", "source_date", "first_seen_at",
+                                         "published_at", "published_precision", "updated_at"},
+        "article_terminal_decisions": {"link", "strategy_version", "feed_url", "terminal_reason",
+                                       "raw_title", "source_date", "first_seen_at", "published_at",
+                                       "published_precision", "decided_at"},
+    }
+    for table, expected in columns.items():
+        actual = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        require(expected <= actual, "publication schema incomplete")
+    indexes = {
+        "idx_article_publication_metadata_link",
+        "idx_article_terminal_decisions_link",
+    }
+    present_indexes = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'"
+        )
+    }
+    require(indexes <= present_indexes, "publication schema indexes incomplete")
 
 
 def apply_step(conn, step_id, *, now):

@@ -296,13 +296,45 @@ def resolve_target_url(
     return True, "", _normalized_addresses(addresses)
 
 
+def _cached_fixed_source_allowed(url: str, cfg: dict, *, redirect_from=None) -> bool:
+    if redirect_from is not None:
+        return False
+    from utils import scrapling_profiles as profiles
+
+    if not profiles.is_scrapling_endpoint_url(url):
+        return False
+    feeds = cfg.get("feeds") if isinstance(cfg, dict) else None
+    if not isinstance(feeds, list):
+        return False
+    matches = [
+        feed for feed in feeds
+        if isinstance(feed, dict) and feed.get("url") == url
+        and profiles.is_scrapling_feed_config(feed)
+    ]
+    if len(matches) != 1 or matches[0].get("enabled") is not True:
+        return False
+    try:
+        profiles.validate_scrapling_config(cfg)
+        profiles.validate_scrapling_feed(matches[0], require_enabled=True)
+    except ValueError:
+        return False
+    return True
+
+
 def validate_target_url(
     url: str,
     cfg: dict,
     *,
     redirect_from: str | None = None,
 ) -> tuple[bool, str]:
-    """Compatibility policy API for routes that only need allow/deny."""
+    """Compatibility policy API for routes that only need allow/deny.
+
+    Pure cached reads of an explicitly enabled fixed listing endpoint do not
+    depend on public DNS; real outbound fetches still resolve and pin addresses
+    through ``require_target_url``/``resolve_target_url``.
+    """
+    if _cached_fixed_source_allowed(url, cfg, redirect_from=redirect_from):
+        return True, ""
     ok, error, _addresses = resolve_target_url(
         url, cfg, redirect_from=redirect_from
     )
