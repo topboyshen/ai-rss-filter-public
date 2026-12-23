@@ -55,7 +55,8 @@ def test_ops_page_denies_public_before_auth_and_renders_for_authenticated_allowe
         "services": [], "news": {"status": "ok", "label": "正常", "detail": "d", "last_full": "-", "attempt_time": "-", "attempt_result": "-"},
         "queue": {"status": "ok", "label": "正常", "detail": "d"},
         "host_service": {"status": "ok", "label": "ok", "detail": "d", "checked_at": "-", "checks": []},
-        "attention": [], "feeds": [], "source_observations": [],
+        "attention": [], "feeds": [],
+        "source_observations": [{"label": "财联社电报", "degraded": False, "note": "", "items": [{"title": "运维观察样例", "url": "", "score": "8.0", "observed": False}]}],
         "links": {k: "" for k in ("reading", "reading_quality", "reading_events", "dashboard", "events", "today", "briefing", "quotes", "reading_research", "miniflux", "rsshub", "health", "readiness", "rsshub_health", "miniflux_health", "status", "digest")},
     }
     monkeypatch.setattr(ops_routes, "build_ops_page_data", lambda: (calls.append(1) or page_data))
@@ -79,6 +80,7 @@ def test_ops_page_denies_public_before_auth_and_renders_for_authenticated_allowe
         assert rendered.status_code == 200
         body = rendered.get_data(as_text=True)
         assert "私有运维面板" in body and "主机资源" in body and "分源观察" in body
+        assert "运维观察样例" in body and "评分 8.0" in body
         assert rendered.headers["Cache-Control"].startswith("no-store")
 
 

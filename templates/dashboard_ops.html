@@ -112,7 +112,7 @@
         <div class="source-grid">{% for source in data.source_observations %}
             <article class="source-card"><h3><span>{{ source.label }}</span>{% if source.degraded %}<span class="badge badge-warn">降级</span>{% else %}<span class="badge badge-ok">缓存</span>{% endif %}</h3>
                 {% if source.note %}<p class="source-note">{{ source.note }}</p>{% endif %}
-                {% if source.items %}{% for item in source.items %}<div class="source-item">{% if item.url %}<a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a>{% else %}<span>{{ item.title }}</span>{% endif %}<div class="muted">评分 {{ item.score }}{% if item.observed %} · 观察流{% endif %}</div></div>{% endfor %}{% else %}<p class="source-note">暂无条目可显示。</p>{% endif %}
+                {% if source["items"] %}{% for item in source["items"] %}<div class="source-item">{% if item.url %}<a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a>{% else %}<span>{{ item.title }}</span>{% endif %}<div class="muted">评分 {{ item.score }}{% if item.observed %} · 观察流{% endif %}</div></div>{% endfor %}{% else %}<p class="source-note">暂无条目可显示。</p>{% endif %}
             </article>{% endfor %}
         </div>
     </section>
