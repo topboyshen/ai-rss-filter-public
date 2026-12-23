@@ -9,6 +9,7 @@ from routes.dashboard_routes import dash_bp, glance_sse_widget
 from routes.event_radar_routes import event_radar_bp
 from routes.event_workbench_tracking_routes import event_workbench_tracking_bp
 from routes.home_routes import home_bp
+from routes.ops_dashboard_routes import ops_dashboard_bp
 from routes.security_history_routes import security_history_bp
 from routes.browser_auth import browser_auth_bp
 from routes.integration_routes import integration_bp
@@ -116,6 +117,7 @@ app.register_blueprint(admin_bp)
 app.register_blueprint(dash_bp)
 app.register_blueprint(event_radar_bp)
 app.register_blueprint(home_bp)
+app.register_blueprint(ops_dashboard_bp)
 app.register_blueprint(event_workbench_tracking_bp)
 app.register_blueprint(security_history_bp)
 app.register_blueprint(browser_auth_bp)

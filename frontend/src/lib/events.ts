@@ -1,76 +1,49 @@
-import { MOCK_MODE, publicConfig } from "./config"
-
-const EVENTS_PATH = "/dashboard/events"
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export const EVENT_TABS = ["overview", "reaction", "similar"] as const
-
-export function resolveEventsRootUrl(configuredUrl: string | null | undefined): string | null {
-  if (!configuredUrl) return null
-  let parsed: URL
-  try {
-    parsed = new URL(configuredUrl.trim())
-  } catch {
-    return null
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
-  if (parsed.username || parsed.password) return null
-  let path = parsed.pathname.replace(/\/+$/, "")
-  if (path.endsWith(EVENTS_PATH)) path = path.slice(0, -EVENTS_PATH.length)
-  path = path.replace(/\/+$/, "")
-  return `${parsed.origin}${path}`
-}
-
-export function buildExternalEventsListUrl(configuredUrl: string | null | undefined): string | null {
-  const root = resolveEventsRootUrl(configuredUrl)
-  return root ? `${root}${EVENTS_PATH}` : null
-}
-
-export function buildExternalEventsTodayUrl(configuredUrl: string | null | undefined): string | null {
-  const root = resolveEventsRootUrl(configuredUrl)
-  return root ? `${root}${EVENTS_PATH}/today` : null
+export type EventTab = (typeof EVENT_TABS)[number]
+export const EVENT_TAB_LABELS: Record<EventTab, string> = {
+  overview: "概览",
+  reaction: "市场反应",
+  similar: "历史相似",
 }
 
 export function isValidEventId(value: unknown): value is string {
   return typeof value === "string" && UUID_RE.test(value)
 }
 
-export function normalizeEventsRouteQuery(query: Record<string, unknown>): Record<string, string> {
-  const id = isValidEventId(query.id) ? query.id : null
-  if (!id) return {}
-  const tab = typeof query.tab === "string" && (EVENT_TABS as readonly string[]).includes(query.tab)
-    ? query.tab
-    : null
-  return tab ? { id, tab } : { id }
+export function isEventTab(value: unknown): value is EventTab {
+  return value === "overview" || value === "reaction" || value === "similar"
 }
 
-export function buildExternalEventDetailUrl(
-  configuredUrl: string | null | undefined,
-  eventId: string | null | undefined,
-  tab: string = "overview",
-): string | null {
+export function eventDetailRoute(eventId: string | null | undefined, tab: EventTab = "overview") {
   if (!isValidEventId(eventId)) return null
-  const root = resolveEventsRootUrl(configuredUrl)
-  if (!root) return null
-  const safeTab = (EVENT_TABS as readonly string[]).includes(tab) ? tab : "overview"
-  const params = new URLSearchParams({ event_id: eventId, tab: safeTab })
-  return `${root}${EVENTS_PATH}?${params.toString()}#event-detail`
+  return { path: "/events", query: { id: eventId, tab } }
 }
 
-function configuredUrl(): string | null {
-  return MOCK_MODE ? null : publicConfig.eventsExternalUrl
+export interface EventsRouteQuery {
+  scope?: "mapped"
+  id?: string
+  tab?: EventTab
+  stocks?: "1"
+  cursor?: string
 }
 
-export function externalEventsListUrl(): string | null {
-  return buildExternalEventsListUrl(configuredUrl())
+/** Keep only supported route selectors and reject ambiguous input. */
+export function normalizeEventsRouteQuery(query: Record<string, unknown>): EventsRouteQuery {
+  const result: EventsRouteQuery = {}
+  if (query.scope === "mapped") result.scope = "mapped"
+  if (isValidEventId(query.id)) result.id = query.id
+  if (result.id && isEventTab(query.tab)) result.tab = query.tab
+  if (query.stocks === "1") result.stocks = "1"
+  if (typeof query.cursor === "string" && /^[A-Za-z0-9_-]{1,384}$/.test(query.cursor)) result.cursor = query.cursor
+  return result
 }
 
-export function externalEventsTodayUrl(): string | null {
-  return buildExternalEventsTodayUrl(configuredUrl())
-}
-
-export function externalEventDetailUrl(
-  eventId: string | null | undefined,
-  tab: string = "overview",
-): string | null {
-  return buildExternalEventDetailUrl(configuredUrl(), eventId, tab)
+export function hasInvalidEventsQuery(query: Record<string, unknown>): boolean {
+  const allowed = new Set(["scope", "id", "tab", "stocks", "cursor"])
+  if (Object.keys(query).some((key) => !allowed.has(key))) return true
+  for (const key of allowed) {
+    if (key in query && Array.isArray(query[key])) return true
+  }
+  return false
 }

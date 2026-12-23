@@ -14,6 +14,12 @@ FAILURE_THRESHOLD="${HEALTH_FAILURE_THRESHOLD:-3}"
 RECOVERY_COOLDOWN_SECONDS="${HEALTH_RECOVERY_COOLDOWN_SECONDS:-1800}"
 MIHOMO_ALERT_INTERVAL_SECONDS="${MIHOMO_ALERT_INTERVAL_SECONDS:-1800}"
 AI_FILTER_ROOT="${AI_FILTER_ROOT:-/root/ai-rss-filter}"
+HEALTH_ENV_FILE="${HEALTH_ENV_FILE:-/etc/ai-filter/health-check.env}"
+if [[ -r "$HEALTH_ENV_FILE" && -f "$HEALTH_ENV_FILE" && ! -L "$HEALTH_ENV_FILE" ]]; then
+    # Optional deployment-owned check targets (no secrets); never printed.
+    # shellcheck disable=SC1090
+    source "$HEALTH_ENV_FILE"
+fi
 RELEASE_REGISTRY_DIR="${HEALTH_RELEASE_REGISTRY_DIR:-${AI_FILTER_ROOT}/data/releases}"
 RELEASE_LOCK="${RELEASE_REGISTRY_DIR}/release.lock"
 RELEASE_STATE_FILE="${RELEASE_REGISTRY_DIR}/current.state"
@@ -771,6 +777,134 @@ check_service() {
     return 1
 }
 
+check_reading_surface() {
+    # Read-only replacement for the retired Glance self-check. Data freshness
+    # is reported from the home contract; it never triggers recovery/restart.
+    local page_url="${HEALTH_READING_PAGE_URL:-}" api_url="${HEALTH_READING_API_URL:-}"
+    local page_file api_file page_code api_code api_state page_ok=0
+    if [[ -z "$page_url" && -z "$api_url" ]]; then
+        throttled_log "reading-surface.unconfigured" 3600 "INFO: reading surface check not configured"
+        return 0
+    fi
+    if [[ -z "$page_url" || -z "$api_url" ]]; then
+        overall_status=1
+        throttled_log "reading-surface.partial" 600 "ERROR: reading surface check requires both page and API URLs"
+        return 1
+    fi
+    page_file="${STATE_DIR}/.reading-page.$$"
+    api_file="${STATE_DIR}/.reading-api.$$"
+    page_code=$(timeout --signal=TERM --kill-after=1s 8s \
+        curl --silent --show-error --noproxy '*' --max-redirs 0 --connect-timeout 2 --max-time 6 \
+        --output "$page_file" --write-out '%{http_code}' "$page_url" 2>/dev/null) || page_code="000"
+    if [[ "$page_code" == "200" ]] && \
+       grep -qF '<base href="/reading/">' "$page_file" 2>/dev/null && \
+       grep -qF 'config.js' "$page_file" 2>/dev/null && \
+       grep -qF '/reading/assets/' "$page_file" 2>/dev/null && \
+       grep -qF 'id="app"' "$page_file" 2>/dev/null; then
+        page_ok=1
+    fi
+    api_code=$(timeout --signal=TERM --kill-after=1s 8s \
+        curl --silent --show-error --noproxy '*' --max-redirs 0 --connect-timeout 2 --max-time 6 \
+        --output "$api_file" --write-out '%{http_code}' "$api_url" 2>/dev/null) || api_code="000"
+    api_state=$(python3 - "$api_code" "$api_file" <<'PY2'
+import json, sys
+code, path = sys.argv[1], sys.argv[2]
+
+def result(kind, detail=""):
+    print(kind + ((" " + detail) if detail else ""))
+    raise SystemExit(0)
+
+if code not in {"200", "503"}:
+    result("invalid")
+try:
+    with open(path, encoding="utf-8") as stream:
+        raw = stream.read(262145)
+except (OSError, UnicodeError):
+    result("invalid")
+if len(raw) > 262144 or not raw.strip() or raw.lstrip().startswith("<"):
+    result("invalid")
+try:
+    data = json.loads(raw)
+except (json.JSONDecodeError, ValueError):
+    result("invalid")
+if (
+    not isinstance(data, dict)
+    or set(data) != {"schema_version", "as_of", "modules"}
+    or type(data.get("schema_version")) is not int
+    or data["schema_version"] != 1
+    or (data.get("as_of") is not None and not isinstance(data.get("as_of"), str))
+):
+    result("invalid")
+modules = data.get("modules")
+expected = ("news", "briefing", "event_changes")
+if not isinstance(modules, dict) or set(modules) != set(expected):
+    result("invalid")
+states = {}
+for key in expected:
+    item = modules[key]
+    if not isinstance(item, dict):
+        result("invalid")
+    state = item.get("state")
+    ingestion = item.get("ingestion_state")
+    if state not in {"ready", "stale", "unavailable"}:
+        result("invalid")
+    if ingestion is not None and not isinstance(ingestion, str):
+        result("invalid")
+    generated = item.get("generated_at")
+    if generated is not None and not isinstance(generated, str):
+        result("invalid")
+    if "data" not in item or not (item.get("data") is None or isinstance(item.get("data"), dict)):
+        result("invalid")
+    states[key] = "%s/%s" % (state, ingestion or "-")
+detail = ",".join("%s=%s" % (key, states[key]) for key in expected)
+readable = [key for key in expected if modules[key]["state"] != "unavailable"]
+stale = [key for key in expected if modules[key]["state"] == "stale"]
+if code == "503":
+    if readable:
+        result("invalid")
+    result("unavailable")
+if not readable:
+    result("invalid")
+if len(readable) < len(expected):
+    result("partial", detail)
+if stale:
+    result("stale", detail)
+result("complete", detail)
+PY2
+)
+    rm -f -- "$page_file" "$api_file"
+    if (( page_ok != 1 )); then
+        overall_status=1
+        throttled_log "reading-surface.page" 600 "WARN: reading page check failed (HTTP ${page_code}); shell marker missing or not 200"
+        return 1
+    fi
+    case "$api_state" in
+        complete\ *)
+            throttled_log "reading-surface.data.complete" 1800 \
+                "INFO: reading surface available (complete); ${api_state#complete }"
+            ;;
+        partial\ *)
+            throttled_log "reading-surface.data.partial" 1800 \
+                "INFO: reading surface available (partial degraded; data state only; no restart); ${api_state#partial }"
+            ;;
+        stale\ *)
+            throttled_log "reading-surface.data.stale" 1800 \
+                "INFO: reading surface available (stale; data state only; no restart); ${api_state#stale }"
+            ;;
+        unavailable)
+            throttled_log "reading-surface.data.unavailable" 1800 \
+                "INFO: reading page available; home API contract all unavailable (data state only; no restart)"
+            ;;
+        *)
+            overall_status=1
+            throttled_log "reading-surface.api" 600 \
+                "WARN: reading API check failed (HTTP ${api_code}); invalid contract or unexpected response"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 check_mihomo_systemd() {
     # systemd owns restart policy. Cron only observes ActiveState and never
     # probes Telegram or starts/restarts mihomo itself.
@@ -835,8 +969,7 @@ else
         "ERROR: AI-Filter current.state or archived release manifest is invalid"
 fi
 
-check_service "glance" "Glance" "/root/glance" "none" "glance" \
-    "http" "9998" "/" "172.17.0.1"
+check_reading_surface
 check_service "miniflux" "Miniflux" "/root/miniflux" "none" "miniflux" \
     "http" "8888" "/healthcheck" "172.17.0.1"
 

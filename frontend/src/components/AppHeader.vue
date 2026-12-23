@@ -1,11 +1,6 @@
 <script setup lang="ts">
 import { useRoute } from "vue-router"
 import ThemeToggle from "./ThemeToggle.vue"
-import { MOCK_MODE, publicConfig } from "@/lib/config"
-import { externalEventsListUrl } from "@/lib/events"
-
-const mockMode = MOCK_MODE
-const eventsExternalUrl = externalEventsListUrl()
 
 const route = useRoute()
 
@@ -13,6 +8,14 @@ function isActive(path: string): boolean {
   if (path === "/") return route.path === "/"
   return route.path === path || route.path.startsWith(`${path}/`)
 }
+
+const navItems = [
+  { path: "/", label: "今日", testId: "nav-today" },
+  { path: "/news", label: "快讯", testId: "nav-news" },
+  { path: "/events", label: "事件", testId: "nav-events" },
+  { path: "/research", label: "研究", testId: "nav-research" },
+  { path: "/quality", label: "模型质量", testId: "nav-quality" },
+] as const
 </script>
 
 <template>
@@ -27,49 +30,16 @@ function isActive(path: string): boolean {
       </svg>
       <span class="font-serif">AI Filter</span>
     </RouterLink>
-    <nav aria-label="主导航" class="order-3 flex w-full items-stretch gap-8 lg:order-2 lg:w-auto lg:gap-9">
+    <nav aria-label="主导航" class="order-3 flex w-full items-stretch gap-6 overflow-x-auto lg:order-2 lg:w-auto lg:gap-8">
       <RouterLink
-        to="/"
-        class="nav-link touch-target relative grid min-w-[42px] place-items-center px-0.5 text-[15px] font-semibold lg:min-h-12"
-        :aria-current="isActive('/') ? 'page' : undefined"
-        :class="{ 'nav-current': isActive('/') }"
-      >今日</RouterLink>
-      <RouterLink
-        to="/news"
-        class="nav-link touch-target relative grid min-w-[42px] place-items-center px-0.5 text-[15px] font-semibold lg:min-h-12"
-        :aria-current="isActive('/news') ? 'page' : undefined"
-        :class="{ 'nav-current': isActive('/news') }"
-      >快讯</RouterLink>
-      <RouterLink
-        v-if="mockMode"
-        to="/events"
-        class="nav-link touch-target relative grid min-w-[42px] place-items-center px-0.5 text-[15px] font-semibold lg:min-h-12"
-        :aria-current="isActive('/events') ? 'page' : undefined"
-        :class="{ 'nav-current': isActive('/events') }"
-      >事件</RouterLink>
-      <a
-        v-else-if="eventsExternalUrl"
-        :href="eventsExternalUrl"
-        target="_blank"
-        rel="noopener noreferrer"
-        class="nav-link touch-target relative grid min-w-[42px] place-items-center px-0.5 text-[15px] font-semibold lg:min-h-12"
-        data-testid="nav-events-external"
-      >
-        事件<span aria-hidden="true" class="ml-0.5 text-[0.8em]">↗</span>
-        <span class="sr-only">（原公开事件站点，在新窗口打开）</span>
-      </a>
-      <a
-        v-if="publicConfig.researchUrl"
-        :href="publicConfig.researchUrl"
-        target="_blank"
-        rel="noopener noreferrer"
-        class="nav-link touch-target relative grid min-w-[42px] place-items-center px-0.5 text-[15px] font-semibold lg:min-h-12"
-        :class="{ 'nav-current': isActive('/research') }"
-        data-testid="nav-research"
-      >
-        研究<span aria-hidden="true" class="ml-0.5 text-[0.8em]">↗</span>
-        <span class="sr-only">（外部研究站点，在新窗口打开）</span>
-      </a>
+        v-for="item in navItems"
+        :key="item.path"
+        :to="item.path"
+        :data-testid="item.testId"
+        class="nav-link touch-target relative grid min-w-[42px] shrink-0 place-items-center px-0.5 text-[15px] font-semibold"
+        :aria-current="isActive(item.path) ? 'page' : undefined"
+        :class="{ 'nav-current': isActive(item.path) }"
+      >{{ item.label }}</RouterLink>
     </nav>
     <ThemeToggle />
   </header>

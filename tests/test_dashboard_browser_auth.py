@@ -57,10 +57,11 @@ def _assert_dashboard_navigation(body):
     links = re.findall(
         r'<a\b([^>]*)>\s*([^<]+?)\s*</a>', navigation.group(1)
     )
-    assert len(links) == 3
+    assert len(links) == 4
     expected = [
         ("https://news.example.test/", "返回新闻首页"),
         ("/dashboard/events", "事件雷达"),
+        ("/dashboard/ops", "私有运维"),
         ("/briefing?format=html", "今日情报"),
     ]
     for (attributes, label), (href, expected_label) in zip(links, expected):

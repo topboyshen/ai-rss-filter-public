@@ -6,7 +6,7 @@ import logging
 from urllib.request import Request, urlopen
 
 from services.quant_market_context import quant_market_context_text
-from utils.helpers import direction_emoji, escape_html, normalize_direction, safe_http_url
+from utils.helpers import direction_emoji, escape_html, normalize_direction
 
 logger = logging.getLogger(__name__)
 
@@ -147,9 +147,12 @@ def _push_digest_to_telegram(data: dict, cfg: dict) -> bool:
             f"🧭 {_bounded_html_text(quant_market_context_text(data.get('quant_context')), 360)}"
         )
 
-    dash = os.environ.get("PUBLIC_BASE_URL", "").strip() or "http://127.0.0.1:9998"
-    dash = safe_http_url(dash.rstrip("/"), fallback="http://127.0.0.1:9998")
-    if len(dash) > 512:
-        dash = "http://127.0.0.1:9998"
-    blocks.append(f'📈 <a href="{escape_html(dash)}">情报总控台</a>')
+    reading_url = None
+    try:
+        from services.navigation_origins import reading_url as configured_reading_url
+        reading_url = configured_reading_url()
+    except Exception:
+        reading_url = None
+    if reading_url:
+        blocks.append(f'📈 <a href="{escape_html(reading_url)}">新闻与研究</a>')
     return _send_telegram_html_blocks(blocks, cfg)

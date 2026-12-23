@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>私有运维 · AI-Filter</title>
+    <style>
+        *{box-sizing:border-box}body{background:#0f0f1a;color:#e0e0e0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0 auto;padding:24px;max-width:1500px}
+        h1{color:#f0c040;margin-bottom:8px;font-size:24px}h2{color:#e0e0ec;font-size:16px;margin:0 0 12px}h3{font-size:13px;margin:14px 0 6px;color:#c8c8dc}
+        a{color:#8ab4f8;text-decoration:none}a:hover{text-decoration:underline}.subtitle{color:#888;font-size:13px;margin-bottom:20px}
+        .topbar{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:20px}.top-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+        .top-link,.logout-button{display:inline-block;color:#d8d8e8;background:#202035;border:1px solid #34344b;border-radius:7px;padding:7px 10px;font-size:12px;text-decoration:none;cursor:pointer}.logout-button{font-family:inherit}
+        .top-link:hover,.logout-button:hover{border-color:#f0c040;color:#f0c040}.section{background:#1a1a2e;border-radius:12px;padding:18px;border:1px solid #2a2a3e;margin-bottom:18px;min-width:0}
+        .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.card{background:#202035;border:1px solid #34344b;border-radius:10px;padding:12px;min-width:0}
+        .card-label{color:#888;font-size:12px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px}.card-value{font-size:18px;font-weight:700;color:#f0c040;overflow-wrap:anywhere}.card-sub{color:#9c9cb5;font-size:12px;margin-top:5px;overflow-wrap:anywhere}
+        .status-label{display:inline-block;font-size:12px;line-height:1.5;border-radius:5px;padding:3px 8px;background:#252b3e;color:#b7c8ec;white-space:nowrap}.status-ok{background:#18392e;color:#91d8b2}.status-warn{background:#3b3023;color:#f1ce85}.status-unknown{background:#2b2b3a;color:#b0b0c4}.status-info{background:#252b3e;color:#b7c8ec}
+        .intro{color:#a7a7ba;font-size:13px;line-height:1.7;margin:0 0 14px}.kv{display:grid;grid-template-columns:170px minmax(0,1fr);gap:6px 12px;font-size:13px;line-height:1.6}.kv dt{color:#9696ad}.kv dd{margin:0;color:#d1d1df;overflow-wrap:anywhere}
+        .checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-top:10px}.check-row{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:12px;background:#202035;border-radius:7px;padding:7px 9px}
+        .attention-list{display:grid;gap:9px;list-style:none;padding:0;margin:0}.attention-item{display:flex;justify-content:space-between;gap:14px;align-items:center;padding:11px 13px;border:1px solid #574631;border-radius:8px;background:#282331}.attention-item h3{margin:0 0 4px;color:#f2d49b;font-size:13px}.attention-item p{font-size:12px;color:#c5c5d4;margin:0 0 3px}
+        .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:12px}th{text-align:left;color:#9696ad;font-weight:500;padding:7px 8px;border-bottom:1px solid #34344b;white-space:nowrap}td{padding:7px 8px;border-bottom:1px solid #25253a;vertical-align:top}tr:last-child td{border-bottom:none}
+        .muted{color:#9696ad}.badge{display:inline-block;border-radius:999px;padding:2px 8px;font-size:11px;background:#252b3e;color:#b7c8ec;white-space:nowrap}.badge-warn{background:#3b3023;color:#f1ce85}.badge-ok{background:#18392e;color:#91d8b2}
+        .source-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.source-card{background:#202035;border:1px solid #34344b;border-radius:10px;padding:12px;min-width:0}.source-card h3{margin:0 0 8px;display:flex;justify-content:space-between;gap:8px;align-items:center;color:#e0e0ec;font-size:14px}.source-item{border-top:1px solid #2e2e45;padding:8px 0;font-size:12px;line-height:1.55;overflow-wrap:anywhere}.source-item:first-of-type{border-top:none}.source-item a{color:#d8d8e8}.source-note{color:#9696ad;font-size:12px;margin:4px 0 0}
+        .footer-note{color:#888;font-size:12px;line-height:1.7;margin-top:10px}.links{display:flex;flex-wrap:wrap;gap:8px}
+        @media(max-width:900px){.source-grid{grid-template-columns:1fr}.kv{grid-template-columns:1fr}.attention-item{flex-direction:column;align-items:flex-start}}@media(max-width:600px){body{padding:14px}.section{padding:14px}}
+        a:focus-visible,button:focus-visible{outline:2px solid #f0c040;outline-offset:3px}
+    </style></head><body>
+    <div class="topbar">
+        <div><h1>私有运维面板</h1><div class="subtitle">AI-Filter 内部巡检 · 生成时间 {{ data.generated_at }} | 版本：{{ data.release_version }}</div></div>
+        <nav class="top-actions" aria-label="运维导航">
+            <a class="top-link" href="/dashboard">管理 Dashboard</a>
+            <a class="top-link" href="/dashboard/events">事件雷达</a>
+            <a class="top-link" href="/dashboard/events/today">独立 Today</a>
+            <a class="top-link" href="/ops-feeds">零输出原因</a>
+            <a class="top-link" href="/dashboard/neutral-records">保守处理记录</a>
+            <a class="top-link" href="/dashboard/rejections">被拒文章</a>
+            {% if data.links.reading %}<a class="top-link" href="{{ data.links.reading }}">新闻与研究</a>{% endif %}
+            {% if data.links.reading_quality %}<a class="top-link" href="{{ data.links.reading_quality }}">模型质量</a>{% endif %}
+            {% if data.links.reading_events %}<a class="top-link" href="{{ data.links.reading_events }}">映射样本</a>{% endif %}
+            {% if dashboard_auth_kind == 'session' %}<form method="post" action="/dashboard/logout"><input type="hidden" name="csrf_token" value="{{ dashboard_csrf_token }}"><button class="logout-button" type="submit">安全退出</button></form>{% endif %}
+        </nav>
+    </div>
+    <p class="intro">仅允许原有私网来源并需通过已有管理身份校验。所有数字来自已有巡检快照或本地只读状态；缺失、版本不符、超过 90 分钟或读取失败时显示“未知”。页面不触发拉源、评分、通知或恢复。</p>
+
+    <section class="section" aria-labelledby="attention-heading">
+        <h2 id="attention-heading">需要处理</h2>
+        <p class="intro">优先展示已有记录中的异常与缺口；未接入或缺少记录，不表示正常。</p>
+        {% if data.attention %}
+        <ul class="attention-list">{% for item in data.attention %}<li class="attention-item"><div><h3>{{ item.title }}</h3><p>{{ item.impact }}</p><p class="muted">{{ item.timing }}</p></div><a class="top-link" href="{{ item.href }}">{{ item.link_label }}</a></li>{% endfor %}</ul>
+        {% else %}<p class="intro">已接入检查未见需处理项。</p>{% endif %}
+    </section>
+
+    <section class="section" aria-labelledby="summary-heading">
+        <h2 id="summary-heading">运维巡检摘要</h2>
+        <div class="grid">
+            <div class="card"><div class="card-label">运行状态</div><div class="card-value">{{ data.ops_summary.status_text }}</div><div class="card-sub">{{ data.ops_summary.status_note }}</div></div>
+            <div class="card"><div class="card-label">最近刷新</div><div class="card-value">{{ data.ops_summary.last_refresh }}</div><div class="card-sub">上次完整刷新记录</div></div>
+            <div class="card"><div class="card-label">通过率</div><div class="card-value">{{ data.ops_summary.pass_rate }}</div><div class="card-sub">{{ data.ops_summary.pass_detail }}</div></div>
+            <div class="card"><div class="card-label">API 节省率</div><div class="card-value">{{ data.ops_summary.savings_rate }}</div><div class="card-sub">{{ data.ops_summary.api_detail }}</div></div>
+        </div>
+        <div class="footer-note">指标来自现有统计与刷新记录；运行状态只描述 Feed 数据新鲜度，不代表容器健康或代表所有模块同时完成。</div>
+    </section>
+
+    <section class="section" aria-labelledby="host-metrics-heading">
+        <h2 id="host-metrics-heading">主机资源</h2>
+        <p class="intro">口径：宿主整机指标，非单个容器指标（来自宿主巡检，快照时间 {{ data.host.checked_at }}）。</p>
+        <div class="grid">
+            <div class="card"><div class="card-label">CPU</div><div class="card-value" style="font-size:15px;">{{ data.host.cpu }}</div></div>
+            <div class="card"><div class="card-label">内存</div><div class="card-value" style="font-size:15px;">{{ data.host.memory }}</div></div>
+            <div class="card"><div class="card-label">磁盘</div><div class="card-value" style="font-size:15px;">{{ data.host.disk }}</div></div>
+            <div class="card"><div class="card-label">用户统计</div><div class="card-value" style="font-size:16px;">{{ data.host.users }}</div></div>
+        </div>
+    </section>
+
+    <section class="section" aria-labelledby="services-heading">
+        <h2 id="services-heading">核心链路与访问层</h2>
+        <p class="intro">合并重复监控：进程存活、数据新鲜度、阅读站、NPM、RSSHub、Miniflux 分列；探测只读且有短时缓存。</p>
+        <div class="table-wrap"><table>
+            <thead><tr><th>对象</th><th>状态</th><th>说明</th><th>检查时间</th><th>备注</th></tr></thead>
+            <tbody>{% for item in data.services %}
+            <tr><td>{{ item.label }}</td><td><span class="status-label status-{{ item.status }}">{{ item.label_text }}</span></td><td>{{ item.detail }}{% if item.latency_ms is not none %} · {{ item.latency_ms }} ms{% endif %}</td><td class="muted">{{ item.checked_at }}</td><td class="muted">{{ item.note }}</td></tr>
+            {% endfor %}</tbody>
+        </table></div>
+    </section>
+
+    <section class="section" aria-labelledby="refresh-heading">
+        <h2 id="refresh-heading">最近刷新与处理队列</h2>
+        <div class="grid">
+            <div class="card"><div class="card-label">新闻刷新</div><span class="status-label status-{{ data.news.status }}">{{ data.news.label }}</span><p class="card-sub">{{ data.news.detail }}</p><dl class="kv"><dt>上次完整刷新</dt><dd>{{ data.news.last_full }}</dd><dt>最近一次尝试</dt><dd>{{ data.news.attempt_time }}</dd><dt>最近一次结果（非累计）</dt><dd>{{ data.news.attempt_result }}</dd></dl></div>
+            <div class="card"><div class="card-label">处理队列</div><span class="status-label status-{{ data.queue.status }}">{{ data.queue.label }}</span><p class="card-sub">{{ data.queue.detail }}</p></div>
+        </div>
+    </section>
+
+    <section class="section" id="host-checks" aria-labelledby="host-checks-heading">
+        <h2 id="host-checks-heading">宿主巡检</h2>
+        <span class="status-label status-{{ data.host_service.status }}">{{ data.host_service.label }}</span>
+        <p class="intro">{{ data.host_service.detail }} 最近完成：{{ data.host_service.checked_at }}。缺失、版本不符或超过 90 分钟显示未知；打开本页不触发巡检。</p>
+        {% if data.host_service.checks %}<div class="checks">{% for check in data.host_service.checks %}<div class="check-row"><span>{{ check.title }}</span><span class="status-label status-{{ check.status }}">{{ check.label }}</span></div>{% endfor %}</div>{% else %}<p class="muted">宿主巡检检查项未知。</p>{% endif %}
+    </section>
+
+    <section class="section" aria-labelledby="feeds-heading">
+        <h2 id="feeds-heading">Feed 源健康明细</h2>
+        <p class="intro">近 24 小时新闻统计；新增有效信号率＝正式达标 / 全部样本，不是抓取成功率。部分记录缺失时显示未知，不把零样本当成正常。</p>
+        {% if data.feeds %}<div class="table-wrap"><table>
+            <thead><tr><th>来源</th><th>状态</th><th>样本</th><th>正式达标</th><th>达标阈值</th><th>正式评分均值</th><th>最近检查</th><th>分项 / 零输出原因</th></tr></thead>
+            <tbody>{% for feed in data.feeds %}
+            <tr><td>{{ feed.name }}</td><td><span class="badge" style="color:{{ feed.state_color }};background:{{ feed.state_bg }};">{{ feed.state }}</span></td><td>{{ feed.total }}</td><td>{{ feed.passed }}（{{ feed.rate_text }}）</td><td>{{ feed.threshold }}</td><td>{{ feed.avg_score }}</td><td class="muted">{{ feed.age }}</td><td class="muted">{{ feed.breakdown }}{% if feed.zero_reason %} · 零输出原因：{{ feed.zero_reason }}{% endif %}</td></tr>
+            {% endfor %}</tbody>
+        </table></div>{% else %}<p class="muted">暂无 Feed 统计数据。</p>{% endif %}
+    </section>
+
+    <section class="section" aria-labelledby="sources-heading">
+        <h2 id="sources-heading">分源观察 · 最多 6 条（可能含降级项）</h2>
+        <p class="intro">财联社电报、华尔街见闻实时、格隆汇各最多展示 2 条来自本地缓存的观察记录；优先正式达标缓存，缺失时回退到最近记录并标记降级。采集暂停期间不触发新拉取。</p>
+        <div class="source-grid">{% for source in data.source_observations %}
+            <article class="source-card"><h3><span>{{ source.label }}</span>{% if source.degraded %}<span class="badge badge-warn">降级</span>{% else %}<span class="badge badge-ok">缓存</span>{% endif %}</h3>
+                {% if source.note %}<p class="source-note">{{ source.note }}</p>{% endif %}
+                {% if source["items"] %}{% for item in source["items"] %}<div class="source-item">{% if item.url %}<a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a>{% else %}<span>{{ item.title }}</span>{% endif %}<div class="muted">评分 {{ item.score }}{% if item.observed %} · 观察流{% endif %}</div></div>{% endfor %}{% else %}<p class="source-note">暂无条目可显示。</p>{% endif %}
+            </article>{% endfor %}
+        </div>
+    </section>
+
+    <section class="section" aria-labelledby="bookmarks-heading">
+        <h2 id="bookmarks-heading">运维与管理快捷入口</h2>
+        <p class="intro">保留原有后台、健康、RSSHub、Miniflux 与阅读入口；入口目标仅来自已配置地址。</p>
+        <div class="links">
+            {% if data.links.dashboard %}<a class="top-link" href="{{ data.links.dashboard }}">管理 Dashboard</a>{% endif %}
+            {% if data.links.events %}<a class="top-link" href="{{ data.links.events }}">完整事件雷达</a>{% endif %}
+            {% if data.links.today %}<a class="top-link" href="{{ data.links.today }}">独立 Today</a>{% endif %}
+            {% if data.links.briefing %}<a class="top-link" href="{{ data.links.briefing }}">今日情报 Briefing</a>{% endif %}
+            {% if data.links.quotes %}<a class="top-link" href="{{ data.links.quotes }}">行情缓存</a>{% endif %}
+            {% if data.links.reading %}<a class="top-link" href="{{ data.links.reading }}">新闻与研究</a>{% endif %}
+            {% if data.links.reading_quality %}<a class="top-link" href="{{ data.links.reading_quality }}">模型质量</a>{% endif %}
+            {% if data.links.reading_events %}<a class="top-link" href="{{ data.links.reading_events }}">事件与映射</a>{% endif %}
+            {% if data.links.reading_research %}<a class="top-link" href="{{ data.links.reading_research }}">研究与报告</a>{% endif %}
+            {% if data.links.miniflux %}<a class="top-link" href="{{ data.links.miniflux }}">Miniflux 深读</a>{% endif %}
+            {% if data.links.rsshub %}<a class="top-link" href="{{ data.links.rsshub }}">RSSHub 源站</a>{% endif %}
+            {% if data.links.health %}<a class="top-link" href="{{ data.links.health }}">AI-Filter /health</a>{% endif %}
+            {% if data.links.readiness %}<a class="top-link" href="{{ data.links.readiness }}">AI-Filter /readiness</a>{% endif %}
+            {% if data.links.rsshub_health %}<a class="top-link" href="{{ data.links.rsshub_health }}">RSSHub /healthz</a>{% endif %}
+            {% if data.links.miniflux_health %}<a class="top-link" href="{{ data.links.miniflux_health }}">Miniflux /healthcheck</a>{% endif %}
+            {% if data.links.status %}<a class="top-link" href="{{ data.links.status }}">AI-Filter /status</a>{% endif %}
+            {% if data.links.digest %}<a class="top-link" href="{{ data.links.digest }}">AI-Filter /digest</a>{% endif %}
+        </div>
+    </section>
+</body></html>

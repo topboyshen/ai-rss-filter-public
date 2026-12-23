@@ -62,12 +62,12 @@ test("快讯：清空筛选恢复默认顺序，排序不改变入选集合，�
   await expect.poll(() => page.url()).toBe("http://127.0.0.1:4173/news?score=8")
 })
 
-test("研究入口未配置时隐藏导航，直达页面显示清晰空态", async ({ page }) => {
+test("站内导航保留研究入口，合成构建显示清晰空态", async ({ page }) => {
   await page.goto("/")
   await expect(page.getByTestId("edition-stamp")).toBeVisible()
-  await expect(page.getByTestId("nav-research")).toHaveCount(0)
+  await expect(page.getByTestId("nav-research")).toHaveAttribute("href", "/research")
+  await expect(page.getByTestId("nav-quality")).toHaveAttribute("href", "/quality")
   await page.goto("/research")
-  await expect(page.getByTestId("research-link")).toHaveCount(0)
   await expect(page.getByTestId("research-unconfigured")).toContainText("研究入口尚未配置")
 })
 

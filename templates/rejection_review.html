@@ -39,7 +39,7 @@
 <body>
 <main>
     <nav>
-        {% if news_home_origin %}<a href="{{ news_home_origin }}/">返回新闻首页</a> · {% endif %}
+        {% if reading_url %}<a href="{{ reading_url }}">返回新闻首页</a> · {% elif news_home_origin %}<a href="{{ news_home_origin }}/">返回新闻首页</a> · {% endif %}
         <a href="/dashboard">后台首页</a> ·
         <a href="/dashboard/neutral-records">保守处理记录</a>
     </nav>

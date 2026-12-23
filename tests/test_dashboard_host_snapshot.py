@@ -34,12 +34,30 @@ CHECK_NAMES = (
 
 def _payload(**overrides):
     payload = {
-        "version": 1,
+        "version": 2,
         "producer": "ai-filter-ops-check",
         "started_at": int(NOW - 120),
         "completed_at": int(NOW - 60),
         "release_ref": RELEASE,
         "checks": [{"name": name, "status": "PASS"} for name in CHECK_NAMES],
+        "metrics": {
+            "host": {
+                "cpu_count": 2,
+                "cpu_usage_pct": 12.5,
+                "load_1m": 0.2,
+                "load_5m": 0.1,
+                "load_15m": 0.1,
+                "memory_total_bytes": 4096,
+                "memory_available_bytes": 2048,
+                "memory_used_bytes": 2048,
+                "disk_mount": "/",
+                "disk_total_bytes": 10000,
+                "disk_used_bytes": 5000,
+                "disk_free_bytes": 5000,
+                "logged_in_users": 1,
+                "collected_at": int(NOW - 61),
+            }
+        },
     }
     payload.update(overrides)
     return payload
@@ -90,6 +108,8 @@ def test_fresh_snapshot_preserves_public_checks_without_claiming_live_health(tmp
         {"completed_at": False},
         {"completed_at": "nan"},
         {"version": True},
+        {"version": 1},
+        {"metrics": None},
         {"producer": "other-monitor"},
         {"release_ref": "my-ai-filter:older"},
     ],
