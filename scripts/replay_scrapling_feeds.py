@@ -144,6 +144,22 @@ def _output_lock(output_dir: Path, source_name: str):
         lock.release()
 
 
+def _safe_source_name(source_name: str) -> str:
+    import re
+
+    if (
+        not isinstance(source_name, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", source_name)
+        or source_name in {".", ".."}
+        or ".." in source_name
+        or "/" in source_name
+        or "\\" in source_name
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in source_name)
+    ):
+        raise feeds.ProbeError("invalid source name")
+    return source_name
+
+
 def run_replay(
     config_path: Path,
     source_name: str,
@@ -151,6 +167,7 @@ def run_replay(
     output_dir: Path,
     manifest_path: Path,
 ) -> int:
+    source_name = _safe_source_name(source_name)
     output_dir = Path(output_dir)
     feeds.resolve_source(config_path, source_name, require_enabled=True)
     rounds = _load_manifest(Path(manifest_path))

@@ -41,7 +41,8 @@ MISSING_VERDICT_DETAILS = frozenset({
 })
 _PAYLOAD_KEYS = frozenset({
     "title", "link", "summary", "prompt", "feed_url", "few_shot_context", "published",
-    "published_parsed", "updated_parsed",
+    "published_parsed", "updated_parsed", "source_date", "published_precision",
+    "published_at", "first_seen_at",
 })
 _FORBIDDEN_KEYS = frozenset({"cfg", "config", "api_key", "authorization", "headers", "messages"})
 _LOCKS_GUARD = threading.Lock()
@@ -56,9 +57,164 @@ class ContinuationInvalid(OSError):
     """An unknown, malformed, oversized or inconsistent record is retained."""
 
 
+ISOLATED_DIRECTORY = ".scrapling-context"
+PAUSE_DIRECTORY = ".pause-state"
+
+
 def journal_directory() -> Path:
     fallback = Path(__file__).resolve().parents[1] / "data" / "cache.db"
     return Path(os.environ.get("AI_FILTER_DB_PATH") or fallback).parent / "natural_score_continuations"
+
+
+def isolated_directory() -> Path:
+    return journal_directory() / ISOLATED_DIRECTORY
+
+
+def _record_directories() -> list[Path]:
+    root = journal_directory()
+    return [root, root / ISOLATED_DIRECTORY]
+
+
+def _record_directory_for_link(strategy: str, link: str) -> Path:
+    _strategy, _link, key = identity(strategy, link)
+    root = journal_directory()
+    if os.path.lexists(root / ISOLATED_DIRECTORY / f"{key}.json"):
+        return root / ISOLATED_DIRECTORY
+    return root
+
+
+def _pause_path(strategy: str, link: str, feed_url: str = "") -> Path:
+    _strategy, _link, _key = identity(strategy, link)
+    source = str(feed_url or "").strip()
+    pause_key = hashlib.sha256(
+        f"{_link}\0{_strategy}\0{source}".encode()
+    ).hexdigest()
+    return journal_directory() / PAUSE_DIRECTORY / f"{pause_key}.json"
+
+
+def _read_pause(
+    strategy: str, link: str, feed_url: str = "",
+) -> tuple[float, float | None]:
+    path = _pause_path(strategy, link, feed_url)
+    if not os.path.lexists(path):
+        return 0.0, None
+    if path.is_symlink():
+        raise ContinuationInvalid("pause state is a symlink")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(data, dict)
+                or set(data) != {"accumulated_seconds", "paused_at", "updated_at"}):
+            raise ContinuationInvalid("pause state invalid")
+        accumulated = _now(data["accumulated_seconds"])
+        paused_at = None if data["paused_at"] is None else _now(data["paused_at"])
+        _now(data["updated_at"])
+        return accumulated, paused_at
+    except ContinuationInvalid:
+        raise
+    except (OSError, ValueError, TypeError, UnicodeError) as exc:
+        raise ContinuationInvalid("pause state invalid") from exc
+
+
+def _write_pause(
+    strategy: str, link: str, feed_url: str, accumulated: float,
+    paused_at, now: float,
+) -> None:
+    path = _pause_path(strategy, link, feed_url)
+    directory = path.parent
+    _private_directory(directory)
+    raw = _encoded({
+        "accumulated_seconds": float(max(0.0, accumulated)),
+        "paused_at": paused_at,
+        "updated_at": float(now),
+    })
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            fd = -1
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, path)
+        _sync_directory(directory)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def mark_paused(
+    strategy: str, link: str, now: float | None = None, *, feed_url: str = "",
+) -> None:
+    now = _now(now)
+    accumulated, paused_at = _read_pause(strategy, link, feed_url)
+    if paused_at is None:
+        _write_pause(strategy, link, feed_url, accumulated, now, now)
+
+
+def release_pause(
+    strategy: str, link: str, now: float | None = None, *, feed_url: str = "",
+) -> None:
+    now = _now(now)
+    accumulated, paused_at = _read_pause(strategy, link, feed_url)
+    if paused_at is None:
+        return
+    _write_pause(
+        strategy, link, feed_url,
+        accumulated + max(0.0, now - paused_at), None, now,
+    )
+
+
+def _pause_status(data: dict, now: float) -> tuple[float, float | None]:
+    feed_url = str((data.get("payload") or {}).get("feed_url") or "")
+    return _read_pause(
+        str(data.get("strategy_version") or ""), str(data.get("link") or ""), feed_url,
+    )
+
+
+def effective_age(data: dict, now: float) -> float:
+    accumulated, paused_at = _pause_status(data, now)
+    age = float(now) - float(data["created_at"]) - accumulated
+    if paused_at is not None:
+        age -= max(0.0, float(now) - paused_at)
+    return max(0.0, age)
+
+
+def sync_pause_state(strategy: str, enabled_urls, disabled_urls, *, now=None) -> None:
+    now = _now(now)
+    enabled = {str(url) for url in enabled_urls if url}
+    disabled = {str(url) for url in disabled_urls if url}
+    for directory in _record_directories():
+        for path in _paths(directory):
+            try:
+                data = _read(path)
+            except (FileNotFoundError, ContinuationInvalid):
+                continue
+            if data["state"] in TERMINAL_STATES or data.get("manual_review"):
+                continue
+            feed_url = str((data.get("payload") or {}).get("feed_url") or "")
+            if feed_url in disabled:
+                mark_paused(data["strategy_version"], data["link"], now, feed_url=feed_url)
+            elif feed_url in enabled:
+                release_pause(data["strategy_version"], data["link"], now, feed_url=feed_url)
+
+
+def _remove_pause(strategy: str, link: str, feed_url: str = "") -> None:
+    path = _pause_path(strategy, link, feed_url)
+    directory = path.parent
+    try:
+        if os.path.lexists(path) and not path.is_symlink():
+            path.unlink()
+            _sync_directory(directory)
+    except OSError:
+        pass
+    try:
+        if (directory.is_dir() and not directory.is_symlink()
+                and not any(directory.iterdir())):
+            directory.rmdir()
+    except OSError:
+        pass
 
 
 def identity(strategy: str, link: str) -> tuple[str, str, str]:
@@ -164,6 +320,18 @@ def _payload(value) -> None:
             continue
         if not isinstance(value[name], list) or len(value[name]) != 9 or any(type(part) is not int for part in value[name]):
             raise ContinuationInvalid("invalid parsed publication time")
+    for name in ("source_date", "published_precision"):
+        if name in value and (
+            not isinstance(value[name], str) or len(value[name]) > 64
+        ):
+            raise ContinuationInvalid("invalid publication metadata")
+    for name in ("published_at", "first_seen_at"):
+        if name in value and value[name] is not None and (
+            type(value[name]) is not int or value[name] <= 0
+        ):
+            raise ContinuationInvalid("invalid publication timestamp")
+    if value.get("published_precision") == "day" and value.get("published_at") is not None:
+        raise ContinuationInvalid("day-only publication carries timestamp")
     _encoded(value)
 
 
@@ -336,21 +504,40 @@ class Record:
             raise ContinuationInvalid("frozen input cannot be replaced")
         if _now(updated.get("updated_at")) < self._data["updated_at"]:
             raise ContinuationInvalid("journal update time cannot go backwards")
+        feed_url = str((self._data.get("payload") or {}).get("feed_url") or "")
         _validate(updated, key=self.path.stem)
         _write(self.path, updated)
         self._data = updated
+        if updated.get("state") in TERMINAL_STATES:
+            _remove_pause(
+                updated["strategy_version"], updated["link"], feed_url,
+            )
 
 
 @contextmanager
-def locked_record(strategy: str, link: str):
+def locked_record(strategy: str, link: str, *, isolated: bool | None = None):
     """Yield ``None`` for absent work without creating a directory or lock file."""
     _strategy, _link, key = identity(strategy, link)
-    directory = journal_directory()
-    path = directory / f"{key}.json"
-    if directory.is_symlink():
+    root = journal_directory()
+    if root.is_symlink():
         raise ContinuationInvalid("journal directory is a symlink")
-    if not path.exists() and not path.is_symlink():
-        _check_quarantine(path)
+    if isolated is True:
+        directories = [root / ISOLATED_DIRECTORY]
+    elif isolated is False:
+        directories = [root]
+    else:
+        directories = [root, root / ISOLATED_DIRECTORY]
+    path = directory = None
+    for candidate in directories:
+        if candidate.is_symlink():
+            raise ContinuationInvalid("journal directory is a symlink")
+        target = candidate / f"{key}.json"
+        if os.path.lexists(target):
+            path, directory = target, candidate
+            break
+    if path is None:
+        for candidate in directories:
+            _check_quarantine(candidate / f"{key}.json")
         yield None
         return
     _private_directory(directory / ".locks")
@@ -462,15 +649,15 @@ class _Admissions:
 
 
 @contextmanager
-def _admissions():
-    directory = journal_directory()
+def _admissions(isolated: bool = False):
+    directory = isolated_directory() if isolated else journal_directory()
     _private_directory(directory)
     with _lock(directory / ".lock"):
         yield _Admissions(directory)
 
 
 def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retry_at=None,
-            return_details: bool = False):
+            return_details: bool = False, isolated: bool = False):
     """Freeze new input once; full/invalid never truncate or overwrite work."""
     try:
         data = _pending_record(strategy, link, payload, initial_attempts, retry_at=retry_at)
@@ -478,7 +665,7 @@ def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retr
         outcome, reason = "invalid", "invalid_payload"
     else:
         try:
-            with _admissions() as batch:
+            with _admissions(isolated=isolated) as batch:
                 outcome, reason = batch.insert_detail(data)
         except ContinuationInvalid:
             outcome, reason = "invalid", "journal_invalid"
@@ -488,7 +675,7 @@ def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retr
 
 
 def enqueue_pending_result(strategy: str, link: str, payload: dict, frozen_result,
-                           initial_attempts=0, *, retry_at=None) -> str:
+                           initial_attempts=0, *, retry_at=None, isolated=False) -> str:
     """Persist an already-paid frozen decision awaiting only its DB write."""
     try:
         strategy, link, key = identity(strategy, link)
@@ -511,7 +698,7 @@ def enqueue_pending_result(strategy: str, link: str, payload: dict, frozen_resul
     except ContinuationInvalid:
         return "invalid"
     try:
-        with _admissions() as batch:
+        with _admissions(isolated=isolated) as batch:
             outcome, _reason = batch.insert_detail(data)
             return outcome
     except ContinuationBusy:
@@ -531,7 +718,8 @@ def record_exhaustion(strategy: str, link: str) -> str:
         "created_at": now, "updated_at": now, "next_attempt_at": now,
         "attempts": MAX_ATTEMPTS, "state": "exhausted",
     }, key=key)
-    with _admissions() as batch:
+    isolated = _record_directory_for_link(strategy, link) == isolated_directory()
+    with _admissions(isolated=isolated) as batch:
         return batch.insert(data)
 
 
@@ -560,12 +748,13 @@ def record_missing_verdict(strategy: str, link: str, reason: str = "") -> str:
         "stop_reason": MISSING_VERDICT_STOP_REASON,
         "stop_detail": _missing_verdict_detail(reason),
     }, key=key)
-    with _admissions() as batch:
+    isolated = _record_directory_for_link(strategy, link) == isolated_directory()
+    with _admissions(isolated=isolated) as batch:
         return batch.insert(data)
 
 
 def enqueue_overflow(strategy: str, payloads: dict[str, dict], *, initial_attempts=None,
-                     return_details: bool = False):
+                     return_details: bool = False, isolated: bool = False):
     """Admit one feed's unseen inputs. Each identity commits independently."""
     records, outcomes = {}, {}
     def _outcome(link, outcome, reason):
@@ -578,7 +767,7 @@ def enqueue_overflow(strategy: str, payloads: dict[str, dict], *, initial_attemp
     if not records:
         return outcomes
     try:
-        with _admissions() as batch:
+        with _admissions(isolated=isolated) as batch:
             for link, data in records.items():
                 try:
                     outcome, reason = batch.insert_detail(data)
@@ -702,6 +891,89 @@ def _retire_committed(candidates, confirm_committed, now):
                 continue
 
 
+def compact_journal() -> int:
+    """Move drained tombstones to the legacy root and remove empty side dirs.
+
+    Active Scrapling work stays isolated. Once a record is terminal, its
+    body-free tombstone remains valid for older releases and can live in the
+    common root directory; empty pause/isolation/lock scaffolding is removed
+    so unmodified cutover and drain inventory readers accept the drained
+    directory without weakening unknown-artifact rejection.
+    """
+    root = journal_directory()
+    isolated = root / ISOLATED_DIRECTORY
+    if isolated.is_symlink():
+        raise ContinuationInvalid("journal directory is a symlink")
+    if not isolated.is_dir():
+        pause_dir = root / PAUSE_DIRECTORY
+        try:
+            if pause_dir.is_dir() and not pause_dir.is_symlink() and not any(pause_dir.iterdir()):
+                pause_dir.rmdir()
+        except OSError:
+            pass
+        return 0
+    moved = 0
+    with _lock(root / ".lock"):
+        for path in _paths(isolated):
+            try:
+                data = _read(path)
+            except ContinuationInvalid:
+                continue
+            if data["state"] not in TERMINAL_STATES:
+                continue
+            target = root / path.name
+            if os.path.lexists(target) or os.path.lexists(_quarantine_path(target)):
+                continue
+            os.replace(path, target)
+            _sync_directory(root)
+            _sync_directory(isolated)
+            moved += 1
+            lock_path = isolated / ".locks" / f"{path.stem}.lock"
+            try:
+                if lock_path.is_file() and not lock_path.is_symlink():
+                    lock_path.unlink()
+                    _sync_directory(lock_path.parent)
+            except OSError:
+                pass
+        if not _paths(isolated):
+            locks = isolated / ".locks"
+            if locks.is_dir() and not locks.is_symlink():
+                try:
+                    for lock in list(locks.iterdir()):
+                        if (lock.suffix == ".lock" and _is_key(lock.stem)
+                                and lock.is_file() and not lock.is_symlink()):
+                            lock.unlink()
+                    locks.rmdir()
+                except OSError:
+                    pass
+            isolated_lock = isolated / ".lock"
+            try:
+                if (isolated_lock.is_file() and not isolated_lock.is_symlink()
+                        and isolated_lock.stat().st_size == 0):
+                    isolated_lock.unlink()
+            except OSError:
+                pass
+            quarantine = isolated / ".quarantine"
+            try:
+                if (quarantine.is_dir() and not quarantine.is_symlink()
+                        and not any(quarantine.iterdir())):
+                    quarantine.rmdir()
+            except OSError:
+                pass
+            try:
+                if not any(isolated.iterdir()):
+                    isolated.rmdir()
+            except OSError:
+                pass
+    pause_dir = root / PAUSE_DIRECTORY
+    try:
+        if pause_dir.is_dir() and not pause_dir.is_symlink() and not any(pause_dir.iterdir()):
+            pause_dir.rmdir()
+    except OSError:
+        pass
+    return moved
+
+
 def _read_for_pending(path, now, terminal_counts) -> dict | None:
     """A broken identity must not block other ready work in this sweep."""
     try:
@@ -723,40 +995,48 @@ def pending(strategy, *, limit=20, now=None, terminal_counts=None, confirm_commi
         raise ContinuationInvalid("pending limit must be between 0 and 20")
     strategy, now = strategy.strip(), _now(now)
     due, candidates = [], {}
-    directory = journal_directory()
-    for path in _paths(directory):
-        try:
-            data = _read_for_pending(path, now, terminal_counts)
-        except (FileNotFoundError, ContinuationBusy):
-            continue
-        if data is None:
-            continue
-        if data["state"] in TERMINAL_STATES or data.get("manual_review"):
-            if (data["state"] == "completed"
-                    and now - data["updated_at"] >= TOMBSTONE_RETENTION_SECONDS):
-                candidates[(data["strategy_version"], data["link"])] = path
-            continue
-        terminal = "contract_changed" if data["strategy_version"] != strategy else (
-            "expired" if now - data["created_at"] >= TTL_SECONDS else ""
-        )
-        if terminal:
+    directories = _record_directories()
+    for directory in directories:
+        for path in _paths(directory):
             try:
-                changed = _terminalize(data["strategy_version"], data["link"], terminal, now)
-                if changed:
-                    if terminal_counts is not None:
-                        terminal_counts[terminal] = terminal_counts.get(terminal, 0) + 1
-                    if terminalized is not None:
-                        terminalized.append((
-                            data["strategy_version"], data["link"],
-                            (data.get("payload") or {}).get("feed_url", ""),
-                        ))
-            except ContinuationBusy:
-                pass
-            continue
-        if data["next_attempt_at"] <= now:
-            due.append(data)
+                data = _read_for_pending(path, now, terminal_counts)
+            except (FileNotFoundError, ContinuationBusy):
+                continue
+            if data is None:
+                continue
+            if data["state"] in TERMINAL_STATES or data.get("manual_review"):
+                if (data["state"] == "completed"
+                        and now - data["updated_at"] >= TOMBSTONE_RETENTION_SECONDS):
+                    candidates[(data["strategy_version"], data["link"])] = path
+                continue
+            _acc, paused_at = _pause_status(data, now)
+            if data["strategy_version"] != strategy:
+                terminal = "contract_changed"
+            elif paused_at is not None:
+                continue
+            elif effective_age(data, now) >= TTL_SECONDS:
+                terminal = "expired"
+            else:
+                terminal = ""
+            if terminal:
+                try:
+                    changed = _terminalize(data["strategy_version"], data["link"], terminal, now)
+                    if changed:
+                        if terminal_counts is not None:
+                            terminal_counts[terminal] = terminal_counts.get(terminal, 0) + 1
+                        if terminalized is not None:
+                            terminalized.append((
+                                data["strategy_version"], data["link"],
+                                (data.get("payload") or {}).get("feed_url", ""),
+                            ))
+                except ContinuationBusy:
+                    pass
+                continue
+            if data["next_attempt_at"] <= now:
+                due.append(data)
     _retire_committed(candidates, confirm_committed, now)
-    _prune_orphan_locks(directory, now)
+    for directory in directories:
+        _prune_orphan_locks(directory, now)
     return sorted(due, key=lambda data: (data["created_at"], data["article_key"]))[:limit]
 
 
@@ -776,27 +1056,30 @@ def overview(strategy, *, now=None) -> dict:
         "missing_verdict": 0,
     }
     result.update({state: 0 for state in sorted(TERMINAL_STATES)})
-    directory = journal_directory()
-    for path in _paths(directory):
-        try:
-            data = _read(path)
-        except FileNotFoundError:
-            continue
-        result["total"] += 1
-        if is_missing_verdict(data):
-            result["missing_verdict"] += 1
-        if data["state"] in TERMINAL_STATES:
-            result["terminal"] += 1
-            result[data["state"]] += 1
-        else:
-            result["active"] += 1
-            if data.get("manual_review"):
-                result["manual_review"] += 1
+    result["quarantined"] = 0
+    for directory in _record_directories():
+        for path in _paths(directory):
+            try:
+                data = _read(path)
+            except FileNotFoundError:
                 continue
-            if (data["strategy_version"] == strategy and now - data["created_at"] < TTL_SECONDS
-                    and data["next_attempt_at"] <= now):
-                result["due"] += 1
-    result["quarantined"] = len(_paths(directory / ".quarantine"))
+            result["total"] += 1
+            if is_missing_verdict(data):
+                result["missing_verdict"] += 1
+            if data["state"] in TERMINAL_STATES:
+                result["terminal"] += 1
+                result[data["state"]] += 1
+            else:
+                result["active"] += 1
+                if data.get("manual_review"):
+                    result["manual_review"] += 1
+                    continue
+                _acc, paused_at = _pause_status(data, now)
+                if (data["strategy_version"] == strategy and paused_at is None
+                        and effective_age(data, now) < TTL_SECONDS
+                        and data["next_attempt_at"] <= now):
+                    result["due"] += 1
+        result["quarantined"] += len(_paths(directory / ".quarantine"))
     result["total"] += result["quarantined"]
     try:
         from services import natural_overflow_staging as staging

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from utils.scrapling_profiles import is_scrapling_feed_config, validate_scrapling_config
+
 # 支持本地开发、Docker bind-mount 或显式环境变量覆盖
 _DEFAULT_CONFIG_CANDIDATES = (
     "/app/config.yaml",
@@ -233,6 +235,10 @@ def _validate_config_shape(cfg: dict) -> None:
     errors: list = []
     _collect_shape_errors(DEFAULTS, cfg, (), errors)
     _collect_item_errors(cfg, errors)
+    try:
+        validate_scrapling_config(cfg)
+    except ValueError as exc:
+        errors.append(str(exc))
     if errors:
         raise ConfigError("配置结构非法：" + "；".join(errors))
 
@@ -356,10 +362,26 @@ def _strategy_code_fingerprint() -> str:
     # exact full digest; any source edit falls through to its own prefix.
     if digest == "537f00bc6320bfc0f0ec720c04608896cf643d9669c0b3229b15f34e24f95e15":
         return "23367c0cabf5"
+    # Phase 1C adds durable Scrapling worker handoff, read-side publication
+    # precision metadata and natural continuation metadata fields. Those paths
+    # never alter prompts, thresholds, normalization, scoring or outputs for
+    # existing sources; match the exact audited full digests only. The second
+    # digest is the R1 revision adding durable terminal decisions/observations,
+    # per-link proof audit and pause-aware continuation isolation with identical
+    # existing-source scoring semantics; later digests preserve legacy
+    # ledger/mock compatibility, ordinary-source metadata fallback and
+    # R2-Lite source-bound pause / drained-journal/read-side compatibility.
+    if digest in {
+        "b7da148077c1d06613f16b0ee1d83ebb929d283782f7c3d06b45b23c30609681",
+        "d5f79f5ff865030f0293730859568e3fc4e78ce3c3de76a66b288c03619203c8",
+        "3bfb07eab49beb40a727b3e4a1faa2064e52ea494be4e61a07b807ea7d841bdf",
+        "b69af3316a7960b065c01f45f6e985d73ce10d6ed4373586048fbf40bd962637",
+    }:
+        return "23367c0cabf5"
     # Ingestion/SQLite recovery hardening preserves the exact scoring contract:
     # same prompts, routing, normalization, thresholds, scores and verdict reuse.
     # Match only the complete audited digest; any source edit falls through.
-    if digest == "44f0be4c5daf82181a3cda735f1373c64662547d3e08ff6c44efab68f3f55579":
+    if digest == "791acb752f4a8bb3bfe0fd7e606043024c26e118355f69d96926de319158d0ee":
         return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict
     # leave model inputs and scoring unchanged. Match all 256 bits.
@@ -408,6 +430,15 @@ def _strategy_fingerprint(cfg: dict) -> str:
         "feeds",
     ]
     payload = {key: cfg.get(key) for key in keys if key in cfg}
+    feeds = payload.get("feeds")
+    if isinstance(feeds, list):
+        # Fixed Scrapling sources are additive feed registrations. They do not
+        # change the scoring contract for existing sources, so their presence
+        # or enabled flags must not invalidate legacy caches/continuations.
+        payload["feeds"] = [
+            feed for feed in feeds
+            if not (isinstance(feed, dict) and is_scrapling_feed_config(feed))
+        ]
     payload["strategy_code"] = _strategy_code_fingerprint()
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]

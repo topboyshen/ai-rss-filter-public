@@ -168,8 +168,21 @@ def _connection(path, mode):
 def _schema(conn):
     rows = conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchmany(MAX_SCHEMA_ROWS + 1)
     gate._require(0 < len(rows) <= MAX_SCHEMA_ROWS, "startup schema missing/exceeded")
-    required = {"app_meta", "news_cache", "backtest_signals", "news_processing_logs", "llm_call_logs"}
+    required = {"app_meta", "news_cache", "backtest_signals", "news_processing_logs",
+                "llm_call_logs", "article_publication_metadata", "article_terminal_decisions"}
     gate._require(required <= {row[1] for row in rows if row[0] == "table"}, "initialized schema incomplete")
+    columns = {
+        "article_publication_metadata": {"link", "feed_url", "source_date", "first_seen_at",
+                                         "published_at", "published_precision", "updated_at"},
+        "article_terminal_decisions": {"link", "strategy_version", "feed_url", "terminal_reason",
+                                       "raw_title", "source_date", "first_seen_at", "published_at",
+                                       "published_precision", "decided_at"},
+    }
+    for table, expected in columns.items():
+        actual = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        gate._require(expected <= actual, "initialized schema columns incomplete")
+    indexes = {"idx_article_publication_metadata_link", "idx_article_terminal_decisions_link"}
+    gate._require(indexes <= {row[1] for row in rows if row[0] == "index"}, "initialized schema indexes incomplete")
     return gate._hash(rows)
 
 

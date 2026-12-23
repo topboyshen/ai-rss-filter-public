@@ -62,30 +62,61 @@ class _Session:
     link: str = ""
     payload: dict | None = None
     frozen_staged: bool = False
+    isolated: bool = False
 
 
-def _payload(entry, prompt, feed_url, few_shot_context):
+def _entry_value(entry, key, default=None):
+    if hasattr(entry, "get"):
+        try:
+            return entry.get(key, default)
+        except Exception:
+            pass
+    return getattr(entry, key, default)
+
+
+def _uses_scrapling_journal(cfg, feed_url):
+    from utils import scrapling_profiles as profiles
+
+    return (
+        profiles.is_scrapling_endpoint_url(feed_url)
+        or profiles.is_scrapling_feed_url(cfg, feed_url)
+    )
+
+
+def _payload(entry, prompt, feed_url, few_shot_context, cfg=None):
     payload = {
         "title": str(entry.title), "link": str(entry.link),
         "summary": str(entry.get("summary", "") or ""),
         "prompt": prompt, "feed_url": feed_url,
         "few_shot_context": few_shot_context,
     }
-    for key in ("published_parsed", "updated_parsed"):
-        value = entry.get(key)
-        if value:
-            payload[key] = list(value)
+    precision = str(_entry_value(entry, "published_precision", "") or "").strip().lower()
+    if _uses_scrapling_journal(cfg, feed_url):
+        for key in ("source_date", "published_precision"):
+            value = _entry_value(entry, key)
+            if isinstance(value, str) and value:
+                payload[key] = value
+        for key in ("published_at", "first_seen_at"):
+            value = _entry_value(entry, key)
+            if type(value) is int and value > 0:
+                payload[key] = value
+    if precision != "day":
+        for key in ("published_parsed", "updated_parsed"):
+            value = entry.get(key)
+            if value:
+                payload[key] = list(value)
     return payload
 
 
-def _overflow_payload(entry, prompt, feed_url, few_shot_context):
+def _overflow_payload(entry, prompt, feed_url, few_shot_context, cfg=None):
     try:
-        return _payload(entry, prompt, feed_url, few_shot_context)
+        return _payload(entry, prompt, feed_url, few_shot_context, cfg)
     except (KeyError, TypeError, ValueError):
         return None
 
 
-def _stage_unadmitted(strategy, link, payload, *, initial_attempts=0, retry_at=None, detail="unknown"):
+def _stage_unadmitted(strategy, link, payload, *, initial_attempts=0, retry_at=None, detail="unknown",
+                      isolated=False):
     """Preserve one minimal input in the sibling staging store before discard."""
     if not strategy or not link or not isinstance(payload, dict):
         return "invalid"
@@ -93,7 +124,7 @@ def _stage_unadmitted(strategy, link, payload, *, initial_attempts=0, retry_at=N
     try:
         return staging.stage(
             strategy, link, payload, initial_attempts=initial_attempts,
-            retry_at=retry_at, reason=reason,
+            retry_at=retry_at, reason=reason, isolated=bool(isolated),
         )
     except (OSError, ValueError, TypeError):
         return "unavailable"
@@ -131,12 +162,13 @@ def stage_overflow_input(cfg, entry, prompt, feed_url, few_shot_context, *,
     """Stage a feed entry without touching the strict continuation journal."""
     strategy = str((cfg or {}).get("scoring_strategy_version") or "")
     link = str(entry.get("link") or "") if isinstance(entry, dict) else str(getattr(entry, "link", "") or "")
-    payload = _overflow_payload(entry, prompt, feed_url, few_shot_context)
+    payload = _overflow_payload(entry, prompt, feed_url, few_shot_context, cfg)
     if payload is None:
         return "invalid"
     return _stage_unadmitted(
         strategy, link, payload, initial_attempts=initial_attempts,
         retry_at=retry_at, detail=detail,
+        isolated=_uses_scrapling_journal(cfg, feed_url),
     )
 
 
@@ -155,8 +187,9 @@ def overflow_state(
     """Stage unseen articles for one admission pass after resolving the feed."""
     strategy = str(cfg.get("scoring_strategy_version") or "")
     link = entry["link"]
+    isolated = _uses_scrapling_journal(cfg, feed_url)
     try:
-        with store.locked_record(strategy, link) as record:
+        with store.locked_record(strategy, link, isolated=isolated) as record:
             if record is not None:
                 if store.is_missing_verdict(record.data):
                     return MISSING_VERDICT_REASON
@@ -166,10 +199,11 @@ def overflow_state(
             details[link] = "storage_busy" if isinstance(exc, store.ContinuationBusy) else "storage_unavailable"
         logger.warning("[NaturalContinuation] overflow journal unavailable")
         if capture and not source_rejection:
-            payload = _overflow_payload(entry, prompt, feed_url, few_shot_context)
+            payload = _overflow_payload(entry, prompt, feed_url, few_shot_context, cfg)
             outcome = _stage_unadmitted(
                 strategy, link, payload,
                 detail=(details.get(link) if details else "storage_busy") or "storage_busy",
+                isolated=isolated,
             )
             if details is not None and outcome not in {"stored", "duplicate"}:
                 details[link] = _detail_with_staging(details.get(link), outcome)
@@ -181,10 +215,12 @@ def overflow_state(
         return source_rejection
     if not capture:
         return "pending"
-    payload = _payload(entry, prompt, feed_url, few_shot_context)
+    payload = _payload(entry, prompt, feed_url, few_shot_context, cfg)
     if submissions is None:
         inner = {}
-        state = admit_overflow(cfg, {link: payload}, details=inner).get(link, "unadmitted")
+        state = admit_overflow(
+            cfg, {link: payload}, details=inner, isolated=isolated,
+        ).get(link, "unadmitted")
         if details is not None and state == "unadmitted":
             details[link] = inner.get(link, "unknown")
         return state
@@ -192,11 +228,17 @@ def overflow_state(
     return "unadmitted"  # Only the committed batch can change this to pending.
 
 
-def admit_overflow(cfg, submissions, *, initial_attempts=None, details=None):
+def admit_overflow(
+    cfg, submissions, *, initial_attempts=None, details=None, isolated=None,
+):
     """Handle a racing writer only after releasing the admission lock."""
     strategy = str(cfg.get("scoring_strategy_version") or "")
+    if isolated is None:
+        first = next(iter(submissions.values()), {})
+        isolated = _uses_scrapling_journal(cfg, first.get("feed_url", ""))
     outcomes = store.enqueue_overflow(
-        strategy, submissions, initial_attempts=initial_attempts, return_details=True,
+        strategy, submissions, initial_attempts=initial_attempts,
+        return_details=True, isolated=isolated,
     )
     states = {}
     for link, item in outcomes.items():
@@ -214,7 +256,7 @@ def admit_overflow(cfg, submissions, *, initial_attempts=None, details=None):
                 pass
         elif outcome == "duplicate":
             try:
-                with store.locked_record(strategy, link) as record:
+                with store.locked_record(strategy, link, isolated=isolated) as record:
                     if record is not None:
                         states[link] = record.data["state"]
                         detail = f"existing_{record.data['state']}"
@@ -239,7 +281,7 @@ def admit_overflow(cfg, submissions, *, initial_attempts=None, details=None):
             attempts = initial_attempts.get(link, 0) if isinstance(initial_attempts, dict) else (initial_attempts or 0)
             staged = _stage_unadmitted(
                 strategy, link, submissions[link], initial_attempts=attempts,
-                detail=detail or outcome,
+                detail=detail or outcome, isolated=isolated,
             )
             detail = _detail_with_staging(detail or outcome, staged)
         if details is not None:
@@ -254,6 +296,12 @@ def _entry(payload, link):
     for key in ("published_parsed", "updated_parsed"):
         if payload.get(key):
             entry[key] = tuple(payload[key])
+    for key in ("source_date", "published_precision"):
+        if isinstance(payload.get(key), str):
+            entry[key] = payload[key]
+    for key in ("published_at", "first_seen_at"):
+        if type(payload.get(key)) is int:
+            entry[key] = payload[key]
     return entry
 
 
@@ -503,7 +551,7 @@ def _clear_staged_after_success(session, strategy, link, outcome):
     session.frozen_staged = False
 
 
-def _recover_staged_decision(strategy, link, capture):
+def _recover_staged_decision(strategy, link, capture, *, isolated=False):
     """Recover a durable frozen decision before starting a new scoring round."""
     terminal = _staged_terminal_state(strategy, link)
     if terminal:
@@ -519,6 +567,7 @@ def _recover_staged_decision(strategy, link, capture):
         strategy, link, staged["payload"], staged["frozen_result"],
         initial_attempts=staged.get("initial_attempts", 0),
         retry_at=staged.get("retry_at"),
+        isolated=bool(staged.get("isolated", isolated)),
     )
     if promoted in {"stored", "duplicate"}:
         try:
@@ -531,12 +580,7 @@ def _recover_staged_decision(strategy, link, capture):
 
 
 def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, capture=False):
-    """Run under an existing durable identity, or capture the first deferral.
-
-    ``run`` receives (entry, prompt, feed_url, few_shot_context). Its existing
-    cache/ledger and fact guards remain authoritative. The caller owns the
-    ordinary per-link single-flight lock.
-    """
+    """Run under a durable identity or capture deferral under the caller's link lock."""
     strategy, link = str(cfg.get("scoring_strategy_version") or ""), str(entry.link)
     arrival = entry
     clear_head_deferral()
@@ -547,13 +591,14 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
     initial = None
     invoking = False
     attempt_detail = ""
+    isolated = _uses_scrapling_journal(cfg, feed_url)
     try:
-        staged_state = _recover_staged_decision(strategy, link, capture)
+        staged_state = _recover_staged_decision(strategy, link, capture, isolated=isolated)
         if staged_state == "terminal":
             return None, TERMINAL_UNSCORED
         if staged_state == "deferred":
             return None, DEFERRED
-        with store.locked_record(strategy, link) as record:
+        with store.locked_record(strategy, link, isolated=isolated) as record:
             session.record = record
             if record is not None and store.is_missing_verdict(record.data):
                 return None, MISSING_VERDICT_REASON
@@ -562,8 +607,9 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                 entry, prompt = _entry(saved, link), saved["prompt"]
                 feed_url, few_shot_context = saved["feed_url"], saved.get("few_shot_context", "")
             elif capture:
-                initial = _payload(entry, prompt, feed_url, few_shot_context)
+                initial = _payload(entry, prompt, feed_url, few_shot_context, cfg)
                 session.payload = initial
+                session.isolated = isolated
             invoking = True
             outcome = run(entry, prompt, feed_url, few_shot_context)
             invoking = False
@@ -590,6 +636,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                 admitted = store.enqueue(
                     strategy, link, initial,
                     initial_attempts=session.initial_attempts if session.scored else 0,
+                    isolated=isolated,
                     **({"retry_at": session.budget_retry_at} if session.budget_retry_at else {}),
                     return_details=True,
                 )
@@ -617,6 +664,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                     strategy, link, initial,
                     initial_attempts=session.initial_attempts if session.scored else 0,
                     retry_at=session.budget_retry_at, detail=attempt_detail,
+                    isolated=session.isolated,
                 )
                 if staged not in {"stored", "duplicate"}:
                     attempt_detail = _detail_with_staging(attempt_detail, staged)
@@ -637,6 +685,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                     strategy, link, payload,
                     initial_attempts=session.initial_attempts if session.scored else 0,
                     retry_at=session.budget_retry_at, detail=attempt_detail,
+                    isolated=session.isolated,
                 )
                 if staged not in {"stored", "duplicate"}:
                     attempt_detail = _detail_with_staging(attempt_detail, staged)
@@ -661,7 +710,7 @@ def before_score(cfg=None):
         raise ContinuationCompletedWithoutVerdict("completed identity has no reusable verdict")
     if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
-    if time.time() - data["created_at"] >= store.TTL_SECONDS:
+    if store.effective_age(data, time.time()) >= store.TTL_SECONDS:
         store.stop_record(session.record, "expired", time.time())
         raise ContinuationTerminalUnscored("expired")
     if data["attempts"] >= store.MAX_ATTEMPTS:
@@ -708,7 +757,7 @@ def before_uncommitted_work():
         raise ContinuationCompletedWithoutVerdict("completed identity has no reusable verdict")
     if data["state"] in store.TERMINAL_STATES or data.get("manual_review"):
         raise ContinuationTerminalUnscored(data["state"])
-    if time.time() - data["created_at"] >= store.TTL_SECONDS:
+    if store.effective_age(data, time.time()) >= store.TTL_SECONDS:
         store.stop_record(session.record, "expired", time.time())
         raise ContinuationTerminalUnscored("expired")
     if data["next_attempt_at"] > time.time():
@@ -783,7 +832,7 @@ def freeze_write(value):
         stored = staging.stage(
             session.strategy, session.link, session.payload,
             initial_attempts=attempts, reason="commit_pending",
-            frozen_result=value,
+            frozen_result=value, isolated=session.isolated,
         )
     except (OSError, ValueError, TypeError):
         stored = "unavailable"
@@ -836,6 +885,34 @@ def _committed_identities(identities):
     return confirmed
 
 
+def _configured_feed_sets(cfg):
+    from db.database import DB
+
+    enabled, configured = set(), set()
+    for feed in cfg.get("feeds", []) or []:
+        if not isinstance(feed, dict):
+            continue
+        url = str(feed.get("url") or "").strip()
+        if not url:
+            continue
+        canonical = DB.canonical_feed_url(cfg, url)
+        configured.add(canonical)
+        if feed.get("enabled", True):
+            enabled.add(canonical)
+    return configured, enabled
+
+
+def _sync_pause_state(cfg, now):
+    configured, enabled = _configured_feed_sets(cfg)
+    try:
+        store.sync_pause_state(
+            str(cfg.get("scoring_strategy_version") or ""),
+            enabled, configured - enabled, now=now,
+        )
+    except (OSError, ValueError):
+        logger.warning("[NaturalContinuation] pause state unavailable")
+
+
 def resume_continuations(cfg, *, run_entry):
     """One bounded batch; never fetch sources, create tasks or run extra rounds."""
     from db.database import DB
@@ -850,8 +927,9 @@ def resume_continuations(cfg, *, run_entry):
         return result
     terminal_counts = {}
     terminalized = []
+    _sync_pause_state(cfg, time.time())
     try:
-        promoted_before = staging.promote(strategy)
+        promoted_before = staging.promote(strategy, isolated=None)
     except (OSError, ValueError, TypeError):
         promoted_before = {"promoted": 0, "errors": 1}
         logger.warning("[NaturalContinuation] overflow staging promotion unavailable")
@@ -870,14 +948,13 @@ def resume_continuations(cfg, *, run_entry):
         overflow_reconciliation.note_event(
             old_strategy, old_link, "terminal_unscored", feed_url=old_feed,
         )
-    enabled = {
-        DB.canonical_feed_url(cfg, str(feed["url"]))
-        for feed in cfg.get("feeds", []) if feed.get("enabled", True) and feed.get("url")
-    }
+    configured, enabled = _configured_feed_sets(cfg)
     for job in jobs:
         saved = job["payload"]
         try:
             if saved["feed_url"] not in enabled:
+                if saved["feed_url"] in configured:
+                    continue
                 with store.locked_record(strategy, job["link"]) as record:
                     if record and store.stop_record(record, "contract_changed", time.time()):
                         result["terminal_unscored"] += 1
@@ -915,6 +992,10 @@ def resume_continuations(cfg, *, run_entry):
         "promoted_before": promoted_before, "promoted_after": promoted_after,
     }
     try:
+        store.compact_journal()
+    except (OSError, ValueError):
+        logger.warning("[NaturalContinuation] drained journal compaction unavailable")
+    try:
         result["remaining"] = store.overview(strategy)
     except OSError:
         result["errors"] += 1
@@ -935,6 +1016,7 @@ def remaining_overview(cfg):
     if not strategy and not store.journal_directory().exists():
         return None
     try:
+        _sync_pause_state(cfg, time.time())
         return store.overview(strategy)
     except OSError:
         logger.warning("[NaturalContinuation] remaining work could not be counted after feeds")

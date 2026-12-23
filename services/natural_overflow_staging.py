@@ -99,7 +99,10 @@ def _validate(record, *, key=None) -> dict:
         "link": link, "state": state, "created_at": created, "updated_at": updated,
         "next_attempt_at": next_at, "initial_attempts": attempts,
         "reason": _safe_reason(record.get("reason")),
+        "isolated": bool(record.get("isolated", False)),
     }
+    if type(record.get("isolated", False)) is not bool:
+        raise ValueError("invalid staging isolation flag")
     if record.get("retry_at") is not None:
         result["retry_at"] = _now(record["retry_at"])
     if state in ACTIVE_STATES:
@@ -218,7 +221,7 @@ def lookup(strategy: str, link: str) -> dict | None:
 
 
 def stage(strategy: str, link: str, payload: dict, *, initial_attempts=0, retry_at=None,
-          reason="capacity_full", frozen_result=None) -> str:
+          reason="capacity_full", frozen_result=None, isolated=False) -> str:
     """Persist one minimal input before the caller discards it; idempotent."""
     try:
         strategy, link, key = journal.identity(strategy, link)
@@ -236,6 +239,7 @@ def stage(strategy: str, link: str, payload: dict, *, initial_attempts=0, retry_
             "link": link, "state": "staged", "created_at": now, "updated_at": now,
             "next_attempt_at": retry_at if retry_at is not None and retry_at > now else now,
             "initial_attempts": initial_attempts, "reason": _safe_reason(reason),
+            "isolated": bool(isolated),
             "payload": copy.deepcopy(payload),
             **({"frozen_result": copy.deepcopy(frozen_result)} if frozen_result is not None else {}),
             **({"retry_at": retry_at} if retry_at is not None else {}),
@@ -355,7 +359,7 @@ def _finish(path: Path, record: dict, state: str, *, now: float, stop_reason: st
         return False
 
 
-def promote(strategy: str, *, limit=64, now=None) -> dict:
+def promote(strategy: str, *, limit=64, now=None, isolated=None) -> dict:
     """Move due staged records into the strict journal, bounded per call.
 
     No model call, database access or network work happens here.  A record is
@@ -397,6 +401,8 @@ def promote(strategy: str, *, limit=64, now=None) -> dict:
                 result["errors"] += 1
             continue
         state = record["state"]
+        if isolated is not None and bool(record.get("isolated", False)) != bool(isolated):
+            continue
         if state in TERMINAL_STATES:
             if now - record["updated_at"] >= TOMBSTONE_RETENTION_SECONDS:
                 try:
@@ -425,15 +431,17 @@ def promote(strategy: str, *, limit=64, now=None) -> dict:
         result["staged"] += 1
         expected = path.read_bytes()
         try:
+            target_isolated = bool(record.get("isolated", False))
             if "frozen_result" in record:
                 outcome = journal.enqueue_pending_result(
                     strategy, record["link"], record["payload"], record["frozen_result"],
                     initial_attempts=record["initial_attempts"], retry_at=record.get("retry_at"),
+                    isolated=target_isolated,
                 )
             else:
                 outcome = journal.enqueue(
                     strategy, record["link"], record["payload"], record["initial_attempts"],
-                    retry_at=record.get("retry_at"),
+                    retry_at=record.get("retry_at"), isolated=target_isolated,
                 )
         except OSError:
             result["errors"] += 1

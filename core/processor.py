@@ -174,6 +174,9 @@ def _format_fetch_error(exc) -> str:
 
 def _load_feed_bytes(target_url: str, cfg: dict, timeout: int, attempts: int) -> bytes:
     """Load a feed without calling back into the same Gunicorn worker pool."""
+    from utils.scrapling_profiles import is_scrapling_url
+    if is_scrapling_url(cfg, target_url):
+        raise ValueError("scrapling source requires worker")
     from services.publisher_feeds import load_publisher_feed
 
     native = load_publisher_feed(target_url, cfg, timeout, attempts)
@@ -654,6 +657,206 @@ def _entry_timestamp(entry) -> int:
     return int(time.time())
 
 
+def _entry_publication_value(entry, key: str, default=None):
+    candidates = []
+    try:
+        candidates.append(getattr(entry, key, None))
+    except Exception:
+        pass
+    getter = getattr(entry, "get", None)
+    if callable(getter):
+        try:
+            candidates.append(getter(key, None))
+        except Exception:
+            pass
+    for value in candidates:
+        if value is None:
+            continue
+        if isinstance(value, (str, int, float, bool, tuple, list, dict)):
+            return value
+    return default
+
+
+def _entry_first_seen(entry):
+    for key in ("received_at", "first_seen_at"):
+        value = _coerce_entry_epoch(_entry_publication_value(entry, key, None))
+        if value is not None:
+            return value
+    return None
+
+
+def _publication_metadata_for_entry(entry, cfg: Optional[dict] = None) -> dict:
+    """Derive durable publication fields; day-only never invents a timestamp."""
+    precision_raw = str(
+        _entry_publication_value(entry, "published_precision", "") or ""
+    ).strip().lower()
+    precision = {
+        "exact": "datetime", "time": "datetime", "timestamp": "datetime",
+        "datetime": "datetime", "date": "day", "day": "day",
+        "unknown": "unknown", "none": "unknown", "": "",
+    }.get(precision_raw, precision_raw)
+    source_date = str(_entry_publication_value(entry, "source_date", "") or "").strip()
+    first_seen = _entry_first_seen(entry)
+    explicit_published = _coerce_entry_epoch(
+        _entry_publication_value(entry, "published_at", None)
+    )
+    parsed = _parsed_entry_timestamp(entry)
+    if precision == "day":
+        return {
+            "source_date": source_date,
+            "first_seen_at": first_seen,
+            "published_at": None,
+            "published_precision": "day",
+        }
+    if parsed is not None:
+        return {
+            "source_date": source_date,
+            "first_seen_at": first_seen,
+            "published_at": parsed,
+            "published_precision": "datetime",
+        }
+    if explicit_published is not None:
+        return {
+            "source_date": source_date,
+            "first_seen_at": first_seen,
+            "published_at": explicit_published,
+            "published_precision": "datetime",
+        }
+    return {
+        "source_date": source_date,
+        "first_seen_at": first_seen,
+        "published_at": None,
+        "published_precision": precision or "unknown",
+    }
+
+
+def _attach_publication_metadata(entry, meta: dict) -> None:
+    """Attach already validated source/date precision metadata to an entry."""
+    if not isinstance(meta, dict):
+        raise ValueError("publication metadata missing")
+    precision_raw = str(meta.get("published_precision") or "").strip().lower()
+    precision = {
+        "exact": "datetime", "time": "datetime", "timestamp": "datetime",
+        "datetime": "datetime", "date": "day", "day": "day",
+        "unknown": "unknown", "none": "unknown",
+    }.get(precision_raw, "")
+    if precision not in {"day", "datetime", "unknown"}:
+        raise ValueError("publication precision invalid")
+    source_date = str(meta.get("source_date") or "").strip()
+    if source_date:
+        try:
+            if datetime.strptime(source_date, "%Y-%m-%d").strftime("%Y-%m-%d") != source_date:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError("source date invalid") from None
+    published = meta.get("published_at")
+    if published is not None:
+        published = _coerce_entry_epoch(published)
+        if published is None:
+            raise ValueError("published timestamp invalid")
+    first_seen = meta.get("first_seen_at")
+    if first_seen is not None:
+        first_seen = _coerce_entry_epoch(first_seen)
+        if first_seen is None:
+            raise ValueError("first seen timestamp invalid")
+    if precision == "day":
+        if published is not None:
+            raise ValueError("day-only metadata carries timestamp")
+        try:
+            entry.pop("published_parsed", None)
+            entry.pop("updated_parsed", None)
+            entry.pop("published", None)
+            entry.pop("updated", None)
+        except AttributeError:
+            for key in ("published_parsed", "updated_parsed", "published", "updated"):
+                try:
+                    setattr(entry, key, None)
+                except Exception:
+                    pass
+    values = {
+        "source_date": source_date,
+        "published_precision": precision,
+        "published_at": published,
+        "first_seen_at": first_seen,
+    }
+    for key, value in values.items():
+        if value is None:
+            continue
+        try:
+            entry[key] = value
+        except Exception:
+            try:
+                setattr(entry, key, value)
+            except Exception:
+                raise ValueError("entry metadata unsupported") from None
+    if precision == "datetime" and published is not None and not getattr(entry, "published_parsed", None):
+        # Keep explicit exact timestamps available even if only metadata came in.
+        try:
+            entry["published_parsed"] = time.gmtime(published)
+        except Exception:
+            pass
+
+
+def _record_terminal_decision(entry, cfg, feed_url, reason, raw_title) -> None:
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    if not strategy:
+        return
+    DB.record_terminal_decision(
+        entry.link,
+        feed_url,
+        strategy,
+        str(reason),
+        str(raw_title),
+        publication_metadata=_publication_metadata_for_entry(entry, cfg),
+        first_seen_at=_entry_first_seen(entry),
+        decided_at=int(time.time()),
+    )
+
+
+def _record_reused_observation(ctx) -> None:
+    feed_url = str(getattr(ctx, "feed_url", "") or "").strip()
+    if not feed_url:
+        return
+    DB.record_article_observation(
+        ctx.entry.link,
+        feed_url,
+        publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
+        first_seen_at=_entry_first_seen(ctx.entry),
+    )
+
+
+def _copy_publication_metadata(source, target) -> None:
+    """Carry explicit precision fields to a frozen/reused entry."""
+    meta = {
+        "source_date": _entry_publication_value(source, "source_date", "") or "",
+        "published_precision": _entry_publication_value(source, "published_precision", "") or "",
+        "published_at": _entry_publication_value(source, "published_at", None),
+        "first_seen_at": _entry_publication_value(source, "first_seen_at", None),
+    }
+    if not str(meta["published_precision"] or "").strip():
+        parsed = _parsed_entry_timestamp(source)
+        if parsed is not None:
+            meta["published_precision"] = "datetime"
+            meta["published_at"] = parsed
+        else:
+            return
+    meta["published_precision"] = {
+        "exact": "datetime", "datetime": "datetime",
+        "date": "day", "day": "day",
+    }.get(str(meta["published_precision"]).strip().lower(), "unknown")
+    if meta["published_precision"] == "day":
+        _attach_publication_metadata(target, meta)
+    else:
+        for key in ("source_date", "published_precision", "published_at", "first_seen_at"):
+            value = meta.get(key)
+            if value is None or value == "":
+                continue
+            try:
+                target[key] = value
+            except Exception:
+                setattr(target, key, value)
+
+
 def _repair_cached_feed_origins(entries: list, feed_url: str, cfg: dict) -> Dict[str, tuple]:
     """Repair metadata for cached RSS rows, including items beyond scoring cap."""
     links = [
@@ -1010,6 +1213,15 @@ def _refresh_cached_entry_origin(
             # selection upgrade is fail-closed for ledger integrity.
             if selection_upgrade is not None:
                 raise
+    try:
+        DB.record_article_observation(
+            entry.link, feed_url,
+            publication_metadata=_publication_metadata_for_entry(entry, cfg),
+            first_seen_at=_entry_first_seen(entry),
+        )
+    except Exception:
+        # Worker batch confirmation separately audits metadata durability.
+        logger.warning("Failed to persist publication metadata for %s", entry.link)
 
 
 @dataclass
@@ -1250,19 +1462,29 @@ def _ledger_verdict_outcome(ctx, verdict):
     path = normalize_score_path(verdict.get("score_path"))
     if path not in RECOGNIZED_SCORE_PATHS:
         return None, "missing_cached_verdict"
+    raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
+    if "title_status" in verdict:
+        title_status = str(verdict.get("title_status") or "")
+        if title_status != "unique" or not raw_title:
+            return None, "missing_cached_verdict"
+    # Only a real ledger read supplies title_status. Minimal mocked/legacy
+    # verdict mappings predating the title-binding fields keep their previous
+    # path-only handling; passing reuse still requires a non-empty raw_title.
     if path == "similarity" or bool(verdict.get("is_similarity_copy")):
+        _record_reused_observation(ctx)
         return None, "similarity"
     if path in NON_SUBSTANTIVE_SCORE_PATHS or path in {
         "parse_error", "quality_quarantine",
     }:
+        _record_reused_observation(ctx)
         return None, "filtered"
     if type(score) not in (int, float) or not 0 <= score <= 10:
         # Keep an unreadable committed verdict visible in refresh metrics
         # without buying a second score for the same strategy identity.
         return None, "missing_cached_verdict"
     if score < ctx.pass_threshold:
+        _record_reused_observation(ctx)
         return None, "filtered"
-    raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
     if not raw_title:
         return None, "missing_cached_verdict"
     direction = normalize_direction(verdict.get("direction"), text=raw_title)
@@ -1270,10 +1492,12 @@ def _ledger_verdict_outcome(ctx, verdict):
     event_version = int(verdict.get("event_version") or 0)
     # RSS readers also use publisher summaries and dates. Never carry fields
     # from a later delivery over to a historical decision.
+    _record_reused_observation(ctx)
     frozen = feedparser.FeedParserDict(
         link=ctx.entry.link, title=f"[⭐{score} {direction_emoji(direction)}] {raw_title}",
         ai_summary="", _raw_title=raw_title,
     )
+    _copy_publication_metadata(ctx.entry, frozen)
     _set_scoring_meta(
         frozen,
         score_path=path,
@@ -1440,8 +1664,9 @@ def _persist_similar_entry(ctx, similar_info, notify_threshold):
         strategy_version=str(cfg.get("scoring_strategy_version", "")),
         direction=direction,
         created_at=_entry_timestamp(entry),
-        first_seen_at=getattr(entry, "received_at", None),
+        first_seen_at=_entry_first_seen(entry),
         backtest_signal=signal_snapshot,
+        publication_metadata=_publication_metadata_for_entry(entry, cfg),
     )
     event_id, event_version = _persisted_event_identity(entry, write_result)
     if event_id:
@@ -1916,14 +2141,22 @@ def _commit_filtered_entry(ctx, result, meta, scored_at, snapshot):
             summary,
             feed_url=ctx.feed_url,
             created_at=_entry_timestamp(ctx.entry),
-            first_seen_at=getattr(ctx.entry, "received_at", None),
+            first_seen_at=_entry_first_seen(ctx.entry),
             backtest_signal=snapshot,
+            publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
             **_cache_write_meta(meta),
         )
     else:
         # Rejected-entry caching never controls retention of the long-lived
         # scored population needed for future monotonicity analysis.
         write_result = DB.store_backtest_signal(snapshot)
+        try:
+            DB.upsert_publication_metadata(
+                ctx.entry.link, ctx.feed_url,
+                publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
+            )
+        except Exception:
+            logger.warning("Failed to persist publication metadata for %s", ctx.entry.link)
     _bind_entry_persisted_identity(ctx.entry, write_result, meta, snapshot)
     _set_scoring_meta(ctx.entry, **meta)
     return None, "filtered"
@@ -1979,11 +2212,12 @@ def _commit_scored_entry(ctx, result, meta, scored_at, snapshot, summary, notify
         summary,
         feed_url=ctx.feed_url,
         created_at=_entry_timestamp(ctx.entry),
-        first_seen_at=getattr(ctx.entry, "received_at", None),
+        first_seen_at=_entry_first_seen(ctx.entry),
         telegram_notice=prepare_telegram_notice(
             ctx.raw_title, ctx.entry.link, result.score, result.tag, result.logic, ctx.cfg, notify_threshold,
         ),
         backtest_signal=snapshot,
+        publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
         **_cache_write_meta(meta),
     )
     _bind_entry_persisted_identity(ctx.entry, write_result, meta, snapshot)
@@ -2307,6 +2541,8 @@ def _process_entry_phases(
     feed_url = DB.canonical_feed_url(cfg, feed_url)
     raw_title, source_summary, reason = _normalize_entry_source(entry, cfg)
     if reason:
+        if reason == "blacklist":
+            _record_terminal_decision(entry, cfg, feed_url, reason, raw_title)
         natural_scoring.before_source_rejection()
         return None, reason
     ctx = _EntryContext(
@@ -2496,7 +2732,7 @@ def _new_feed_stats() -> dict:
         "rss_overflow_admitted_pending": 0, "rss_overflow_staged": 0,
         "rss_overflow_errors": 0,
         "source_unrecognized": 0, "source_invalid": 0,
-        "source_entries": 0, "usable_entries": 0,
+        "source_entries": 0, "usable_entries": 0, "link_outcomes": {},
     }
 
 
@@ -2706,6 +2942,7 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
     outcomes = _resolve_feed_overflow(tail, prompt, cfg, source, capture)
     for item in tail:
         result, reason = outcomes[item["link"]]
+        stats["link_outcomes"][str(item.get("link") or "")] = reason
         if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
             stats["rss_overflow_pending"] += 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
@@ -2760,8 +2997,29 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
 
 
 def _finish_head_deferral(cfg, link, target_url, stats):
-    if natural_scoring.record_head_unadmitted(cfg, link, DB.canonical_feed_url(cfg, target_url)):
+    unadmitted = natural_scoring.record_head_unadmitted(
+        cfg, link, DB.canonical_feed_url(cfg, target_url),
+    )
+    if unadmitted:
         stats["score_deferred_unadmitted"] = stats.get("score_deferred_unadmitted", 0) + 1
+    return unadmitted
+
+
+def _note_entry_error(stats, entry):
+    stats["entry_errors"] += 1
+    stats["link_outcomes"][str(entry.get("link") or "")] = "entry_error"
+
+
+def _record_feed_entry_result(
+    cfg, entry, reason, result_entry, stats, passed_entries, scores,
+    target_url, persist_deferred,
+):
+    _feed_result_stats(reason, result_entry, stats, passed_entries, scores)
+    outcome = reason
+    if reason == SCORE_DEFERRED_REASON and persist_deferred:
+        if _finish_head_deferral(cfg, entry["link"], target_url, stats):
+            outcome = "unadmitted"
+    stats["link_outcomes"][str(entry.get("link") or "")] = outcome
 
 
 def _feed_result_stats(reason, result_entry, stats, passed_entries, scores):
@@ -2791,8 +3049,15 @@ def _distinct_feed_results(passed_entries):
     return [entry for _, entry in best.values()]
 
 
-def _load_feed_document(target_url, feed_name, cfg, stats):
+def _load_feed_document(
+    target_url, feed_name, cfg, stats, *, preloaded_xml=None, publication_metadata=None,
+):
     """Fetch and parse one feed, keeping fetch and XML errors distinct."""
+    if preloaded_xml is not None:
+        return _load_preloaded_feed(preloaded_xml, publication_metadata, stats)
+    from utils.scrapling_profiles import is_scrapling_url
+    if is_scrapling_url(cfg, target_url):
+        return None, None, "scrapling source requires worker", 0
     rss_start = time.time()
     attempts = max(1, int(cfg.get("rss_max_fetch_attempts", 3) or 1))
     try:
@@ -2826,6 +3091,74 @@ def _load_feed_document(target_url, feed_name, cfg, stats):
         return None, None, error_msg, 0
 
 
+def _load_preloaded_feed(preloaded_xml, publication_metadata, stats):
+    """Parse durable worker handoff XML and attach its exact date precision."""
+    try:
+        if not isinstance(preloaded_xml, (bytes, bytearray)):
+            raise ValueError("invalid handoff payload")
+        raw = bytes(preloaded_xml)
+        if len(raw) > 2 * 1024 * 1024:
+            raise ValueError("handoff payload too large")
+        feed = feedparser.parse(raw)
+        if getattr(feed, "bozo", False):
+            raise ValueError("invalid handoff XML")
+        valid_entries, entry_counts = _feed_entry_accounting(feed)
+        stats.update(entry_counts)
+        if not valid_entries:
+            raise ValueError("empty handoff XML")
+        if not isinstance(publication_metadata, dict):
+            raise ValueError("handoff metadata missing")
+        for entry in valid_entries:
+            link = str(entry.get("link") or "")
+            meta = publication_metadata.get(link)
+            if not isinstance(meta, dict):
+                raise ValueError("handoff metadata missing")
+            _attach_publication_metadata(entry, meta)
+        return feed, valid_entries, None, 0
+    except ValueError as exc:
+        return None, None, f"RSS解析失败: {str(exc)[:100]}", 0
+    except Exception as exc:
+        return None, None, f"RSS解析失败: {str(exc)[:100]}", 0
+
+
+def _scrapling_process_rejection(target_url, cfg, preloaded_xml):
+    """Fail closed before any fetch/cache/DB action for misrouted Scrapling work."""
+    from utils import scrapling_profiles as profiles
+    scrapling = profiles.is_scrapling_url(cfg, target_url)
+    if scrapling and preloaded_xml is None:
+        return "scrapling source requires worker"
+    if preloaded_xml is not None and not scrapling:
+        return "scrapling source rejected"
+    if not scrapling:
+        return None
+    try:
+        profiles.validate_scrapling_config(cfg)
+        matches = [
+            feed for feed in (cfg.get("feeds") or [])
+            if isinstance(feed, dict) and feed.get("url") == target_url
+            and profiles.is_scrapling_feed_config(feed)
+        ]
+        if len(matches) != 1:
+            raise ValueError("source mismatch")
+        profiles.validate_scrapling_feed(matches[0], require_enabled=True)
+    except ValueError:
+        return "scrapling source rejected"
+    return None
+
+
+def _feed_output_cache_shortcut(target_url, cfg):
+    output_cache_key = strategy_cache_key(target_url, cfg)
+    cached_xml = get_cached(output_cache_key, cfg["cache_ttl"])
+    if cached_xml is None:
+        return None
+    bump_stat(DB.update_stats, total_requests=1, cache_hits=1)
+    return [], {
+        "total": 0, "passed": 0, "cache_hits": 1,
+        "similarity_hits": 0, "blacklist_hits": 0,
+        "api_calls": 0, "duration_ms": 0
+    }, None, None
+
+
 def process_feed(
     target_url: str,
     prompt_text: Optional[str] = None,
@@ -2833,29 +3166,26 @@ def process_feed(
     cfg: Optional[dict] = None,
     *,
     check_output_cache: bool = True, persist_deferred: bool = False,
+    preloaded_xml: Optional[bytes] = None,
+    publication_metadata: Optional[dict] = None,
 ) -> Tuple[list, Dict[str, Any], Optional[str], Optional[str]]:
     """处理单个 RSS 源，返回 (passed_entries, 统计字典, 错误信息, feed 频道标题或 None)"""
     start_time = time.time()
     if cfg is None:
         from core.config import config as _config_mod
         cfg = _config_mod.cfg
+    if guard_error := _scrapling_process_rejection(target_url, cfg, preloaded_xml):
+        return [], _new_feed_stats(), guard_error, None
     if not cfg.get("_blacklist_re"):
         from core.config import config as _config_mod
         cfg = {**cfg, "_blacklist_re": _config_mod.blacklist_re}
     cfg = resolve_scoring_contract(cfg, register_snapshot=True)
     prompt_text = prompt_text or resolve_prompt(target_url, cfg)[1]
     feed_name = feed_name or target_url
-
-    output_cache_key = strategy_cache_key(target_url, cfg)
     if check_output_cache:
-        cached_xml = get_cached(output_cache_key, cfg["cache_ttl"])
-        if cached_xml is not None:
-            bump_stat(DB.update_stats, total_requests=1, cache_hits=1)
-            return [], {
-                "total": 0, "passed": 0, "cache_hits": 1,
-                "similarity_hits": 0, "blacklist_hits": 0,
-                "api_calls": 0, "duration_ms": 0
-            }, None, None
+        shortcut = _feed_output_cache_shortcut(target_url, cfg)
+        if shortcut is not None:
+            return shortcut
 
     stats = _new_feed_stats()
     error_msg = None
@@ -2863,7 +3193,8 @@ def process_feed(
     scores = []
 
     feed, valid_entries, error_msg, rss_duration = _load_feed_document(
-        target_url, feed_name, cfg, stats
+        target_url, feed_name, cfg, stats,
+        preloaded_xml=preloaded_xml, publication_metadata=publication_metadata,
     )
     if error_msg is not None:
         return [], stats, error_msg, None
@@ -2887,6 +3218,7 @@ def process_feed(
     # articles, stage-2 review, summaries, and backend failover while excluding
     # local/runtime-cache paths. ContextVar isolation keeps parallel feeds apart.
     with capture_llm_calls() as llm_calls:
+        # Record per-link outcomes for durable handoff verification.
         for e in entries:
             try:
                 result_entry, reason = process_entry(
@@ -2896,19 +3228,18 @@ def process_feed(
                     notify_threshold=notify_threshold, similarity_identity=similarity_identity,
                 )
             except EventCoreConflictError as exc:
-                stats["entry_errors"] += 1
+                _note_entry_error(stats, e)
                 error_msg = type(exc).__name__
                 logger.warning("Frozen score-path conflict (%s)", error_msg)
                 continue
             except Exception as exc:
-                stats["entry_errors"] += 1
+                _note_entry_error(stats, e)
                 error_msg = f"{type(exc).__name__}: {exc}"[:160]
                 logger.exception("Entry processing failed")
                 continue
 
-            _feed_result_stats(reason, result_entry, stats, passed_entries, scores)
-            if reason == SCORE_DEFERRED_REASON and persist_deferred:
-                _finish_head_deferral(cfg, e["link"], target_url, stats)
+            _record_feed_entry_result(cfg, e, reason, result_entry, stats,
+                                      passed_entries, scores, target_url, persist_deferred)
     stats["api_calls"] = llm_calls.total
     _record_feed_overflow(
         tail, prompt_text, cfg, target_url, stats, passed_entries, scores, capture=persist_deferred,
@@ -2921,16 +3252,17 @@ def process_feed(
             f"条目处理全部失败: {stats['entry_errors']}/{stats['total']}; "
             f"{error_msg or 'unknown error'}"
         )[:300]
-        DB.update_feed_health(
-            target_url,
-            feed_name,
-            rss_duration,
-            True,
-            stats["total"],
-            0,
-            None,
-            error_msg,
-        )
+        if preloaded_xml is None:
+            DB.update_feed_health(
+                target_url,
+                feed_name,
+                rss_duration,
+                True,
+                stats["total"],
+                0,
+                None,
+                error_msg,
+            )
         bump_stat(
             DB.update_stats,
             total_requests=1,
@@ -2951,11 +3283,12 @@ def process_feed(
     # Keep usable entries without disguising a source gap or pending score as a
     # complete refresh. Downstream consumers must also inspect completeness stats.
     error_msg = None
-    DB.update_feed_health(
-        target_url, feed_name, rss_duration,
-        not (stats["source_unrecognized"] or stats["source_invalid"]),
-        stats["total"], stats["passed"], avg_score, health_warning
-    )
+    if preloaded_xml is None:
+        DB.update_feed_health(
+            target_url, feed_name, rss_duration,
+            not (stats["source_unrecognized"] or stats["source_invalid"]),
+            stats["total"], stats["passed"], avg_score, health_warning
+        )
 
     bump_stat(
         DB.update_stats,
@@ -3083,9 +3416,11 @@ def build_rss_xml(
 
     for entry in passed_entries:
         pub_date = ""
-        if hasattr(entry, 'published_parsed') and entry.published_parsed:
+        precision = _entry_publication_value(entry, "published_precision", "")
+        day_only = str(precision or "").strip().lower() in {"day", "date"}
+        if not day_only and hasattr(entry, 'published_parsed') and entry.published_parsed:
             pub_date = f'<pubDate>{rfc822_date(calendar.timegm(entry.published_parsed))}</pubDate>'
-        elif hasattr(entry, 'updated_parsed') and entry.updated_parsed:
+        elif not day_only and hasattr(entry, 'updated_parsed') and entry.updated_parsed:
             pub_date = f'<pubDate>{rfc822_date(calendar.timegm(entry.updated_parsed))}</pubDate>'
 
         # 使用预编译正则提取标签（替代 re.search）
