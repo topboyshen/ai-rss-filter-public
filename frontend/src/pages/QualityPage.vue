@@ -78,7 +78,12 @@ function collectEntries(
   }
 }
 
-function recordEntries(value: unknown, limit = 120): Array<{ key: string; label: string; value: string }> {
+// Public quality rows are bounded by the backend whitelist (~145 fields for a
+// full bucket). Keep the whole controlled metric set instead of truncating by
+// key order, while still bounding DOM work for unexpected payloads.
+const RESEARCH_ENTRY_LIMIT = 512
+
+function recordEntries(value: unknown, limit = RESEARCH_ENTRY_LIMIT): Array<{ key: string; label: string; value: string }> {
   const out: Array<{ key: string; label: string; value: string }> = []
   collectEntries(asRecord(value), "", out, limit)
   return out
@@ -182,21 +187,73 @@ const FIELD_LABELS: Record<string, string> = {
 }
 
 const PENDING_METRIC = "待积累"
+const METRIC_MIN_SAMPLES = 30
+const METRIC_MIN_DAYS = 30
 const RETURN_AVERAGE_RE = /^((?:clustered_)?(?:t[0-2]_)?)avg_(signal|excess)_return_pct$/
 
-function maskedValue(row: Record<string, unknown>, key: string): unknown {
-  let flagKey: string | null = null
-  if (key.endsWith("_win_rate")) {
-    flagKey = `${key.slice(0, -"_win_rate".length)}_sample_sufficient`
-  } else if (key.endsWith("_win_rate_ci95")) {
-    flagKey = `${key.slice(0, -"_win_rate_ci95".length)}_sample_sufficient`
-  } else {
-    const match = RETURN_AVERAGE_RE.exec(key)
-    if (match) flagKey = `${match[1]}${match[2]}_return_sample_sufficient`
-    else if (key === "theme_follow_rate") flagKey = "theme_follow_sample_sufficient"
+type MetricQualification = { flag: string; samples: string; days: string }
+
+function metricQualification(key: string): MetricQualification | null {
+  if (key === "win_rate" || key === "win_rate_ci95") {
+    return { flag: "sample_sufficient", samples: "samples", days: "unique_days" }
   }
-  if (flagKey && row[flagKey] !== true) return PENDING_METRIC
-  return row[key]
+  if (key.endsWith("_win_rate_ci95")) {
+    const base = key.slice(0, -"_win_rate_ci95".length)
+    return {
+      flag: `${base}_sample_sufficient`,
+      samples: `${base}_samples`,
+      days: `${base}_unique_days`,
+    }
+  }
+  if (key.endsWith("_win_rate")) {
+    const base = key.slice(0, -"_win_rate".length)
+    return {
+      flag: `${base}_sample_sufficient`,
+      samples: `${base}_samples`,
+      days: `${base}_unique_days`,
+    }
+  }
+  const match = RETURN_AVERAGE_RE.exec(key)
+  if (match) {
+    const prefix = `${match[1]}${match[2]}`
+    return {
+      flag: `${prefix}_return_sample_sufficient`,
+      samples: `${prefix}_return_samples`,
+      days: `${prefix}_return_unique_days`,
+    }
+  }
+  if (key === "theme_follow_rate") {
+    return {
+      flag: "theme_follow_sample_sufficient",
+      samples: "theme_follow_samples",
+      days: "theme_follow_unique_days",
+    }
+  }
+  return null
+}
+
+function metricEligible(row: Record<string, unknown>, spec: MetricQualification): boolean {
+  if (row[spec.flag] !== true) return false
+  const hasSamples = Object.prototype.hasOwnProperty.call(row, spec.samples)
+  const hasDays = Object.prototype.hasOwnProperty.call(row, spec.days)
+  if (!hasSamples && !hasDays) return true
+  if (!hasSamples || !hasDays) return false
+  const samples = row[spec.samples]
+  const days = row[spec.days]
+  return (
+    typeof samples === "number"
+    && Number.isInteger(samples)
+    && samples >= METRIC_MIN_SAMPLES
+    && typeof days === "number"
+    && Number.isInteger(days)
+    && days >= METRIC_MIN_DAYS
+  )
+}
+
+function maskedValue(row: Record<string, unknown>, key: string): unknown {
+  const qualification = metricQualification(key)
+  if (!qualification) return row[key]
+  return metricEligible(row, qualification) ? row[key] : PENDING_METRIC
 }
 
 function displayRow(row: Record<string, unknown>): Record<string, unknown> {

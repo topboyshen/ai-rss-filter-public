@@ -366,11 +366,54 @@ def metric_sample_sufficient(samples: object, unique_days: object) -> bool:
     )
 
 
+def _metric_qualification_keys(key: str):
+    """Return (eligibility flag, samples, unique days) keys for a metric."""
+    if key in {"win_rate", "win_rate_ci95"}:
+        return "sample_sufficient", "samples", "unique_days"
+    if key.endswith("_win_rate_ci95"):
+        base = key[:-len("_win_rate_ci95")]
+    elif key.endswith("_win_rate"):
+        base = key[:-len("_win_rate")]
+    else:
+        match = _RETURN_AVERAGE_RE.fullmatch(key)
+        if match:
+            prefix = f"{match.group(1)}{match.group(2)}"
+            return (
+                f"{prefix}_return_sample_sufficient",
+                f"{prefix}_return_samples",
+                f"{prefix}_return_unique_days",
+            )
+        if key == "theme_follow_rate":
+            return (
+                "theme_follow_sample_sufficient",
+                "theme_follow_samples",
+                "theme_follow_unique_days",
+            )
+        return None
+    return (
+        f"{base}_sample_sufficient",
+        f"{base}_samples",
+        f"{base}_unique_days",
+    )
+
+
+def _metric_evidence_supports_visibility(row: dict, flag_key: str, samples_key: str, days_key: str) -> bool:
+    if row.get(flag_key) is not True:
+        return False
+    has_samples, has_days = samples_key in row, days_key in row
+    if not has_samples and not has_days:
+        return True
+    if not (has_samples and has_days):
+        return False
+    return metric_sample_sufficient(row.get(samples_key), row.get(days_key))
+
+
 def mask_unqualified_quality_metrics(row: dict) -> dict:
-    """Hide governed metric values unless their explicit eligibility is true.
+    """Hide governed metric values unless eligibility and counts agree.
 
     Sample counts, days and eligibility fields stay intact. A real zero stays
-    visible when eligible; a missing eligibility field fails closed.
+    visible when eligible; a missing eligibility field or an explicit flag that
+    conflicts with present sample/day counts fails closed.
     """
     if not isinstance(row, dict):
         return row
@@ -378,19 +421,25 @@ def mask_unqualified_quality_metrics(row: dict) -> dict:
     for key in row:
         if not isinstance(key, str):
             continue
-        flag_key = None
-        if key.endswith("_win_rate"):
-            flag_key = key[:-len("_win_rate")] + "_sample_sufficient"
-        elif key.endswith("_win_rate_ci95"):
-            flag_key = key[:-len("_win_rate_ci95")] + "_sample_sufficient"
-        else:
-            match = _RETURN_AVERAGE_RE.fullmatch(key)
-            if match:
-                flag_key = (
-                    f"{match.group(1)}{match.group(2)}_return_sample_sufficient"
-                )
-            elif key == "theme_follow_rate":
-                flag_key = "theme_follow_sample_sufficient"
-        if flag_key is not None and row.get(flag_key) is not True:
+        qualification = _metric_qualification_keys(key)
+        if qualification is None:
+            continue
+        flag_key, samples_key, days_key = qualification
+        if not _metric_evidence_supports_visibility(
+            row, flag_key, samples_key, days_key,
+        ):
             masked[key] = None
     return masked
+
+
+def mask_public_quality_metrics(value):
+    """Return a detached public copy with ineligible metric values masked."""
+    if isinstance(value, dict):
+        copied = {
+            key: mask_public_quality_metrics(item)
+            for key, item in value.items()
+        }
+        return mask_unqualified_quality_metrics(copied)
+    if isinstance(value, list):
+        return [mask_public_quality_metrics(item) for item in value]
+    return value

@@ -34,10 +34,26 @@ function mountPage() {
   })
 }
 
+async function mountWithScore(score_backtest: Record<string, unknown>) {
+  const payload = qualityPayload({ score_backtest })
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify(payload),
+  })))
+  const wrapper = mountPage()
+  await flushPromises()
+  return wrapper
+}
+
 function entryText(wrapper: ReturnType<typeof mount>, label: string): string {
   const dt = wrapper.findAll("dt").find((node) => node.text() === label)
   expect(dt, `missing field ${label}`).toBeTruthy()
   return dt!.element.parentElement?.textContent ?? ""
+}
+
+function entryTexts(wrapper: ReturnType<typeof mount>, label: string): string[] {
+  return wrapper.findAll("dt")
+    .filter((node) => node.text() === label)
+    .map((node) => node.element.parentElement?.textContent ?? "")
 }
 
 afterEach(() => {
@@ -118,12 +134,12 @@ describe("QualityPage public classifications and metric eligibility", () => {
     expect(text).not.toContain("12.5")
     expect(entryText(wrapper, "direction_win_rate")).toContain("待积累")
     expect(entryText(wrapper, "t1_avg_signal_return_pct")).toContain("待积累")
-    expect(entryText(wrapper, "72小时主题复现").split("待积累").length - 1).toBeGreaterThanOrEqual(1)
-    expect(wrapper.findAll("dt").filter((node) => node.text() === "72小时主题复现")
-      .map((node) => node.element.parentElement?.textContent))
+    expect(text).toContain("t1_win_rate：待积累")
+    expect(text).not.toContain("88")
+    expect(entryTexts(wrapper, "72小时主题复现").length).toBeGreaterThanOrEqual(2)
+    expect(entryTexts(wrapper, "72小时主题复现"))
       .toEqual(expect.arrayContaining([expect.stringContaining("待积累"), expect.stringContaining("0")]))
-    expect(wrapper.findAll("dt").filter((node) => node.text() === "direction_win_rate")
-      .map((node) => node.element.parentElement?.textContent))
+    expect(entryTexts(wrapper, "direction_win_rate"))
       .toEqual(expect.arrayContaining([expect.stringContaining("待积累"), expect.stringContaining("0")]))
     expect(text).toContain("30")
     expect(text).toContain("24")
@@ -158,6 +174,7 @@ describe("QualityPage per-metric eligibility matrix", () => {
     ["30/29", 30, 29, false, "待积累"],
     ["30/30", 30, 30, true, "75.5"],
     ["missing eligibility", 30, 30, undefined, "待积累"],
+    ["conflicting flag/counts", 1, 1, true, "待积累"],
     ["qualified real zero", 30, 30, true, "0"],
   ]
 
@@ -195,5 +212,98 @@ describe("QualityPage per-metric eligibility matrix", () => {
     }
     expect(wrapper.text()).toContain(String(samples))
     expect(wrapper.text()).toContain(String(days))
+  })
+})
+
+
+describe("QualityPage complete research rows and legacy aliases", () => {
+  function tailBucket(samples: number, days: number, flag: boolean, value: number):
+    Record<string, unknown> {
+    const row: Record<string, unknown> = { bucket: "9.0+", samples, unique_days: days }
+    for (let index = 0; index < 120; index += 1) row[`filler_${index}`] = index
+    return {
+      ...row,
+      t2_avg_excess_return_pct: value,
+      t2_excess_return_samples: samples,
+      t2_excess_return_unique_days: days,
+      t2_excess_return_sample_sufficient: flag,
+      t2_avg_signal_return_pct: value,
+      t2_signal_return_samples: samples,
+      t2_signal_return_unique_days: days,
+      t2_signal_return_sample_sufficient: flag,
+      t2_direction_win_rate: value,
+      t2_direction_samples: samples,
+      t2_direction_unique_days: days,
+      t2_direction_sample_sufficient: flag,
+      theme_follow_rate: value,
+      theme_follow_samples: samples,
+      theme_follow_unique_days: days,
+      theme_follow_sample_sufficient: flag,
+    }
+  }
+
+  it.each([
+    ["1/1", 1, 1, false, "待积累"],
+    ["30/29", 30, 29, false, "待积累"],
+    ["30/30", 30, 30, true, "0"],
+  ])("renders tail metrics and denominators in a full bucket for %s", async (
+    _name, samples, days, flag, expected,
+  ) => {
+    const value = expected === "0" ? 0 : 96.7
+    const row = tailBucket(samples, days, flag, value)
+    const wrapper = await mountWithScore({ buckets: [row] })
+    const details = wrapper.get('[data-testid="quality-research"]')
+    const pairs = details.findAll("dl")[0]!.findAll("dt")
+      .map((node) => [node.text(), node.element.nextElementSibling?.textContent?.trim()])
+    const values = Object.fromEntries(pairs)
+    expect(pairs.length).toBe(Object.keys(row).length)
+    expect(values.t2_avg_excess_return_pct).toBe(expected)
+    expect(values.t2_avg_signal_return_pct).toBe(expected)
+    expect(values.t2_direction_win_rate).toBe(expected)
+    expect(values["72小时主题复现"]).toBe(expected)
+    expect(entryText(wrapper, "已观察满72小时样本")).toContain(String(samples))
+    expect(entryText(wrapper, "成熟信号自然日")).toContain(String(days))
+  })
+
+  it.each([
+    ["missing flag", {}, "待积累"],
+    ["false flag", { sample_sufficient: false }, "待积累"],
+    ["conflicting true flag and 1/1", { sample_sufficient: true }, "待积累"],
+    ["qualified real zero", { sample_sufficient: true, samples: 30, unique_days: 30 }, "0"],
+  ])("protects bare win_rate aliases in old bucket and theme snapshots (%s)", async (
+    _name, extra, expected,
+  ) => {
+    const visible = expected === "0"
+    for (const surface of ["bucket", "theme"] as const) {
+      const row = {
+        bucket: "9.0+", samples: 1, unique_days: 1,
+        win_rate: visible ? 0 : 91.2,
+        win_rate_ci95: visible
+          ? { lower: 0, upper: 0 }
+          : { lower: 20.7, upper: 100.0 },
+        ...extra,
+      }
+      const wrapper = await mountWithScore(
+        surface === "bucket"
+          ? { buckets: [row] }
+          : { theme_win_rates: { 储能: row } },
+      )
+      const text = wrapper.text()
+      if (surface === "bucket") {
+        expect(entryText(wrapper, "胜率")).toContain(expected)
+      } else {
+        expect(text).toContain(`胜率：${expected}`)
+      }
+      if (visible) {
+        expect(text).toContain("0")
+        if (surface === "bucket") {
+          expect(entryText(wrapper, "胜率")).not.toContain("待积累")
+        }
+      } else {
+        expect(text).toContain("胜率近似95%CI")
+        expect(text).not.toContain("91.2")
+        expect(text).not.toContain("20.7")
+      }
+    }
   })
 })

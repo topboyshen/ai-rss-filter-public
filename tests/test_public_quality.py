@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from copy import deepcopy
 from datetime import datetime, timezone
 
 import pytest
@@ -321,6 +322,7 @@ def _quality_bucket(*, direction_samples, direction_days, direction_flag,
 
 @pytest.mark.parametrize("samples,days,flag,visible", [
     (1, 1, False, False),
+    (1, 1, True, False),  # explicit flag conflicts with insufficient counts
     (30, 29, False, False),
     (30, 30, True, True),
     (30, 30, False, False),
@@ -528,13 +530,155 @@ def test_ledger_public_payload_and_totals_reconcile_without_selection_drift(
     assert "quality-overview-total" not in html  # server HTML stays structural
 
 
-def test_batch_b_digest_mapping_is_exact_and_scoring_neutral(monkeypatch):
+def test_public_quality_rejects_bare_win_rate_aliases_and_keeps_prefixed_fields():
+    for alias, value in (
+        ("win_rate", 91.2),
+        ("win_rate_ci95", {"lower": 20.7, "upper": 100.0}),
+    ):
+        result = _result()
+        row = {
+            "bucket": "9.0+", "samples": 1, "unique_days": 1,
+            "sample_sufficient": True, alias: value,
+            "t1_win_rate": 0.0, "t1_samples": 30, "t1_unique_days": 30,
+            "t1_sample_sufficient": True,
+            "clustered_t2_win_rate": 75.0, "clustered_t2_samples": 30,
+            "clustered_t2_unique_days": 30, "clustered_t2_sample_sufficient": True,
+            "asset_win_rate_ci95": {"lower": 0.0, "upper": 0.0},
+            "asset_samples": 30, "asset_unique_days": 30,
+            "asset_sample_sufficient": True,
+        }
+        result["buckets"] = [row]
+        result["theme_win_rates"] = {"储能": dict(row)}
+        payload = pq.build_public_quality_payload(result, _mapping(), _overview())
+        bucket = payload["score_backtest"]["buckets"][0]
+        theme = payload["score_backtest"]["theme_win_rates"]["储能"]
+        assert alias not in bucket and alias not in theme
+        assert bucket["samples"] == bucket["unique_days"] == 1
+        assert bucket["sample_sufficient"] is True
+        assert bucket["t1_win_rate"] == 0.0
+        assert bucket["clustered_t2_win_rate"] == 75.0
+        assert theme["t1_win_rate"] == 0.0
+        assert theme["clustered_t2_win_rate"] == 75.0
+        assert theme["asset_win_rate_ci95"] == {"lower": 0.0, "upper": 0.0}
+
+
+def test_mask_quality_metrics_handles_aliases_conflicts_and_public_copy():
+    from scoring_provenance import mask_public_quality_metrics, mask_unqualified_quality_metrics
+
+    visible = mask_unqualified_quality_metrics({
+        "sample_sufficient": True, "samples": 30, "unique_days": 30,
+        "win_rate": 0.0, "win_rate_ci95": {"lower": 0.0, "upper": 0.0},
+    })
+    assert visible["win_rate"] == 0.0
+    assert visible["win_rate_ci95"] == {"lower": 0.0, "upper": 0.0}
+
+    cases = [
+        {"win_rate": 91.2, "samples": 1, "unique_days": 1},
+        {"win_rate": 91.2, "sample_sufficient": False, "samples": 30, "unique_days": 30},
+        {"win_rate": 91.2, "sample_sufficient": True, "samples": 1, "unique_days": 1},
+        {"win_rate": 91.2, "sample_sufficient": True, "samples": 30},
+        {"win_rate_ci95": {"lower": 20.7, "upper": 100.0},
+         "sample_sufficient": True, "samples": 30, "unique_days": 29},
+        {"direction_win_rate": 98.0, "direction_sample_sufficient": True,
+         "direction_samples": 30, "direction_unique_days": 29},
+        {"theme_follow_rate": 88.0, "theme_follow_sample_sufficient": True,
+         "theme_follow_samples": 30, "theme_follow_unique_days": 1},
+        {"t1_avg_signal_return_pct": 1.2,
+         "t1_signal_return_sample_sufficient": True,
+         "t1_signal_return_samples": 1, "t1_signal_return_unique_days": 1},
+    ]
+    for row in cases:
+        masked = mask_unqualified_quality_metrics(row)
+        for key in row:
+            if key in {
+                "win_rate", "win_rate_ci95", "direction_win_rate",
+                "theme_follow_rate", "t1_avg_signal_return_pct",
+            }:
+                assert masked[key] is None, key
+
+    raw = {
+        "buckets": [{
+            "direction_win_rate": 98.0, "direction_samples": 30,
+            "direction_unique_days": 29, "direction_sample_sufficient": True,
+        }],
+        "sample_sufficient": False, "samples": 1, "unique_days": 1,
+        "win_rate": 91.2,
+    }
+    copied = mask_public_quality_metrics(raw)
+    assert raw["buckets"][0]["direction_win_rate"] == 98.0
+    assert raw["win_rate"] == 91.2
+    assert copied["buckets"][0]["direction_win_rate"] is None
+    assert copied["win_rate"] is None
+    assert copied["buckets"][0]["direction_samples"] == 30
+    assert copied is not raw and copied["buckets"][0] is not raw["buckets"][0]
+
+
+def test_score_backtest_json_returns_masked_copy_and_preserves_cached_result(monkeypatch):
+    import app as app_module
+    import routes.security as security
+    from services import model_quality_card
+
+    with security._rate_limit_lock:
+        security._rate_limit_store.clear()
+    result = _result()
+    result["buckets"] = [_quality_bucket(
+        direction_samples=1, direction_days=1, direction_flag=True,
+        return_samples=30, return_days=30, return_flag=True,
+        theme_samples=30, theme_days=30, theme_flag=True,
+        value=97.5,
+    )]
+    result["theme_win_rates"] = {"储能": {
+        "count": 8, "t1_win_rate": 91.2, "t1_samples": 1,
+        "t1_unique_days": 1, "t1_sample_sufficient": True,
+        "t1_avg_signal_return_pct": 0.0,
+        "t1_signal_return_samples": 30,
+        "t1_signal_return_unique_days": 30,
+        "t1_signal_return_sample_sufficient": True,
+        "win_rate": 99.9, "win_rate_ci95": {"lower": 20.7, "upper": 100.0},
+        "sample_sufficient": True, "samples": 1, "unique_days": 1,
+    }}
+    mapping = _mapping()
+    before = deepcopy(result)
+    public = pq.build_public_quality_payload(result, mapping, _overview())
+    monkeypatch.setattr(model_quality_card, "load_research", lambda days, min_score: (result, mapping))
+
+    response = app_module.app.test_client().get("/score-backtest?format=json")
+    assert response.status_code == 200
+    payload = response.get_json()
+    bucket = payload["buckets"][0]
+    theme = payload["theme_win_rates"]["储能"]
+    public_bucket = public["score_backtest"]["buckets"][0]
+    public_theme = public["score_backtest"]["theme_win_rates"]["储能"]
+
+    assert bucket["direction_win_rate"] is None
+    assert bucket["asset_t1_direction_win_rate"] is None
+    assert bucket["direction_samples"] == 1
+    assert bucket["direction_sample_sufficient"] is True
+    assert bucket["t1_avg_signal_return_pct"] == 97.5
+    assert theme["t1_win_rate"] is None
+    assert theme["win_rate"] is None
+    assert theme["win_rate_ci95"] is None
+    assert theme["t1_avg_signal_return_pct"] == 0.0
+    for key in ("direction_win_rate", "direction_samples", "direction_sample_sufficient",
+                "t1_avg_signal_return_pct", "theme_follow_rate"):
+        assert bucket[key] == public_bucket[key]
+    for key in ("t1_win_rate", "t1_avg_signal_return_pct", "t1_samples", "t1_unique_days"):
+        assert theme[key] == public_theme[key]
+    assert result == before
+    assert result["buckets"][0]["direction_win_rate"] == 97.5
+    assert result["theme_win_rates"]["储能"]["t1_win_rate"] == 91.2
+    assert result["theme_win_rates"]["储能"]["win_rate"] == 99.9
+
+
+def test_batch_b_r1_digest_mapping_is_exact_and_scoring_neutral(monkeypatch):
     import importlib
 
     config = importlib.import_module("core.config")
-    digest = "2f18ab668b832cdf2f0281b153b82a51e13b835f32e2cf92fb65960479edef2f"
-    monkeypatch.setattr(config, "_strategy_code_digest", lambda: digest)
+    actual = config._strategy_code_digest()
+    assert actual == "3f53da69cbff33ddb81acee7291df507021460d748eb7bc054c2df8ab6a8e466"
     assert config._strategy_code_fingerprint() == "23367c0cabf5"
-    near = digest[:-1] + "0"
+    assert config._strategy_fingerprint({"threshold": {"pass": 7}}) == "10f5f0054842"
+    near = actual[:-1] + ("0" if actual[-1] != "0" else "1")
     monkeypatch.setattr(config, "_strategy_code_digest", lambda: near)
     assert config._strategy_code_fingerprint() == near[:12]
+    assert config._strategy_code_fingerprint() != "23367c0cabf5"

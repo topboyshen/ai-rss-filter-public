@@ -377,6 +377,10 @@ def _strategy_code_fingerprint() -> str:
         "3bfb07eab49beb40a727b3e4a1faa2064e52ea494be4e61a07b807ea7d841bdf",
         "b69af3316a7960b065c01f45f6e985d73ce10d6ed4373586048fbf40bd962637",
         "2f18ab668b832cdf2f0281b153b82a51e13b835f32e2cf92fb65960479edef2f",
+        # Batch B R1/R2/R3: complete rendering, strict public alias/masking
+        # and detached public response copies; scoring inputs and outputs stay
+        # unchanged for all existing sources.
+        "3f53da69cbff33ddb81acee7291df507021460d748eb7bc054c2df8ab6a8e466",
     }:
         return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict

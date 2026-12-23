@@ -218,6 +218,10 @@ def _safe_scalar(value: Any) -> Any:
 def _safe_key(key: Any, *, allow_metric: bool = False) -> bool:
     if not isinstance(key, str) or not key or len(key) > 120:
         return False
+    # Bare win-rate aliases have no contract consumer; governed metrics must
+    # carry their horizon/source prefix and explicit eligibility field.
+    if key in {"win_rate", "win_rate_ci95"}:
+        return False
     if key in _SAFE_FIELDS:
         return True
     if any(part in key.casefold() for part in _FORBIDDEN_SUBSTRINGS):
