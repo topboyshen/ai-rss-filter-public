@@ -744,6 +744,19 @@ def _fetch_once(target_url, headers, policy_cfg, max_feed_bytes, attempt_timeout
         raise
 
 
+def _feed_byte_limit(target_url: str, configured_max_bytes: int) -> int:
+    limit = max(64 * 1024, min(32 * 1024 * 1024, configured_max_bytes))
+    # Fixed official listing endpoints have their own reviewed 2 MiB bound;
+    # leave every ordinary RSS source on its existing environment policy.
+    try:
+        from utils.scrapling_profiles import FIXED_URLS
+        if target_url in FIXED_URLS:
+            limit = min(limit, 2 * 1024 * 1024)
+    except Exception:
+        pass
+    return limit
+
+
 def fetch_feed(
     target_url: str,
     timeout: int,
@@ -773,10 +786,7 @@ def fetch_feed(
         )
     except (TypeError, ValueError):
         configured_max_bytes = 8 * 1024 * 1024
-    max_feed_bytes = max(
-        64 * 1024,
-        min(32 * 1024 * 1024, configured_max_bytes),
-    )
+    max_feed_bytes = _feed_byte_limit(target_url, configured_max_bytes)
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"

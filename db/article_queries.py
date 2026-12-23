@@ -27,6 +27,105 @@ _CACHE_COLUMNS = (
 )
 
 
+_PUBLICATION_PRECISION_RANK = {"datetime": 0, "day": 1, "unknown": 2, "": 3}
+
+
+def _publication_precision(value: object) -> str:
+    precision = str(value or "").strip().lower()
+    if precision in {"exact", "time", "timestamp", "datetime"}:
+        return "datetime"
+    if precision in {"date", "day"}:
+        return "day"
+    if precision in {"unknown", "none"}:
+        return "unknown"
+    return precision or "unknown"
+
+
+def _publication_row_dict(row) -> Dict[str, Any]:
+    return {
+        "link": str(row[0] or ""),
+        "feed_url": str(row[1] or ""),
+        "source_date": str(row[2] or ""),
+        "first_seen_at": int(row[3] or 0),
+        "published_at": int(row[4]) if row[4] is not None else None,
+        "published_precision": _publication_precision(row[5]),
+    }
+
+
+def _best_publication_row(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not rows:
+        return None
+    def key(row):
+        precision = row.get("published_precision")
+        rank = _PUBLICATION_PRECISION_RANK.get(precision, 4)
+        exact_present = 0 if row.get("published_at") is not None else 1
+        return (
+            rank,
+            0 if precision == "datetime" and exact_present == 0 else exact_present,
+            int(row.get("first_seen_at") or 0),
+            str(row.get("feed_url") or ""),
+        )
+    return dict(min(rows, key=key))
+
+
+def get_publication_metadata_for_source(
+    link: str, feed_url: str,
+) -> Optional[Dict[str, Any]]:
+    """Return one source-specific publication observation, or None."""
+    normalized = str(link or "").strip()
+    source = str(feed_url or "").strip()
+    if not normalized or not source:
+        return None
+    with locked_read_connection() as conn:
+        row = conn.execute(
+            "SELECT link, feed_url, source_date, first_seen_at, published_at, "
+            "published_precision FROM article_publication_metadata "
+            "WHERE link = ? AND feed_url = ?",
+            (normalized, source),
+        ).fetchone()
+    return _publication_row_dict(row) if row else None
+
+
+def get_publication_metadata(link: str) -> Optional[Dict[str, Any]]:
+    """Resolve one article's precision across all observed sources."""
+    normalized = str(link or "").strip()
+    if not normalized:
+        return None
+    with locked_read_connection() as conn:
+        rows = conn.execute(
+            "SELECT link, feed_url, source_date, first_seen_at, published_at, "
+            "published_precision FROM article_publication_metadata WHERE link = ?",
+            (normalized,),
+        ).fetchall()
+    return _best_publication_row([_publication_row_dict(row) for row in rows])
+
+
+def get_publication_metadata_by_links(links: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Resolve publication precision for a bounded batch of article links."""
+    uniq = [str(link or "").strip() for link in dict.fromkeys(links or [])]
+    uniq = [link for link in uniq if link][:300]
+    if not uniq:
+        return {}
+    placeholders = ",".join("?" for _ in uniq)
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    with locked_read_connection() as conn:
+        rows = conn.execute(
+            "SELECT link, feed_url, source_date, first_seen_at, published_at, "
+            "published_precision FROM article_publication_metadata "
+            f"WHERE link IN ({placeholders})",
+            uniq,
+        ).fetchall()
+    for row in rows:
+        item = _publication_row_dict(row)
+        grouped.setdefault(item["link"], []).append(item)
+    result = {}
+    for link, values in grouped.items():
+        best = _best_publication_row(values)
+        if best is not None:
+            result[link] = best
+    return result
+
+
 def get_cached_entry(link: str) -> Optional[Tuple]:
     with locked_read_connection() as conn:
         row = conn.execute(

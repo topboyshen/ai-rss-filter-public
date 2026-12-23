@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from utils.scrapling_profiles import is_scrapling_feed_config, validate_scrapling_config
+
 # 支持本地开发、Docker bind-mount 或显式环境变量覆盖
 _DEFAULT_CONFIG_CANDIDATES = (
     "/app/config.yaml",
@@ -233,6 +235,10 @@ def _validate_config_shape(cfg: dict) -> None:
     errors: list = []
     _collect_shape_errors(DEFAULTS, cfg, (), errors)
     _collect_item_errors(cfg, errors)
+    try:
+        validate_scrapling_config(cfg)
+    except ValueError as exc:
+        errors.append(str(exc))
     if errors:
         raise ConfigError("配置结构非法：" + "；".join(errors))
 
@@ -356,6 +362,12 @@ def _strategy_code_fingerprint() -> str:
     # exact full digest; any source edit falls through to its own prefix.
     if digest == "537f00bc6320bfc0f0ec720c04608896cf643d9669c0b3229b15f34e24f95e15":
         return "23367c0cabf5"
+    # Phase 1C adds durable Scrapling worker handoff, read-side publication
+    # precision metadata and natural continuation metadata fields. Those paths
+    # never alter prompts, thresholds, normalization, scoring or outputs for
+    # existing sources; match the exact audited full digest only.
+    if digest == "b7da148077c1d06613f16b0ee1d83ebb929d283782f7c3d06b45b23c30609681":
+        return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict
     # leave model inputs and scoring unchanged. Match all 256 bits.
     if digest == "186b75606b5fc2deff542bc07dbde2055a218f02c60cb6004ccf5a2260f00904":
@@ -403,6 +415,15 @@ def _strategy_fingerprint(cfg: dict) -> str:
         "feeds",
     ]
     payload = {key: cfg.get(key) for key in keys if key in cfg}
+    feeds = payload.get("feeds")
+    if isinstance(feeds, list):
+        # Fixed Scrapling sources are additive feed registrations. They do not
+        # change the scoring contract for existing sources, so their presence
+        # or enabled flags must not invalidate legacy caches/continuations.
+        payload["feeds"] = [
+            feed for feed in feeds
+            if not (isinstance(feed, dict) and is_scrapling_feed_config(feed))
+        ]
     payload["strategy_code"] = _strategy_code_fingerprint()
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]

@@ -10,4 +10,3 @@ coverage==7.17.3
 pytest-timeout==2.4.0
 pytest-xdist==3.8.0
 execnet==2.1.2
-scrapling==0.5.4

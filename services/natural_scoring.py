@@ -59,6 +59,15 @@ class _Session:
     missing_verdict_reason: str = ""
 
 
+def _entry_value(entry, key, default=None):
+    if hasattr(entry, "get"):
+        try:
+            return entry.get(key, default)
+        except Exception:
+            pass
+    return getattr(entry, key, default)
+
+
 def _payload(entry, prompt, feed_url, few_shot_context):
     payload = {
         "title": str(entry.title), "link": str(entry.link),
@@ -66,10 +75,20 @@ def _payload(entry, prompt, feed_url, few_shot_context):
         "prompt": prompt, "feed_url": feed_url,
         "few_shot_context": few_shot_context,
     }
-    for key in ("published_parsed", "updated_parsed"):
-        value = entry.get(key)
-        if value:
-            payload[key] = list(value)
+    precision = str(_entry_value(entry, "published_precision", "") or "").strip().lower()
+    for key in ("source_date", "published_precision"):
+        value = _entry_value(entry, key)
+        if isinstance(value, str) and value:
+            payload[key] = value
+    for key in ("published_at", "first_seen_at"):
+        value = _entry_value(entry, key)
+        if type(value) is int and value > 0:
+            payload[key] = value
+    if precision != "day":
+        for key in ("published_parsed", "updated_parsed"):
+            value = entry.get(key)
+            if value:
+                payload[key] = list(value)
     return payload
 
 
@@ -151,6 +170,12 @@ def _entry(payload, link):
     for key in ("published_parsed", "updated_parsed"):
         if payload.get(key):
             entry[key] = tuple(payload[key])
+    for key in ("source_date", "published_precision"):
+        if isinstance(payload.get(key), str):
+            entry[key] = payload[key]
+    for key in ("published_at", "first_seen_at"):
+        if type(payload.get(key)) is int:
+            entry[key] = payload[key]
     return entry
 
 

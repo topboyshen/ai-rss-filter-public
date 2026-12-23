@@ -9,7 +9,7 @@ import time
 import logging
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from utils.beijing_time import beijing_now
 from core.relevance import is_explicitly_irrelevant
 from typing import Optional, Tuple, List, Dict, Any
@@ -31,6 +31,9 @@ from db.article_queries import (
     get_entries_for_cached_rss,
     get_recent_entries_for_feed_preview,
     get_high_score_articles_with_summary,
+    get_publication_metadata,
+    get_publication_metadata_by_links,
+    get_publication_metadata_for_source,
 )
 from db.event_queries import (
     get_event_identity_for_link,
@@ -559,6 +562,7 @@ def init_db() -> None:
             _init_rss_round_cache(cursor)
             _init_news_cache(cursor)
             _init_article_sources(cursor)
+            _init_publication_metadata(cursor)
             _run_migrations(conn, cursor)
             init_event_core_schema(conn)
             init_event_report_indexes(conn)
@@ -858,6 +862,26 @@ def _init_article_sources(cursor) -> None:
         "CASE WHEN COALESCE(created_at, 0) > 0 THEN created_at ELSE CAST(strftime('%s', 'now') AS INTEGER) END, "
         "CASE WHEN COALESCE(created_at, 0) > 0 THEN created_at ELSE CAST(strftime('%s', 'now') AS INTEGER) END "
         "FROM news_cache WHERE TRIM(COALESCE(feed_url, '')) != ''"
+    )
+
+
+def _init_publication_metadata(cursor) -> None:
+    """Additive per-source publication precision without changing legacy tuples."""
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS article_publication_metadata (
+            link TEXT NOT NULL,
+            feed_url TEXT NOT NULL,
+            source_date TEXT NOT NULL DEFAULT '',
+            first_seen_at INTEGER NOT NULL,
+            published_at INTEGER,
+            published_precision TEXT NOT NULL DEFAULT 'unknown',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (link, feed_url)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_article_publication_metadata_link "
+        "ON article_publication_metadata(link)"
     )
 
 
@@ -4675,6 +4699,157 @@ def _commit_scored_cache(conn, link, strategy, explanation, signal, notice, obse
     _commit_dashboard_inputs(conn)
 
 
+_PUBLICATION_PRECISION_RANK = {"datetime": 0, "day": 1, "unknown": 2}
+
+
+def _normalize_publication_metadata(meta) -> Optional[Dict[str, Any]]:
+    if meta is None:
+        return None
+    if not isinstance(meta, dict):
+        raise ValueError("publication_metadata must be a mapping")
+    precision_raw = str(meta.get("published_precision") or "").strip().lower()
+    precision = {
+        "exact": "datetime", "time": "datetime", "timestamp": "datetime",
+        "datetime": "datetime", "date": "day", "day": "day",
+        "unknown": "unknown", "none": "unknown", "": "",
+    }.get(precision_raw, "")
+    if not precision:
+        raise ValueError("publication precision is unsupported")
+    source_date = str(meta.get("source_date") or "").strip()
+    if source_date:
+        try:
+            parsed_date = date.fromisoformat(source_date)
+        except ValueError:
+            raise ValueError("source_date must be YYYY-MM-DD") from None
+        if parsed_date.isoformat() != source_date:
+            raise ValueError("source_date must be YYYY-MM-DD")
+    published = meta.get("published_at")
+    if published is not None:
+        if isinstance(published, bool) or not isinstance(published, (int, float)):
+            raise ValueError("published_at must be an epoch timestamp")
+        published = int(published)
+        if published <= 0:
+            raise ValueError("published_at must be positive")
+    first_seen = meta.get("first_seen_at")
+    if first_seen is not None:
+        if isinstance(first_seen, bool) or not isinstance(first_seen, (int, float)):
+            raise ValueError("first_seen_at must be an epoch timestamp")
+        first_seen = int(first_seen)
+        if first_seen <= 0:
+            raise ValueError("first_seen_at must be positive")
+    if not precision:
+        precision = "datetime" if published is not None else "unknown"
+    if precision == "day" and published is not None:
+        raise ValueError("day-only publication cannot carry a timestamp")
+    if precision == "datetime" and published is None:
+        precision = "unknown"
+    return {
+        "source_date": source_date,
+        "first_seen_at": first_seen,
+        "published_at": published,
+        "published_precision": precision,
+    }
+
+
+def _upsert_publication_metadata(
+    conn: sqlite3.Connection, link: str, feed_url: str, meta: dict, observed_at: int,
+) -> None:
+    normalized = _normalize_publication_metadata(meta)
+    if normalized is None:
+        return
+    link = str(link or "").strip()
+    feed_url = str(feed_url or "").strip()
+    if not link:
+        raise ValueError("publication metadata requires a link")
+    existing = conn.execute(
+        "SELECT source_date, first_seen_at, published_at, published_precision "
+        "FROM article_publication_metadata WHERE link=? AND feed_url=?",
+        (link, feed_url),
+    ).fetchone()
+    new_precision = normalized["published_precision"]
+    first_seen = normalized["first_seen_at"]
+    if existing is not None:
+        old_precision = str(existing[3] or "unknown")
+        old_rank = _PUBLICATION_PRECISION_RANK.get(old_precision, 3)
+        new_rank = _PUBLICATION_PRECISION_RANK.get(new_precision, 3)
+        old_seen = int(existing[1] or 0)
+        if first_seen is None or (old_seen > 0 and old_seen < first_seen):
+            first_seen = old_seen or first_seen or observed_at
+        elif first_seen <= 0:
+            first_seen = old_seen or observed_at
+        source_date = normalized["source_date"] or str(existing[0] or "")
+        if new_rank >= old_rank:
+            # A day-only or unknown sighting never overwrites an exact time,
+            # and an existing observation is retained on equal precision.
+            published_at = existing[2]
+            precision = old_precision if old_precision in _PUBLICATION_PRECISION_RANK else "unknown"
+            source_date = str(existing[0] or "") or source_date
+        else:
+            published_at = normalized["published_at"]
+            precision = new_precision
+        conn.execute(
+            "UPDATE article_publication_metadata SET source_date=?, first_seen_at=?, "
+            "published_at=?, published_precision=?, updated_at=? "
+            "WHERE link=? AND feed_url=?",
+            (
+                source_date, int(first_seen or observed_at), published_at,
+                precision, int(observed_at), link, feed_url,
+            ),
+        )
+        return
+    conn.execute(
+        "INSERT INTO article_publication_metadata(link, feed_url, source_date, "
+        "first_seen_at, published_at, published_precision, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            link, feed_url, normalized["source_date"],
+            int(first_seen or observed_at), normalized["published_at"],
+            new_precision, int(observed_at),
+        ),
+    )
+
+
+def upsert_publication_metadata(
+    link: str,
+    feed_url: str,
+    *,
+    publication_metadata: Optional[Dict[str, Any]] = None,
+    source_date: str = "",
+    first_seen_at: Optional[int] = None,
+    published_at: Optional[int] = None,
+    published_precision: str = "",
+    observed_at: Optional[int] = None,
+) -> None:
+    """Persist additive publication metadata for one source observation."""
+    meta = publication_metadata if publication_metadata is not None else {
+        "source_date": source_date,
+        "first_seen_at": first_seen_at,
+        "published_at": published_at,
+        "published_precision": published_precision or "unknown",
+    }
+    normalized = _normalize_publication_metadata(meta)
+    stamp = int(time.time()) if observed_at is None else int(observed_at)
+    with db_lock:
+        with get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _upsert_publication_metadata(conn, link, feed_url, normalized, stamp)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+
+def _persist_cache_publication_metadata(
+    conn, link, feed_url, publication_metadata, observed_at,
+) -> None:
+    if publication_metadata is None:
+        return
+    _upsert_publication_metadata(
+        conn, link, feed_url, publication_metadata, observed_at,
+    )
+
+
 def set_cached_entry(
     link: str, title: str, raw_title: str, score: float,
     tag: str, logic: str, summary: str = "", feed_url: str = "",
@@ -4688,13 +4863,12 @@ def set_cached_entry(
     first_seen_at: Optional[int] = None,
     backtest_signal: Optional[Dict[str, Any]] = None,
     score_explanation: Optional[Dict[str, Any]] = None,
-    telegram_notice: Optional[tuple[str, str]] = None,
+    telegram_notice: Optional[tuple[str, str]] = None, publication_metadata: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, int]:
     score_path = normalize_score_path(score_path)
     if score_path and not is_recognized_score_path(score_path):
         raise ValueError("news_cache.score_path is unsupported")
-    direction = str(direction or "中性").strip() or "中性"
-    model_name = str(model_name or "").strip()
+    direction, model_name = str(direction or "中性").strip() or "中性", str(model_name or "").strip()
     error_type, safe_neutral_reason = _normalize_cache_labels(error_type, safe_neutral_reason)
     stage1_model = str(stage1_model or "").strip()
     stage2_model = str(stage2_model or "").strip()
@@ -4895,6 +5069,7 @@ def set_cached_entry(
             )
             if not quality_repair:
                 _upsert_article_source(conn, link, feed_url, min(int(first_seen_at), observed_at) if first_seen_at else None)
+                _persist_cache_publication_metadata(conn, link, feed_url, publication_metadata, observed_at)
                 _record_article_evidence(
                     conn,
                     event_id=event_id,
@@ -5720,6 +5895,10 @@ class DB:
     aggregation_threshold_for_feed = staticmethod(aggregation_threshold_for_feed)
     equivalent_feed_urls = staticmethod(equivalent_feed_urls)
     get_cached_entry_meta = staticmethod(get_cached_entry_meta)
+    get_publication_metadata = staticmethod(get_publication_metadata)
+    get_publication_metadata_by_links = staticmethod(get_publication_metadata_by_links)
+    get_publication_metadata_for_source = staticmethod(get_publication_metadata_for_source)
+    upsert_publication_metadata = staticmethod(upsert_publication_metadata)
     get_latest_signal_score_path = staticmethod(get_latest_signal_score_path)
     get_latest_signal_score = staticmethod(get_latest_signal_score)
     get_latest_signal_verdict = staticmethod(get_latest_signal_verdict)

@@ -41,7 +41,8 @@ MISSING_VERDICT_DETAILS = frozenset({
 })
 _PAYLOAD_KEYS = frozenset({
     "title", "link", "summary", "prompt", "feed_url", "few_shot_context", "published",
-    "published_parsed", "updated_parsed",
+    "published_parsed", "updated_parsed", "source_date", "published_precision",
+    "published_at", "first_seen_at",
 })
 _FORBIDDEN_KEYS = frozenset({"cfg", "config", "api_key", "authorization", "headers", "messages"})
 _LOCKS_GUARD = threading.Lock()
@@ -164,6 +165,18 @@ def _payload(value) -> None:
             continue
         if not isinstance(value[name], list) or len(value[name]) != 9 or any(type(part) is not int for part in value[name]):
             raise ContinuationInvalid("invalid parsed publication time")
+    for name in ("source_date", "published_precision"):
+        if name in value and (
+            not isinstance(value[name], str) or len(value[name]) > 64
+        ):
+            raise ContinuationInvalid("invalid publication metadata")
+    for name in ("published_at", "first_seen_at"):
+        if name in value and value[name] is not None and (
+            type(value[name]) is not int or value[name] <= 0
+        ):
+            raise ContinuationInvalid("invalid publication timestamp")
+    if value.get("published_precision") == "day" and value.get("published_at") is not None:
+        raise ContinuationInvalid("day-only publication carries timestamp")
     _encoded(value)
 
 
