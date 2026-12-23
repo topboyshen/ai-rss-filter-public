@@ -14,6 +14,7 @@ from core import config as config_module
 from core import processor
 from db import database
 from routes import feed_routes
+from services import intelligence_query
 from services import natural_score_continuations as continuation_store
 from services import natural_scoring
 from services import refresh
@@ -135,6 +136,10 @@ def harness(monkeypatch, isolate_ai_filter_db, tmp_path):
     }
     clock = {"now": datetime.fromisoformat("2026-12-22T01:30:00+00:00")}
     monkeypatch.setattr(refresh, "_scrapling_now", lambda: clock["now"])
+    # Keep the 48-hour query window on the same timeline as the fixture RSS.
+    monkeypatch.setattr(
+        intelligence_query, "time", SimpleNamespace(time=lambda: clock["now"].timestamp()),
+    )
     pages = {
         "safe-data": _safe_page([(f"base{i:02d}", "2026-12-22", f"外汇局基线{i:02d}") for i in range(3)]),
         "ndrc-notices": _ndrc_page([(f"base{i:02d}", "2026/12/22", f"发改委基线{i:02d}") for i in range(3)]),

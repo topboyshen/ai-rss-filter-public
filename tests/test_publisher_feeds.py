@@ -192,7 +192,9 @@ def test_csrc_diagnostic_redacts_detail_http_error_and_retains_pinned_request(mo
         _http_response(403, "private reason https://secret.invalid", b"private response"),
     ])
 
-    with pytest.raises(HTTPError) as failure:
+    with monkeypatch.context() as clock, pytest.raises(HTTPError) as failure:
+        # The mocked transport consumes no time from either request budget.
+        clock.setattr("time.monotonic", lambda: 1000.0)
         feeds.load_publisher_feed(cfg()["feeds"][0]["url"], cfg(limit=1), 17, 3)
     error = failure.value
     assert error.code == 403
