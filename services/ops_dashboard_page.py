@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import time
 from datetime import datetime
-from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -15,7 +14,7 @@ from services.dashboard_ops import build_dashboard_ops
 from services.navigation_origins import dashboard_origin, reading_url
 from services.ops_service_probes import collect_service_probes
 from services.release_info import release_version
-from utils.helpers import feed_data_health, format_article_display_title, plain_text_from_markup, safe_http_url
+from utils.helpers import feed_data_health, format_article_display_title, plain_text_from_markup
 
 
 _CST = ZoneInfo("Asia/Shanghai")
@@ -110,7 +109,7 @@ def _feed_rows(cfg, now):
         if not isinstance(row, (tuple, list)) or len(row) < 12:
             continue
         url, name = row[0], row[1] or "未命名源"
-        last_check, success, fail, total, passed, avg_score = (
+        last_check, success, _fail, total, passed, avg_score = (
             row[2], row[4], row[5], row[6], row[7], row[8]
         )
         last_error, consecutive = row[9], row[10]

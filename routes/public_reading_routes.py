@@ -13,7 +13,6 @@ import json
 import os
 import socket
 import threading
-from urllib.parse import urlsplit
 
 from flask import Blueprint, Response, request
 

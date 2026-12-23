@@ -13,14 +13,6 @@ def app():
     return app
 
 
-def _ctx(client, *, remote="127.0.0.1", trusted=False, header=None, path="/dashboard/ops"):
-    def make():
-        from flask import request
-        assert request.path == path
-        return app_ctx
-    return None
-
-
 @pytest.mark.parametrize(
     "remote, trusted, header, allowed",
     [

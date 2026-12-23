@@ -15,7 +15,7 @@ from routes.browser_auth import (
 )
 from routes.shared import _cfg
 from services.neutral_records import NEUTRAL_RECORDS_PATH, present_neutral_records
-from services.navigation_origins import news_home_origin, reading_url
+from services.navigation_origins import news_home_origin
 
 
 logger = logging.getLogger(__name__)

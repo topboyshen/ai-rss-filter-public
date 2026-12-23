@@ -8,7 +8,6 @@ and are never rendered into responses.
 
 from __future__ import annotations
 
-import json
 import os
 import threading
 import time

@@ -4,10 +4,7 @@ import sys
 from pathlib import Path
 
 
-def test_public_events_json_contract_and_errors():
-    root = Path(__file__).resolve().parents[1]
-    subprocess.run(
-        [sys.executable, "-I", "-B", "-c", r"""
+PUBLIC_EVENTS_JSON_SCRIPT = r"""
 import json, sys
 from pathlib import Path
 from contextlib import contextmanager
@@ -194,6 +191,12 @@ reader.daily.build_daily_report = lambda *a, **k: (_ for _ in ()).throw(reader.d
 with reader.app.test_client() as client:
     reader._JSON_CACHE.clear()
     assert client.get("/api/v1/reports/daily").status_code == 400
-"""],
+"""
+
+
+def test_public_events_json_contract_and_errors():
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", PUBLIC_EVENTS_JSON_SCRIPT],
         cwd=root, check=True, timeout=60,
     )

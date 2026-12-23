@@ -3,8 +3,6 @@ import os
 import time
 from datetime import datetime, timezone
 
-import pytest
-
 from services import dashboard_snapshots as ds
 from services import public_quality as pq
 

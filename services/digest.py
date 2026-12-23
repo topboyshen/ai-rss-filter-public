@@ -6,7 +6,7 @@ import logging
 from urllib.request import Request, urlopen
 
 from services.quant_market_context import quant_market_context_text
-from utils.helpers import direction_emoji, escape_html, normalize_direction, safe_http_url
+from utils.helpers import direction_emoji, escape_html, normalize_direction
 
 logger = logging.getLogger(__name__)
 
