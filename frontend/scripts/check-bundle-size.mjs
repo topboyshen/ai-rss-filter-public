@@ -14,7 +14,7 @@ if (!existsSync(indexHtml)) {
 }
 const html = readFileSync(indexHtml, "utf8")
 const assetPaths = new Set()
-for (const match of html.matchAll(/<(?:script|link)\b[^>]*?(?:src|href)="(\/[^"?#]+\.js)(?:\?[^"]*)?"/g)) {
+for (const match of html.matchAll(/<(?:script|link)\b[^>]*?(?:src|href)="(?:\.\/|\/reading\/|\/)([^"?#]+\.js)(?:\?[^"]*)?"/g)) {
   assetPaths.add(match[1])
 }
 let total = 0

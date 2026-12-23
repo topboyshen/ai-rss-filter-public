@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from db import database as database_module
 from routes.shared import DB, _cfg, _staleness_info, is_refresh_job_running
 from services.dashboard_ops import build_dashboard_ops
 from services.navigation_origins import dashboard_origin, reading_url
@@ -240,7 +241,7 @@ def build_ops_page_data(*, now: float | None = None) -> dict:
     ))
     dashboard_ops = build_dashboard_ops(
         cfg, rows, freshness, refresh_running=refresh_running,
-        db_path=DB.DB_PATH, now=current,
+        db_path=database_module.DB_PATH, now=current,
     )
     total_req, api_calls, cache_hits, sim_hits, blacklist_hits, fast_pass_hits, filtered, passed = (
         list(stats_row[:8]) if stats_row else [0] * 8

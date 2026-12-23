@@ -154,7 +154,7 @@ def test_functional_reading_url_validation(monkeypatch):
     monkeypatch.delenv("AI_FILTER_READING_URL", raising=False)
     assert reading_url() is None
     for value in (
-        "https://www.jiejiezi.top/reading/",
+        "https://reading.example.test/reading/",
         "https://reading.example.test/base/",
     ):
         monkeypatch.setenv("AI_FILTER_READING_URL", value)

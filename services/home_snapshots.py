@@ -71,6 +71,7 @@ class HomeSnapshotPublishError(HomeSnapshotError):
 
 
 HOME_SNAPSHOT_DIR_ENV = "AI_FILTER_HOME_SNAPSHOT_DIR"
+HOME_RELEASE_VERSION_ENV = "AI_FILTER_HOME_RELEASE_VERSION"
 
 
 def home_snapshot_directory(
@@ -267,11 +268,14 @@ def read_home_module_snapshot(
             parsed = json.loads(decoded, object_pairs_hook=snapshots_store._json_object)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HomeSnapshotValidationError("home artifact JSON is invalid") from exc
+        if expected_release_version is not None:
+            release_input = expected_release_version
+        else:
+            release_input = (
+                os.environ.get(HOME_RELEASE_VERSION_ENV) or ""
+            ).strip() or snapshots_store._current_release_version()
         expected_release = snapshots_store._validated_optional_version(
-            "release_version",
-            expected_release_version
-            if expected_release_version is not None
-            else snapshots_store._current_release_version(),
+            "release_version", release_input
         )
         envelope, module_payload = _validate_artifact(parsed, module, expected_release)
         return {"artifact": envelope, "module_payload": module_payload}

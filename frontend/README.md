@@ -83,17 +83,13 @@ frontend/
 客户端并关闭 mock 模式；顶部「交互样稿」状态栏与合成数据源只在 mock 模式挂载，正式构建中由
 `verify:release-build` 检查不残留合成/样稿标记。Playwright 回归与 `npm run preview` 使用 mock 构建。
 
-## 公开入口配置
+## 公开入口与运行时配置
 
-不配置时不显示对应入口，不生成死链接：
+站内导航包含「今日、快讯、事件、研究、模型质量」五个路由；事件列表/详情、研究与报告、模型质量均由同源
+只读 API 提供，正式 API 构建不包含模拟事件、模拟原文或调试开关。旧 Glance 外跳配置已删除。
 
-- `VITE_RESEARCH_URL` 或运行时 `window.__AI_FILTER_CONFIG__.researchUrl`：研究外部入口。
-- `VITE_EVENTS_EXTERNAL_URL` 或运行时 `window.__AI_FILTER_CONFIG__.eventsExternalUrl`：原公开事件站点根地址。
-  正式 API 构建导航「事件」、今日头条/快讯标题与「事件详情」按钮指向列表
-  `/dashboard/events` 或详情 `/dashboard/events?event_id=…&tab=overview#event-detail`，不改写旧
-  `daily` / `weekly` 路径；未配置时隐藏事件操作并显示明确空态。
-- `window.__AI_FILTER_CONFIG__.footerLinks`：`[{ label, href }]`，用于保留现有备案链接，位于文档流末尾。
-  链接只接受 `http(s)`，无配置时不渲染占位链接。
+- `window.__AI_FILTER_CONFIG__.footerLinks`：`[{ label, href }]`，用于保留现有项目主页与备案链接，位于文档流末尾。
+  链接只接受 `http(s)`，且不包含凭据；无配置时不渲染占位链接。
 - `/config.js` 是同源外部脚本，在 `index.html` 中先于主题初始化加载；默认文件不包含任何地址或密钥。
   运行时配置不属于不可变构建摘要，发布后替换规则见 `deploy/frontend/README.md`。
 

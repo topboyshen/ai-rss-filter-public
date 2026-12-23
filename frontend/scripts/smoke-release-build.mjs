@@ -73,7 +73,14 @@ const qualityBody = {
 
 const server = createServer((request, response) => {
   const url = new URL(request.url, "http://127.0.0.1")
-  const pathname = url.pathname
+  const originalPathname = url.pathname
+  let pathname = originalPathname
+  let publicReadingMount = false
+  if (pathname === "/reading" || pathname.startsWith("/reading/")) {
+    publicReadingMount = true
+    if (pathname === "/reading") { response.writeHead(308, { Location: "/reading/" }); response.end(); return }
+    pathname = pathname.slice("/reading".length) || "/"
+  }
   if (request.method !== "GET" && request.method !== "HEAD") {
     response.writeHead(405); response.end(); return
   }
@@ -114,6 +121,12 @@ const server = createServer((request, response) => {
   }
   let file
   if (pathname === "/" || /^\/(?:news|events|research|quality)\/?$/.test(pathname)) {
+    if (publicReadingMount) {
+      const entry = readFileSync(join(dist, "index.html"), "utf8").replace("<head>", '<head>\n    <base href="/reading/">')
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" })
+      if (request.method === "HEAD") response.end(); else response.end(entry)
+      return
+    }
     file = join(dist, "index.html")
   } else {
     const candidate = safeFile(pathname)
@@ -147,6 +160,14 @@ try {
   assert((await page.getByTestId("nav-quality").getAttribute("href")) === "/quality", "nav quality is in-app")
   assert((await page.textContent("body"))?.includes("储能项目进展"), "configured homepage renders briefing theme")
   assert((await page.getByTestId("footer").textContent())?.includes("备案样例"), "configured footer keeps runtime filing link")
+
+  await page.goto(`${base}/reading/events?scope=mapped`, { waitUntil: "networkidle" })
+  await page.getByTestId("event-list").waitFor()
+  assert((await page.getByTestId("event-list").textContent())?.includes("示例公司披露储能项目进展"), "public /reading/ mount loads lazy events page and its CSS")
+  assert((await page.getByTestId("nav-research").getAttribute("href")) === "/reading/research", "public /reading/ mount keeps links under its base")
+  await page.goto(`${base}/reading/quality`, { waitUntil: "networkidle" })
+  await page.getByTestId("quality-state").waitFor()
+  assert((await page.textContent("body"))?.includes("处理概览"), "public /reading/ mount loads lazy quality page")
 
   await page.goto(`${base}/news`, { waitUntil: "networkidle" })
   assert((await page.getByTestId("filter-counts").textContent())?.includes("本版入选 1 条"), "configured news page renders backend news")

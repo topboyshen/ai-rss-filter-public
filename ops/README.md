@@ -35,11 +35,15 @@ it also enables market timers and is not to be run as part of this change.
 ## Dashboard host-check snapshot
 
 The existing hourly checker also writes `data/ops/host_status.json` next to the
-configured database. This small, atomic snapshot contains only fixed check names,
-PASS/WARN/FAIL/SKIPPED_BY_POLICY statuses, start/end times and the release reference.
-It does not export raw diagnostic details, secrets or host paths. `--dry-run`
-does not write it; export failure leaves the previous file intact and does not
-change the checker's existing alert or exit decisions.
+configured database. This small, atomic snapshot (version 2) contains fixed check
+names, PASS/WARN/FAIL/SKIPPED_BY_POLICY statuses, start/end times, the release
+reference and bounded host resource summaries (CPU, memory, disk and logged-in
+users). It does not export raw diagnostic details, secrets or host paths.
+`--dry-run` does not write it; export failure leaves the previous file intact and
+does not change the checker's existing alert or exit decisions. The protected
+`/dashboard/ops` page reads the snapshot without executing checks; missing,
+malformed, version-mismatched, stale-over-90-minute or wrong-release data is
+shown as unknown. Glance has been retired; no Glance check or prewarm unit remains.
 
 The authenticated dashboard reads this file without running checks. Missing,
 invalid, older-than-90-minute or different-release snapshots display as unknown.

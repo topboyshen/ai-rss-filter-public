@@ -287,6 +287,7 @@ def health_env(tmp_path):
             "HEALTH_LOCK": str(tmp_path / "health.lock"),
             "HEALTH_STATE_DIR": str(state_dir),
             "HEALTH_MAINTENANCE_FILE": str(tmp_path / "no-maintenance"),
+            "HEALTH_ENV_FILE": str(tmp_path / "no-health-env"),
             "AI_FILTER_ROOT": str(project),
             "HEALTH_RELEASE_REGISTRY_DIR": str(registry),
             "HEALTH_FAILURE_THRESHOLD": "3",

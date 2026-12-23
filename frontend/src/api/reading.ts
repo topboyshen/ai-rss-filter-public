@@ -50,7 +50,7 @@ async function getJson(path: string, params: Record<string, string | number | un
     if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw abortError()
     throw new ReadingApiError(0, "network")
   }
-  let payload: unknown = null
+  let payload: unknown
   try {
     const text = await response.text()
     payload = text ? JSON.parse(text) : null
@@ -127,7 +127,7 @@ export interface RadarSourceItem {
   has_stance_conflict: boolean
 }
 
-export interface RadarRelationEvidence extends RadarSourceItem {}
+export type RadarRelationEvidence = RadarSourceItem
 
 export interface RadarStockRelation {
   relation_type: string

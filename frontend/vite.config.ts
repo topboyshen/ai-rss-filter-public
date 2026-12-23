@@ -30,6 +30,9 @@ export default defineConfig(({ mode }) => {
     { find: "@/api/synthetic/session", replacement: srcPath("./src/stubs/session.ts") },
   ]
   return {
+    // The API build is served both at the private root and under /reading/ on the public host.
+    // Relative asset URLs let one immutable artifact work at either mount point.
+    base: apiMode ? "./" : "/",
     plugins: [vue(), tailwindcss()],
     define: {
       __AI_FILTER_MOCK__: JSON.stringify(mock),

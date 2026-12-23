@@ -35,19 +35,47 @@ function scalar(value: unknown): string {
   if (typeof value === "boolean") return value ? "是" : "否"
   if (typeof value === "number") return Number.isInteger(value) ? String(value) : String(Math.round(value * 1000) / 1000)
   if (typeof value === "string") return value
-  if (Array.isArray(value)) return value.map((item) => scalar(item)).join(" / ")
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const record = item as Record<string, unknown>
+          if (typeof record.label === "string") return record.label
+          return "—"
+        }
+        return scalar(item)
+      })
+      .join(" / ")
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>
+    if (typeof record.label === "string") return record.label
+  }
   return "—"
 }
 
-function recordEntries(value: unknown, limit = 80): Array<{ key: string; label: string; value: string }> {
-  const record = asRecord(value)
-  return Object.entries(record)
-    .slice(0, limit)
-    .map(([key, item]) => ({
-      key,
-      label: FIELD_LABELS[key] ?? key,
-      value: Array.isArray(item) ? item.map((entry) => scalar(entry)).join("；") : scalar(item),
-    }))
+function collectEntries(
+  record: Record<string, unknown>,
+  prefix: string,
+  out: Array<{ key: string; label: string; value: string }>,
+  limit: number,
+): void {
+  for (const [key, item] of Object.entries(record)) {
+    if (out.length >= limit) return
+    const fullKey = prefix ? `${prefix}.${key}` : key
+    const label = FIELD_LABELS[key] ?? key
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      collectEntries(item as Record<string, unknown>, prefix ? `${prefix} · ${label}` : label, out, limit)
+      continue
+    }
+    out.push({ key: fullKey, label: prefix ? `${prefix} · ${label}` : label, value: scalar(item) })
+  }
+}
+
+function recordEntries(value: unknown, limit = 120): Array<{ key: string; label: string; value: string }> {
+  const out: Array<{ key: string; label: string; value: string }> = []
+  collectEntries(asRecord(value), "", out, limit)
+  return out
 }
 
 const FIELD_LABELS: Record<string, string> = {

@@ -115,3 +115,68 @@ def test_service_probe_unconfigured_is_unknown_and_reset(monkeypatch):
     assert "url" not in by_key["npm"]
     assert all("http" not in str(item) for item in probes)
     ops_service_probes._reset_for_tests()
+
+
+def test_build_ops_page_data_reads_snapshot_metrics_and_six_observations(tmp_path, monkeypatch):
+    import json
+    from services import ops_dashboard_page as ops_page
+    from db import database as database_module
+
+    now = 1_800_000_000
+    db_path = tmp_path / "cache.db"
+    db_path.write_bytes(b"")
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir()
+    (ops_dir / "host_status.json").write_text(json.dumps({
+        "version": 2, "producer": "ai-filter-ops-check",
+        "started_at": now - 120, "completed_at": now - 60,
+        "release_ref": "my-ai-filter:test",
+        "checks": [
+            {"name": name, "status": "PASS"}
+            for name in (
+                "release_containers", "metrics", "notification_transport",
+                "event_enrichment", "db_maintenance", "market_timer",
+                "market_history", "trading_calendar", "root_disk",
+                "backup", "restore_drill", "offsite_upload", "web_ingress",
+            )
+        ],
+        "metrics": {"host": {
+            "cpu_count": 2, "cpu_usage_pct": 12.5,
+            "load_1m": 0.2, "load_5m": 0.1, "load_15m": 0.1,
+            "memory_total_bytes": 4096, "memory_available_bytes": 2048,
+            "memory_used_bytes": 2048, "disk_mount": "/",
+            "disk_total_bytes": 10000, "disk_used_bytes": 5000,
+            "disk_free_bytes": 5000, "logged_in_users": 1,
+            "collected_at": now - 61,
+        }},
+    }), encoding="utf-8")
+    monkeypatch.setattr(database_module, "DB_PATH", str(db_path))
+    monkeypatch.setattr(ops_page, "_cfg", lambda: {})
+    monkeypatch.setattr(ops_page, "_staleness_info", lambda cfg: {
+        "stale": False, "degraded": False, "last_full_refresh_at": now - 300,
+        "last_attempt": {"status": "success", "finished_at": now - 300,
+                         "enabled_sources": 2, "succeeded_sources": 2,
+                         "partial_sources": 0, "failed_sources": 0},
+    })
+    monkeypatch.setattr(ops_page, "is_refresh_job_running", lambda: False)
+    monkeypatch.setattr(ops_page.DB, "get_stats", lambda: (10, 2, 3, 1, 1, 1, 1, 9))
+    monkeypatch.setattr(ops_page, "release_version", lambda: "my-ai-filter:test")
+    monkeypatch.setattr(ops_page, "collect_service_probes", lambda now=None: [])
+    row = ("https://example.invalid/a", "观察条目", "原始标题", 8.5, "", "", "", now - 10)
+    monkeypatch.setattr(ops_page.DB, "get_entries_for_cached_rss", lambda cfg, **kw: [row, row])
+    monkeypatch.setattr(ops_page.DB, "get_recent_entries_for_feed_preview", lambda cfg, **kw: [])
+    from services import dashboard_ops
+    monkeypatch.setattr(dashboard_ops, "release_version", lambda: "my-ai-filter:test")
+    import routes.dashboard_routes as dashboard_routes
+    monkeypatch.setattr(dashboard_routes, "_ops_cached_value", lambda key, ttl, loader: ([], {}))
+    monkeypatch.setattr(dashboard_routes, "_get_feed_health_snapshot", lambda: ([], {}))
+
+    data = ops_page.build_ops_page_data(now=now)
+    assert data["host"]["available"] is True
+    assert "12.5%" in data["host"]["cpu"]
+    assert "1 个登录用户" in data["host"]["users"]
+    assert len(data["source_observations"]) == 3
+    assert [len(item["items"]) for item in data["source_observations"]] == [2, 2, 2]
+    assert all(item["items"][0]["title"] for item in data["source_observations"])
+    assert all(item["degraded"] is False for item in data["source_observations"])
+    assert data["ops_summary"]["pass_rate"] == "90.0%"
