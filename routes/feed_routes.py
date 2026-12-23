@@ -121,7 +121,11 @@ def _publication_metadata_map(rows_or_links, feed_urls=None) -> dict | None:
 
 def _row_publication_meta(row, metadata_map, cfg, target_url="") -> dict | None:
     if metadata_map is None:
-        return {"published_precision": "day", "published_at": None, "source_date": ""}
+        if target_url == "all" or not target_url or profiles.is_scrapling_url(cfg, target_url):
+            return {"published_precision": "day", "published_at": None, "source_date": ""}
+        # Preserve the existing ordinary-source fallback when metadata is
+        # unavailable; Scrapling/source-specific paths must never invent dates.
+        return None
     link = str(row[0] or "")
     meta = metadata_map.get(link)
     if isinstance(meta, dict):

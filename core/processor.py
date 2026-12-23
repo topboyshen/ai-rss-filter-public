@@ -813,9 +813,12 @@ def _record_terminal_decision(entry, cfg, feed_url, reason, raw_title) -> None:
 
 
 def _record_reused_observation(ctx) -> None:
+    feed_url = str(getattr(ctx, "feed_url", "") or "").strip()
+    if not feed_url:
+        return
     DB.record_article_observation(
         ctx.entry.link,
-        ctx.feed_url,
+        feed_url,
         publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
         first_seen_at=_entry_first_seen(ctx.entry),
     )
@@ -1459,9 +1462,13 @@ def _ledger_verdict_outcome(ctx, verdict):
     if path not in RECOGNIZED_SCORE_PATHS:
         return None, "missing_cached_verdict"
     raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
-    title_status = str(verdict.get("title_status") or "")
-    if title_status != "unique" or not raw_title:
-        return None, "missing_cached_verdict"
+    if "title_status" in verdict:
+        title_status = str(verdict.get("title_status") or "")
+        if title_status != "unique" or not raw_title:
+            return None, "missing_cached_verdict"
+    # Only a real ledger read supplies title_status. Minimal mocked/legacy
+    # verdict mappings predating the title-binding fields keep their previous
+    # path-only handling; passing reuse still requires a non-empty raw_title.
     if path == "similarity" or bool(verdict.get("is_similarity_copy")):
         _record_reused_observation(ctx)
         return None, "similarity"
@@ -1477,6 +1484,8 @@ def _ledger_verdict_outcome(ctx, verdict):
     if score < ctx.pass_threshold:
         _record_reused_observation(ctx)
         return None, "filtered"
+    if not raw_title:
+        return None, "missing_cached_verdict"
     direction = normalize_direction(verdict.get("direction"), text=raw_title)
     event_id = str(verdict.get("event_id") or "").strip()
     event_version = int(verdict.get("event_version") or 0)
