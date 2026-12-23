@@ -321,6 +321,8 @@ def _theme_future_win_rate(
         "t2_return_sum": 0.0, "t2_return_total": 0,
         "t1_excess_sum": 0.0, "t1_excess_total": 0,
         "t2_excess_sum": 0.0, "t2_excess_total": 0,
+        "t1_return_day_counts": Counter(), "t2_return_day_counts": Counter(),
+        "t1_excess_day_counts": Counter(), "t2_excess_day_counts": Counter(),
     })
     clustered: dict[int, dict[tuple[str, str], tuple]] = {1: {}, 2: {}}
     for article in articles:
@@ -358,12 +360,17 @@ def _theme_future_win_rate(
                 if signal_dir == market_dir:
                     b[f"t{horizon}_hits"] += 1
             signed_return, signed_excess = _signed_returns(signal_dir, asset_row, benchmark_row)
+            return_date = result_date or _snapshot_trade_date(benchmark_row)
             if signed_return is not None:
                 b[f"t{horizon}_return_sum"] += signed_return
                 b[f"t{horizon}_return_total"] += 1
+                if return_date:
+                    b[f"t{horizon}_return_day_counts"][return_date] += 1
             if signed_excess is not None:
                 b[f"t{horizon}_excess_sum"] += signed_excess
                 b[f"t{horizon}_excess_total"] += 1
+                if return_date:
+                    b[f"t{horizon}_excess_day_counts"][return_date] += 1
     representatives = _event_result_representatives(articles, (1, 2))
     for horizon, event_rows in representatives.items():
         for key, (rank, article) in event_rows.items():
@@ -398,6 +405,26 @@ def _theme_future_win_rate(
     return _theme_outcome_rows(by_theme, clustered)
 
 
+def _theme_return_fields(b: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for horizon in (1, 2):
+        for metric, sum_key, total_key, days_key in (
+            ("signal_return", "return_sum", "return_total", "return_day_counts"),
+            ("excess_return", "excess_sum", "excess_total", "excess_day_counts"),
+        ):
+            samples = int(b[f"t{horizon}_{total_key}"])
+            unique_days = len(b[f"t{horizon}_{days_key}"])
+            fields[f"t{horizon}_avg_{metric}_pct"] = (
+                round(b[f"t{horizon}_{sum_key}"] / samples, 3) if samples else None
+            )
+            fields[f"t{horizon}_{metric}_samples"] = samples
+            fields[f"t{horizon}_{metric}_unique_days"] = unique_days
+            fields[f"t{horizon}_{metric}_sample_sufficient"] = _sample_sufficient(
+                samples, unique_days,
+            )
+    return fields
+
+
 def _theme_outcome_rows(by_theme: dict[str, dict], clustered: dict[int, dict]) -> dict[str, dict]:
     """Combine per-article outcomes and independent event-day outcomes by theme."""
     result = {}
@@ -412,10 +439,7 @@ def _theme_outcome_rows(by_theme: dict[str, dict], clustered: dict[int, dict]) -
             }),
             "asset_symbols": sorted(b["asset_symbols"]),
             "benchmark_symbol": _BENCHMARK_SYMBOL,
-            "t1_avg_signal_return_pct": round(b["t1_return_sum"] / b["t1_return_total"], 3) if b["t1_return_total"] else None,
-            "t2_avg_signal_return_pct": round(b["t2_return_sum"] / b["t2_return_total"], 3) if b["t2_return_total"] else None,
-            "t1_avg_excess_return_pct": round(b["t1_excess_sum"] / b["t1_excess_total"], 3) if b["t1_excess_total"] else None,
-            "t2_avg_excess_return_pct": round(b["t2_excess_sum"] / b["t2_excess_total"], 3) if b["t2_excess_total"] else None,
+            **_theme_return_fields(b),
         }
         for horizon in (1, 2):
             entries = [
@@ -428,20 +452,36 @@ def _theme_outcome_rows(by_theme: dict[str, dict], clustered: dict[int, dict]) -
                 for key, stored in entries
                 if stored[3] is not None
             ]
-            returns = [
-                float(stored[4]) for _key, stored in entries if stored[4] is not None
+            return_entries = [
+                (key, float(stored[4]))
+                for key, stored in entries if stored[4] is not None
             ]
-            excess = [
-                float(stored[5]) for _key, stored in entries if stored[5] is not None
+            excess_entries = [
+                (key, float(stored[5]))
+                for key, stored in entries if stored[5] is not None
             ]
+            return_days = len({key[1] for key, _value in return_entries})
+            excess_days = len({key[1] for key, _value in excess_entries})
             row.update(
                 {
                     **_clustered_direction_fields(f"clustered_t{horizon}", direction_entries),
                     f"clustered_t{horizon}_avg_signal_return_pct": (
-                        round(sum(returns) / len(returns), 3) if returns else None
+                        round(sum(value for _key, value in return_entries) / len(return_entries), 3)
+                        if return_entries else None
                     ),
                     f"clustered_t{horizon}_avg_excess_return_pct": (
-                        round(sum(excess) / len(excess), 3) if excess else None
+                        round(sum(value for _key, value in excess_entries) / len(excess_entries), 3)
+                        if excess_entries else None
+                    ),
+                    f"clustered_t{horizon}_signal_return_samples": len(return_entries),
+                    f"clustered_t{horizon}_signal_return_unique_days": return_days,
+                    f"clustered_t{horizon}_signal_return_sample_sufficient": _sample_sufficient(
+                        len(return_entries), return_days,
+                    ),
+                    f"clustered_t{horizon}_excess_return_samples": len(excess_entries),
+                    f"clustered_t{horizon}_excess_return_unique_days": excess_days,
+                    f"clustered_t{horizon}_excess_return_sample_sufficient": _sample_sufficient(
+                        len(excess_entries), excess_days,
                     ),
                 }
             )
@@ -1073,6 +1113,8 @@ def _initialize_metric_accumulators() -> dict[str, Any]:
         "signal_return_total": {horizon: defaultdict(int) for horizon in (0, 1, 2)},
         "excess_return_sum": {horizon: defaultdict(float) for horizon in (0, 1, 2)},
         "excess_return_total": {horizon: defaultdict(int) for horizon in (0, 1, 2)},
+        "signal_return_unique_days": {horizon: defaultdict(Counter) for horizon in (0, 1, 2)},
+        "excess_return_unique_days": {horizon: defaultdict(Counter) for horizon in (0, 1, 2)},
         "direction_unique_days": {horizon: defaultdict(Counter) for horizon in (0, 1, 2)},
         "benchmark_unique_days": {horizon: defaultdict(Counter) for horizon in (0, 1, 2)},
         "clustered_asset_direction": {horizon: {} for horizon in (0, 1, 2)},
@@ -1336,12 +1378,17 @@ def _accumulate_backtest_article_outcomes(
                 accum[f"{source}_hits"][horizon][bucket_label] += 1
 
         signed_return, signed_excess = _signed_returns(signal_dir, asset_row, benchmark_row)
+        return_date = _snapshot_trade_date(asset_row) or _snapshot_trade_date(benchmark_row)
         if signed_return is not None:
             accum["signal_return_sum"][horizon][bucket_label] += signed_return
             accum["signal_return_total"][horizon][bucket_label] += 1
+            if return_date:
+                accum["signal_return_unique_days"][horizon][bucket_label][return_date] += 1
         if signed_excess is not None:
             accum["excess_return_sum"][horizon][bucket_label] += signed_excess
             accum["excess_return_total"][horizon][bucket_label] += 1
+            if return_date:
+                accum["excess_return_unique_days"][horizon][bucket_label][return_date] += 1
 
 
 def _accumulate_backtest_clusters(
@@ -1459,6 +1506,9 @@ def _clustered_bucket_metrics(bucket_label: str, accum: dict[str, Any]) -> dict[
                     ),
                     f"clustered_{horizon_label}{metric_name}_samples": len(values),
                     f"clustered_{horizon_label}{metric_name}_unique_days": unique_days,
+                    f"clustered_{horizon_label}{metric_name}_sample_sufficient": _sample_sufficient(
+                        len(values), unique_days,
+                    ),
                 }
             )
     return metrics
@@ -1493,14 +1543,19 @@ def _bucket_direction_fields(bucket: str, accum: dict[str, Any], source: str) ->
 
 
 def _bucket_return_fields(bucket: str, accum: dict[str, Any]) -> dict[str, Any]:
-    averages, counts = {}, {}
+    averages, counts, days, sufficient = {}, {}, {}, {}
     for metric in ("signal_return", "excess_return"):
         for horizon, period in enumerate(_HORIZON_PREFIXES):
             samples = accum[f"{metric}_total"][horizon].get(bucket, 0)
             total = accum[f"{metric}_sum"][horizon].get(bucket, 0.0)
+            unique_days = len(accum[f"{metric}_unique_days"][horizon].get(bucket, Counter()))
             averages[f"{period}avg_{metric}_pct"] = round(total / samples, 3) if samples else None
             counts[f"{period}{metric}_samples"] = samples
-    return {**averages, **counts}
+            days[f"{period}{metric}_unique_days"] = unique_days
+            sufficient[f"{period}{metric}_sample_sufficient"] = _sample_sufficient(
+                samples, unique_days,
+            )
+    return {**averages, **counts, **days, **sufficient}
 
 
 def _backtest_bucket(

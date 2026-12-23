@@ -5,10 +5,8 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from scoring_provenance import (
-    FIXED_SAFE_NEUTRAL_SCORE_PATHS,
-    INSUFFICIENT_INPUT_SCORE_PATHS,
-    NON_SUBSTANTIVE_SCORE_PATHS,
-    RECOGNIZED_SCORE_PATHS,
+    PUBLIC_OVERVIEW_CATEGORY_LABELS,
+    classify_public_overview_paths,
 )
 from services.neutral_records import render_neutral_records_entry
 from services.score_quality import score_quality_snapshot
@@ -58,8 +56,7 @@ def collect_processing_overview(strategy_version: str) -> dict:
         succeeded = sum(_count(row["succeeded"]) for row in data["transport"])
         failed = sum(_count(row["attempts"] - row["succeeded"]) for row in data["transport"])
         validation = sum(_count(row["observed"]) for row in data["validation"])
-        paths = {key: _count(value) for key, value in data["final_paths"].items()
-                 if key in RECOGNIZED_SCORE_PATHS}
+        paths = classify_public_overview_paths(data["final_paths"])
     except Exception:
         return overview
     return {**overview, "available": True, "transport_attempts": attempts,
@@ -86,13 +83,16 @@ def render_quality_overview(result: dict) -> str:
                                                        "transport_failed", "validation_attempts"))
                 if failed != _count(attempts - succeeded):
                     raise ValueError("Inconsistent transport totals")
-                paths = {key: _count(value) for key, value in overview["final_paths"].items()
-                         if key in RECOGNIZED_SCORE_PATHS}
-                insufficient_paths = INSUFFICIENT_INPUT_SCORE_PATHS.values()
-                insufficient = sum(paths.get(path, 0) for path in insufficient_paths)
-                neutral = sum(paths.get(path, 0) for path in FIXED_SAFE_NEUTRAL_SCORE_PATHS)
-                other = sum(value for path, value in paths.items() if path not in NON_SUBSTANTIVE_SCORE_PATHS
-                            and path not in {"llm", "stage2", "fallback_local", "parse_error", "quality_quarantine"})
+                paths = classify_public_overview_paths(overview["final_paths"])
+                core_categories = {
+                    "llm", "stage2", "fixed_safe_neutral", "insufficient_input",
+                    "fallback_local", "parse_error", "quality_quarantine",
+                }
+                category_parts = [
+                    f"{label}{'' if label.endswith('）') else ' '}{paths.get(key, 0)}"
+                    for key, label in PUBLIC_OVERVIEW_CATEGORY_LABELS
+                    if paths.get(key, 0) or key in core_categories
+                ]
                 state = "处理状态：当前评分策略，近24小时（不按映射版本拆分）。"
                 validation_text = (f"校验尝试 {validation} 次" if validation
                                    else "未观测到校验记录；校验结果未知")
@@ -105,11 +105,9 @@ def render_quality_overview(result: dict) -> str:
                     '<div class="mq-metric"><h4 class="mq-metric-label">输出校验</h4>'
                     f'<p class="mq-metric-value">{validation_text}；调用成功不表示输出正确。</p></div>'
                     '<div class="mq-metric"><h4 class="mq-metric-label">基础评分记录</h4>'
-                    f'<p class="mq-metric-value">已识别路径的基础评分记录 {sum(paths.values())} 条：'
-                    f'实质模型结果 {paths.get("llm", 0) + paths.get("stage2", 0)} · '
-                    f'保守中性 {neutral} · 信息不足（0分）{insufficient} · 本地兜底 {paths.get("fallback_local", 0)} · '
-                    f'处理异常 {paths.get("parse_error", 0)} · 隔离待处理 {paths.get("quality_quarantine", 0)} · '
-                    f'其他已识别路径 {other}</p></div></div>'
+                    f'<p class="mq-metric-value">基础评分记录 {sum(paths.values())} 条：'
+                    + " · ".join(category_parts)
+                    + '</p></div></div>'
                 )
             except (KeyError, TypeError, ValueError, AttributeError):
                 state = "处理状态未知：汇总字段不完整。"

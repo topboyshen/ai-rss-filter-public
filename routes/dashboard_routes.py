@@ -47,6 +47,7 @@ from scoring_provenance import (
     FEED_SCORE_CATEGORY_LABELS,
     FORMAL_SIGNAL_SCORE_PATHS,
     SCORE_PATH_SPECS,
+    mask_public_quality_metrics,
     normalize_score_path,
     scoring_contract_bucket,
 )
@@ -1345,8 +1346,10 @@ def score_backtest_widget():
         response.headers["Retry-After"] = "30"
         return response
     if request.args.get("format", "html").lower() == "json":
-        payload = dict(result)
-        payload["mapping_validation"] = mapping_validation
+        # Return a detached public copy; never mutate the cached research
+        # result or alter its keys, samples, denominators or flags.
+        payload = mask_public_quality_metrics(dict(result))
+        payload["mapping_validation"] = mask_public_quality_metrics(mapping_validation)
         return payload
     compact_view = (
         request.args.get("view", "").strip().lower() == "compact"

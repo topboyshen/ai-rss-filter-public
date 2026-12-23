@@ -29,9 +29,9 @@ _DIRECTION_METRICS = (
     ("上证基准 T+2方向", "benchmark_t2_direction"),
 )
 _RETURN_METRICS = (
-    ("T+1目标日单日毛收益", "t1_avg_signal_return_pct", "t1_signal_return_samples", "asset_t1_direction_unique_days"),
-    ("T+1目标日单日毛超额", "t1_avg_excess_return_pct", "t1_excess_return_samples", "asset_t1_direction_unique_days"),
-    ("T+2目标日单日毛超额", "t2_avg_excess_return_pct", "t2_excess_return_samples", "asset_t2_direction_unique_days"),
+    ("T+1目标日单日毛收益", "t1_avg_signal_return_pct", "t1_signal_return_samples", "t1_signal_return_unique_days"),
+    ("T+1目标日单日毛超额", "t1_avg_excess_return_pct", "t1_excess_return_samples", "t1_excess_return_unique_days"),
+    ("T+2目标日单日毛超额", "t2_avg_excess_return_pct", "t2_excess_return_samples", "t2_excess_return_unique_days"),
 )
 
 
@@ -54,11 +54,25 @@ def _active_backtest_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
     return active_rows
 
 
+def _return_sufficiency_key(row: dict[str, Any], samples_key: str) -> str:
+    base = samples_key.removesuffix("_samples")
+    clustered = f"clustered_{samples_key}"
+    return f"clustered_{base}_sample_sufficient" if clustered in row else f"{base}_sample_sufficient"
+
+
 def _backtest_has_publishable_metric(active_rows: list[dict[str, Any]]) -> bool:
-    return any(row.get("theme_follow_sample_sufficient") for row in active_rows) or any(
-        bool(row.get(f"{_effective_metric_prefix(row, prefix)}_sample_sufficient"))
-        for row in active_rows
-        for _, prefix in _DIRECTION_METRICS
+    return (
+        any(row.get("theme_follow_sample_sufficient") for row in active_rows)
+        or any(
+            bool(row.get(f"{_effective_metric_prefix(row, prefix)}_sample_sufficient"))
+            for row in active_rows
+            for _, prefix in _DIRECTION_METRICS
+        )
+        or any(
+            row.get(_return_sufficiency_key(row, samples_key)) is True
+            for row in active_rows
+            for _, _, samples_key, _ in _RETURN_METRICS
+        )
     )
 
 
@@ -566,7 +580,7 @@ def _render_return_metric(
     if samples <= 0:
         return ""
     result_days = int(row.get(result_days_key) or 0)
-    sufficient = samples >= min_samples and result_days >= min_result_days
+    sufficient = row.get(_return_sufficiency_key(row, samples_key)) is True
     display_value = _backtest_percentage(row.get(value_key), 3) if sufficient else "待积累"
     return (
         f'<div class="score-validity-metric{"" if sufficient else " is-pending"}">'
@@ -586,9 +600,7 @@ def _render_backtest_bucket(row: dict[str, Any], min_samples: int, min_result_da
     signal_days = int(row.get("theme_follow_unique_days") or 0)
     pending_count = row.get("theme_follow_pending_samples")
     pending_label = "未知" if pending_count is None else str(int(pending_count))
-    recurrence_sufficient = (
-        sample_count >= min_samples and signal_days >= min_result_days
-    )
+    recurrence_sufficient = row.get("theme_follow_sample_sufficient") is True
     recurrence_value = (
         _backtest_percentage(row.get("theme_follow_rate")) if recurrence_sufficient else "待积累"
     )
