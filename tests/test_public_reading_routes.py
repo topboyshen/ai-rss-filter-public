@@ -122,39 +122,47 @@ def test_proxy_handles_value_error_and_unexpected_status(app, monkeypatch):
     assert non_dict.status_code == 404 and non_dict.get_json()["status"] == 404
 
 
-def test_unix_fetch_error_paths_and_success(tmp_path, monkeypatch):
+def test_unix_fetch_error_paths_and_success(monkeypatch):
+    import shutil
     import socket
+    import tempfile
     import threading
+    from pathlib import Path
 
     monkeypatch.delenv("AI_FILTER_PUBLIC_EVENTS_SOCKET", raising=False)
     with pytest.raises(api._UpstreamError):
         api._fetch_events("/api/v1/radar", b"", 1.0)
-    path = tmp_path / "events.sock"
-    path.touch()
-    monkeypatch.setenv("AI_FILTER_PUBLIC_EVENTS_SOCKET", str(path))
-    with pytest.raises(ValueError):
-        api._fetch_events("/api/v1/radar", b"\xff", 1.0)
-    with pytest.raises(api._UpstreamError):
-        api._fetch_events("/api/v1/radar", b"", 1.0)
-    path.unlink()
-
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
-    server.listen(1)
-    received = []
-    def serve():
-        conn, _ = server.accept()
-        try:
-            received.append(conn.recv(4096))
-            conn.sendall(b"HTTP/1.1 200 OK\r\nRetry-After: 5\r\nContent-Length: 2\r\n\r\n{}")
-        finally:
-            conn.close()
-    worker = threading.Thread(target=serve, daemon=True)
-    worker.start()
+    # AF_UNIX paths have a small platform limit; do not use pytest tmp_path here.
+    root = tempfile.mkdtemp(prefix="air-", dir="/tmp")
+    path = Path(root) / "s.sock"
     try:
-        status, body, headers = api._fetch_events("/api/v1/radar", b"scope=all", 2.0)
+        path.touch()
+        monkeypatch.setenv("AI_FILTER_PUBLIC_EVENTS_SOCKET", str(path))
+        with pytest.raises(ValueError):
+            api._fetch_events("/api/v1/radar", b"\xff", 1.0)
+        with pytest.raises(api._UpstreamError):
+            api._fetch_events("/api/v1/radar", b"", 1.0)
+        path.unlink()
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(path))
+        server.listen(1)
+        received = []
+        def serve():
+            conn, _ = server.accept()
+            try:
+                received.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nRetry-After: 5\r\nContent-Length: 2\r\n\r\n{}")
+            finally:
+                conn.close()
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        try:
+            status, body, headers = api._fetch_events("/api/v1/radar", b"scope=all", 2.0)
+        finally:
+            worker.join(2)
+            server.close()
+        assert status == 200 and body == b"{}" and headers["Retry-After"] == "5"
+        assert received and b"/api/v1/radar?scope=all" in received[0]
     finally:
-        worker.join(2)
-        server.close()
-    assert status == 200 and body == b"{}" and headers["Retry-After"] == "5"
-    assert received and b"/api/v1/radar?scope=all" in received[0]
+        shutil.rmtree(root, ignore_errors=True)
