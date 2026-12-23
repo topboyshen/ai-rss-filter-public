@@ -52,8 +52,10 @@ class _FixedScorer:
 
     def __init__(self, values, resolution="", model_name="acceptance-model"):
         self._result = ScoringResult(values, model_name, resolution)
+        self.calls = 0
 
     def score_stage1_with_identity(self, *_args, **_kwargs):
+        self.calls += 1
         return self._result
 
     def score_stage2_with_identity(self, *_args, **_kwargs):
@@ -63,7 +65,7 @@ class _FixedScorer:
         raise AssertionError("summaries are disabled for these cases")
 
 
-def _cfg(pass_threshold, aggregation_threshold, *, time_bonus=None):
+def _cfg(pass_threshold, aggregation_threshold, *, time_bonus=None, telegram=False, notify_threshold=9.0):
     cfg = {
         "scoring_strategy_version": STRATEGY,
         "threshold": {"pass": 6.0, "notify": 8.0, "similarity": 0.6},
@@ -81,10 +83,12 @@ def _cfg(pass_threshold, aggregation_threshold, *, time_bonus=None):
                 "tier": "primary_news",
                 "pass_threshold": pass_threshold,
                 "aggregation_threshold": aggregation_threshold,
-                "notify_threshold": 9.0,
+                "notify_threshold": notify_threshold,
             }
         ],
     }
+    if telegram:
+        cfg["telegram"] = {"enabled": True, "bot_token": "synthetic-token", "chat_id": "synthetic-chat"}
     if time_bonus is not None:
         cfg["time_weight"] = {
             "enabled": True,
@@ -107,17 +111,23 @@ def _run(
     summary="",
     resolution="",
     time_bonus=None,
+    scorer=None,
+    telegram=False,
+    notify_threshold=9.0,
 ):
     """Drive one synthetic entry through the real selection path."""
     database.init_db()
     link = f"https://example.test/selection-chain/{case}"
     entry = _SummaryFeedEntry(title, link, summary=summary)
-    scorer = _FixedScorer((raw_score, tag, logic, "⚖️"), resolution)
+    scorer = scorer or _FixedScorer((raw_score, tag, logic, "⚖️"), resolution)
     outcome = processor.process_entry(
         entry,
         [],
         "prompt",
-        _cfg(pass_threshold, aggregation_threshold, time_bonus=time_bonus),
+        _cfg(
+            pass_threshold, aggregation_threshold, time_bonus=time_bonus,
+            telegram=telegram, notify_threshold=notify_threshold,
+        ),
         scorer=scorer,
         feed_url=FEED,
     )
@@ -605,6 +615,20 @@ def test_uncapped_five_is_still_selected_at_a_five_floor():
     assert record["adjusted_score"] == 5.0
     assert record["selected"] is True
     assert _briefing_row(cfg, entry.link) is not None
+    ledger = _ledger_rows(entry.link)
+    outbox = _outbox_rows(entry.link)
+    cached, _ = _run(
+        "guard-control",
+        title="某公司公告获得2.3亿元订单",
+        raw_score=5.0,
+        tag="公司公告",
+        logic="新增订单",
+        pass_threshold=4.5,
+        aggregation_threshold=5.0,
+    )
+    assert cached["article_status"] == "cache" and cached["selected"] is True
+    assert _ledger_rows(entry.link) == ledger and _outbox_rows(entry.link) == outbox
+    assert _briefing_row(cfg, entry.link) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -665,3 +689,270 @@ def test_meeting_or_auction_title_without_a_quantified_summary_stays_capped(
     assert record["article_status"] == "scored"
     assert record["selected"] is False
     assert _preview_row(cfg, entry.link) is not None
+
+
+# ---------------------------------------------------------------------------
+# H2: confirmed quantified policy actions are symmetric across title/summary.
+# ---------------------------------------------------------------------------
+
+H2_MEETING = "央行召开货币政策会议"
+H2_ACTION = "决定全面降准0.5个百分点"
+
+
+def _outbox_rows(link):
+    with database.get_connection() as conn:
+        return conn.execute(
+            "SELECT outbox.score, outbox.selected, outbox.score_path "
+            "FROM integration_signal_outbox AS outbox "
+            "JOIN backtest_signals AS ledger ON ledger.id = outbox.ledger_signal_id "
+            "WHERE ledger.link = ? ORDER BY outbox.seq",
+            (link,),
+        ).fetchall()
+
+
+def _ledger_rows(link):
+    with database.get_connection() as conn:
+        return conn.execute(
+            "SELECT score, selected, aggregation_threshold, score_path "
+            "FROM backtest_signals WHERE link = ? ORDER BY id",
+            (link,),
+        ).fetchall()
+
+
+def _telegram_outbox_count(link, strategy=STRATEGY):
+    from db import telegram_outbox
+
+    with database.get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM telegram_article_outbox WHERE article_key = ?",
+            (telegram_outbox.article_key(link, strategy),),
+        ).fetchone()
+    return int(row[0])
+
+
+@pytest.mark.parametrize("position,title,summary,expected_score,expected_selected", [
+    ("none", H2_MEETING, "会议召开，暂无具体动作", 5.0, False),
+    ("summary_only", H2_MEETING, H2_ACTION, 7.0, True),
+    ("title_only", H2_MEETING + H2_ACTION, "", 7.0, True),
+    ("both", H2_MEETING + H2_ACTION, H2_ACTION, 7.0, True),
+])
+def test_confirmed_policy_action_positions_reach_selection_chain(
+    position, title, summary, expected_score, expected_selected,
+):
+    record, entry = _run(
+        f"h2-{position}",
+        title=title,
+        raw_score=7.0,
+        tag="货币政策",
+        logic="会议召开",
+        pass_threshold=4.8,
+        aggregation_threshold=6.5,
+        summary=summary,
+    )
+    cfg = _cfg(4.8, 6.5)
+
+    assert record["raw_score"] == 7.0
+    assert record["adjusted_score"] == expected_score
+    assert record["selected"] is expected_selected
+    preview = _preview_row(cfg, entry.link)
+    assert preview is not None and preview[3] == expected_score
+    briefing = _briefing_row(cfg, entry.link)
+    outbox = _outbox_row(entry.link)
+    if expected_selected:
+        assert briefing is not None and briefing[3] == expected_score
+        assert outbox is not None and outbox["selected"] == 1 and outbox["score"] == expected_score
+    else:
+        assert briefing is None
+        assert record["score_reason"] == "capped_to_5.0"
+        assert outbox is not None and outbox["selected"] == 0 and outbox["score"] == expected_score
+
+
+@pytest.mark.parametrize("case,title,summary", [
+    ("h2-denied-summary", H2_MEETING, "央行否认全面降准0.5个百分点"),
+    ("h2-expected-summary", H2_MEETING, "市场预期降准0.5个百分点"),
+    ("h2-discussion-summary", H2_MEETING, "会议讨论降准0.5个百分点"),
+    ("h2-denied-title", H2_MEETING + "央行否认全面降准0.5个百分点", ""),
+    ("h2-expected-title", H2_MEETING + "市场预期降准0.5个百分点", ""),
+    ("h2-discussion-title", H2_MEETING + "会议讨论降准0.5个百分点", ""),
+    ("h2-agenda", H2_MEETING, "会议讨论投资环境，共设置10项议程。"),
+    ("h2-cross-sentence", H2_MEETING + "决定实施降准。", "幅度为0.5个百分点。"),
+    ("h2-cross-field", H2_MEETING + "决定全面降准", "0.5个百分点"),
+])
+def test_unconfirmed_policy_action_stays_capped_and_unselected(case, title, summary):
+    record, entry = _run(
+        case,
+        title=title,
+        raw_score=7.0,
+        tag="货币政策",
+        logic="会议召开",
+        pass_threshold=4.8,
+        aggregation_threshold=6.5,
+        summary=summary,
+    )
+    cfg = _cfg(4.8, 6.5)
+
+    assert record["adjusted_score"] == 5.0
+    assert record["selected"] is False
+    assert record["score_reason"] == "capped_to_5.0"
+    assert _preview_row(cfg, entry.link) is not None
+    assert _briefing_row(cfg, entry.link) is None
+    outbox = _outbox_row(entry.link)
+    assert outbox is not None and outbox["selected"] == 0 and outbox["score"] == 5.0
+
+
+@pytest.mark.parametrize("case,title,summary,expected_selected", [
+    ("h2-floor5-capped", H2_MEETING + "央行否认全面降准0.5个百分点", "", False),
+    ("h2-floor5-natural", "某公司公告获得2.3亿元订单", "", True),
+    ("h2-floor5-action", H2_MEETING + H2_ACTION, "", True),
+])
+def test_policy_action_low_aggregation_floor_distinguishes_capped_and_natural_five(
+    case, title, summary, expected_selected,
+):
+    record, entry = _run(
+        case,
+        title=title,
+        raw_score=5.0 if case == "h2-floor5-natural" else 7.0,
+        tag="公司公告" if case == "h2-floor5-natural" else "货币政策",
+        logic="新增订单" if case == "h2-floor5-natural" else "会议召开",
+        pass_threshold=4.5,
+        aggregation_threshold=5.0,
+        summary=summary,
+    )
+    cfg = _cfg(4.5, 5.0)
+
+    assert record["adjusted_score"] == (5.0 if case != "h2-floor5-action" else 7.0)
+    assert record["selected"] is expected_selected
+    briefing = _briefing_row(cfg, entry.link)
+    outbox = _outbox_row(entry.link)
+    if expected_selected:
+        assert briefing is not None and outbox["selected"] == 1
+    else:
+        assert briefing is None and outbox["selected"] == 0
+
+
+def test_policy_action_verdict_survives_cache_hit_and_ledger_reuse_once():
+    title = H2_MEETING + H2_ACTION
+    summary = "决定全面降准0.5个百分点"
+    scorer = _FixedScorer((7.0, "货币政策", "会议召开", "⚖️"))
+    first, entry = _run(
+        "h2-reuse",
+        title=title,
+        raw_score=7.0,
+        tag="货币政策",
+        logic="会议召开",
+        pass_threshold=4.8,
+        aggregation_threshold=6.5,
+        summary=summary,
+        scorer=scorer,
+        telegram=True,
+        notify_threshold=6.5,
+    )
+    assert scorer.calls == 1 and first["selected"] is True
+    ledger = _ledger_rows(entry.link)
+    outbox = _outbox_rows(entry.link)
+    notices = _telegram_outbox_count(entry.link)
+    assert len(ledger) == len(outbox) == 1 and ledger[0]["selected"] == 1
+    assert outbox[0]["selected"] == 1 and outbox[0]["score"] == 7.0
+    assert notices == 1
+
+    cached, _ = _run(
+        "h2-reuse",
+        title=title,
+        raw_score=7.0,
+        tag="货币政策",
+        logic="会议召开",
+        pass_threshold=4.8,
+        aggregation_threshold=6.5,
+        summary=summary,
+        scorer=scorer,
+        telegram=True,
+        notify_threshold=6.5,
+    )
+    assert cached["article_status"] == "cache" and cached["adjusted_score"] == 7.0
+    assert cached["selected"] is True and scorer.calls == 1
+    assert _ledger_rows(entry.link) == ledger and _outbox_rows(entry.link) == outbox
+    assert _telegram_outbox_count(entry.link) == notices == 1
+
+    with database.get_connection() as conn:
+        conn.execute("DELETE FROM news_cache WHERE link = ?", (entry.link,))
+        conn.commit()
+    result, reason = processor.process_entry(
+        _SummaryFeedEntry(title, entry.link, summary=summary),
+        [],
+        "prompt",
+        _cfg(4.8, 6.5, telegram=True, notify_threshold=6.5),
+        scorer=scorer,
+        feed_url=FEED,
+    )
+    assert reason == "cache" and result is not None
+    assert "7.0" in result.title and result._raw_title == title
+    assert scorer.calls == 1
+    assert _ledger_rows(entry.link) == ledger and _outbox_rows(entry.link) == outbox
+    assert _telegram_outbox_count(entry.link) == notices == 1
+
+
+def _content_cap_marker(link, strategy=STRATEGY):
+    with database.get_connection() as conn:
+        row = conn.execute(
+            "SELECT capped FROM article_content_caps "
+            "WHERE link = ? AND strategy_version = ?",
+            (link, strategy),
+        ).fetchone()
+    return None if row is None else bool(row[0])
+
+
+def test_capped_policy_action_five_stays_bounded_across_cache_and_ledger_reuse():
+    title = H2_MEETING + "央行否认全面降准0.5个百分点"
+    scorer = _FixedScorer((7.0, "货币政策", "会议召开", "⚖️"))
+    first, entry = _run(
+        "h2-floor5-reuse",
+        title=title,
+        raw_score=7.0,
+        tag="货币政策",
+        logic="会议召开",
+        pass_threshold=4.5,
+        aggregation_threshold=5.0,
+        scorer=scorer,
+    )
+    assert scorer.calls == 1
+    assert first["adjusted_score"] == 5.0 and first["selected"] is False
+    ledger = _ledger_rows(entry.link)
+    outbox = _outbox_rows(entry.link)
+    assert len(ledger) == len(outbox) == 1 and outbox[0]["selected"] == 0
+    assert _content_cap_marker(entry.link) is True
+    cfg = _cfg(4.5, 5.0)
+    assert _preview_row(cfg, entry.link) is not None
+    assert _briefing_row(cfg, entry.link) is None
+
+    cached, _ = _run(
+        "h2-floor5-reuse",
+        title=title,
+        raw_score=7.0,
+        tag="货币政策",
+        logic="会议召开",
+        pass_threshold=4.5,
+        aggregation_threshold=5.0,
+        scorer=scorer,
+    )
+    assert cached["article_status"] == "cache" and cached["selected"] is False
+    assert scorer.calls == 1
+    assert _ledger_rows(entry.link) == ledger and _outbox_rows(entry.link) == outbox
+    assert _content_cap_marker(entry.link) is True
+    assert _briefing_row(cfg, entry.link) is None
+
+    with database.get_connection() as conn:
+        conn.execute("DELETE FROM news_cache WHERE link = ?", (entry.link,))
+        conn.commit()
+    reused, reason = processor.process_entry(
+        _SummaryFeedEntry(title, entry.link),
+        [],
+        "prompt",
+        cfg,
+        scorer=scorer,
+        feed_url=FEED,
+    )
+    assert reason == "cache" and reused is not None and "5.0" in reused.title
+    assert scorer.calls == 1
+    assert _ledger_rows(entry.link) == ledger and _outbox_rows(entry.link) == outbox
+    assert _content_cap_marker(entry.link) is True
+    assert _briefing_row(cfg, entry.link) is None

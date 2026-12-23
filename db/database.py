@@ -565,6 +565,7 @@ def init_db() -> None:
             _init_article_sources(cursor)
             _init_publication_metadata(cursor)
             _init_terminal_decisions(cursor)
+            _init_article_content_caps(cursor)
             _run_migrations(conn, cursor)
             init_event_core_schema(conn)
             init_event_report_indexes(conn)
@@ -908,6 +909,25 @@ def _init_terminal_decisions(cursor) -> None:
         "CREATE INDEX IF NOT EXISTS idx_article_terminal_decisions_link "
         "ON article_terminal_decisions(link, strategy_version)"
     )
+
+
+def _init_article_content_caps(cursor) -> None:
+    """Per-strategy marker for capped low-value cache rows.
+
+    ``news_cache`` is a shared read model keyed by link; the cap is a scoring
+    decision scoped to one strategy.  Keeping the marker in its own additive
+    table avoids changing legacy positional ``news_cache`` insert tuples while
+    letting high-score readers exclude capped rows even at a 5.0 floor.
+    """
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS article_content_caps (
+            link TEXT NOT NULL,
+            strategy_version TEXT NOT NULL,
+            capped INTEGER NOT NULL DEFAULT 1 CHECK (capped IN (0,1)),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (link, strategy_version)
+        )
+    """)
 
 
 def _init_api_stats(cursor) -> None:
@@ -4981,6 +5001,28 @@ def _persist_cache_publication_metadata(
     )
 
 
+def _upsert_cache_with_cap(conn, values, stable_signal):
+    """Upsert the cache read model and its bounded content-cap marker."""
+    upsert_explained_cache_entry(conn, values)
+    link = str(values[0] or "").strip() if values else ""
+    strategy = str(values[15] or "").strip() if len(values) > 15 else ""
+    if not link:
+        return
+    _init_article_content_caps(conn.cursor())
+    if bool((stable_signal or {}).get("content_capped", False)):
+        conn.execute(
+            "INSERT INTO article_content_caps(link, strategy_version, capped, updated_at) "
+            "VALUES(?, ?, 1, ?) ON CONFLICT(link, strategy_version) DO UPDATE SET "
+            "capped = 1, updated_at = excluded.updated_at",
+            (link, strategy, int(time.time())),
+        )
+    else:
+        conn.execute(
+            "DELETE FROM article_content_caps WHERE link = ? AND strategy_version = ?",
+            (link, strategy),
+        )
+
+
 def set_cached_entry(
     link: str, title: str, raw_title: str, score: float,
     tag: str, logic: str, summary: str = "", feed_url: str = "",
@@ -5188,7 +5230,7 @@ def set_cached_entry(
             # resolved event's current version.  The immutable repair ledger
             # separately inherits its predecessor's frozen event/version.
             event_id, event_version = resolved_event_id, resolved_event_version
-            upsert_explained_cache_entry(
+            _upsert_cache_with_cap(
                 conn,
                 (
                     link, title, raw_title, score, tag, logic, cached_at, summary, feed_url,
@@ -5196,7 +5238,7 @@ def set_cached_entry(
                     strategy_version, stage1_score, stage1_model, stage2_score, stage2_model,
                     float(score_confidence or 0.0), review_reason, direction,
                     event_id, event_version, safe_neutral_reason,
-                )
+                ), stable_signal,
             )
             if not quality_repair:
                 _upsert_article_source(conn, link, feed_url, min(int(first_seen_at), observed_at) if first_seen_at else None)
@@ -5267,6 +5309,22 @@ def _cached_origin_would_change(
     return _new_dashboard_article_source(conn, link, feed_url)
 
 
+def _is_content_capped(conn, link: str, strategy_version: str) -> bool:
+    """Whether a cached row is bounded by the low-value cap for this strategy."""
+    if not link or not strategy_version:
+        return False
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'article_content_caps'"
+    ).fetchone() is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM article_content_caps "
+        "WHERE link = ? AND strategy_version = ? AND capped = 1",
+        (link, strategy_version),
+    ).fetchone() is not None
+
+
 def update_cached_entry_origin(
     link: str,
     *,
@@ -5319,11 +5377,13 @@ def update_cached_entry_origin(
                 )
                 if not 0.0 <= threshold <= 10.0:
                     raise ValueError("backtest_selection.aggregation_threshold must be in 0..10")
-                latest = conn.execute(
-                    "SELECT * FROM backtest_signals WHERE link = ? AND strategy_version = ? "
-                    "ORDER BY available_at DESC, id DESC LIMIT 1",
-                    (str(link), strategy_version),
-                ).fetchone()
+                latest = None
+                if not _is_content_capped(conn, str(link), strategy_version):
+                    latest = conn.execute(
+                        "SELECT * FROM backtest_signals WHERE link = ? AND strategy_version = ? "
+                        "ORDER BY available_at DESC, id DESC LIMIT 1",
+                        (str(link), strategy_version),
+                    ).fetchone()
                 if (
                     latest
                     and not bool(latest["selected"])

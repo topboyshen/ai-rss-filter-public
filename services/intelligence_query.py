@@ -330,7 +330,7 @@ def _source_blacklist_clause(
 
 def _read_candidates(
     cfg: dict, where: list[str], params: list, order: str, sql_limit: int,
-    *, source_urls: list[str] | None = None,
+    *, source_urls: list[str] | None = None, exclude_capped: bool = False,
 ) -> list[IntelligenceItem]:
     """Read items and resolve any merged event identities on the same connection."""
     strategy_params: list = []
@@ -366,6 +366,16 @@ def _read_candidates(
         )
         if blacklist_clause:
             public_where.append(blacklist_clause)
+        if exclude_capped and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'article_content_caps'"
+        ).fetchone() is not None:
+            public_where.append(
+                "NOT EXISTS (SELECT 1 FROM article_content_caps AS cap "
+                "WHERE cap.link = news_cache.link "
+                "AND cap.strategy_version = news_cache.strategy_version "
+                "AND cap.capped = 1)"
+            )
         public_params.extend(strategy_params)
         public_params.append(sql_limit)
         sql = (
@@ -473,7 +483,7 @@ def query_intelligence_items(
         if feed_url else []
     )
     items = _read_candidates(
-        cfg, where, params, order, sql_limit, source_urls=source_urls,
+        cfg, where, params, order, sql_limit, source_urls=source_urls, exclude_capped=view != "feed_preview",
     )
     if view == "feed_preview":
         return items[:limit]

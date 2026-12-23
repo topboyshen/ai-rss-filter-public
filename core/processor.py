@@ -1042,6 +1042,7 @@ def _build_backtest_signal_snapshot(
             score, aggregation_threshold, non_substantive,
             content_capped or is_explicitly_irrelevant(tag, logic),
         ),
+        "content_capped": bool(content_capped),
         "is_similarity_copy": bool(is_similarity_copy),
     }
     if auto_revision:
@@ -1092,17 +1093,75 @@ _LOW_VALUE_COMPANY = re.compile(
     r"[\u4e00-\u9fffA-Za-z0-9]{2,}(?:公司|集团|银行|证券|基金|科技|医药|半导体|"
     r"能源|汽车|电子|控股|股份)"
 )
-# A meeting/forum title can still carry a checkable fact in its summary.  Only
-# a quantified action lifts the cap; a plain meeting note, a stance or a date
-# does not.  Entity recognition stays title-only.
-_LOW_VALUE_SUBSTANTIVE_SUMMARY = re.compile(
+# A meeting/forum title can still carry a checkable fact in its title or
+# summary.  Only a confirmed quantified action lifts the cap; denial,
+# expectation, discussion, ordinary agenda counts and cross-clause/sentence
+# stitching do not.  The same detector is used for both fields.
+_LOW_VALUE_SENTENCE_SPLIT = re.compile(r"[。；;！!？?\n]+")
+_LOW_VALUE_CLAUSE_SPLIT = re.compile(r"[，,、：:]+")
+_LOW_VALUE_UNCONFIRMED = re.compile(
+    r"否认|辟谣|澄清|反驳|拒绝|驳回|"
+    r"预期|预计|有望|可能|或将|拟|拟议|计划|考虑|酝酿|传闻|据传|据悉|消息称|"
+    r"讨论|探讨|商议|研究(?!决定)|建议|呼吁|提议|"
+    r"尚未|并未|没有|不会|不可能|不能|不得|不予|暂不|暂无|维持不变|保持不变|"
+    r"若|如果|倘若|一旦|"
+    r"强调|表示|认为|指出|声称|看好|关注|"
+    r"(?:不|未|没(?:有)?)(?!断|仅|但|过|久|少|只|来)[^。；;！!？?\n，,、：:]{0,4}"
     r"(?:降准|降息|加息|上调|下调|印发|出台|投放|发行|回购|增持|减持|中标|签约|订单|"
     r"投资|融资|补贴|减税|降费|涨价|降价|扩产|投产|开工|交付|获批|批准|收购|并购|重组)"
-    r"[^。；，、：:\n]{0,16}\d+(?:\.\d+)?"
-    r"(?:%|％|个百分点|亿元|万元|亿|万|吨|台|辆|架|座|项(?!议程|议题))"
+)
+_LOW_VALUE_SUBSTANTIVE_ACTION = re.compile(
+    r"(?:降准|降息|加息|上调|下调|印发|出台|投放|发行|回购|增持|减持|中标|签约|订单|"
+    r"投资|融资|补贴|减税|降费|涨价|降价|扩产|投产|开工|交付|获批|批准|收购|并购|重组)"
+    r"[^。；;，,、：:！!？?\n]{0,16}\d+(?:\.\d+)?"
+    r"(?:%|％|个百分点|亿元|万元|亿|万|吨|台|辆|架|座|项(?!议程|议题|日程|安排))"
 )
 _LOW_VALUE_TAGS = {"艺术", "拍卖"}
 _LOW_VALUE_CAP = 5.0
+
+
+def _low_value_clauses(text: str):
+    """Yield clauses inside each sentence; never stitch across sentences."""
+    normalized = re.sub(r"\s+", "", str(text or ""))
+    for sentence in _LOW_VALUE_SENTENCE_SPLIT.split(normalized):
+        for clause in _LOW_VALUE_CLAUSE_SPLIT.split(sentence):
+            if clause:
+                yield clause
+
+
+def _has_confirmed_quantified_action(text: str) -> bool:
+    """Detect action + quantity + unit within one clause, with confirmation.
+
+    A denial, expectation, discussion, stance or conditional marker anywhere
+    in the clause blocks it.  A bare marker in the immediately preceding
+    clause (for example "央行否认，降准0.5个百分点") also blocks it.
+    """
+    for sentence in _LOW_VALUE_SENTENCE_SPLIT.split(re.sub(r"\s+", "", str(text or ""))):
+        clauses = [part for part in _LOW_VALUE_CLAUSE_SPLIT.split(sentence) if part]
+        for index, clause in enumerate(clauses):
+            if _LOW_VALUE_SUBSTANTIVE_ACTION.search(clause) is None:
+                continue
+            if _LOW_VALUE_UNCONFIRMED.search(clause):
+                continue
+            if index:
+                previous = clauses[index - 1]
+                if (
+                    _LOW_VALUE_UNCONFIRMED.search(previous)
+                    and _LOW_VALUE_SUBSTANTIVE_ACTION.search(previous) is None
+                ):
+                    continue
+            return True
+    return False
+
+
+def _has_confirmed_concrete_action(title: str) -> bool:
+    """A concrete title action bypasses the cap unless it is only a stance."""
+    for clause in _low_value_clauses(title):
+        if _LOW_VALUE_UNCONFIRMED.search(clause):
+            continue
+        if _LOW_VALUE_CONCRETE_ACTION.search(clause):
+            return True
+    return False
 
 
 def _cap_low_value_announcement(score: float, tag: str, logic: str, raw_title: str, raw_summary: str = "") -> Tuple[float, str, str]:
@@ -1110,9 +1169,10 @@ def _cap_low_value_announcement(score: float, tag: str, logic: str, raw_title: s
 
     The contract puts these in 3-4, but the model sometimes scores them 6.0 and
     the aggregation threshold then selects them.  The cap only applies when the
-    title names no company and states no concrete action, so a conference with
-    an order, launch or filing keeps its score.  A summary carrying a quantified
-    action also keeps it; a plain meeting note or stance does not.
+    title names no company and states no confirmed concrete action, so a
+    conference with an order, launch or filing keeps its score.  A confirmed
+    quantified action in either the title or the summary also keeps it; a plain
+    meeting note, denial, expectation, discussion or stance does not.
     """
     if score <= _LOW_VALUE_CAP:
         return score, tag, logic
@@ -1125,10 +1185,9 @@ def _cap_low_value_announcement(score: float, tag: str, logic: str, raw_title: s
     )
     if not low_value:
         return score, tag, logic
-    if _LOW_VALUE_CONCRETE_ACTION.search(title) or _LOW_VALUE_COMPANY.search(title):
+    if _has_confirmed_concrete_action(raw_title) or _LOW_VALUE_COMPANY.search(title):
         return score, tag, logic
-    summary = re.sub(r"\s+", "", raw_summary or "")
-    if _LOW_VALUE_SUBSTANTIVE_SUMMARY.search(summary):
+    if _has_confirmed_quantified_action(raw_title) or _has_confirmed_quantified_action(raw_summary):
         return score, tag, logic
     return _LOW_VALUE_CAP, tag, logic
 

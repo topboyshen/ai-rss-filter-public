@@ -109,6 +109,7 @@ def _base(conn):
     db._init_article_sources(cursor)
     db._init_publication_metadata(cursor)
     db._init_terminal_decisions(cursor)
+    db._init_article_content_caps(cursor)
 
 
 def _news(conn, version):
