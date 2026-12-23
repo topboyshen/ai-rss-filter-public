@@ -38,6 +38,7 @@ from core.theme_rules import (
 )
 from core.user_feedback import resolve_scoring_contract
 from utils.environment import bounded_env_int
+from utils import scrapling_profiles as profiles
 from utils.helpers import (
     direction_emoji,
     format_article_display_title,
@@ -88,7 +89,53 @@ def _published_parsed_from_ts(ts) -> object:
         return None
 
 
-def _cached_rss_has_item_dates(xml: str) -> bool:
+def _metadata_sources(cfg, target_url: str) -> list[str]:
+    urls = []
+    if target_url and target_url != "all":
+        urls.append(target_url)
+        try:
+            urls.extend(DB.equivalent_feed_urls(cfg, target_url) or [])
+            canonical = DB.canonical_feed_url(cfg, target_url)
+            if canonical:
+                urls.append(canonical)
+        except Exception:
+            pass
+    return list(dict.fromkeys(str(url) for url in urls if url))
+
+
+def _publication_metadata_map(rows_or_links, feed_urls=None) -> dict | None:
+    links = []
+    for item in rows_or_links or []:
+        if isinstance(item, str):
+            links.append(item)
+        elif item:
+            links.append(str(item[0] or ""))
+    try:
+        return DB.get_publication_metadata_by_links(
+            links, feed_urls=feed_urls,
+        ) or {}
+    except Exception as exc:
+        logger.warning("Publication metadata read failed: %s", type(exc).__name__)
+        return None
+
+
+def _row_publication_meta(row, metadata_map, cfg, target_url="") -> dict | None:
+    if metadata_map is None:
+        if target_url == "all" or not target_url or profiles.is_scrapling_url(cfg, target_url):
+            return {"published_precision": "day", "published_at": None, "source_date": ""}
+        # Preserve the existing ordinary-source fallback when metadata is
+        # unavailable; Scrapling/source-specific paths must never invent dates.
+        return None
+    link = str(row[0] or "")
+    meta = metadata_map.get(link)
+    if isinstance(meta, dict):
+        return meta
+    if target_url and profiles.is_scrapling_feed_url(cfg, target_url):
+        return {"published_precision": "day", "published_at": None, "source_date": ""}
+    return None
+
+
+def _cached_rss_has_item_dates(xml: str, cfg: dict | None = None, target_url: str = "") -> bool:
     if not xml:
         return False
     if "<item>" not in xml:
@@ -99,7 +146,36 @@ def _cached_rss_has_item_dates(xml: str) -> bool:
     if item_count <= 0:
         return False
     dated_count = xml.count("<pubDate>")
-    return dated_count >= item_count
+    if dated_count >= item_count:
+        return True
+    if not cfg or not target_url or not profiles.is_scrapling_feed_url(cfg, target_url):
+        return False
+    try:
+        parsed = feedparser.parse(xml)
+        if getattr(parsed, "bozo", False) or len(parsed.entries) != item_count:
+            return False
+        undated = [
+            entry for entry in parsed.entries
+            if not entry.get("published_parsed") and not entry.get("updated_parsed")
+        ]
+        if not undated or item_count - dated_count != len(undated):
+            return False
+        metadata = _publication_metadata_map(
+            [entry.get("link", "") for entry in undated],
+            feed_urls=_metadata_sources(cfg, target_url),
+        ) or {}
+        for entry in undated:
+            meta = metadata.get(str(entry.get("link") or ""))
+            if not isinstance(meta, dict):
+                return False
+            if meta.get("published_precision") != "day":
+                return False
+            if meta.get("published_at") is not None:
+                return False
+        return True
+    except Exception as exc:
+        logger.warning("Cached RSS date precision check failed: %s", type(exc).__name__)
+        return False
 
 
 def _bounded_query_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -136,7 +212,7 @@ def _default_pass_score(cfg: dict) -> float:
     return value if math.isfinite(value) and 0 <= value <= 10 else 7.0
 
 
-def _feed_entry_from_cached_row(row: tuple) -> FeedEntry:
+def _feed_entry_from_cached_row(row: tuple, metadata: dict | None = None) -> FeedEntry:
     """Build a public feed entry without exposing markup stored in its title."""
     link, title, raw_title, score, _tag, _logic, summary, created_at = row[:8]
     event_id = row[8] if len(row) > 8 else ""
@@ -147,12 +223,20 @@ def _feed_entry_from_cached_row(row: tuple) -> FeedEntry:
     display_title = plain_text_from_markup(
         format_article_display_title(title, raw_title)
     ) or "未命名情报"
+    meta = metadata if isinstance(metadata, dict) else {}
+    precision = str(meta.get("published_precision") or "")
+    if precision == "day":
+        published_parsed = None
+    elif precision == "datetime" and meta.get("published_at"):
+        published_parsed = _published_parsed_from_ts(meta.get("published_at"))
+    else:
+        published_parsed = _published_parsed_from_ts(created_at)
     # summary may carry the shared fidelity plain text written at persist time.
     entry = FeedEntry(
         display_title,
         link,
         summary or "",
-        published_parsed=_published_parsed_from_ts(created_at),
+        published_parsed=published_parsed,
     )
     entry.scoring_meta = {
         "score": score,
@@ -162,7 +246,7 @@ def _feed_entry_from_cached_row(row: tuple) -> FeedEntry:
     return entry
 
 
-def _cached_feed_entry(row: tuple, *, observation: bool = False) -> FeedEntry:
+def _cached_feed_entry(row: tuple, *, observation: bool = False, metadata: dict | None = None) -> FeedEntry:
     link, title, raw_title, score, tag, logic, summary, created_at = row
     display_title = plain_text_from_markup(
         format_article_display_title(title, raw_title)
@@ -182,14 +266,35 @@ def _cached_feed_entry(row: tuple, *, observation: bool = False) -> FeedEntry:
             f"{direction_emoji(normalize_direction(text=title))} "
             f"{score_text}｜{display_title}"
         )
+    meta = metadata if isinstance(metadata, dict) else {}
+    precision = str(meta.get("published_precision") or "")
+    if precision == "day":
+        published_parsed = None
+    elif precision == "datetime" and meta.get("published_at"):
+        published_parsed = _published_parsed_from_ts(meta.get("published_at"))
+    else:
+        published_parsed = _published_parsed_from_ts(created_at)
     # Filtered safe-neutral rows persist the shared fidelity plain text into
     # summary so RSS/Miniflux/Glance descriptions match body evidence notes.
     return FeedEntry(
         compact_title,
         link,
         summary or logic or "",
-        published_parsed=_published_parsed_from_ts(created_at),
+        published_parsed=published_parsed,
     )
+
+
+def _cached_public_entries(rows, cfg, target_url, *, observation=False):
+    meta_map = _publication_metadata_map(
+        rows, feed_urls=_metadata_sources(cfg, target_url),
+    )
+    return [
+        _cached_feed_entry(
+            row, observation=observation,
+            metadata=_row_publication_meta(row, meta_map, cfg, target_url),
+        )
+        for row in rows
+    ]
 
 
 def _cached_feed_source_name(cfg: dict, target_url: str) -> str:
@@ -494,7 +599,15 @@ def _feed_from_cache(format_type: str, *, default_min_score: bool = False):
         logger.warning("Public feed cache read failed: %s", type(exc).__name__)
         return feed_unavailable_response()
     rows = _safe_public_rows(rows, context=f"/feed/{format_type}")
-    entries = [_feed_entry_from_cached_row(row) for row in rows]
+    meta_map = _publication_metadata_map(
+        rows, feed_urls=None if target_url == "all" else _metadata_sources(cfg, target_url),
+    )
+    entries = [
+        _feed_entry_from_cached_row(
+            row, _row_publication_meta(row, meta_map, cfg, target_url)
+        )
+        for row in rows
+    ]
     if target_url == "all":
         # The aggregate slice must use the persisted event identity. Different
         # links stay separate; only a canonical event collapse is applied.
@@ -670,7 +783,7 @@ def filter_rss():
     cache_url = strategy_cache_key(resolve_feed_url_to_cache_key(target_url, cfg), cfg)
 
     cached_xml = get_cached(cache_url, cfg["cache_ttl"])
-    if cached_xml is not None and _cached_rss_has_item_dates(cached_xml):
+    if cached_xml is not None and _cached_rss_has_item_dates(cached_xml, cfg, target_url):
         return _single_source_response(cached_xml, complete=True)
 
     # 内\u5b58\u7f13\u5b58\u4e0d\u5b58\u5728\uff0c\u4ece\u6570\u636e\u5e93\u964d\u7ea7\u91cd\u5efa（\u6309\u6765\u6e90\u8fc7\u6ee4）
@@ -684,7 +797,15 @@ def filter_rss():
         return feed_unavailable_response()
     rows = _safe_public_rows(raw_rows, context="/filter DB fallback")
     if raw_rows:
-        passed = [_feed_entry_from_cached_row(row) for row in rows]
+        meta_map = _publication_metadata_map(
+            rows, feed_urls=_metadata_sources(cfg, target_url),
+        )
+        passed = [
+            _feed_entry_from_cached_row(
+                row, _row_publication_meta(row, meta_map, cfg, target_url)
+            )
+            for row in rows
+        ]
         _sort_entries_by_timeline(passed)
         max_items = cfg.get("output", {}).get("max_items", 0)
         if max_items > 0:
@@ -697,6 +818,9 @@ def filter_rss():
         return _single_source_response(xml_out, complete=False)
 
     # \u6570\u636e\u5e93\u4e5f\u65e0\u6570\u636e\uff0c\u5b9e\u65f6\u5904\u7406（\u964d\u7ea7）
+    if profiles.is_scrapling_url(cfg, target_url):
+        # Read routes never fetch, score, consume or confirm Scrapling work.
+        return feed_unavailable_response()
     if not _try_acquire_cold_filter_slot():
         return _cold_filter_busy_response()
     prompt_text = resolve_prompt(target_url, cfg)[1]
@@ -795,14 +919,30 @@ def _multi_source_warm_entries(urls: list, cfg: dict) -> tuple[list, list, bool,
         if rows:
             # Existing but excluded rows must not trigger a refill or expanded
             # query. Preserve that safety boundary separately from no DB rows.
-            db_rows.extend(_safe_public_rows(rows, context="/filter/multi DB fallback"))
+            safe_rows = _safe_public_rows(rows, context="/filter/multi DB fallback")
+            db_rows.extend((row, url) for row in safe_rows)
             # No full-feed completion proof accompanies these stored rows.
             complete = False
             available = True
         else:
+            if profiles.is_scrapling_url(cfg, url):
+                complete = False
+                continue
             pending.append(url)
-    for row in sorted(db_rows, key=lambda r: (r[7] or 0, r[3] or 0), reverse=True):
-        entries.append(_feed_entry_from_cached_row(row))
+    maps = {}
+    for url in {url for _row, url in db_rows}:
+        url_rows = [row for row, row_url in db_rows if row_url == url]
+        maps[url] = _publication_metadata_map(
+            url_rows, feed_urls=_metadata_sources(cfg, url),
+        )
+    for row, url in sorted(
+        db_rows, key=lambda item: (item[0][7] or 0, item[0][3] or 0), reverse=True,
+    ):
+        entries.append(
+            _feed_entry_from_cached_row(
+                row, _row_publication_meta(row, maps.get(url), cfg, url)
+            )
+        )
     return entries, pending, complete, available
 
 
@@ -866,6 +1006,9 @@ def _multi_source_cold_entries(urls: list, cfg: dict) -> tuple[list, bool, bool]
     complete = True
     available = False
     for url in urls:
+        if profiles.is_scrapling_url(cfg, url):
+            complete = False
+            continue
         prompt = resolve_prompt(url, cfg)[1]
         try:
             passed, stats, error, _title = process_feed(
@@ -971,6 +1114,8 @@ def cached_feed():
     if retired is not None:
         return retired
     cfg = _cfg()
+    if profiles.is_scrapling_endpoint_url(target_url) and not profiles.is_scrapling_feed_url(cfg, target_url):
+        return feed_unavailable_response()
     source_name = _cached_feed_source_name(cfg, target_url)
     hours = _bounded_query_int("hours", 48, 1, 24 * 7)
     limit = _bounded_query_int("limit", 20, 1, 50)
@@ -985,7 +1130,7 @@ def cached_feed():
             ) or [])
             rows = _safe_public_rows(raw_rows, context="/cached_feed preview")
             if raw_rows:
-                passed = [_cached_feed_entry(row, observation=True) for row in rows]
+                passed = _cached_public_entries(rows, cfg, target_url, observation=True)
                 xml = build_rss_xml(
                     passed,
                     "AI 智能过滤 (观察流): " + source_name,
@@ -1004,7 +1149,7 @@ def cached_feed():
         ) or [])
         rows = _safe_public_rows(raw_rows, context="/cached_feed")
         if raw_rows:
-            passed = [_cached_feed_entry(row) for row in rows]
+            passed = _cached_public_entries(rows, cfg, target_url)
             _sort_entries_by_timeline(passed)
             xml = build_rss_xml(
                 passed,
@@ -1031,10 +1176,9 @@ def cached_feed():
             context="/cached_feed fallback preview",
         )
         if fallback_rows:
-            passed = [
-                _cached_feed_entry(row, observation=True)
-                for row in fallback_rows[: min(3, limit)]
-            ]
+            passed = _cached_public_entries(
+                fallback_rows[: min(3, limit)], cfg, target_url, observation=True,
+            )
             xml = build_rss_xml(
                 passed,
                 "AI \u667a\u80fd\u8fc7\u6ee4 (\u89c2\u5bdf\u6d41): " + source_name,
@@ -1049,6 +1193,10 @@ def cached_feed():
     if query_failed:
         return feed_unavailable_response()
     configured_feed = DB.get_feed_config(cfg, target_url)
+    if profiles.is_scrapling_feed_url(cfg, target_url) and not (
+        configured_feed and configured_feed.get("enabled", True) is True
+    ):
+        return feed_unavailable_response()
     if configured_feed and configured_feed.get("enabled", True):
         try:
             # No selected items is a valid result only after this source

@@ -15,10 +15,12 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from utils import scrapling_feed_core as core
+from utils import scrapling_profiles as profiles
 from utils.helpers import capture_feed_fetch_trace, fetch_feed
 
 ProbeError = core.ProbeError
@@ -47,7 +49,9 @@ RATE_LIMIT_MIN_INTERVAL_SECONDS = 900.0
 RATE_LIMIT_JITTER_SECONDS = 60.0
 RATE_LIMIT_FAILURE_THRESHOLD = 3
 RATE_LIMIT_PAUSE_SECONDS = 3600.0
-STATE_SCHEMA_VERSION = 2
+STATE_SCHEMA_VERSION = 3
+MAX_OPEN_BATCH_AUDITS = 2
+MAX_OPEN_BATCH_AUDITS = 2
 
 
 @dataclass(frozen=True)
@@ -124,10 +128,17 @@ CREATE TABLE items (
 CREATE TABLE batches (
     batch_id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
+    endpoint TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     delivered_at TEXT,
-    item_count INTEGER NOT NULL
+    item_count INTEGER NOT NULL,
+    payload BLOB,
+    payload_sha256 TEXT NOT NULL DEFAULT '',
+    handoff_at TEXT,
+    confirmed_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_audit TEXT
 );
 CREATE TABLE batch_items (
     batch_id TEXT NOT NULL,
@@ -149,12 +160,15 @@ _REQUIRED_COLUMNS = {
         "pending_order",
     },
     "batches": {
-        "batch_id", "source", "status", "created_at", "delivered_at",
-        "item_count",
+        "batch_id", "source", "endpoint", "status", "created_at", "delivered_at",
+        "item_count", "payload", "payload_sha256", "handoff_at", "confirmed_at",
+        "attempts", "last_audit",
     },
     "batch_items": {"batch_id", "source", "link", "position"},
 }
-_ALLOWED_ITEM_STATES = frozenset({"baseline", "pending", "delivered", "held"})
+_ALLOWED_ITEM_STATES = frozenset({
+    "baseline", "pending", "delivered", "held", "unresolved",
+})
 _STATE_LOCKS: dict[str, threading.Lock] = {}
 _STATE_LOCKS_GUARD = threading.Lock()
 
@@ -318,7 +332,7 @@ def _read_pending_count(state_path, source: str) -> int:
         return 0
     try:
         conn = sqlite3.connect(
-            f"file:{path}?mode=ro", uri=True, timeout=5.0
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0
         )
     except sqlite3.Error:
         raise ProbeError("state file invalid") from None
@@ -349,7 +363,9 @@ def _verify_existing_endpoint(state_path, source: SourceConfig) -> None:
     if not path.exists() or path.stat().st_size == 0:
         return
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0
+        )
     except sqlite3.Error:
         raise ProbeError("state file invalid") from None
     try:
@@ -428,16 +444,21 @@ def _new_batch_id(conn: sqlite3.Connection, source: str, links: tuple[str, ...])
     return candidate
 
 
-def _select_or_create_batch(conn: sqlite3.Connection, source: str, now_utc: datetime):
+def _select_or_create_batch(
+    conn: sqlite3.Connection, source: str, now_utc: datetime,
+    *, endpoint: str = "", limit: int = core.MAX_ITEMS,
+):
     open_rows = conn.execute(
-        "SELECT batch_id, item_count FROM batches WHERE source=? AND status='open' "
-        "ORDER BY created_at, batch_id",
+        "SELECT batch_id, item_count, endpoint FROM batches "
+        "WHERE source=? AND status='open' ORDER BY created_at, batch_id",
         (source,),
     ).fetchall()
     if len(open_rows) > 1:
         raise ProbeError("state file invalid")
     if open_rows:
-        batch_id, count = open_rows[0][0], open_rows[0][1]
+        batch_id, count, stored_endpoint = open_rows[0][0], open_rows[0][1], open_rows[0][2]
+        if endpoint and stored_endpoint and stored_endpoint != endpoint:
+            raise ProbeError("source endpoint mismatch")
         links = tuple(
             row[0] for row in conn.execute(
                 "SELECT bi.link FROM batch_items bi JOIN items i "
@@ -453,16 +474,16 @@ def _select_or_create_batch(conn: sqlite3.Connection, source: str, now_utc: date
     rows = conn.execute(
         "SELECT link FROM items WHERE source=? AND state='pending' "
         "ORDER BY pending_order, link LIMIT ?",
-        (source, core.MAX_ITEMS),
+        (source, max(1, min(core.MAX_ITEMS, int(limit)))),
     ).fetchall()
     if not rows:
         return None, ()
     links = tuple(row[0] for row in rows)
     batch_id = _new_batch_id(conn, source, links)
     conn.execute(
-        "INSERT INTO batches(batch_id, source, status, created_at, item_count) "
-        "VALUES (?, ?, 'open', ?, ?)",
-        (batch_id, source, now_utc.isoformat(), len(links)),
+        "INSERT INTO batches(batch_id, source, endpoint, status, created_at, item_count) "
+        "VALUES (?, ?, ?, 'open', ?, ?)",
+        (batch_id, source, endpoint, now_utc.isoformat(), len(links)),
     )
     for position, link in enumerate(links, 1):
         conn.execute(
@@ -515,14 +536,17 @@ def _classify_held(item: ListingItem, crawl_date) -> str:
     return ""
 
 
-def _batch_items(conn: sqlite3.Connection, source: str, links: tuple[str, ...]):
+def _batch_items(
+    conn: sqlite3.Connection, source: str, links: tuple[str, ...],
+    *, required_state: str = "pending",
+):
     items = []
     for link in links:
         row = conn.execute(
             "SELECT title, published_at, state FROM items WHERE source=? AND link=?",
             (source, link),
         ).fetchone()
-        if row is None or row[2] != "pending":
+        if row is None or row[2] != required_state:
             raise ProbeError("state file invalid")
         published = _parse_state_dt(row[1])
         items.append(ListingItem(title=row[0], link=link, published=published))
@@ -679,7 +703,7 @@ def _process_source_round(
                         (sequence, source.name),
                     )
                     batch_id, links = _select_or_create_batch(
-                        conn, source.name, now_utc
+                        conn, source.name, now_utc, endpoint=source.listing_url
                     )
                     if batch_id is None:
                         conn.execute(
@@ -974,6 +998,8 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
             "counts": {"baseline": 0, "pending": 0, "delivered": 0, "held": 0},
             "held_reasons": {},
             "open_batch_id": None,
+            "unresolved": 0,
+            "needs_review_batches": 0,
             "consecutive_failures": 0,
             "last_attempt_at": None,
             "last_success_at": None,
@@ -981,7 +1007,9 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
             "paused_until": None,
         }
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0
+        )
     except sqlite3.Error:
         raise ProbeError("state file invalid") from None
     try:
@@ -997,13 +1025,17 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
                 "paused_until": None,
             }
         counts = {name: 0 for name in ("baseline", "pending", "delivered", "held")}
+        unresolved_count = 0
         for state_name, count in conn.execute(
             "SELECT state, COUNT(*) FROM items WHERE source=? GROUP BY state",
             (source,),
         ):
-            if state_name not in counts:
+            if state_name == "unresolved":
+                unresolved_count = int(count)
+            elif state_name not in counts:
                 raise ProbeError("state file invalid")
-            counts[state_name] = int(count)
+            else:
+                counts[state_name] = int(count)
         reasons = {
             row[0]: int(row[1]) for row in conn.execute(
                 "SELECT held_reason, COUNT(*) FROM items "
@@ -1023,6 +1055,11 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
             "counts": counts,
             "held_reasons": reasons,
             "open_batch_id": open_row[0] if open_row else None,
+            "unresolved": unresolved_count,
+            "needs_review_batches": conn.execute(
+                "SELECT COUNT(*) FROM batches WHERE source=? AND status='needs_review'",
+                (source,),
+            ).fetchone()[0],
             "consecutive_failures": state["consecutive_failures"],
             "last_attempt_at": (
                 state["last_attempt_at"].isoformat()
@@ -1045,3 +1082,920 @@ def state_snapshot(state_path, source: str) -> dict[str, object]:
         raise ProbeError("state file invalid") from None
     finally:
         conn.close()
+
+
+@dataclass(frozen=True)
+class WorkerHandoff:
+    source: str
+    batch_id: str
+    endpoint: str
+    rss: bytes
+    rss_sha256: str
+    links: tuple[str, ...]
+    metadata: dict[str, dict[str, object]]
+    resumed: bool = False
+    from_fetch: bool = False
+
+
+@dataclass(frozen=True)
+class WorkerRoundOutcome:
+    source: str
+    status: str
+    matched: int = 0
+    duplicate: int = 0
+    unrecognized: int = 0
+    over_limit: int = 0
+    held_historical: int = 0
+    held_missing: int = 0
+    held_invalid: int = 0
+    held_future: int = 0
+    missing_time: int = 0
+    baseline_established: bool = False
+    handoff: WorkerHandoff | None = None
+    error_category: str = ""
+
+
+@dataclass(frozen=True)
+class BatchAudit:
+    source: str
+    batch_id: str
+    endpoint: str
+    rss_sha256: str
+    total: int
+    scored: int
+    deferred: int
+    unknown: int
+    unknown_links: tuple[str, ...]
+    confirmed: bool
+    already_confirmed: bool
+    attempts: int
+    pending_after: int
+    unadmitted: int = 0
+    statuses: tuple[tuple[str, str], ...] = ()
+    filtered: int = 0
+    unadmitted_links: tuple[str, ...] = ()
+    needs_review: bool = False
+
+
+def runtime_state_path() -> Path:
+    """Use an independent state file in the existing persistent data directory."""
+    override = str(os.environ.get("AI_FILTER_SCRAPLING_STATE_PATH") or "").strip()
+    if override:
+        return Path(override)
+    db_path = Path(os.environ.get("AI_FILTER_DB_PATH") or "/app/data/cache.db")
+    return db_path.parent / "scrapling_feeds.db"
+
+
+def is_scrapling_feed_url(cfg, url: str) -> bool:
+    return profiles.is_scrapling_feed_url(cfg, url)
+
+
+def authorize_configured_feed(cfg, feed_url: str) -> SourceConfig:
+    """Resolve one explicitly enabled, uniquely configured Scrapling feed."""
+    if not isinstance(cfg, dict):
+        raise ProbeError("scrapling source rejected")
+    try:
+        profiles.validate_scrapling_config(cfg)
+    except ValueError:
+        raise ProbeError("scrapling source rejected") from None
+    feeds = cfg.get("feeds") or []
+    matches = [
+        feed for feed in feeds
+        if isinstance(feed, dict) and feed.get("url") == feed_url
+        and profiles.is_scrapling_feed_config(feed)
+    ]
+    if len(matches) != 1:
+        raise ProbeError("scrapling source rejected")
+    feed = matches[0]
+    try:
+        source_id = profiles.validate_scrapling_feed(feed, require_enabled=True)
+    except ValueError:
+        raise ProbeError("scrapling source rejected") from None
+    profile = profiles.FIXED_SOURCES[source_id]
+    mapping = {
+        **profile,
+        "name": source_id,
+        "enabled": True,
+        "sample_html": "unused.html",
+    }
+    try:
+        return core.source_from_mapping(mapping, Path("."))
+    except ProbeError:
+        raise ProbeError("scrapling source rejected") from None
+
+
+def _handoff_metadata(conn: sqlite3.Connection, source_name: str, links):
+    metadata = {}
+    for link in links:
+        row = conn.execute(
+            "SELECT source_date, published_at, first_seen_at FROM items "
+            "WHERE source=? AND link=?",
+            (source_name, link),
+        ).fetchone()
+        if row is None:
+            raise ProbeError("state file invalid")
+        published = _parse_state_dt(row[1])
+        seen = _parse_state_dt(row[2])
+        if seen is None:
+            raise ProbeError("state file invalid")
+        metadata[link] = {
+            "source_date": row[0] or "",
+            "published_precision": "datetime" if published is not None else "day",
+            "published_at": int(published.timestamp()) if published is not None else None,
+            "first_seen_at": int(seen.timestamp()),
+        }
+    return metadata
+
+
+def _batch_links_pending(
+    conn: sqlite3.Connection, source_name: str, batch_id: str,
+    item_count: int, *, required_state: str,
+):
+    links = tuple(
+        row[0] for row in conn.execute(
+            "SELECT bi.link FROM batch_items bi JOIN items i "
+            "ON i.source=bi.source AND i.link=bi.link "
+            "WHERE bi.batch_id=? AND bi.source=? AND i.state=? "
+            "ORDER BY bi.position",
+            (batch_id, source_name, required_state),
+        )
+    )
+    if len(links) != item_count:
+        raise ProbeError("state file invalid")
+    return links
+
+
+def _build_batch_rss(conn, source: SourceConfig, links, *, required_state: str):
+    items = _batch_items(
+        conn, source.name, links, required_state=required_state,
+    )
+    missing_time = sum(1 for item in items if item.published is None)
+    parse_result = ParseResult(
+        matched=len(items), items=items, duplicate=0, unrecognized=0,
+        over_limit=0, missing_time=missing_time,
+    )
+    return build_rss(source, parse_result)
+
+
+def _write_handoff_payload(conn, source: SourceConfig, batch_id: str, links):
+    rss = _build_batch_rss(conn, source, links, required_state="pending")
+    digest = hashlib.sha256(rss).hexdigest()
+    cursor = conn.execute(
+        "UPDATE batches SET endpoint=?, payload=?, payload_sha256=?, "
+        "handoff_at=COALESCE(handoff_at, ?) "
+        "WHERE batch_id=? AND source=? AND status='open'",
+        (
+            source.listing_url, sqlite3.Binary(rss), digest,
+            datetime.now(timezone.utc).isoformat(), batch_id, source.name,
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise ProbeError("state file invalid")
+    return rss, digest
+
+
+def _resume_open_handoff(source: SourceConfig, state_path) -> WorkerHandoff | None:
+    with _state_lock(state_path):
+        store = StateStore(state_path)
+        try:
+            with store.transaction() as conn:
+                state = _source_state(
+                    conn, source.name, create=False,
+                    listing_url=source.listing_url,
+                )
+                rows = conn.execute(
+                    "SELECT batch_id, endpoint, item_count, payload, payload_sha256 "
+                    "FROM batches WHERE source=? AND status='open' "
+                    "ORDER BY created_at, batch_id",
+                    (source.name,),
+                ).fetchall()
+                if len(rows) > 1:
+                    raise ProbeError("state file invalid")
+                if not rows:
+                    return None
+                batch_id, endpoint, count, payload, digest = rows[0]
+                if state is None or endpoint != source.listing_url:
+                    raise ProbeError("state file invalid")
+                links = _batch_links_pending(
+                    conn, source.name, batch_id, count, required_state="pending",
+                )
+                expected = _build_batch_rss(
+                    conn, source, links, required_state="pending",
+                )
+                if payload is None:
+                    payload, digest = _write_handoff_payload(
+                        conn, source, batch_id, links,
+                    )
+                else:
+                    payload = bytes(payload)
+                    if (not isinstance(digest, str) or not digest
+                            or hashlib.sha256(payload).hexdigest() != digest
+                            or payload != expected):
+                        raise ProbeError("state file invalid")
+                metadata = _handoff_metadata(conn, source.name, links)
+                return WorkerHandoff(
+                    source=source.name, batch_id=batch_id,
+                    endpoint=source.listing_url, rss=payload,
+                    rss_sha256=digest, links=links, metadata=metadata,
+                    resumed=True, from_fetch=False,
+                )
+        finally:
+            store.close()
+
+
+def _scan_and_handoff(
+    source: SourceConfig, full: FullParseResult, *, now_utc: datetime,
+    state_path, max_items: int,
+) -> WorkerRoundOutcome:
+    crawl_date = now_utc.astimezone(source.tz).date()
+    with _state_lock(state_path):
+        store = StateStore(state_path)
+        try:
+            with store.transaction() as conn:
+                state = _source_state(
+                    conn, source.name, create=True,
+                    listing_url=source.listing_url,
+                )
+                assert state is not None
+                if not state["baseline_established"]:
+                    for item in full.items:
+                        _insert_item(
+                            conn, source.name, item, state="baseline",
+                            held_reason="", pending_order=None, now_utc=now_utc,
+                        )
+                    conn.execute(
+                        "UPDATE source_state SET baseline_established=1, "
+                        "baseline_at=?, last_success_at=? WHERE source=?",
+                        (now_utc.isoformat(), now_utc.isoformat(), source.name),
+                    )
+                    return WorkerRoundOutcome(
+                        source.name, "baseline", matched=full.matched,
+                        duplicate=full.duplicate, unrecognized=full.unrecognized,
+                        baseline_established=True,
+                    )
+                known = {
+                    row[0] for row in conn.execute(
+                        "SELECT link FROM items WHERE source=?", (source.name,),
+                    )
+                }
+                sequence = state["next_pending_seq"]
+                any_held = False
+                held_historical = 0
+                held_missing = held_invalid = held_future = 0
+                for item in full.items:
+                    if item.link in known:
+                        continue
+                    known.add(item.link)
+                    reason = _classify_held(item, crawl_date)
+                    if reason:
+                        if reason == "historical":
+                            held_historical += 1
+                        elif reason == "missing_date":
+                            held_missing += 1
+                        elif reason == "invalid_date":
+                            held_invalid += 1
+                        elif reason == "future_date":
+                            held_future += 1
+                        any_held = True
+                        _insert_item(
+                            conn, source.name, item, state="held",
+                            held_reason=reason, pending_order=None, now_utc=now_utc,
+                        )
+                        continue
+                    sequence += 1
+                    _insert_item(
+                        conn, source.name, item, state="pending",
+                        held_reason="", pending_order=sequence, now_utc=now_utc,
+                    )
+                conn.execute(
+                    "UPDATE source_state SET next_pending_seq=? WHERE source=?",
+                    (sequence, source.name),
+                )
+                batch_id, links = _select_or_create_batch(
+                    conn, source.name, now_utc,
+                    endpoint=source.listing_url, limit=max_items,
+                )
+                if batch_id is None:
+                    conn.execute(
+                        "UPDATE source_state SET last_success_at=? WHERE source=?",
+                        (now_utc.isoformat(), source.name),
+                    )
+                    status = "held" if any_held else "unchanged"
+                    return WorkerRoundOutcome(
+                        source.name, status, matched=full.matched,
+                        duplicate=full.duplicate,
+                        unrecognized=full.unrecognized,
+                        held_historical=held_historical,
+                        held_missing=held_missing,
+                        held_invalid=held_invalid,
+                        held_future=held_future,
+                        baseline_established=True,
+                    )
+                rss, digest = _write_handoff_payload(
+                    conn, source, batch_id, links,
+                )
+                metadata = _handoff_metadata(conn, source.name, links)
+                handoff = WorkerHandoff(
+                    source=source.name, batch_id=batch_id,
+                    endpoint=source.listing_url, rss=rss,
+                    rss_sha256=digest, links=links, metadata=metadata,
+                    resumed=False, from_fetch=True,
+                )
+                return WorkerRoundOutcome(
+                    source.name, "handoff", matched=full.matched,
+                    duplicate=full.duplicate,
+                    unrecognized=full.unrecognized,
+                    held_historical=held_historical,
+                    held_missing=held_missing,
+                    held_invalid=held_invalid,
+                    held_future=held_future,
+                    baseline_established=True, handoff=handoff,
+                )
+        finally:
+            store.close()
+
+
+def _prepare_pending_handoff(
+    source: SourceConfig, *, state_path, now_utc: datetime, max_items: int,
+) -> WorkerHandoff | None:
+    """Drain queued same-day items without fetching another listing page."""
+    with _state_lock(state_path):
+        store = StateStore(state_path)
+        try:
+            with store.transaction() as conn:
+                state = _source_state(
+                    conn, source.name, create=False,
+                    listing_url=source.listing_url,
+                )
+                if state is None or not state["baseline_established"]:
+                    return None
+                batch_id, links = _select_or_create_batch(
+                    conn, source.name, now_utc,
+                    endpoint=source.listing_url, limit=max_items,
+                )
+                if batch_id is None:
+                    return None
+                rss, digest = _write_handoff_payload(conn, source, batch_id, links)
+                metadata = _handoff_metadata(conn, source.name, links)
+                return WorkerHandoff(
+                    source=source.name, batch_id=batch_id,
+                    endpoint=source.listing_url, rss=rss,
+                    rss_sha256=digest, links=links, metadata=metadata,
+                    resumed=False, from_fetch=False,
+                )
+        finally:
+            store.close()
+
+
+def _parse_worker_payload(source: SourceConfig, payload: bytes) -> FullParseResult:
+    return core.parse_listing_full(
+        payload, source, reject_sensitive_links=True, require_time_of_day=True,
+    )
+
+
+def prepare_worker_round(
+    source: SourceConfig,
+    *,
+    state_path,
+    now: datetime,
+    random_source=None,
+    policy: RateLimitPolicy | None = None,
+    fetch_fn=None,
+    max_items: int = core.MAX_ITEMS,
+) -> WorkerRoundOutcome:
+    """Prepare one durable worker handoff, resuming an open batch without fetch."""
+    policy = DEFAULT_RATE_LIMIT_POLICY if policy is None else policy
+    now_utc = _require_now(now)
+    _verify_existing_endpoint(state_path, source)
+    handoff = _resume_open_handoff(source, state_path)
+    if handoff is None:
+        handoff = _prepare_pending_handoff(
+            source, state_path=state_path, now_utc=now_utc, max_items=max_items,
+        )
+    if handoff is not None:
+        return WorkerRoundOutcome(
+            source.name, "handoff", baseline_established=True, handoff=handoff,
+        )
+    fetch_func = fetch_feed if fetch_fn is None else fetch_fn
+    attempt = _attempt_live_source(
+        source, state_path=state_path, now=now_utc,
+        random_source=random_source, policy=policy, fetch_func=fetch_func,
+    )
+    if attempt.status == "skipped":
+        return WorkerRoundOutcome(source.name, "skipped")
+    if attempt.status == "error":
+        return WorkerRoundOutcome(
+            source.name, "error", error_category=attempt.error_category,
+        )
+    assert attempt.payload is not None
+    try:
+        full = _parse_worker_payload(source, attempt.payload)
+    except ProbeError:
+        _record_round_outcome(
+            source, "error", state_path=state_path, now_utc=now_utc,
+            random_source=random_source, policy=policy,
+        )
+        return WorkerRoundOutcome(source.name, "error", error_category="parse")
+    if full.matched == 0 or not full.items:
+        _record_round_outcome(
+            source, "error", state_path=state_path, now_utc=now_utc,
+            random_source=random_source, policy=policy,
+        )
+        return WorkerRoundOutcome(
+            source.name, "error", matched=full.matched,
+            duplicate=full.duplicate, unrecognized=full.unrecognized,
+            error_category="empty",
+        )
+    if full.unrecognized > 0:
+        _record_round_outcome(
+            source, "partial", state_path=state_path, now_utc=now_utc,
+            random_source=random_source, policy=policy,
+        )
+        return WorkerRoundOutcome(
+            source.name, "partial", matched=full.matched,
+            duplicate=full.duplicate, unrecognized=full.unrecognized,
+        )
+    result = _scan_and_handoff(
+        source, full, now_utc=now_utc, state_path=state_path,
+        max_items=max_items,
+    )
+    if result.handoff is None:
+        _record_round_outcome(
+            source, result.status, state_path=state_path, now_utc=now_utc,
+            random_source=random_source, policy=policy,
+        )
+    return result
+
+
+def _batch_expected(conn, source_name, links):
+    expected = {}
+    for link in links:
+        row = conn.execute(
+            "SELECT title, source_date, published_at, first_seen_at FROM items "
+            "WHERE source=? AND link=?",
+            (source_name, link),
+        ).fetchone()
+        if row is None or not isinstance(row[0], str) or not row[0].strip():
+            raise ProbeError("state file invalid")
+        published = _parse_state_dt(row[2])
+        seen = _parse_state_dt(row[3])
+        if seen is None:
+            raise ProbeError("state file invalid")
+        expected[link] = {
+            "title": row[0],
+            "source_date": row[1] or "",
+            "published_at": int(published.timestamp()) if published is not None else None,
+            "published_precision": "datetime" if published is not None else "day",
+            "first_seen_at": int(seen.timestamp()),
+        }
+    return expected
+
+
+def _metadata_matches_expected(meta, expected, *, include_first_seen=True):
+    if not isinstance(meta, dict) or not isinstance(expected, dict):
+        return False
+    if str(meta.get("source_date") or "") != str(expected.get("source_date") or ""):
+        return False
+    if meta.get("published_at") != expected.get("published_at"):
+        return False
+    if str(meta.get("published_precision") or "") != str(expected.get("published_precision") or ""):
+        return False
+    if include_first_seen and int(meta.get("first_seen_at") or 0) != int(expected.get("first_seen_at") or 0):
+        return False
+    return True
+
+
+def _metadata_is_durable(cfg, link, source, expected):
+    from db import database as DB
+
+    try:
+        meta = DB.get_publication_metadata_for_source(link, source.listing_url)
+    except Exception:
+        return False
+    if not _metadata_matches_expected(meta, expected):
+        return False
+    try:
+        sources = DB.get_article_sources(link)
+    except Exception:
+        return False
+    for row in sources or ():
+        if str((row or {}).get("feed_url") or "") != source.listing_url:
+            continue
+        try:
+            seen = int((row or {}).get("first_seen_at") or 0)
+        except (TypeError, ValueError):
+            return False
+        return seen == int(expected.get("first_seen_at") or 0)
+    return False
+
+
+def _continuation_metadata_matches(payload: dict, expected: dict) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    for key in ("source_date", "published_precision", "first_seen_at", "published_at"):
+        wanted = expected.get(key)
+        if key == "source_date" and not wanted:
+            if payload.get(key) not in (None, ""):
+                return False
+            continue
+        if payload.get(key) != wanted:
+            return False
+    return True
+
+
+def _deferred_proof(cfg, link, source, expected):
+    from db import database as DB
+    from services import natural_score_continuations as store
+
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    try:
+        with store.locked_record(strategy, link) as record:
+            if record is None:
+                return False
+            data = record.data
+            if data.get("state") not in store.ACTIVE_STATES:
+                return False
+            payload = data.get("payload")
+            if not isinstance(payload, dict):
+                return False
+            canonical = DB.canonical_feed_url(cfg, source.listing_url)
+            if str(payload.get("feed_url") or "") not in {source.listing_url, canonical}:
+                return False
+            if str(payload.get("link") or "") != link:
+                return False
+            if str(payload.get("title") or "").strip() != str(expected.get("title") or "").strip():
+                return False
+            if not _continuation_metadata_matches(payload, expected):
+                return False
+            try:
+                existing = DB.get_publication_metadata_for_source(
+                    link, source.listing_url,
+                )
+            except Exception:
+                existing = None
+            if isinstance(existing, dict) and not _metadata_matches_expected(
+                existing, expected,
+            ):
+                return False
+            try:
+                relations = DB.get_article_sources(link)
+            except Exception:
+                relations = []
+            for row in relations or ():
+                if str((row or {}).get("feed_url") or "") == source.listing_url:
+                    if int((row or {}).get("first_seen_at") or 0) != int(
+                        expected.get("first_seen_at") or 0
+                    ):
+                        return False
+            record.confirm()
+            return True
+    except Exception:
+        return False
+
+
+def _valid_score_value(score):
+    return (
+        type(score) in (int, float) and 0.0 <= float(score) <= 10.0
+    )
+
+
+def _score_path_class(cfg, source, path, score, *, similarity_copy=False):
+    from db import database as DB
+    from scoring_provenance import (
+        NON_SUBSTANTIVE_SCORE_PATHS, RECOGNIZED_SCORE_PATHS, normalize_score_path,
+    )
+
+    normalized = normalize_score_path(path)
+    if normalized not in RECOGNIZED_SCORE_PATHS:
+        return ""
+    if normalized == "similarity" or similarity_copy:
+        return "filtered" if _valid_score_value(score) else ""
+    if normalized in NON_SUBSTANTIVE_SCORE_PATHS or normalized in {
+        "parse_error", "quality_quarantine",
+    }:
+        return "filtered"
+    if not _valid_score_value(score):
+        return ""
+    try:
+        threshold = float(DB.get_feed_thresholds(cfg, source.listing_url)["pass"])
+    except Exception:
+        return ""
+    return "filtered" if float(score) < threshold else "scored"
+
+
+def _verdict_class(cfg, source, verdict):
+    if not isinstance(verdict, dict):
+        return ""
+    if str(verdict.get("title_status") or "") != "unique":
+        return ""
+    if not str(verdict.get("raw_title") or "").strip():
+        return ""
+    return _score_path_class(
+        cfg, source, verdict.get("score_path"), verdict.get("score"),
+        similarity_copy=bool(verdict.get("is_similarity_copy")),
+    )
+
+
+def _terminal_proof(cfg, link, source, expected):
+    from db import database as DB
+
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    try:
+        decision = DB.get_terminal_decision(link, strategy, source.listing_url)
+    except Exception:
+        decision = None
+    if decision is None:
+        return None
+    if str(decision.get("terminal_reason") or "") not in {
+        "blacklist", "filtered", "similarity",
+    }:
+        return "unknown"
+    if str(decision.get("raw_title") or "").strip() != str(
+        expected.get("title") or ""
+    ).strip():
+        return "unknown"
+    if not _metadata_matches_expected(decision, expected):
+        return "unknown"
+    if not _metadata_is_durable(cfg, link, source, expected):
+        return "unknown"
+    return "filtered"
+
+
+def _link_durable_proof(cfg, link, source, expected):
+    from db import database as DB
+
+    terminal = _terminal_proof(cfg, link, source, expected)
+    if terminal is not None:
+        return terminal
+    strategy = str(cfg.get("scoring_strategy_version") or "")
+    try:
+        verdict = DB.get_latest_signal_verdict(link, strategy)
+    except Exception:
+        return "unknown"
+    if verdict is not None:
+        classification = _verdict_class(cfg, source, verdict)
+        if not classification:
+            return "unknown"
+        if not _metadata_is_durable(cfg, link, source, expected):
+            return "unknown"
+        return classification
+    try:
+        cached = DB.get_cached_entry(link)
+    except Exception:
+        return "unknown"
+    if cached is not None and len(cached) > 8 and str(cached[7] or "") == strategy:
+        title = str(cached[0] or "").strip()
+        raw_title = str(cached[1] or "").strip()
+        if title and raw_title:
+            classification = _score_path_class(
+                cfg, source, cached[8], cached[2],
+            )
+            if classification:
+                if not _metadata_is_durable(cfg, link, source, expected):
+                    return "unknown"
+                return classification
+    if _deferred_proof(cfg, link, source, expected):
+        return "deferred"
+    return "unknown"
+
+
+def _classify_batch_links(cfg, links, source, expected, processing_stats):
+    outcomes = {}
+    if isinstance(processing_stats, dict):
+        raw = processing_stats.get("link_outcomes")
+        if isinstance(raw, dict):
+            outcomes = raw
+    proofs = {}
+    for link in links:
+        value = _link_durable_proof(
+            cfg, link, source, expected.get(link, {}),
+        )
+        if value == "unknown" and str(outcomes.get(link) or "") == "unadmitted":
+            value = "unadmitted"
+        proofs[link] = value
+    return proofs
+
+
+def _mark_needs_review_tx(
+    conn, source_name, batch_id, links, proofs, now_utc, *, attempts, summary,
+):
+    durable = {"scored", "filtered", "deferred"}
+    unresolved = []
+    for link in links:
+        value = proofs[link]
+        if value in durable:
+            conn.execute(
+                "UPDATE items SET state='delivered', pending_order=NULL "
+                "WHERE source=? AND link=? AND state='pending'",
+                (source_name, link),
+            )
+        else:
+            unresolved.append(link)
+            conn.execute(
+                "UPDATE items SET state='unresolved', pending_order=NULL, "
+                "held_reason=? WHERE source=? AND link=? AND state='pending'",
+                (
+                    "confirmation_unadmitted" if value == "unadmitted"
+                    else "confirmation_unknown",
+                    source_name, link,
+                ),
+            )
+    evidence = dict(summary)
+    evidence["needs_review"] = True
+    evidence["unresolved_links"] = unresolved
+    conn.execute(
+        "UPDATE batches SET status='needs_review', attempts=?, last_audit=? "
+        "WHERE batch_id=? AND source=? AND status='open'",
+        (attempts, json.dumps(evidence, sort_keys=True), batch_id, source_name),
+    )
+
+
+def verify_worker_batch(
+    cfg: dict, source: SourceConfig, batch_id: str, state_path,
+    *, now: datetime, confirm: bool = True,
+    processing_stats: dict | None = None,
+) -> BatchAudit:
+    """Audit downstream durable proof and confirm an open batch only when complete."""
+    now_utc = _require_now(now)
+    with _state_lock(state_path):
+        store = StateStore(state_path)
+        try:
+            with store.transaction() as conn:
+                row = conn.execute(
+                    "SELECT endpoint, status, item_count, payload, payload_sha256, "
+                    "attempts FROM batches WHERE batch_id=? AND source=?",
+                    (batch_id, source.name),
+                ).fetchone()
+                if row is None:
+                    raise ProbeError("state file invalid")
+                endpoint, status, count, payload, digest, attempts = row
+                if endpoint != source.listing_url or status not in {"open", "delivered"}:
+                    raise ProbeError("state file invalid")
+                required = "pending" if status == "open" else "delivered"
+                links = _batch_links_pending(
+                    conn, source.name, batch_id, count, required_state=required,
+                )
+                expected = _build_batch_rss(
+                    conn, source, links, required_state=required,
+                )
+                if not isinstance(payload, (bytes, bytearray)) or not isinstance(digest, str):
+                    raise ProbeError("state file invalid")
+                payload = bytes(payload)
+                if (not digest or hashlib.sha256(payload).hexdigest() != digest
+                        or payload != expected):
+                    raise ProbeError("state file invalid")
+                expected_meta = _batch_expected(conn, source.name, links)
+                proofs = _classify_batch_links(
+                    cfg, links, source, expected_meta, processing_stats,
+                )
+                scored = sum(1 for value in proofs.values() if value == "scored")
+                filtered = sum(1 for value in proofs.values() if value == "filtered")
+                deferred = sum(1 for value in proofs.values() if value == "deferred")
+                unknown_links = tuple(
+                    link for link, value in proofs.items() if value == "unknown"
+                )
+                unadmitted_links = tuple(
+                    link for link, value in proofs.items() if value == "unadmitted"
+                )
+                unadmitted_count = len(unadmitted_links)
+                statuses = tuple(proofs.items())
+                base_audit = {
+                    "source": source.name, "batch_id": batch_id,
+                    "endpoint": source.listing_url, "rss_sha256": digest,
+                    "total": count, "scored": scored, "deferred": deferred,
+                    "unknown": len(unknown_links), "unknown_links": unknown_links,
+                }
+                if status == "delivered":
+                    return BatchAudit(
+                        **base_audit, confirmed=True, already_confirmed=True,
+                        attempts=int(attempts or 0),
+                        pending_after=_pending_count_conn(conn, source.name),
+                        unadmitted=unadmitted_count, statuses=statuses,
+                        filtered=filtered, unadmitted_links=unadmitted_links,
+                    )
+                attempts = int(attempts or 0) + 1
+                summary = {
+                    "total": count, "scored": scored, "filtered": filtered,
+                    "deferred": deferred, "unadmitted": unadmitted_count,
+                    "unknown": len(unknown_links),
+                }
+                needs_review = False
+                if confirm and not unknown_links and not unadmitted_links:
+                    _confirm_open_batch_tx(
+                        conn, source.name, batch_id, links, now_utc,
+                        attempts=attempts, summary=summary,
+                    )
+                    confirmed = True
+                else:
+                    confirmed = False
+                    if attempts >= MAX_OPEN_BATCH_AUDITS:
+                        needs_review = True
+                        _mark_needs_review_tx(
+                            conn, source.name, batch_id, links, proofs, now_utc,
+                            attempts=attempts, summary=summary,
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE batches SET attempts=?, last_audit=? "
+                            "WHERE batch_id=? AND source=? AND status='open'",
+                            (
+                                attempts, json.dumps(summary, sort_keys=True),
+                                batch_id, source.name,
+                            ),
+                        )
+                return BatchAudit(
+                    **base_audit, confirmed=confirmed, already_confirmed=False,
+                    attempts=attempts,
+                    pending_after=_pending_count_conn(conn, source.name),
+                    unadmitted=unadmitted_count, statuses=statuses,
+                    filtered=filtered, unadmitted_links=unadmitted_links,
+                    needs_review=needs_review,
+                )
+        finally:
+            store.close()
+
+
+def requeue_unresolved(
+    source: SourceConfig, *, state_path, links=None, now: datetime | None = None,
+) -> tuple[str, ...]:
+    """Explicit repair entry: move unresolved items back to pending order."""
+    _require_now(now or datetime.now(timezone.utc))
+    wanted = None if links is None else {str(link) for link in links}
+    with _state_lock(state_path):
+        store = StateStore(state_path)
+        try:
+            with store.transaction() as conn:
+                state = _source_state(
+                    conn, source.name, create=False,
+                    listing_url=source.listing_url,
+                )
+                if state is None:
+                    return ()
+                rows = conn.execute(
+                    "SELECT link FROM items WHERE source=? AND state='unresolved' "
+                    "ORDER BY link",
+                    (source.name,),
+                ).fetchall()
+                selected = [
+                    row[0] for row in rows
+                    if wanted is None or row[0] in wanted
+                ]
+                sequence = state["next_pending_seq"]
+                for link in selected:
+                    sequence += 1
+                    conn.execute(
+                        "UPDATE items SET state='pending', held_reason='', "
+                        "pending_order=? WHERE source=? AND link=? "
+                        "AND state='unresolved'",
+                        (sequence, source.name, link),
+                    )
+                if selected:
+                    conn.execute(
+                        "UPDATE source_state SET next_pending_seq=? WHERE source=?",
+                        (sequence, source.name),
+                    )
+                return tuple(selected)
+        finally:
+            store.close()
+
+
+def _pending_count_conn(conn: sqlite3.Connection, source: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM items WHERE source=? AND state='pending'",
+        (source,),
+    ).fetchone()
+    return int(row[0])
+
+
+def _confirm_open_batch_tx(
+    conn: sqlite3.Connection, source: str, batch_id: str, links,
+    now_utc: datetime, *, attempts: int, summary: dict,
+) -> None:
+    cursor = conn.execute(
+        "UPDATE batches SET status='delivered', delivered_at=?, confirmed_at=?, "
+        "attempts=?, last_audit=? "
+        "WHERE batch_id=? AND source=? AND status='open'",
+        (
+            now_utc.isoformat(), now_utc.isoformat(), attempts,
+            json.dumps(summary, sort_keys=True), batch_id, source,
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise ProbeError("state file invalid")
+    for link in links:
+        cursor = conn.execute(
+            "UPDATE items SET state='delivered', pending_order=NULL "
+            "WHERE source=? AND link=? AND state='pending'",
+            (source, link),
+        )
+        if cursor.rowcount != 1:
+            raise ProbeError("state file invalid")
+def record_worker_round_outcome(
+    source: SourceConfig, status: str, *, state_path, now: datetime,
+    random_source=None, policy: RateLimitPolicy | None = None,
+) -> None:
+    policy = DEFAULT_RATE_LIMIT_POLICY if policy is None else policy
+    _record_round_outcome(
+        source, status, state_path=state_path, now_utc=_require_now(now),
+        random_source=random_source, policy=policy,
+    )
