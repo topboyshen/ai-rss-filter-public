@@ -153,7 +153,7 @@ def test_build_ops_page_data_reads_snapshot_metrics_and_six_observations(tmp_pat
     monkeypatch.setattr(database_module, "DB_PATH", str(db_path))
     monkeypatch.setattr(ops_page, "_cfg", lambda: {})
     monkeypatch.setattr(ops_page, "_staleness_info", lambda cfg: {
-        "stale": False, "degraded": False, "last_full_refresh_at": now - 300,
+        "stale": False, "degraded": False, "last_full_refresh_at": "2026-12-22T09:38:11",
         "last_attempt": {"status": "success", "finished_at": now - 300,
                          "enabled_sources": 2, "succeeded_sources": 2,
                          "partial_sources": 0, "failed_sources": 0},
@@ -180,3 +180,4 @@ def test_build_ops_page_data_reads_snapshot_metrics_and_six_observations(tmp_pat
     assert all(item["items"][0]["title"] for item in data["source_observations"])
     assert all(item["degraded"] is False for item in data["source_observations"])
     assert data["ops_summary"]["pass_rate"] == "90.0%"
+    assert data["ops_summary"]["last_refresh"] == "12-22 09:38"

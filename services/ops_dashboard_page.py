@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from db import database as database_module
 from routes.shared import DB, _cfg, _staleness_info, is_refresh_job_running
@@ -14,6 +16,28 @@ from services.navigation_origins import dashboard_origin, reading_url
 from services.ops_service_probes import collect_service_probes
 from services.release_info import release_version
 from utils.helpers import feed_data_health, format_article_display_title, plain_text_from_markup, safe_http_url
+
+
+_CST = ZoneInfo("Asia/Shanghai")
+
+
+def _freshness_time_text(value) -> str:
+    if value is None or value == "":
+        return "无记录"
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            parsed = datetime.fromtimestamp(float(value), _CST)
+        else:
+            text = str(value).strip()
+            if text.isdigit():
+                parsed = datetime.fromtimestamp(int(text), _CST)
+            else:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(_CST)
+        return parsed.strftime("%m-%d %H:%M")
+    except (ValueError, TypeError, OverflowError, OSError):
+        return "无记录"
 
 
 def _bytes_text(value) -> str:
@@ -261,8 +285,7 @@ def build_ops_page_data(*, now: float | None = None) -> dict:
         status_key, status_text = "warn", "部分源异常"
     else:
         status_key, status_text = "ok", "运行正常"
-    last_full = freshness.get("last_full_refresh_at")
-    last_full_text = time.strftime("%m-%d %H:%M", time.localtime(int(last_full))) if last_full else "无记录"
+    last_full_text = _freshness_time_text(freshness.get("last_full_refresh_at"))
     services = collect_service_probes(now=current)
     host_checks = {c.get("name"): c for c in dashboard_ops["service"].get("checks", [])}
     data_state = dashboard_ops["news"]
