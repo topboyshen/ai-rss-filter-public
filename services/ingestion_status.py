@@ -45,6 +45,7 @@ _PUBLIC_ATTEMPT_INTS = (
     "score_deferred_entries",
     "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
     "rss_overflow_pending", "rss_overflow_unadmitted",
+    "rss_overflow_staged", "rss_overflow_errors",
 )
 _PUBLIC_CONTINUATION_INTS = (
     "attempted", "completed", "deferred", "terminal_unscored", "errors",
@@ -181,11 +182,13 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         "score_deferred_entries",
         "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
         "rss_overflow_pending", "rss_overflow_unadmitted",
+        "rss_overflow_staged", "rss_overflow_errors",
     ))
     if any(type(value) is not int or value < 0 for value in extra):
         return "unknown", _UNKNOWN
     (partial, unrecognized, invalid, deferred, terminal, errors,
-     deferred_unadmitted, overflow, overflow_unadmitted) = extra
+     deferred_unadmitted, overflow, overflow_unadmitted,
+     overflow_staged, overflow_errors) = extra
     continuation = _continuation_gaps(attempt)
     if continuation is None:
         return "unknown", _UNKNOWN
@@ -199,6 +202,7 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         or type(attempt.get("version")) is not int or attempt["version"] != 1
         or not isinstance(status, str) or status not in {"success", "partial", "failed", "noop"}
         or deferred_unadmitted > deferred or overflow_unadmitted > overflow
+        or overflow_staged > overflow or overflow_errors > overflow
         or (status == "success" and (total == 0 or failed + sum(extra) + continuation_gap != 0))
         or (status == "partial" and (succeeded + partial == 0 or failed + partial + continuation_gap == 0))
         or (status == "failed" and (succeeded + partial != 0 or failed == 0))
@@ -240,6 +244,10 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         text += f"；尚未确认入队 {deferred_unadmitted + overflow_unadmitted} 条"
     if errors:
         text += f"；条目处理异常 {errors} 条"
+    if overflow_staged:
+        text += f"；其中 {overflow_staged} 条已暂存待续作"
+    if overflow_errors:
+        text += f"；尾部条目异常 {overflow_errors} 条"
     if continuation_gap:
         text += (f"；续作批次（上轮结束时）：待续作 {active} 条，本批递延 {continued_deferred} 条"
                  f"、终止未评分 {continued_terminal} 条、执行异常 {continued_errors} 条")

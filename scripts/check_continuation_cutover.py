@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import independent_drain_inventory as inventory  # noqa: E402
+from services import natural_overflow_staging as staging  # noqa: E402
 from services import natural_score_continuations as store  # noqa: E402
 from services import webhook_receipts as receipts  # noqa: E402
 
@@ -89,13 +90,25 @@ def inspect_journal(directory: Path, target_limit: int) -> dict:
     minimum = 2 * locks + 3 * sum(states.values())
     if minimum >= inventory.MAX_FILES:
         blockers.append("inventory_file_budget")
+    staging_directory = directory.parent / "overflow_staging"
+    try:
+        staging_view = staging.overview(None, directory=staging_directory)
+    except (OSError, ValueError, TypeError):
+        staging_view = {"unreadable": 1}
+    if staging_view.get("unreadable"):
+        blockers.append("staging_inventory_unavailable")
+    if staging_view.get("staged", 0):
+        blockers.append("drain_staged_before_strategy_change")
+    if sum(staging_view.get(key, 0) for key in ("expired", "contract_changed", "invalid")):
+        blockers.append("review_staging_tombstones")
     if before != _stamp(directory):
         blockers.append("inventory_changed")
     return {
         "ok": not blockers, "target_limit": target_limit, "active": active, "total": total,
         "lock_descriptors": descriptors,
         "journal_scan": {"minimum_units": minimum, "shared_limit": inventory.MAX_FILES},
-        "quarantined": quarantined, "manual_review": manual_review, "locks": locks, "states": states, "blockers": blockers,
+        "quarantined": quarantined, "manual_review": manual_review, "locks": locks, "states": states,
+        "staging": staging_view, "blockers": blockers,
     }
 
 

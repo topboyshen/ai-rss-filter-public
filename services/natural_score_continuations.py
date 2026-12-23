@@ -487,6 +487,41 @@ def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retr
     return outcome
 
 
+def enqueue_pending_result(strategy: str, link: str, payload: dict, frozen_result,
+                           initial_attempts=0, *, retry_at=None) -> str:
+    """Persist an already-paid frozen decision awaiting only its DB write."""
+    try:
+        strategy, link, key = identity(strategy, link)
+        _payload(payload)
+        if payload.get("link", link) != link:
+            raise ContinuationInvalid("payload link does not match journal identity")
+        if type(initial_attempts) is not int or not 0 <= initial_attempts <= MAX_ATTEMPTS:
+            raise ContinuationInvalid("invalid initial attempt counter")
+        _safe_value(frozen_result)
+        now = _now()
+        data = _pending_record(strategy, link, payload, initial_attempts, retry_at=retry_at)
+        data["state"] = "commit_pending"
+        data["frozen_result"] = copy.deepcopy(frozen_result)
+        data["updated_at"] = max(now, data["updated_at"])
+        data["next_attempt_at"] = (
+            data["created_at"] if retry_at is None
+            else max(data["created_at"], _now(retry_at))
+        )
+        data = _validate(data, key=key)
+    except ContinuationInvalid:
+        return "invalid"
+    try:
+        with _admissions() as batch:
+            outcome, _reason = batch.insert_detail(data)
+            return outcome
+    except ContinuationBusy:
+        return "unadmitted"
+    except ContinuationInvalid:
+        return "invalid"
+    except OSError:
+        return "unadmitted"
+
+
 def record_exhaustion(strategy: str, link: str) -> str:
     """Record an exhausted arrival without admitting work for the timer."""
     strategy, link, key = identity(strategy, link)
@@ -763,4 +798,9 @@ def overview(strategy, *, now=None) -> dict:
                 result["due"] += 1
     result["quarantined"] = len(_paths(directory / ".quarantine"))
     result["total"] += result["quarantined"]
+    try:
+        from services import natural_overflow_staging as staging
+        result["staging"] = staging.overview(strategy, now=now)
+    except (OSError, ValueError, TypeError):
+        result["staging"] = {"unreadable": 1}
     return result

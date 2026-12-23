@@ -1,6 +1,7 @@
 import logging
 import math
 import re
+import sqlite3
 import time
 import calendar
 import threading
@@ -2492,7 +2493,8 @@ def _new_feed_stats() -> dict:
         "duration_ms": 0, "score_deferred": 0, "score_terminal_unscored": 0,
         "missing_cached_verdict": 0, "head_entries": 0,
         "rss_overflow_unique_entries": 0, "rss_overflow_duplicate_entries": 0,
-        "rss_overflow_admitted_pending": 0,
+        "rss_overflow_admitted_pending": 0, "rss_overflow_staged": 0,
+        "rss_overflow_errors": 0,
         "source_unrecognized": 0, "source_invalid": 0,
         "source_entries": 0, "usable_entries": 0,
     }
@@ -2599,6 +2601,29 @@ def _admit_feed_overflow(cfg, submissions):
         return states, details
 
 
+def _sqlite_retryable_busy(exc) -> bool:
+    """Only SQLite busy/locked is a transient local write/read deferral."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if type(code) is int and (code & 0xFF) in (5, 6):
+        return True
+    text = str(exc or "").lower()
+    return "database is locked" in text or "database is busy" in text or "sqlite_busy" in text
+
+
+def _stage_failed_overflow(item, prompt, cfg, source, capture, detail):
+    if not capture:
+        return detail
+    staged = natural_scoring.stage_overflow_input(
+        cfg, item, prompt, source, str(cfg.get("_few_shot_context") or ""),
+        detail=detail,
+    )
+    if staged in {"stored", "duplicate"}:
+        return detail
+    return f"staging_{staged}"
+
+
 def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
     """Keep database reads outside the journal's batched admission lock."""
     outcomes, submissions, unresolved, details = {}, {}, [], {}
@@ -2615,9 +2640,16 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
                 details=details,
             )
             unresolved.append((item, state, rejected))
-        except Exception:
-            logger.exception("Overflow entry read failed")
-            outcomes[item["link"]] = (None, "missing_cached_verdict")
+        except Exception as exc:
+            if _sqlite_retryable_busy(exc):
+                logger.warning("[Overflow] entry read busy (%s); deferred", type(exc).__name__)
+                details[item["link"]] = _stage_failed_overflow(
+                    item, prompt, cfg, source, capture, "storage_busy",
+                )
+                outcomes[item["link"]] = (None, "unadmitted")
+            else:
+                logger.exception("Overflow entry read failed")
+                outcomes[item["link"]] = (None, "overflow_error")
 
     admitted, admission_details = (
         _admit_feed_overflow(cfg, submissions) if submissions else ({}, {})
@@ -2631,9 +2663,16 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
                 if reason == "completed":
                     reason = rejected or "missing_cached_verdict"
             outcomes[item["link"]] = (result, reason)
-        except Exception:
-            logger.exception("Overflow verdict recheck failed")
-            outcomes[item["link"]] = (None, "missing_cached_verdict")
+        except Exception as exc:
+            if _sqlite_retryable_busy(exc):
+                logger.warning("[Overflow] verdict recheck busy (%s); deferred", type(exc).__name__)
+                details[item["link"]] = _stage_failed_overflow(
+                    item, prompt, cfg, source, capture, "storage_busy",
+                )
+                outcomes[item["link"]] = (None, "unadmitted")
+            else:
+                logger.exception("Overflow verdict recheck failed")
+                outcomes[item["link"]] = (None, "overflow_error")
     strategy = str(cfg.get("scoring_strategy_version") or "")
     for item in tail:
         result, reason = outcomes[item["link"]]
@@ -2643,7 +2682,13 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
                 strategy, item["link"], source,
                 overflow_reconciliation.reason_code("overflow", detail),
             )
+        elif reason == "overflow_error":
+            continue
         else:
+            if reason == "missing_cached_verdict" and capture:
+                natural_scoring.isolate_tail_missing_verdict(
+                    cfg, item["link"], "unverifiable_verdict",
+                )
             overflow_reconciliation.observe_outcome(strategy, item["link"], reason, feed_url=source)
     if capture:
         for link, (_, reason) in outcomes.items():
@@ -2654,7 +2699,7 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
 
 def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, scores, *, capture):
     """Resolve every tail item after the capped batch, without model calls."""
-    stats.update(rss_overflow_pending=0, rss_overflow_unadmitted=0)
+    stats.update(rss_overflow_pending=0, rss_overflow_unadmitted=0, rss_overflow_errors=0)
     if not tail:
         return
     source = DB.canonical_feed_url(cfg, target_url)
@@ -2665,9 +2710,14 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
             stats["rss_overflow_pending"] += 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
             stats["rss_overflow_admitted_pending"] += int(reason != "unadmitted")
+            if natural_scoring.staged_state(cfg, item["link"]) == "staged":
+                stats["rss_overflow_staged"] += 1
             continue
         stats["total"] += 1
-        if reason in natural_scoring.store.TERMINAL_STATES:
+        if reason == "overflow_error":
+            stats["entry_errors"] += 1
+            stats["rss_overflow_errors"] += 1
+        elif reason in natural_scoring.store.TERMINAL_STATES:
             stats["score_terminal_unscored"] += 1
         else:
             _feed_result_stats(reason, result, stats, passed_entries, scores)

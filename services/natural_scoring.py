@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import feedparser
 
 from db import llm_budget
+from services import natural_overflow_staging as staging
 from services import natural_score_continuations as store
 from services import overflow_reconciliation
 from scoring_provenance import RECOGNIZED_SCORE_PATHS, normalize_score_path
@@ -57,6 +58,10 @@ class _Session:
     awaiting_admission: bool = False
     budget_retry_at: float | None = None
     missing_verdict_reason: str = ""
+    strategy: str = ""
+    link: str = ""
+    payload: dict | None = None
+    frozen_staged: bool = False
 
 
 def _payload(entry, prompt, feed_url, few_shot_context):
@@ -73,6 +78,76 @@ def _payload(entry, prompt, feed_url, few_shot_context):
     return payload
 
 
+def _overflow_payload(entry, prompt, feed_url, few_shot_context):
+    try:
+        return _payload(entry, prompt, feed_url, few_shot_context)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _stage_unadmitted(strategy, link, payload, *, initial_attempts=0, retry_at=None, detail="unknown"):
+    """Preserve one minimal input in the sibling staging store before discard."""
+    if not strategy or not link or not isinstance(payload, dict):
+        return "invalid"
+    reason = str(detail or "unknown")
+    try:
+        return staging.stage(
+            strategy, link, payload, initial_attempts=initial_attempts,
+            retry_at=retry_at, reason=reason,
+        )
+    except (OSError, ValueError, TypeError):
+        return "unavailable"
+
+
+def _detail_with_staging(detail, outcome):
+    base = str(detail or "unknown")
+    if outcome in {"stored", "duplicate"}:
+        return base
+    return f"staging_{outcome}"
+
+
+def _staged_terminal_state(strategy, link):
+    try:
+        record = staging.lookup(strategy, link)
+    except (OSError, ValueError, TypeError):
+        return ""
+    if isinstance(record, dict) and record.get("state") in staging.TERMINAL_STATES:
+        return str(record["state"])
+    return ""
+
+
+def staged_state(cfg, link):
+    """Return the current staging state for one identity, or an empty string."""
+    strategy = str((cfg or {}).get("scoring_strategy_version") or "")
+    try:
+        record = staging.lookup(strategy, str(link or ""))
+    except (OSError, ValueError, TypeError):
+        return ""
+    return str(record.get("state") or "") if isinstance(record, dict) else ""
+
+
+def stage_overflow_input(cfg, entry, prompt, feed_url, few_shot_context, *,
+                         initial_attempts=0, retry_at=None, detail="unknown"):
+    """Stage a feed entry without touching the strict continuation journal."""
+    strategy = str((cfg or {}).get("scoring_strategy_version") or "")
+    link = str(entry.get("link") or "") if isinstance(entry, dict) else str(getattr(entry, "link", "") or "")
+    payload = _overflow_payload(entry, prompt, feed_url, few_shot_context)
+    if payload is None:
+        return "invalid"
+    return _stage_unadmitted(
+        strategy, link, payload, initial_attempts=initial_attempts,
+        retry_at=retry_at, detail=detail,
+    )
+
+
+def remove_staged_input(cfg, link):
+    strategy = str((cfg or {}).get("scoring_strategy_version") or "")
+    try:
+        staging.remove(strategy, str(link or ""))
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def overflow_state(
     entry, prompt, cfg, feed_url, few_shot_context, *, capture, source_rejection="", submissions=None,
     details=None,
@@ -83,12 +158,25 @@ def overflow_state(
     try:
         with store.locked_record(strategy, link) as record:
             if record is not None:
+                if store.is_missing_verdict(record.data):
+                    return MISSING_VERDICT_REASON
                 return record.data["state"]
     except OSError as exc:
         if details is not None:
             details[link] = "storage_busy" if isinstance(exc, store.ContinuationBusy) else "storage_unavailable"
         logger.warning("[NaturalContinuation] overflow journal unavailable")
+        if capture and not source_rejection:
+            payload = _overflow_payload(entry, prompt, feed_url, few_shot_context)
+            outcome = _stage_unadmitted(
+                strategy, link, payload,
+                detail=(details.get(link) if details else "storage_busy") or "storage_busy",
+            )
+            if details is not None and outcome not in {"stored", "duplicate"}:
+                details[link] = _detail_with_staging(details.get(link), outcome)
         return "unadmitted"
+    terminal = _staged_terminal_state(strategy, link)
+    if terminal:
+        return terminal
     if source_rejection:
         return source_rejection
     if not capture:
@@ -120,6 +208,10 @@ def admit_overflow(cfg, submissions, *, initial_attempts=None, details=None):
         if outcome == "stored":
             states[link] = "pending"
             detail = "stored"
+            try:
+                staging.remove(strategy, link)
+            except (OSError, ValueError, TypeError):
+                pass
         elif outcome == "duplicate":
             try:
                 with store.locked_record(strategy, link) as record:
@@ -128,6 +220,10 @@ def admit_overflow(cfg, submissions, *, initial_attempts=None, details=None):
                         detail = f"existing_{record.data['state']}"
                     else:
                         detail = "duplicate_missing"
+                try:
+                    staging.remove(strategy, link)
+                except (OSError, ValueError, TypeError):
+                    pass
             except OSError:
                 detail = "duplicate_read_failed"
                 logger.warning("[NaturalContinuation] overflow duplicate unavailable")
@@ -139,6 +235,13 @@ def admit_overflow(cfg, submissions, *, initial_attempts=None, details=None):
             detail = reason or "storage_unavailable"
         elif outcome == "active":
             detail = "existing_active"
+        if outcome in {"full", "unadmitted"} and isinstance(submissions, dict) and link in submissions:
+            attempts = initial_attempts.get(link, 0) if isinstance(initial_attempts, dict) else (initial_attempts or 0)
+            staged = _stage_unadmitted(
+                strategy, link, submissions[link], initial_attempts=attempts,
+                detail=detail or outcome,
+            )
+            detail = _detail_with_staging(detail or outcome, staged)
         if details is not None:
             details[link] = detail or "unknown"
     return states
@@ -233,6 +336,22 @@ def missing_verdict_error_needed(link, strategy):
         )
     except Exception:
         return True
+
+
+def isolate_tail_missing_verdict(cfg, link, detail=""):
+    """Persist a proven overflow verdict failure without rescoring it."""
+    strategy = str((cfg or {}).get("scoring_strategy_version") or "")
+    link = str(link or "")
+    if not strategy or not link:
+        return False
+    try:
+        _isolate_missing_verdict(None, strategy, link, True, str(detail or ""))
+        return True
+    except ContinuationIsolationFailed as exc:
+        logger.warning("[NaturalContinuation] overflow missing-verdict isolation failed (%s)", exc)
+    except (OSError, ValueError, TypeError):
+        logger.warning("[NaturalContinuation] overflow missing-verdict isolation unavailable")
+    return False
 
 
 def _verified_missing_verdict(record, before):
@@ -373,6 +492,44 @@ def clear_head_deferral():
         pass
 
 
+def _clear_staged_after_success(session, strategy, link, outcome):
+    if (not session.frozen_staged
+            or outcome[1] in {DEFERRED, MISSING_VERDICT_REASON, TERMINAL_UNSCORED}):
+        return
+    try:
+        staging.remove(strategy, link)
+    except (OSError, ValueError, TypeError):
+        pass
+    session.frozen_staged = False
+
+
+def _recover_staged_decision(strategy, link, capture):
+    """Recover a durable frozen decision before starting a new scoring round."""
+    terminal = _staged_terminal_state(strategy, link)
+    if terminal:
+        logger.warning("[NaturalContinuation] staged input terminal (%s); not rescored", terminal)
+        return "terminal"
+    if not capture:
+        return ""
+    staged = staging.lookup(strategy, link)
+    if not (isinstance(staged, dict) and staged.get("state") == "staged"
+            and staged.get("frozen_result") is not None):
+        return ""
+    promoted = store.enqueue_pending_result(
+        strategy, link, staged["payload"], staged["frozen_result"],
+        initial_attempts=staged.get("initial_attempts", 0),
+        retry_at=staged.get("retry_at"),
+    )
+    if promoted in {"stored", "duplicate"}:
+        try:
+            staging.remove(strategy, link)
+        except (OSError, ValueError, TypeError):
+            pass
+        return ""
+    _last_head_deferral.set((strategy, link, f"staging_{promoted}"))
+    return "deferred"
+
+
 def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, capture=False):
     """Run under an existing durable identity, or capture the first deferral.
 
@@ -385,12 +542,17 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
     clear_head_deferral()
     if not strategy or not link:
         return run(entry, prompt, feed_url, few_shot_context)
-    session = _Session()
+    session = _Session(strategy=strategy, link=link)
     token = _active.set(session)
     initial = None
     invoking = False
     attempt_detail = ""
     try:
+        staged_state = _recover_staged_decision(strategy, link, capture)
+        if staged_state == "terminal":
+            return None, TERMINAL_UNSCORED
+        if staged_state == "deferred":
+            return None, DEFERRED
         with store.locked_record(strategy, link) as record:
             session.record = record
             if record is not None and store.is_missing_verdict(record.data):
@@ -401,6 +563,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                 feed_url, few_shot_context = saved["feed_url"], saved.get("few_shot_context", "")
             elif capture:
                 initial = _payload(entry, prompt, feed_url, few_shot_context)
+                session.payload = initial
             invoking = True
             outcome = run(entry, prompt, feed_url, few_shot_context)
             invoking = False
@@ -416,6 +579,7 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
                     return outcome
                 _finish_record(record, outcome, session)
                 return outcome
+            _clear_staged_after_success(session, strategy, link, outcome)
         if outcome[1] == MISSING_VERDICT_REASON:
             _isolate_missing_verdict(
                 None, strategy, link, capture, session.missing_verdict_reason,
@@ -439,12 +603,23 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
             reason = admitted.get("reason", "") if isinstance(admitted, dict) else ""
             if result in {"stored", "duplicate"}:
                 overflow_reconciliation.note_event(strategy, link, "admitted", feed_url=feed_url)
+                try:
+                    staging.remove(strategy, link)
+                except (OSError, ValueError, TypeError):
+                    pass
             else:
                 attempt_detail = {
                     "full": "capacity_full", "invalid": reason or "journal_invalid",
                     "unadmitted": reason or "storage_unavailable",
                     "active": reason or "existing_active",
                 }.get(result, reason or "unknown")
+                staged = _stage_unadmitted(
+                    strategy, link, initial,
+                    initial_attempts=session.initial_attempts if session.scored else 0,
+                    retry_at=session.budget_retry_at, detail=attempt_detail,
+                )
+                if staged not in {"stored", "duplicate"}:
+                    attempt_detail = _detail_with_staging(attempt_detail, staged)
                 _last_head_deferral.set((strategy, link, attempt_detail))
                 logger.warning("[NaturalContinuation] admission=%s; remains deferred", result)
         return outcome
@@ -456,6 +631,15 @@ def run_with_continuation(entry, prompt, cfg, feed_url, few_shot_context, run, c
         if not attempt_detail and session.record is None and not invoking:
             attempt_detail = _lock_failure_detail(strategy, link, exc)
         if attempt_detail:
+            if capture and session.record is None:
+                payload = _overflow_payload(entry, prompt, feed_url, few_shot_context)
+                staged = _stage_unadmitted(
+                    strategy, link, payload,
+                    initial_attempts=session.initial_attempts if session.scored else 0,
+                    retry_at=session.budget_retry_at, detail=attempt_detail,
+                )
+                if staged not in {"stored", "duplicate"}:
+                    attempt_detail = _detail_with_staging(attempt_detail, staged)
             _last_head_deferral.set((strategy, link, attempt_detail))
         # Never include original text, model messages, credentials or the URL.
         logger.warning("[NaturalContinuation] unavailable=%s; remains deferred", type(exc).__name__)
@@ -583,12 +767,30 @@ def note_deferred_attempt(attempt):
 def freeze_write(value):
     """A completed decision survives write failure/restart without more models."""
     session = _active.get()
-    if session is not None and session.record is not None:
+    if session is None:
+        return
+    if session.record is not None:
         data = session.record.data
         if data["state"] in store.TERMINAL_STATES:
             raise ContinuationTerminalUnscored(data["state"])
         data.update(state="commit_pending", frozen_result=value, updated_at=time.time())
         session.record.save(data)
+        return
+    if not session.payload or not session.strategy or not session.link:
+        return
+    attempts = 1 if session.scored else session.initial_attempts
+    try:
+        stored = staging.stage(
+            session.strategy, session.link, session.payload,
+            initial_attempts=attempts, reason="commit_pending",
+            frozen_result=value,
+        )
+    except (OSError, ValueError, TypeError):
+        stored = "unavailable"
+    if stored == "stored":
+        session.frozen_staged = True
+    elif stored != "duplicate":
+        logger.warning("[NaturalContinuation] frozen result staging unavailable (%s)", stored)
 
 
 def pending_write():
@@ -649,6 +851,11 @@ def resume_continuations(cfg, *, run_entry):
     terminal_counts = {}
     terminalized = []
     try:
+        promoted_before = staging.promote(strategy)
+    except (OSError, ValueError, TypeError):
+        promoted_before = {"promoted": 0, "errors": 1}
+        logger.warning("[NaturalContinuation] overflow staging promotion unavailable")
+    try:
         jobs = store.pending(
             strategy, terminal_counts=terminal_counts,
             confirm_committed=_committed_identities, terminalized=terminalized,
@@ -699,6 +906,14 @@ def resume_continuations(cfg, *, run_entry):
         except Exception:
             result["errors"] += 1
             logger.warning("[NaturalContinuation] execution failed; journal retained")
+    try:
+        promoted_after = staging.promote(strategy)
+    except (OSError, ValueError, TypeError):
+        promoted_after = {"promoted": 0, "errors": 1}
+        logger.warning("[NaturalContinuation] overflow staging promotion unavailable")
+    result["staging"] = {
+        "promoted_before": promoted_before, "promoted_after": promoted_after,
+    }
     try:
         result["remaining"] = store.overview(strategy)
     except OSError:

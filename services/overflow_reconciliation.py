@@ -46,6 +46,9 @@ REASONS = frozenset({
     "head_journal_full", "head_invalid_payload", "head_journal_invalid",
     "head_journal_quarantined", "head_storage_busy", "head_storage_unavailable",
     "head_duplicate_read_failed", "head_unknown",
+    "overflow_staging_full", "overflow_staging_unavailable",
+    "overflow_staging_invalid", "head_staging_full",
+    "head_staging_unavailable", "head_staging_invalid",
 })
 _DETAIL_REASONS = {
     "capacity_full": "journal_full", "full": "journal_full", "journal_full": "journal_full",
@@ -57,6 +60,10 @@ _DETAIL_REASONS = {
     "duplicate_read_failed": "duplicate_read_failed",
     "duplicate_missing": "duplicate_read_failed",
     "invalid": "journal_invalid",
+    "staging_full": "staging_full",
+    "staging_unavailable": "staging_unavailable",
+    "staging_invalid": "staging_invalid",
+    "staging_duplicate": "staging_full",
 }
 _OUTCOME_EVENTS = {
     "cache": "reused", "similarity": "reused",
