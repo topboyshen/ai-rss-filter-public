@@ -57,6 +57,7 @@ def read_host_ops_snapshot(path, expected_release, now=None) -> dict:
         ),
         "checked_at": "未记录",
         "checks": [],
+        "metrics": None,
     }
     try:
         payload = read_small_json(Path(path))
@@ -68,11 +69,12 @@ def read_host_ops_snapshot(path, expected_release, now=None) -> dict:
             "completed_at",
             "release_ref",
             "checks",
+            "metrics",
         }:
             return unknown
         if (
             type(payload.get("version")) is not int
-            or payload["version"] != 1
+            or payload["version"] != 2
             or payload.get("producer") != "ai-filter-ops-check"
         ):
             return unknown
@@ -119,6 +121,9 @@ def read_host_ops_snapshot(path, expected_release, now=None) -> dict:
                 {"name": name, "title": title, "status": status, "label": label}
             )
         service = rows[0]
+        metrics = _validated_host_metrics(payload.get("metrics"))
+        if metrics is None:
+            return unknown
         return {
             **_state(
                 service["status"],
@@ -127,9 +132,48 @@ def read_host_ops_snapshot(path, expected_release, now=None) -> dict:
             ),
             "checked_at": _time_label(completed),
             "checks": rows,
+            "metrics": metrics,
         }
     except (OSError, ValueError, TypeError, OverflowError):
         return unknown
+
+
+def _validated_host_metrics(raw) -> dict | None:
+    """Validate optional v2 host metrics; malformed values show as unknown."""
+    if not isinstance(raw, dict) or set(raw) != {"host"}:
+        return None
+    host = raw.get("host")
+    if not isinstance(host, dict):
+        return None
+    required = {
+        "cpu_count", "cpu_usage_pct", "load_1m", "load_5m", "load_15m",
+        "memory_total_bytes", "memory_used_bytes", "memory_available_bytes",
+        "disk_mount", "disk_total_bytes", "disk_used_bytes", "disk_free_bytes",
+        "logged_in_users", "collected_at",
+    }
+    if set(host) != required:
+        return None
+    if not isinstance(host.get("disk_mount"), str) or host["disk_mount"] != "/":
+        return None
+    int_fields = (
+        "cpu_count", "memory_total_bytes", "memory_used_bytes",
+        "memory_available_bytes", "disk_total_bytes", "disk_used_bytes",
+        "disk_free_bytes", "logged_in_users", "collected_at",
+    )
+    for key in int_fields:
+        value = host.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            return None
+    if host.get("cpu_count") in (None, 0) or host.get("collected_at") in (None, 0):
+        return None
+    for key in ("cpu_usage_pct", "load_1m", "load_5m", "load_15m"):
+        value = host.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(float(value)) or value < 0
+        ):
+            return None
+    return {"host": dict(host)}
 
 
 def read_small_json(path: Path) -> dict:

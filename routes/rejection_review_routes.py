@@ -23,7 +23,7 @@ from routes.browser_auth import (
     verify_session_csrf,
 )
 from routes.shared import _cfg
-from services.navigation_origins import news_home_origin
+from services.navigation_origins import news_home_origin, reading_url
 from services.rejection_review import (
     REJECTIONS_PATH,
     decided_text,
@@ -92,6 +92,7 @@ def rejection_review_page():
             view=view,
             csrf_token=auth.csrf_token,
             news_home_origin=news_home_origin(),
+            reading_url=reading_url(),
         ),
         status=200 if snapshot["available"] else 503,
         mimetype="text/html",

@@ -6,14 +6,16 @@ import { changeBlockLabel } from "@/lib/status"
 import { formatMonthDay, formatReportDate, formatShortDateTime } from "@/lib/format"
 import { rememberFocus } from "@/composables/routeMemory"
 import { useHomeFeed } from "@/composables/homeFeed"
-import { MOCK_MODE } from "@/lib/config"
-import { externalEventDetailUrl } from "@/lib/events"
+import { eventDetailRoute } from "@/lib/events"
 
 const props = defineProps<{ module: HomeModule<EventChangesData> }>()
 
 const feed = useHomeFeed()
 const data = computed(() => props.module.data)
 const items = computed(() => (data.value ? [...data.value.highlights, ...data.value.corrections] : []))
+const eventLinks = computed(() =>
+  new Map(items.value.map((item) => [item, eventDetailRoute(item.event_id, "overview")])),
+)
 const stateLabel = computed(() => {
   if (!data.value || data.value.data_state === "ok") return ""
   return data.value.data_state_label || "证据不足：当前数据状态未知，不代表没有发生事件。"
@@ -83,20 +85,12 @@ function retry(): void {
             <span class="whitespace-nowrap text-[13px] font-semibold leading-[1.9] text-accent">{{ changeBlockLabel(item) }}</span>
             <div class="min-w-0">
               <RouterLink
-                v-if="MOCK_MODE && item.event_id"
+                v-if="eventLinks.get(item)"
                 :id="`change-link-${item.event_id}`"
-                :to="{ path: '/events', query: { id: item.event_id, tab: 'overview' } }"
+                :to="eventLinks.get(item)!"
                 class="link touch-target text-[15px] font-medium"
                 @click="rememberFocus(`change-link-${item.event_id}`)"
               >{{ item.title }}</RouterLink>
-              <a
-                v-else-if="externalEventDetailUrl(item.event_id)"
-                :id="`change-link-${item.event_id}`"
-                :href="externalEventDetailUrl(item.event_id) ?? undefined"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="link touch-target text-[15px] font-medium"
-              >{{ item.title }} ↗</a>
               <span v-else class="text-[15px] font-medium">{{ item.title }}</span>
               <p v-if="item.background_note" class="mt-1 text-[13px] text-muted" data-testid="change-background">{{ item.background_note }}</p>
               <p class="mt-1 text-sm text-muted">{{ item.change }}</p>

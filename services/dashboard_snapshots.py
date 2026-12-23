@@ -99,6 +99,7 @@ class _RenderedCard:
     strategy_version: str | None = None
     mapping_version: str | None = None
     home_source: dict[str, Any] | None = None
+    public_quality: dict[str, Any] | None = None
 
 
 @dataclass
@@ -472,6 +473,14 @@ def _new_invalidation_marker(token: str) -> bytes:
     ).encode("utf-8")
 
 
+def _public_quality_directory(db_path: str | os.PathLike[str] | None = None) -> Path | None:
+    try:
+        from services import public_quality
+        return public_quality.public_quality_dir(db_path=db_path)
+    except Exception:
+        return None
+
+
 @contextmanager
 def model_quality_feedback_invalidation(
     *,
@@ -492,6 +501,22 @@ def model_quality_feedback_invalidation(
         token = secrets.token_hex(32)
         marker = _new_invalidation_marker(token)
         _atomic_write_control_file(directory, marker)
+        public_quality = None
+        public_directory = None
+        public_previous = None
+        try:
+            from services import public_quality as _public_quality
+            public_directory = _public_quality.public_quality_dir(db_path=db_path)
+            if public_directory.exists():
+                public_quality = _public_quality
+                public_previous = public_quality.read_invalidation_marker(public_directory)
+                public_quality.write_invalidation_marker(public_directory, marker)
+        except Exception:
+            if previous is None:
+                _remove_invalidation_unlocked(directory)
+            else:
+                _atomic_write_control_file(directory, previous)
+            raise
         receipt = ModelQualityFeedbackInvalidation(token=token)
         try:
             yield receipt
@@ -507,6 +532,17 @@ def model_quality_feedback_invalidation(
                     _remove_invalidation_unlocked(directory)
                 else:
                     _atomic_write_control_file(directory, previous)
+                if public_quality is not None and public_directory is not None:
+                    try:
+                        if public_previous is None:
+                            public_quality.remove_invalidation_marker(public_directory)
+                        else:
+                            public_quality.write_invalidation_marker(public_directory, public_previous)
+                    except Exception:
+                        logger.error(
+                            "Public quality invalidation mirror restore failed; "
+                            "retaining fail-closed state"
+                        )
 
 
 def _capture_model_quality_invalidation(
@@ -864,11 +900,19 @@ def _render_model_quality_card() -> _RenderedCard:
     view["_processing_overview"] = collect_processing_overview(strategy_version)
     view["_include_full_research"] = True
     html = model_quality_card.render_research(view, mapping, compact=True)
+    try:
+        from services.public_quality import build_public_quality_payload
+        public_payload = build_public_quality_payload(
+            result, mapping, view["_processing_overview"]
+        )
+    except Exception as exc:
+        raise DashboardSnapshotBuildError("model-quality public projection failed") from exc
     return _RenderedCard(
         html=_validated_html(html),
         generated_at=_utc_now(),
         strategy_version=strategy_version,
         mapping_version=mapping_version,
+        public_quality=public_payload,
     )
 
 
@@ -885,6 +929,12 @@ def _render_card(card: str) -> _RenderedCard:
                 from services.briefing import render_default_briefing_card_with_home
 
                 html, home_source = render_default_briefing_card_with_home()
+                try:
+                    from services.market_quotes import latest_public_market_quotes
+
+                    home_source["market_quotes"] = latest_public_market_quotes()
+                except Exception:
+                    home_source["market_quotes"] = None
             else:
                 from services.briefing import render_default_briefing_card
 
@@ -920,10 +970,11 @@ def _render_card(card: str) -> _RenderedCard:
 
 
 def _home_projection_skew(module: str, envelope: dict[str, Any], snapshot_dir, db_path) -> int | None:
-    from services.home_snapshots import read_home_module_snapshot
+    from services.home_snapshots import home_snapshot_directory, read_home_module_snapshot
 
+    home_dir = home_snapshot_directory(snapshot_dir, db_path=db_path)
     existing = read_home_module_snapshot(
-        module, snapshot_dir=snapshot_dir, db_path=db_path,
+        module, snapshot_dir=home_dir, db_path=db_path,
         expected_release_version=envelope["release_version"],
     )
     if existing is None:
@@ -943,10 +994,13 @@ def _publish_home_projection(
     db_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     from services.home_projection import CARD_HOME_MODULES, project_home_module
-    from services.home_snapshots import home_projections_enabled, write_home_module_snapshot
+    from services.home_snapshots import (
+        home_projections_enabled, home_snapshot_directory, write_home_module_snapshot,
+    )
 
     if not home_projections_enabled():
         return {}
+    home_dir = home_snapshot_directory(snapshot_dir, db_path=db_path)
     module = CARD_HOME_MODULES.get(card)
     if module is None:
         return {}
@@ -964,7 +1018,7 @@ def _publish_home_projection(
             published_at=envelope["published_at"],
             release_version=envelope["release_version"],
             snapshot_html_sha256=envelope["html_sha256"],
-            snapshot_dir=snapshot_dir, db_path=db_path,
+            snapshot_dir=home_dir, db_path=db_path,
         )
     except Exception as exc:
         report["status"] = "failed"
@@ -975,7 +1029,7 @@ def _publish_home_projection(
             if getattr(exc, "replaced", False) is True
             else "previous_preserved"
         )
-        report["skew_seconds"] = _home_projection_skew(module, envelope, snapshot_dir, db_path)
+        report["skew_seconds"] = _home_projection_skew(module, envelope, home_dir, db_path)
         logger.error(
             "Home projection publication failed for card=%s error_type=%s "
             "artifact_state=%s phase=%s retained_skew_seconds=%s",
@@ -1106,8 +1160,24 @@ def _build_one_dashboard_snapshot(
             snapshot_dir=snapshot_dir,
             db_path=db_path,
         )
+        public_directory = None
+        public_quality = None
+        if isinstance(rendered.public_quality, dict):
+            from services import public_quality
+            public_directory = public_quality.public_quality_dir(db_path=db_path)
+            public_quality.write_public_quality_snapshot(
+                rendered.public_quality,
+                strategy_version=computed_contract[0],
+                mapping_version=computed_contract[1],
+                generated_at=rendered.generated_at,
+                published_at=published["published_at"],
+                directory=public_directory,
+                db_path=db_path,
+            )
         if invalidation_before is not None:
             _remove_invalidation_unlocked(snapshot_directory)
+        if public_directory is not None and public_directory.exists():
+            public_quality.remove_invalidation_marker(public_directory)
         return published
 
 

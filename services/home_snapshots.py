@@ -70,6 +70,33 @@ class HomeSnapshotPublishError(HomeSnapshotError):
         self.replaced = replaced
 
 
+HOME_SNAPSHOT_DIR_ENV = "AI_FILTER_HOME_SNAPSHOT_DIR"
+
+
+def home_snapshot_directory(
+    snapshot_dir: str | os.PathLike[str] | None = None,
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+) -> Any:
+    """Resolve the directory for published home JSON artifacts.
+
+    An explicit opt-in environment override keeps main-worker native output
+    separate from the existing HTML snapshot directory while leaving the
+    standalone publisher and legacy deployments on their configured path.
+    """
+    configured = str(os.environ.get(HOME_SNAPSHOT_DIR_ENV, "") or "").strip()
+    if configured:
+        path = Path(configured)
+        if not path.is_absolute():
+            raise HomeSnapshotSecurityError(
+                f"{HOME_SNAPSHOT_DIR_ENV} must be absolute"
+            )
+        if any(character in configured for character in "\r\n\x00,"):
+            raise HomeSnapshotSecurityError(f"{HOME_SNAPSHOT_DIR_ENV} is invalid")
+        return path
+    return snapshots_store._snapshot_directory(snapshot_dir, db_path=db_path)
+
+
 def home_projections_enabled() -> bool:
     """Independent switch for the new public JSON projection, default off."""
     value = os.environ.get("AI_FILTER_HOME_PROJECTION", "0")
@@ -213,7 +240,7 @@ def write_home_module_snapshot(
     encoded = canonical_home_json(envelope)
     if not encoded or len(encoded) > snapshots_store.MAX_SNAPSHOT_BYTES:
         raise HomeSnapshotValidationError("serialized home artifact is too large")
-    directory = snapshots_store._snapshot_directory(snapshot_dir, db_path=db_path)
+    directory = home_snapshot_directory(snapshot_dir, db_path=db_path)
     snapshots_store._ensure_directory(directory)
     target = _artifact_path(module, directory)
     _validate_existing_target(target)
@@ -232,7 +259,7 @@ def read_home_module_snapshot(
     try:
         if module not in _ARTIFACT_FILES:
             return None
-        directory = snapshots_store._snapshot_directory(snapshot_dir, db_path=db_path)
+        directory = home_snapshot_directory(snapshot_dir, db_path=db_path)
         snapshots_store._validate_directory(directory)
         raw = snapshots_store._read_bounded_file(_artifact_path(module, directory))
         try:

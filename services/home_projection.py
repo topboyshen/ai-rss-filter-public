@@ -277,59 +277,88 @@ def _project_briefing_article(article: object) -> dict[str, Any]:
     }
 
 
-def _project_market_background(context: object) -> list[dict[str, Any]] | None:
+def _project_market_background(context: object, market_quotes: object = None) -> list[dict[str, Any]] | None:
     from services import quant_market_context as qmc
 
-    if not isinstance(context, dict) or context.get("available") is not True:
-        return None
-    comparison = (
-        context.get("comparison")
-        if isinstance(context.get("comparison"), dict)
-        else qmc._build_comparison({}, context)
-    )
-    market = context.get("market") if isinstance(context.get("market"), dict) else {}
-    risk = context.get("risk") if isinstance(context.get("risk"), dict) else {}
-    breadth = market.get("breadth") if isinstance(market.get("breadth"), dict) else {}
-    limit_up = qmc._number_label(breadth.get("limit_up"), 0)
-    limit_down = qmc._number_label(breadth.get("limit_down"), 0)
-    market_line = qmc._market_slice_label(context)
-    if limit_up or limit_down:
-        market_line += f"：收盘涨停 {limit_up or '—'} / 跌停 {limit_down or '—'}"
-    macro = qmc.quant_macro_evidence(risk)
-    state_label = "只读 · 部分降级" if context.get("status") == "degraded" else "只读"
-    relation_label = qmc._short_text(comparison.get("relation_label"), 48) or "双轴独立观察"
-    ai_label = qmc._short_text(comparison.get("ai_label"), 32) or "中性"
-    quant_bias = {"bullish": "偏多", "bearish": "偏空", "mixed": "多空混合", "neutral": "未确认"}.get(
-        qmc._short_text(comparison.get("swing_bias"), 32), "未确认"
-    )
-    risk_age = qmc._age_label(risk.get("age_seconds"), unavailable="观测时间未知")
-    cache_age = qmc._age_label(context.get("age_seconds"), unavailable="无新鲜快照")
-    items = [
-        {
-            "label": "方向关系",
-            "value": relation_label,
-            "note": f"AI题材{ai_label} · Quant技术{quant_bias}（非当日涨跌判断）",
-        },
-        {
-            "label": "风险约束",
-            "value": qmc._risk_axis_summary(comparison),
-            "note": f"风险等级：{qmc._risk_label(context)}",
-        },
-        {"label": "运行证据", "value": qmc._swing_label(context)},
-        {"label": "历史有效性", "value": qmc._effectiveness_label(context)},
-        {"label": "A股收盘切片", "value": market_line},
-        {
-            "label": "宏观指标",
-            "value": " · ".join(macro) if macro else "暂不可用",
-            "note": f"风控观测 {risk_age}",
-        },
-        {
-            "label": "快照与质量",
-            "value": f"同步 {cache_age} · 数据质量：{qmc._quality_label(context)}",
-            "note": f"{state_label}；A股为收盘切片，海外风险为独立风控轴；仅作旁证，不参与 AI 筛选、评分或交易决策",
-        },
-    ]
-    return items
+    items: list[dict[str, Any]] = []
+    if isinstance(context, dict) and context.get("available") is True:
+        comparison = (
+            context.get("comparison")
+            if isinstance(context.get("comparison"), dict)
+            else qmc._build_comparison({}, context)
+        )
+        market = context.get("market") if isinstance(context.get("market"), dict) else {}
+        risk = context.get("risk") if isinstance(context.get("risk"), dict) else {}
+        breadth = market.get("breadth") if isinstance(market.get("breadth"), dict) else {}
+        limit_up = qmc._number_label(breadth.get("limit_up"), 0)
+        limit_down = qmc._number_label(breadth.get("limit_down"), 0)
+        market_line = qmc._market_slice_label(context)
+        if limit_up or limit_down:
+            market_line += f"：收盘涨停 {limit_up or '—'} / 跌停 {limit_down or '—'}"
+        macro = qmc.quant_macro_evidence(risk)
+        state_label = "只读 · 部分降级" if context.get("status") == "degraded" else "只读"
+        relation_label = qmc._short_text(comparison.get("relation_label"), 48) or "双轴独立观察"
+        ai_label = qmc._short_text(comparison.get("ai_label"), 32) or "中性"
+        quant_bias = {"bullish": "偏多", "bearish": "偏空", "mixed": "多空混合", "neutral": "未确认"}.get(
+            qmc._short_text(comparison.get("swing_bias"), 32), "未确认"
+        )
+        risk_age = qmc._age_label(risk.get("age_seconds"), unavailable="观测时间未知")
+        cache_age = qmc._age_label(context.get("age_seconds"), unavailable="无新鲜快照")
+        items.extend([
+            {
+                "label": "方向关系",
+                "value": relation_label,
+                "note": f"AI题材{ai_label} · Quant技术{quant_bias}（非当日涨跌判断）",
+            },
+            {
+                "label": "风险约束",
+                "value": qmc._risk_axis_summary(comparison),
+                "note": f"风险等级：{qmc._risk_label(context)}",
+            },
+            {"label": "运行证据", "value": qmc._swing_label(context)},
+            {"label": "历史有效性", "value": qmc._effectiveness_label(context)},
+            {"label": "A股收盘切片", "value": market_line},
+            {
+                "label": "宏观指标",
+                "value": " · ".join(macro) if macro else "暂不可用",
+                "note": f"风控观测 {risk_age}",
+            },
+            {
+                "label": "快照与质量",
+                "value": f"同步 {cache_age} · 数据质量：{qmc._quality_label(context)}",
+                "note": f"{state_label}；A股为收盘切片，海外风险为独立风控轴；仅作旁证，不参与 AI 筛选、评分或交易决策",
+            },
+        ])
+    if isinstance(market_quotes, list):
+        for raw in market_quotes[:8]:
+            if not isinstance(raw, dict):
+                continue
+            label = raw.get("label")
+            if not isinstance(label, str) or not label.strip():
+                continue
+            value = raw.get("value")
+            change_pct = raw.get("change_pct")
+            direction = raw.get("direction")
+            note = raw.get("note")
+            if value is not None and not isinstance(value, str):
+                value = None
+            if change_pct is not None and (
+                isinstance(change_pct, bool) or not isinstance(change_pct, (int, float))
+                or not math.isfinite(float(change_pct))
+            ):
+                change_pct = None
+            if direction not in {"up", "down", "flat", None}:
+                direction = None
+            if note is not None and not isinstance(note, str):
+                note = None
+            items.append({
+                "label": label.strip()[:80],
+                "value": None if value is None else value.strip()[:80],
+                "change_pct": change_pct,
+                "direction": direction,
+                "note": None if note is None else note.strip()[:240],
+            })
+    return items or None
 
 
 def _project_briefing_data(source: dict[str, Any]) -> dict[str, Any]:
@@ -374,7 +403,9 @@ def _project_briefing_data(source: dict[str, Any]) -> dict[str, Any]:
             "articles": [_project_briefing_article(item) for item in raw_articles[:3]],
         })
     data: dict[str, Any] = {"period_hours": period_hours, "themes": themes}
-    market_background = _project_market_background(result.get("quant_context"))
+    market_background = _project_market_background(
+        result.get("quant_context"), source.get("market_quotes")
+    )
     if market_background is not None:
         data["market_background"] = market_background
     return data
