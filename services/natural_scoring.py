@@ -774,6 +774,10 @@ def resume_continuations(cfg, *, run_entry):
             result["errors"] += 1
             logger.warning("[NaturalContinuation] execution failed; journal retained")
     try:
+        store.compact_journal()
+    except (OSError, ValueError):
+        logger.warning("[NaturalContinuation] drained journal compaction unavailable")
+    try:
         result["remaining"] = store.overview(strategy)
     except OSError:
         result["errors"] += 1

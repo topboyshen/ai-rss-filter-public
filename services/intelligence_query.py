@@ -298,8 +298,39 @@ def _normalize_theme_terms(theme_terms: Iterable[str] | None) -> list[str]:
     return terms
 
 
+def _source_blacklist_clause(
+    conn, cfg: dict, source_urls: list[str], params: list,
+) -> str:
+    if not source_urls:
+        return ""
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='article_terminal_decisions'"
+    ).fetchone()
+    if table is None:
+        return ""
+    placeholders = ",".join("?" for _ in source_urls)
+    clause = (
+        "NOT EXISTS (SELECT 1 FROM article_terminal_decisions AS terminal "
+        "WHERE terminal.link = news_cache.link "
+        "AND terminal.terminal_reason = 'blacklist' "
+        f"AND terminal.feed_url IN ({placeholders})"
+    )
+    params.extend(source_urls)
+    version = str((cfg or {}).get("scoring_strategy_version") or "")
+    if version:
+        if ":" in version:
+            clause += " AND terminal.strategy_version LIKE ?"
+            params.append(f"{version.split(':', 1)[0]}:%")
+        else:
+            clause += " AND terminal.strategy_version = ?"
+            params.append(version)
+    return clause + ")"
+
+
 def _read_candidates(
     cfg: dict, where: list[str], params: list, order: str, sql_limit: int,
+    *, source_urls: list[str] | None = None,
 ) -> list[IntelligenceItem]:
     """Read items and resolve any merged event identities on the same connection."""
     strategy_params: list = []
@@ -330,6 +361,11 @@ def _read_candidates(
             )
             public_params.extend(_PUBLIC_INTELLIGENCE_SCORE_PATHS)
         public_where.append(relevant_article_clause(conn))
+        blacklist_clause = _source_blacklist_clause(
+            conn, cfg, source_urls or [], public_params,
+        )
+        if blacklist_clause:
+            public_where.append(blacklist_clause)
         public_params.extend(strategy_params)
         public_params.append(sql_limit)
         sql = (
@@ -432,7 +468,13 @@ def query_intelligence_items(
         where.append("score >= ?")
         params.append(feed_threshold)
     sql_limit = limit if view == "feed_preview" else max(limit * candidate_multiplier, limit)
-    items = _read_candidates(cfg, where, params, order, sql_limit)
+    source_urls = (
+        _unique_urls([*feed_urls, canonical_feed_url(cfg, feed_url)])
+        if feed_url else []
+    )
+    items = _read_candidates(
+        cfg, where, params, order, sql_limit, source_urls=source_urls,
+    )
     if view == "feed_preview":
         return items[:limit]
 

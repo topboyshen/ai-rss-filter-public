@@ -368,12 +368,14 @@ def _strategy_code_fingerprint() -> str:
     # existing sources; match the exact audited full digests only. The second
     # digest is the R1 revision adding durable terminal decisions/observations,
     # per-link proof audit and pause-aware continuation isolation with identical
-    # existing-source scoring semantics; the last digest preserves legacy
-    # ledger/mock compatibility and ordinary-source metadata fallback.
+    # existing-source scoring semantics; later digests preserve legacy
+    # ledger/mock compatibility, ordinary-source metadata fallback and
+    # R2-Lite source-bound pause / drained-journal/read-side compatibility.
     if digest in {
         "b7da148077c1d06613f16b0ee1d83ebb929d283782f7c3d06b45b23c30609681",
         "d5f79f5ff865030f0293730859568e3fc4e78ce3c3de76a66b288c03619203c8",
         "3bfb07eab49beb40a727b3e4a1faa2064e52ea494be4e61a07b807ea7d841bdf",
+        "b69af3316a7960b065c01f45f6e985d73ce10d6ed4373586048fbf40bd962637",
     }:
         return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict

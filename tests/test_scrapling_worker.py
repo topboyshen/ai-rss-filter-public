@@ -1644,3 +1644,143 @@ def test_r1_fixed_template_policy_fields_are_locked():
     disabled = deepcopy(cfg)
     disabled["feeds"][-2]["enabled"] = False
     config_module._validate_config_shape(disabled)
+
+
+def test_r2_lite_drained_journal_is_legacy_reader_compatible(harness, monkeypatch):
+    import time as time_module
+    from scripts import check_continuation_cutover as cutover
+    from scripts import independent_drain_inventory as inventory
+
+    h = harness
+    cfg = h.cfg
+    journal = continuation_store.journal_directory()
+    journal.mkdir(mode=0o700, parents=True, exist_ok=True)
+    journal.chmod(0o700)
+    safe_feed = cfg["feeds"][0]
+    assert _run_worker(h)[1:] == (None, None)
+    link = "https://www.safe.gov.cn/test/drain-r2.html"
+    clock = [int(time_module.time())]
+    for module in (continuation_store, natural_scoring):
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def defer(_cfg):
+        raise processor.ScoringTransportRetryable(link, 1)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(natural_scoring, "before_score", defer)
+        stats, error, incomplete = _run_worker(
+            h, [("drain-r2", "排空续评文章")],
+        )
+        assert error is None and incomplete and stats["score_deferred"] == 1
+    safe_feed["enabled"] = False
+    assert refresh.run_continuations_batch(cfg)["attempted"] == 0
+    safe_feed["enabled"] = True
+    clock[0] += 180
+    resumed = refresh.run_continuations_batch(cfg)
+    assert resumed["completed"] == 1
+    assert h.calls["score"] == 1 and database.get_cached_entry(link)
+    assert continuation_store.overview(cfg["scoring_strategy_version"])["active"] == 0
+
+    key = continuation_store.identity(cfg["scoring_strategy_version"], link)[2]
+    assert (journal / f"{key}.json").exists()
+    assert not (journal / continuation_store.ISOLATED_DIRECTORY).exists()
+    assert not (journal / continuation_store.PAUSE_DIRECTORY).exists()
+    entries = {path.name for path in journal.iterdir()}
+    assert entries <= {f"{key}.json", ".lock", ".locks", ".quarantine"}
+    checked = cutover.inspect_journal(journal, continuation_store.MAX_RECORDS)
+    assert checked["ok"] is True and checked["states"]["completed"] == 1
+    reader = inventory.Reader(5)
+    states, locks = inventory._journal(reader, journal)
+    assert states["completed"] == 1 and states["pending"] == 0 and locks == []
+    reader.verify_unchanged()
+
+
+def test_r2_lite_pausing_safe_source_does_not_pause_same_link_ordinary(harness, monkeypatch):
+    import time as time_module
+
+    h = harness
+    cfg = h.cfg
+    assert _run_worker(h)[1:] == (None, None)
+    link = "https://www.safe.gov.cn/test/same-r2.html"
+    title = "跨源同链接暂停验证"
+    clock = [int(time_module.time())]
+    for module in (continuation_store, natural_scoring):
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def defer(_cfg):
+        raise processor.ScoringTransportRetryable(link, 1)
+
+    h.calls["control"] = _control_rss(link=link, title=title)
+    with monkeypatch.context() as scope:
+        scope.setattr(natural_scoring, "before_score", defer)
+        assert _run_worker(h, index=2)[0]["score_deferred"] == 1
+        h.pages["safe-data"] = _safe_page([("same-r2", "2026-12-22", title)])
+        stats, error, _ = refresh._refresh_one_feed(
+            cfg["feeds"][0], cfg, cfg["feeds"][0]["name"],
+        )
+        assert error is None and stats["score_deferred"] == 1
+    clock[0] += 180
+    cfg["feeds"][0]["enabled"] = False
+    first = refresh.run_continuations_batch(cfg)
+    assert first["completed"] == 1 and database.get_cached_entry(link)
+    assert database.get_publication_metadata_for_source(link, CONTROL_FEED)
+    assert h.calls["score"] == 1
+    notices = len(h.calls["notify"])
+    cfg["feeds"][0]["enabled"] = True
+    clock[0] += 180
+    refresh.run_continuations_batch(cfg)
+    assert h.calls["score"] == 1
+    assert len(h.calls["notify"]) == notices
+    assert not (continuation_store.journal_directory()
+                / continuation_store.PAUSE_DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["tail-low", "cache-expired"])
+def test_r2_lite_delivery_only_tail_preserves_or_rebuilds_window(harness, monkeypatch, expired):
+    import time as time_module
+    from utils import helpers
+
+    h = harness
+    h.cfg["output"]["max_items"] = 10
+    h.cfg["cache_ttl"] = 1800
+    assert _run_worker(h)[1:] == (None, None)
+    rows = [(f"w{i:02d}", f"窗口文章{i:02d}") for i in range(1, 11)]
+    expected = [f"https://www.safe.gov.cn/test/{key}.html" for key, _ in rows]
+    assert _run_worker(h, rows)[0]["passed"] == 8
+    assert sorted(e.link for e in _links(client_get("/filter", {"url": SAFE}))) == expected[:8]
+    if expired:
+        later = time_module.time() + 1801
+        monkeypatch.setattr(helpers, "time", SimpleNamespace(time=lambda: later))
+        assert helpers.get_cached(helpers.strategy_cache_key(SAFE, h.cfg), 1800) is None
+    else:
+        h.calls["score_value"] = 3.0
+    stats, error, gap = _run_worker(h)
+    assert error is None and gap is None and len(h.calls["fetch"]) == 2
+    assert stats["passed"] == (2 if expired else 0)
+    actual = sorted(e.link for e in _links(client_get("/filter", {"url": SAFE})))
+    assert actual == (expected if expired else expected[:8])
+
+
+def test_r2_lite_blacklist_is_source_specific_on_read_paths(harness):
+    from email.utils import formatdate
+
+    h = harness
+    h.cfg["_blacklist_re"] = re.compile("风险提示")
+    link = "https://www.safe.gov.cn/test/deny-r2.html"
+    h.calls["control"] = _control_rss(link=link, title="普通来源标题").replace(
+        b"Tue, 22 Dec 2026 00:00:00 +0800", formatdate(usegmt=True).encode(),
+    )
+    assert _run_worker(h, index=2)[1:] == (None, None)
+    assert _run_worker(h)[1:] == (None, None)
+    stats, error, gap = _run_worker(h, [("deny-r2", "外汇局风险提示")])
+    assert error is None and gap is None
+    assert stats["blacklist_hits"] == 1 and not stats["passed"]
+    assert _links(client_get("/filter", {"url": SAFE})) == []
+    assert _run_worker(h)[1:] == (None, None)
+    control = _links(client_get("/feed/rss", {"url": CONTROL_FEED}))
+    assert [entry.link for entry in control] == [link]
+    for path in ("/filter", "/cached_feed", "/feed/rss", "/filter/multi"):
+        params = {"urls": SAFE} if path == "/filter/multi" else {"url": SAFE}
+        response = client_get(path, params)
+        assert response.status_code == 200, (path, response.status_code)
+        assert link not in [entry.link for entry in _links(response)], path

@@ -83,13 +83,19 @@ def _record_directory_for_link(strategy: str, link: str) -> Path:
     return root
 
 
-def _pause_path(strategy: str, link: str) -> Path:
-    _strategy, _link, key = identity(strategy, link)
-    return journal_directory() / PAUSE_DIRECTORY / f"{key}.json"
+def _pause_path(strategy: str, link: str, feed_url: str = "") -> Path:
+    _strategy, _link, _key = identity(strategy, link)
+    source = str(feed_url or "").strip()
+    pause_key = hashlib.sha256(
+        f"{_link}\0{_strategy}\0{source}".encode()
+    ).hexdigest()
+    return journal_directory() / PAUSE_DIRECTORY / f"{pause_key}.json"
 
 
-def _read_pause(strategy: str, link: str) -> tuple[float, float | None]:
-    path = _pause_path(strategy, link)
+def _read_pause(
+    strategy: str, link: str, feed_url: str = "",
+) -> tuple[float, float | None]:
+    path = _pause_path(strategy, link, feed_url)
     if not os.path.lexists(path):
         return 0.0, None
     if path.is_symlink():
@@ -109,8 +115,11 @@ def _read_pause(strategy: str, link: str) -> tuple[float, float | None]:
         raise ContinuationInvalid("pause state invalid") from exc
 
 
-def _write_pause(strategy: str, link: str, accumulated: float, paused_at, now: float) -> None:
-    path = _pause_path(strategy, link)
+def _write_pause(
+    strategy: str, link: str, feed_url: str, accumulated: float,
+    paused_at, now: float,
+) -> None:
+    path = _pause_path(strategy, link, feed_url)
     directory = path.parent
     _private_directory(directory)
     raw = _encoded({
@@ -135,23 +144,33 @@ def _write_pause(strategy: str, link: str, accumulated: float, paused_at, now: f
             os.unlink(name)
 
 
-def mark_paused(strategy: str, link: str, now: float | None = None) -> None:
+def mark_paused(
+    strategy: str, link: str, now: float | None = None, *, feed_url: str = "",
+) -> None:
     now = _now(now)
-    accumulated, paused_at = _read_pause(strategy, link)
+    accumulated, paused_at = _read_pause(strategy, link, feed_url)
     if paused_at is None:
-        _write_pause(strategy, link, accumulated, now, now)
+        _write_pause(strategy, link, feed_url, accumulated, now, now)
 
 
-def release_pause(strategy: str, link: str, now: float | None = None) -> None:
+def release_pause(
+    strategy: str, link: str, now: float | None = None, *, feed_url: str = "",
+) -> None:
     now = _now(now)
-    accumulated, paused_at = _read_pause(strategy, link)
+    accumulated, paused_at = _read_pause(strategy, link, feed_url)
     if paused_at is None:
         return
-    _write_pause(strategy, link, accumulated + max(0.0, now - paused_at), None, now)
+    _write_pause(
+        strategy, link, feed_url,
+        accumulated + max(0.0, now - paused_at), None, now,
+    )
 
 
 def _pause_status(data: dict, now: float) -> tuple[float, float | None]:
-    return _read_pause(str(data.get("strategy_version") or ""), str(data.get("link") or ""))
+    feed_url = str((data.get("payload") or {}).get("feed_url") or "")
+    return _read_pause(
+        str(data.get("strategy_version") or ""), str(data.get("link") or ""), feed_url,
+    )
 
 
 def effective_age(data: dict, now: float) -> float:
@@ -176,16 +195,24 @@ def sync_pause_state(strategy: str, enabled_urls, disabled_urls, *, now=None) ->
                 continue
             feed_url = str((data.get("payload") or {}).get("feed_url") or "")
             if feed_url in disabled:
-                mark_paused(data["strategy_version"], data["link"], now)
+                mark_paused(data["strategy_version"], data["link"], now, feed_url=feed_url)
             elif feed_url in enabled:
-                release_pause(data["strategy_version"], data["link"], now)
+                release_pause(data["strategy_version"], data["link"], now, feed_url=feed_url)
 
 
-def _remove_pause(strategy: str, link: str) -> None:
-    path = _pause_path(strategy, link)
+def _remove_pause(strategy: str, link: str, feed_url: str = "") -> None:
+    path = _pause_path(strategy, link, feed_url)
+    directory = path.parent
     try:
         if os.path.lexists(path) and not path.is_symlink():
             path.unlink()
+            _sync_directory(directory)
+    except OSError:
+        pass
+    try:
+        if (directory.is_dir() and not directory.is_symlink()
+                and not any(directory.iterdir())):
+            directory.rmdir()
     except OSError:
         pass
 
@@ -477,9 +504,14 @@ class Record:
             raise ContinuationInvalid("frozen input cannot be replaced")
         if _now(updated.get("updated_at")) < self._data["updated_at"]:
             raise ContinuationInvalid("journal update time cannot go backwards")
+        feed_url = str((self._data.get("payload") or {}).get("feed_url") or "")
         _validate(updated, key=self.path.stem)
         _write(self.path, updated)
         self._data = updated
+        if updated.get("state") in TERMINAL_STATES:
+            _remove_pause(
+                updated["strategy_version"], updated["link"], feed_url,
+            )
 
 
 @contextmanager
@@ -822,6 +854,89 @@ def _retire_committed(candidates, confirm_committed, now):
                 _retire(path, now, confirmed=identity)
             except (FileNotFoundError, ContinuationBusy):
                 continue
+
+
+def compact_journal() -> int:
+    """Move drained tombstones to the legacy root and remove empty side dirs.
+
+    Active Scrapling work stays isolated. Once a record is terminal, its
+    body-free tombstone remains valid for older releases and can live in the
+    common root directory; empty pause/isolation/lock scaffolding is removed
+    so unmodified cutover and drain inventory readers accept the drained
+    directory without weakening unknown-artifact rejection.
+    """
+    root = journal_directory()
+    isolated = root / ISOLATED_DIRECTORY
+    if isolated.is_symlink():
+        raise ContinuationInvalid("journal directory is a symlink")
+    if not isolated.is_dir():
+        pause_dir = root / PAUSE_DIRECTORY
+        try:
+            if pause_dir.is_dir() and not pause_dir.is_symlink() and not any(pause_dir.iterdir()):
+                pause_dir.rmdir()
+        except OSError:
+            pass
+        return 0
+    moved = 0
+    with _lock(root / ".lock"):
+        for path in _paths(isolated):
+            try:
+                data = _read(path)
+            except ContinuationInvalid:
+                continue
+            if data["state"] not in TERMINAL_STATES:
+                continue
+            target = root / path.name
+            if os.path.lexists(target) or os.path.lexists(_quarantine_path(target)):
+                continue
+            os.replace(path, target)
+            _sync_directory(root)
+            _sync_directory(isolated)
+            moved += 1
+            lock_path = isolated / ".locks" / f"{path.stem}.lock"
+            try:
+                if lock_path.is_file() and not lock_path.is_symlink():
+                    lock_path.unlink()
+                    _sync_directory(lock_path.parent)
+            except OSError:
+                pass
+        if not _paths(isolated):
+            locks = isolated / ".locks"
+            if locks.is_dir() and not locks.is_symlink():
+                try:
+                    for lock in list(locks.iterdir()):
+                        if (lock.suffix == ".lock" and _is_key(lock.stem)
+                                and lock.is_file() and not lock.is_symlink()):
+                            lock.unlink()
+                    locks.rmdir()
+                except OSError:
+                    pass
+            isolated_lock = isolated / ".lock"
+            try:
+                if (isolated_lock.is_file() and not isolated_lock.is_symlink()
+                        and isolated_lock.stat().st_size == 0):
+                    isolated_lock.unlink()
+            except OSError:
+                pass
+            quarantine = isolated / ".quarantine"
+            try:
+                if (quarantine.is_dir() and not quarantine.is_symlink()
+                        and not any(quarantine.iterdir())):
+                    quarantine.rmdir()
+            except OSError:
+                pass
+            try:
+                if not any(isolated.iterdir()):
+                    isolated.rmdir()
+            except OSError:
+                pass
+    pause_dir = root / PAUSE_DIRECTORY
+    try:
+        if pause_dir.is_dir() and not pause_dir.is_symlink() and not any(pause_dir.iterdir()):
+            pause_dir.rmdir()
+    except OSError:
+        pass
+    return moved
 
 
 def _read_for_pending(path, now, terminal_counts) -> dict | None:

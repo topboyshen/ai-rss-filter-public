@@ -226,13 +226,29 @@ def _cached_xml_entries(xml):
         return []
 
 
-def _merged_scrapling_result_xml(cached_xml, passed, name, url, cfg):
+def _merged_scrapling_result_xml(
+    cached_xml, passed, name, url, cfg, *, durable_entries=(),
+):
     by_link = {}
     for entry in _cached_xml_entries(cached_xml):
+        by_link[entry.link] = entry
+    for entry in durable_entries:
         by_link[entry.link] = entry
     for entry in passed:
         by_link[entry.link] = entry
     return _scrapling_result_xml(list(by_link.values()), name, url, cfg)
+
+
+def _durable_scrapling_window_entries(cfg, url):
+    try:
+        entries, _row_links = _scrapling_window_entries(cfg, url)
+        return entries
+    except Exception as exc:
+        logger.warning(
+            "[Refresh] Scrapling window rebuild failed [%s]: %s",
+            url, type(exc).__name__,
+        )
+        return ()
 
 
 def _enrich_scrapling_publication_metadata(passed, cfg):
@@ -377,6 +393,33 @@ def _scrapling_non_handoff_result(
     return None
 
 
+def _write_scrapling_delivery_window(cfg, url, name, passed, collected):
+    cache_url = _scrapling_cache_url(cfg, url)
+    cached_xml = None
+    try:
+        cached_xml = get_cached(cache_url, cfg.get("cache_ttl", 600) or 600)
+    except Exception:
+        cached_xml = None
+    if passed:
+        durable = (
+            _durable_scrapling_window_entries(cfg, url)
+            if not collected else ()
+        )
+        xml = _merged_scrapling_result_xml(
+            cached_xml, passed, name, url, cfg,
+            durable_entries=durable,
+        )
+    elif not collected:
+        durable = _durable_scrapling_window_entries(cfg, url)
+        xml = _merged_scrapling_result_xml(
+            cached_xml, [], name, url, cfg,
+            durable_entries=durable,
+        )
+    else:
+        xml = _scrapling_empty_xml(name, url, cfg)
+    _write_scrapling_cache(cache_url, xml, name)
+
+
 def _deliver_scrapling_handoff(
     cfg, name, url, source, state_path, stats, handoff, feed_start,
 ):
@@ -455,19 +498,9 @@ def _deliver_scrapling_handoff(
     if perror and not incomplete:
         incomplete = perror
     if not perror and not incomplete:
-        cache_url = _scrapling_cache_url(cfg, url)
-        if passed:
-            cached_xml = None
-            try:
-                cached_xml = get_cached(cache_url, cfg.get("cache_ttl", 600) or 600)
-            except Exception:
-                cached_xml = None
-            xml = _merged_scrapling_result_xml(
-                cached_xml, passed, name, url, cfg,
-            )
-        else:
-            xml = _scrapling_empty_xml(name, url, cfg)
-        _write_scrapling_cache(cache_url, xml, name)
+        _write_scrapling_delivery_window(
+            cfg, url, name, passed, collected,
+        )
     health_error = None
     health_success = True
     if perror:
