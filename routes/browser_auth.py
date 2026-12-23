@@ -47,7 +47,8 @@ _SESSION_STORE_PREFIX = "ai-filter:dashboard-session"
 _ALLOWED_NEXT_PATHS = frozenset(
     {"/dashboard", "/dashboard/events", "/dashboard/events/daily",
      "/dashboard/events/weekly", "/dashboard/neutral-records",
-     "/dashboard/rejections", "/dashboard/events/today", "/dashboard/events/tracking"}
+     "/dashboard/rejections", "/dashboard/events/today", "/dashboard/events/tracking",
+     "/dashboard/ops"}
 )
 _STOCK_NEXT_PATH_RE = re.compile(
     r"/dashboard/stocks/(?:SSE|SZSE|BSE)/[0-9]{6}\Z"

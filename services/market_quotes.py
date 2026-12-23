@@ -239,3 +239,83 @@ def stop_quotes_refresher(timeout: float = 10.0) -> bool:
                 return False
             _quotes_refresher_thread = None
         return True
+
+
+def latest_public_market_quotes(now: int | None = None) -> list[dict[str, object]] | None:
+    """Read the latest persisted four-index quote snapshot without fetching.
+
+    These are cached observations, not live quotes; missing symbols stay null
+    instead of being zero-filled.
+    """
+    import sqlite3
+    from db.database import get_read_only_connection
+    from utils.beijing_time import beijing_fromtimestamp
+
+    labels = (
+        ("sh000001", "上证指数"),
+        ("sz399001", "深证成指"),
+        ("sz399006", "创业板指"),
+        ("usQQQ", "纳指100ETF-Invesco"),
+    )
+    by_symbol: dict[str, dict[str, object]] = {}
+    try:
+        with get_read_only_connection() as conn:
+            rows = conn.execute(
+                "SELECT symbol, name, price, prev_close, change_pct, ts, trade_date "
+                "FROM market_prices WHERE symbol IN (?, ?, ?, ?) "
+                "ORDER BY ts DESC, symbol ASC",
+                tuple(symbol for symbol, _label in labels),
+            ).fetchall()
+        for row in rows:
+            symbol = str(row["symbol"] if hasattr(row, "keys") else row[0])
+            if symbol in by_symbol:
+                continue
+            if hasattr(row, "keys"):
+                by_symbol[symbol] = dict(row)
+            else:
+                by_symbol[symbol] = {
+                    "symbol": symbol, "name": row[1], "price": row[2],
+                    "prev_close": row[3], "change_pct": row[4], "ts": row[5],
+                    "trade_date": row[6],
+                }
+    except (sqlite3.Error, OSError):
+        return None
+    items: list[dict[str, object]] = []
+    for symbol, fallback_name in labels:
+        row = by_symbol.get(symbol)
+        if not row:
+            items.append({
+                "label": fallback_name, "value": None, "change_pct": None,
+                "direction": None, "note": "暂无行情缓存",
+            })
+            continue
+        name = str(row.get("name") or fallback_name).strip() or fallback_name
+        try:
+            price = float(row.get("price"))
+        except (TypeError, ValueError):
+            price = float("nan")
+        try:
+            change_pct = float(row.get("change_pct"))
+        except (TypeError, ValueError):
+            change_pct = float("nan")
+        ts = row.get("ts")
+        trade_date = str(row.get("trade_date") or "").strip()
+        direction = None
+        if change_pct == change_pct and abs(change_pct) != float("inf"):
+            direction = "up" if change_pct > 0 else "down" if change_pct < 0 else "flat"
+        else:
+            change_pct = None
+        value = f"{price:.2f}" if price == price and abs(price) != float("inf") else None
+        try:
+            stamp = beijing_fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError, OverflowError, OSError):
+            stamp = "时间未知"
+        if trade_date:
+            note = f"行情缓存（非实时报价）· {trade_date} · 采集 {stamp}"
+        else:
+            note = f"行情缓存（非实时报价）· 采集 {stamp}"
+        items.append({
+            "label": name, "value": value, "change_pct": change_pct,
+            "direction": direction, "note": note,
+        })
+    return items

@@ -44,11 +44,11 @@ for (const file of files) {
     if (text.includes(marker)) errors.push(`${relative(dist, file)} contains forbidden mock marker: ${marker}`)
   }
 }
-if (!indexHtml.includes('src="/config.js"')) errors.push("index.html must load the same-origin /config.js")
-if (!indexHtml.includes('src="/theme-init.js"')) errors.push("index.html must load the same-origin /theme-init.js")
+if (!indexHtml.includes('src="./config.js"')) errors.push("index.html must load the same-origin relative ./config.js")
+if (!indexHtml.includes('src="./theme-init.js"')) errors.push("index.html must load the same-origin relative ./theme-init.js")
 for (const match of indexHtml.matchAll(/<script\b([^>]*)>/g)) {
-  if (!/\bsrc="\/[^"]+"/.test(match[1]) || /\bsrc="(?:https?:)?\/\//.test(match[1])) {
-    errors.push("index.html script tags must be local same-origin files")
+  if (!/\bsrc="\.\/[^"]+"/.test(match[1]) || /\bsrc="(?:https?:)?\/\//.test(match[1])) {
+    errors.push("index.html script tags must be local relative same-origin files")
   }
 }
 if (/<style\b|style="/.test(indexHtml)) errors.push("index.html must not contain inline styles")

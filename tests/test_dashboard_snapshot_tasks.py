@@ -3,6 +3,50 @@ import sqlite3
 import pytest
 
 
+def _public_quality_payload(contract):
+    return {
+        "overview": {
+            "available": False, "hours": 24, "strategy_version": contract[0],
+            "observed_at": None, "transport_attempts": None,
+            "transport_succeeded": None, "transport_failed": None,
+            "validation_attempts": None, "final_paths": {},
+        },
+        "explanation_quality": {
+            "status": "not_evaluated", "label": "尚未评估",
+            "note": "公开页未接入人工核对结果。",
+        },
+        "score_backtest": {
+            "strategy_version": contract[0], "mapping_version": contract[1],
+        },
+        "mapping_validation": {
+            "strategy_version": contract[0], "mapping_version": contract[1],
+        },
+    }
+
+
+def _quality_snapshot_env(monkeypatch, tmp_path, contract):
+    from services import dashboard_snapshots as snapshots
+    from services import public_quality as pq
+
+    monkeypatch.setenv("AI_FILTER_ROLE", "worker")
+    monkeypatch.setenv("AI_FILTER_VERSION", "release-one")
+    monkeypatch.setenv("AI_FILTER_REVISION", "rev-one")
+    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS", "14400")
+    directory = tmp_path / "cards"
+    database = tmp_path / "cache.db"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(database) as conn:
+        conn.execute("CREATE TABLE observations (value TEXT)")
+    monkeypatch.setattr(snapshots, "_current_model_quality_contract", lambda: contract)
+    clock = ["2026-12-11T08:00:00Z"]
+    monkeypatch.setattr(snapshots, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr(
+        pq, "_clock",
+        lambda: snapshots._parse_timestamp(clock[0], "now").timestamp(),
+    )
+    return snapshots, pq, directory, database, clock
+
+
 def test_hourly_quality_reuse_preserves_each_reading_refresh(monkeypatch, tmp_path):
     from services import dashboard_snapshots as snapshots, webhook_queue
 
@@ -20,7 +64,10 @@ def test_hourly_quality_reuse_preserves_each_reading_refresh(monkeypatch, tmp_pa
 
     def render(card):
         rendered.append(card)
-        return snapshots._RenderedCard(f"<p>{card}</p>", snapshots._utc_now(), *contract)
+        return snapshots._RenderedCard(
+            f"<p>{card}</p>", snapshots._utc_now(), *contract,
+            public_quality=_public_quality_payload(contract) if card == "model_quality" else None,
+        )
 
     monkeypatch.setattr(snapshots, "_render_card", render)
     full = {"task_type": "dashboard_snapshot_refresh", "snapshot_version": 1}
@@ -323,3 +370,144 @@ def test_snapshot_successor_is_bounded(monkeypatch, tmp_path):
     assert len(webhook_queue._inflight_paths_unlocked(directory)) == 1
     assert len(webhook_queue._pending_paths_unlocked(directory)) == 1
     assert webhook_queue._persist_webhook_task(third) == "duplicate"
+
+
+def test_quality_reuse_requires_valid_twin_public_artifact(monkeypatch, tmp_path):
+    contract = ("score:v1", "mapping:v1")
+    snapshots, pq, directory, database, clock = _quality_snapshot_env(
+        monkeypatch, tmp_path, contract
+    )
+    paths = {"snapshot_dir": directory, "db_path": database}
+    rendered = []
+    def render(card):
+        rendered.append(card)
+        return snapshots._RenderedCard(
+            "<p>fresh</p>", snapshots._utc_now(), *contract,
+            public_quality=_public_quality_payload(contract),
+        )
+    monkeypatch.setattr(snapshots, "_render_card", render)
+
+    # 1. Recent HTML without any public JSON must not be reused.
+    snapshots.write_dashboard_snapshot(
+        "model_quality", "<p>html-only</p>",
+        generated_at=clock[0], strategy_version=contract[0],
+        mapping_version=contract[1], data_version="1", **paths,
+    )
+    clock[0] = "2026-12-11T08:00:30Z"
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert rendered == ["model_quality"]
+    html = snapshots.read_dashboard_snapshot("model_quality", expected_contract=contract, **paths)
+    assert html["html"] == "<p>fresh</p>" and html["generated_at"] == clock[0]
+    json_dir = pq.public_quality_dir(db_path=database)
+    twin = pq.read_public_quality(
+        directory=json_dir, expected_release_version="release-one",
+        expected_revision="rev-one",
+    )
+    assert twin["status"] == 200 and twin["body"]["generated_at"] == clock[0]
+
+    # 2. Both artifacts valid and matching: keep reusing without a render.
+    rendered.clear()
+    clock[0] = "2026-12-11T08:01:00Z"
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert rendered == []
+    assert snapshots.read_dashboard_snapshot(
+        "model_quality", expected_contract=contract, **paths
+    )["generated_at"] == "2026-12-11T08:00:30Z"
+
+    # 3. A valid but older public JSON is not the twin of newer HTML: repair.
+    clock[0] = "2026-12-11T08:02:00Z"
+    snapshots.write_dashboard_snapshot(
+        "model_quality", "<p>newer-html-only</p>",
+        generated_at="2026-12-11T08:02:00Z", strategy_version=contract[0],
+        mapping_version=contract[1], data_version="1", **paths,
+    )
+    clock[0] = "2026-12-11T08:02:30Z"
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert rendered == ["model_quality"]
+    twin = pq.read_public_quality(
+        directory=json_dir, expected_release_version="release-one",
+        expected_revision="rev-one",
+    )
+    assert twin["body"]["generated_at"] == clock[0]
+
+    # 4. A matching artifact for a different revision is not reusable.
+    rendered.clear()
+    monkeypatch.setenv("AI_FILTER_REVISION", "rev-two")
+    clock[0] = "2026-12-11T08:03:00Z"
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert rendered == ["model_quality"]
+    twin = pq.read_public_quality(
+        directory=json_dir, expected_release_version="release-one",
+        expected_revision="rev-two",
+    )
+    assert twin["status"] == 200 and twin["body"]["generated_at"] == clock[0]
+
+    # 5. A corrupt JSON artifact forces repair, and invalidated public state
+    # blocks reuse even when only its own marker is present.
+    rendered.clear()
+    target = json_dir / pq.PUBLIC_QUALITY_FILENAME
+    target.write_bytes(b"{broken")
+    clock[0] = "2026-12-11T08:04:00Z"
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert rendered == ["model_quality"]
+    rendered.clear()
+    pq.write_invalidation_marker(json_dir, b'{"token":"x"}')
+    clock[0] = "2026-12-11T08:05:00Z"
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert rendered == ["model_quality"]
+    assert pq.read_invalidation_marker(json_dir) is None
+
+
+def test_quality_json_publish_failure_immediate_retry_repairs_both(monkeypatch, tmp_path):
+    contract = ("score:v1", "mapping:v1")
+    snapshots, pq, directory, database, clock = _quality_snapshot_env(
+        monkeypatch, tmp_path, contract
+    )
+    paths = {"snapshot_dir": directory, "db_path": database}
+    rendered = []
+    def render(card):
+        rendered.append(card)
+        return snapshots._RenderedCard(
+            "<p>repaired</p>", snapshots._utc_now(), *contract,
+            public_quality=_public_quality_payload(contract),
+        )
+    monkeypatch.setattr(snapshots, "_render_card", render)
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert rendered == ["model_quality"]
+
+    # First step of the next publication succeeds, the public JSON write fails.
+    clock[0] = "2026-12-11T09:00:00Z"
+    real_write = pq.write_public_quality_snapshot
+    def fail_write(*args, **kwargs):
+        raise RuntimeError("injected public JSON failure")
+    monkeypatch.setattr(pq, "write_public_quality_snapshot", fail_write)
+    with pytest.raises(RuntimeError, match="injected public JSON failure"):
+        snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert len(rendered) == 2
+    html_only = snapshots.read_dashboard_snapshot(
+        "model_quality", expected_contract=contract, **paths
+    )
+    assert html_only["html"] == "<p>repaired</p>"
+    assert html_only["generated_at"] == "2026-12-11T09:00:00Z"
+    json_dir = pq.public_quality_dir(db_path=database)
+    old_json = pq.read_public_quality(
+        directory=json_dir, expected_release_version="release-one",
+        expected_revision="rev-one",
+    )
+    assert old_json["body"]["generated_at"] == "2026-12-11T08:00:00Z"
+
+    # Immediate retry must render again rather than reuse the newer HTML.
+    monkeypatch.setattr(pq, "write_public_quality_snapshot", real_write)
+    clock[0] = "2026-12-11T09:00:01Z"
+    snapshots._build_one_dashboard_snapshot("model_quality", **paths)
+    assert len(rendered) == 3
+    html = snapshots.read_dashboard_snapshot(
+        "model_quality", expected_contract=contract, **paths
+    )
+    twin = pq.read_public_quality(
+        directory=json_dir, expected_release_version="release-one",
+        expected_revision="rev-one",
+    )
+    assert html["generated_at"] == "2026-12-11T09:00:01Z"
+    assert twin["status"] == 200 and twin["body"]["generated_at"] == "2026-12-11T09:00:01Z"
+    assert twin["body"]["published_at"] == html["published_at"]

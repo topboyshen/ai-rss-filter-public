@@ -39,7 +39,7 @@ from db import database
 from core.relevance import is_explicitly_irrelevant
 from services.intelligence_query import IRRELEVANT_TAGS
 from services.market_quotes import cached_quotes_html
-from services.navigation_origins import briefing_public_base, news_home_origin
+from services.navigation_origins import briefing_public_base, news_home_origin, reading_url
 from db.database import db_lock, get_connection
 from scoring_provenance import (
     DEFAULT_FEED_SCORE_COUNTS,
@@ -1003,6 +1003,8 @@ def dashboard():
         safe_http_url=safe_http_url,
         dashboard_auth_kind=auth.kind,
         news_home_origin=news_home_origin(),
+        reading_url=reading_url(),
+        reading_quality_url=((reading_url() or "").rstrip("/") + "/quality") if reading_url() else None,
         dashboard_csrf_token=auth.csrf_token,
         release_version=release_version(),
     )

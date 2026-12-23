@@ -30,6 +30,12 @@ export const router = createRouter({
       meta: { title: "研究" },
     },
     {
+      path: "/quality",
+      name: "quality",
+      component: () => import("@/pages/QualityPage.vue"),
+      meta: { title: "模型质量" },
+    },
+    {
       path: "/:pathMatch(.*)*",
       name: "not-found",
       component: () => import("@/pages/NotFoundPage.vue"),

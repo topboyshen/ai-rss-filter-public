@@ -146,3 +146,24 @@ def test_actual_authenticated_navigation_has_no_example_destination(dashboard_br
             assert "模型质量入口未配置" in body
             if path == "/dashboard":
                 assert "新闻首页入口未配置" in body
+
+
+def test_functional_reading_url_validation(monkeypatch):
+    from services.navigation_origins import reading_url
+
+    monkeypatch.delenv("AI_FILTER_READING_URL", raising=False)
+    assert reading_url() is None
+    for value in (
+        "https://reading.example.test/reading/",
+        "https://reading.example.test/base/",
+    ):
+        monkeypatch.setenv("AI_FILTER_READING_URL", value)
+        assert reading_url() == value
+    for value in (
+        "javascript:alert(1)", "http://127.0.0.1:9998/", "http://localhost/reading/",
+        "https://user:pass@reading.example.test/reading/", "https://reading.example.test/reading/?x=1",
+        "https://reading.example.test/reading/#x", "https://reading.example.test/../reading/",
+        "https://reading.example.test/reading/%2e%2e", "https://reading.example.test/",
+    ):
+        monkeypatch.setenv("AI_FILTER_READING_URL", value)
+        assert reading_url() is None, value

@@ -82,6 +82,7 @@ def test_digest_telegram_escapes_llm_fields_and_dashboard_url(monkeypatch):
 
     captured = {}
     monkeypatch.setenv("PUBLIC_BASE_URL", "javascript:alert(1)")
+    monkeypatch.setenv("AI_FILTER_READING_URL", "https://reading.example.test/reading/")
 
     def fake_urlopen(request, timeout):
         captured.update(payload=json.loads(request.data), timeout=timeout)
@@ -106,7 +107,17 @@ def test_digest_telegram_escapes_llm_fields_and_dashboard_url(monkeypatch):
     message = captured["payload"]["text"]
     assert XSS not in message
     assert "javascript:" not in message
-    assert "http://127.0.0.1:9998" in message
+    assert "http://127.0.0.1:9998" not in message
+    assert "https://reading.example.test/reading/" in message
+    # Unconfigured or invalid reading URLs hide the link instead of falling back.
+    captured.clear()
+    monkeypatch.delenv("AI_FILTER_READING_URL", raising=False)
+    assert digest._push_digest_to_telegram({"themes": []}, _telegram_cfg()) is True
+    assert "http://127.0.0.1:9998" not in captured["payload"]["text"]
+    captured.clear()
+    monkeypatch.setenv("AI_FILTER_READING_URL", "https://user:pass@reading.example.test/reading/")
+    assert digest._push_digest_to_telegram({"themes": []}, _telegram_cfg()) is True
+    assert "reading.example.test" not in captured["payload"]["text"]
 
 
 def test_dashboard_auth_happens_before_database_work(monkeypatch):

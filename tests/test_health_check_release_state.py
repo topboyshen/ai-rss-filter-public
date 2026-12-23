@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -287,6 +288,7 @@ def health_env(tmp_path):
             "HEALTH_LOCK": str(tmp_path / "health.lock"),
             "HEALTH_STATE_DIR": str(state_dir),
             "HEALTH_MAINTENANCE_FILE": str(tmp_path / "no-maintenance"),
+            "HEALTH_ENV_FILE": str(tmp_path / "no-health-env"),
             "AI_FILTER_ROOT": str(project),
             "HEALTH_RELEASE_REGISTRY_DIR": str(registry),
             "HEALTH_FAILURE_THRESHOLD": "3",
@@ -745,3 +747,142 @@ def test_invalid_forced_override_cannot_recreate_a_service(health_env, damage):
     assert not marker.exists()
     assert not docker_log.exists()
     assert "forced release override invalid; automatic recovery disabled" in log.read_text()
+
+
+_READING_PAGE = (
+    '<!doctype html><html><head><base href="/reading/">'
+    '<script src="/reading/config.js"></script>'
+    '<link rel="stylesheet" href="/reading/assets/index.css"></head>'
+    '<body><div id="app"></div></body></html>'
+)
+
+
+def _home_api_body(states):
+    modules = {}
+    for module, state in states.items():
+        unavailable = state == "unavailable"
+        modules[module] = {
+            "state": state,
+            "generated_at": None if unavailable else "2026-12-23T00:00:00Z",
+            "ingestion_state": None if unavailable else (
+                "complete" if state == "ready" else "incomplete"
+            ),
+            "data": None if unavailable else {"items": []},
+        }
+    return json.dumps({
+        "schema_version": 1,
+        "as_of": None if all(state == "unavailable" for state in states.values()) else "2026-12-23T00:00:00Z",
+        "modules": modules,
+    }, ensure_ascii=False)
+
+
+def _configure_reading_surface(env, tmp_path, *, page_status="200", page_body=_READING_PAGE,
+                               api_status="200", api_body=None):
+    fake_bin = Path(env["PATH"].split(os.pathsep)[0])
+    page_file = tmp_path / "fake-reading-page"
+    api_file = tmp_path / "fake-reading-api"
+    page_file.write_text(page_body, encoding="utf-8")
+    api_file.write_text(api_body if api_body is not None else "{}", encoding="utf-8")
+    env.update({
+        "HEALTH_READING_PAGE_URL": "https://reading.example.test/reading/",
+        "HEALTH_READING_API_URL": "https://reading.example.test/api/v1/home",
+        "FAKE_CURL_PAGE_FILE": str(page_file),
+        "FAKE_CURL_API_FILE": str(api_file),
+        "FAKE_CURL_PAGE_STATUS": page_status,
+        "FAKE_CURL_API_STATUS": api_status,
+    })
+    _write_executable(fake_bin / "curl", """#!/bin/sh
+set -eu
+out=""
+url=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output" ]; then out="$arg"; fi
+  case "$arg" in http://*|https://*) url="$arg" ;; esac
+  prev="$arg"
+done
+case "$url" in
+  "$HEALTH_READING_PAGE_URL")
+    if [ -n "$out" ] && [ "$out" != "/dev/null" ]; then cp "$FAKE_CURL_PAGE_FILE" "$out"; fi
+    printf '%s' "$FAKE_CURL_PAGE_STATUS"
+    ;;
+  "$HEALTH_READING_API_URL")
+    if [ -n "$out" ] && [ "$out" != "/dev/null" ]; then cp "$FAKE_CURL_API_FILE" "$out"; fi
+    printf '%s' "$FAKE_CURL_API_STATUS"
+    ;;
+  *) printf '200' ;;
+esac
+""")
+    return fake_bin
+
+
+@pytest.mark.parametrize(
+    "api_status, states, expected_text",
+    [
+        ("200", {"news": "ready", "briefing": "ready", "event_changes": "ready"}, "reading surface available (complete); news=ready/complete"),
+        ("200", {"news": "ready", "briefing": "unavailable", "event_changes": "ready"}, "reading surface available (partial degraded; data state only; no restart); news=ready/complete,briefing=unavailable/-,event_changes=ready/complete"),
+        ("200", {"news": "ready", "briefing": "stale", "event_changes": "ready"}, "reading surface available (stale; data state only; no restart); news=ready/complete,briefing=stale/incomplete,event_changes=ready/complete"),
+        ("200", {"news": "unavailable", "briefing": "stale", "event_changes": "ready"}, "reading surface available (partial degraded; data state only; no restart); news=unavailable/-,briefing=stale/incomplete,event_changes=ready/complete"),
+        ("503", {"news": "unavailable", "briefing": "unavailable", "event_changes": "unavailable"}, "home API contract all unavailable (data state only; no restart)"),
+    ],
+)
+def test_health_reading_surface_accepts_contract_states_without_recovery(
+    health_env, api_status, states, expected_text
+):
+    env, _registry, _archived, docker_log, restart_marker, log = health_env
+    _configure_reading_surface(
+        env, Path(env["HEALTH_LOG"]).parent,
+        api_status=api_status, api_body=_home_api_body(states),
+    )
+    result = _run_health(env)
+    assert result.returncode == 0, result.stderr
+    text = log.read_text(encoding="utf-8")
+    assert expected_text in text
+    assert "reading API check failed" not in text
+    assert not restart_marker.exists()
+    assert "compose up" not in docker_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "api_status, api_body",
+    [
+        ("200", _home_api_body({"news": "unavailable", "briefing": "unavailable", "event_changes": "unavailable"})),
+        ("503", _home_api_body({"news": "ready", "briefing": "ready", "event_changes": "ready"})),
+        ("503", _home_api_body({"news": "ready", "briefing": "unavailable", "event_changes": "unavailable"})),
+        ("200", "<html><body>login</body></html>"),
+        ("200", "{broken"),
+        ("200", json.dumps({"schema_version": 2, "as_of": None, "modules": {}})),
+        ("200", json.dumps({"schema_version": True, "as_of": None, "modules": {}})),
+        ("200", json.dumps({"schema_version": 1, "as_of": None, "modules": {"news": {}}})),
+        ("200", json.dumps({"schema_version": 1, "as_of": None, "modules": {
+            "news": {"state": "ready", "data": {}},
+            "briefing": {"state": "ready", "data": {}},
+            "event_changes": {"state": "ok", "data": {}},
+        }})),
+        ("200", json.dumps({"schema_version": 1, "as_of": None, "modules": {
+            "news": {"state": "ready", "data": {}},
+            "briefing": {"state": "ready", "data": {}},
+            "event_changes": {"state": "unavailable", "ingestion_state": 4, "data": None},
+        }})),
+        ("200", json.dumps({"schema_version": 1, "as_of": None, "modules": {
+            "news": {"state": "ready", "data": "bad"},
+            "briefing": {"state": "ready", "data": {}},
+            "event_changes": {"state": "unavailable", "data": None},
+        }})),
+        ("404", _home_api_body({"news": "ready", "briefing": "ready", "event_changes": "ready"})),
+        ("503", "<html>unavailable</html>"),
+    ],
+)
+def test_health_reading_surface_rejects_ambiguity_or_spoofing_without_recovery(
+    health_env, api_status, api_body
+):
+    env, _registry, _archived, docker_log, restart_marker, log = health_env
+    _configure_reading_surface(env, Path(env["HEALTH_LOG"]).parent,
+                               api_status=api_status, api_body=api_body)
+    result = _run_health(env)
+    assert result.returncode == 1, result.stderr
+    text = log.read_text(encoding="utf-8")
+    assert "reading API check failed" in text
+    assert "reading surface available" not in text
+    assert not restart_marker.exists()
+    assert "compose up" not in docker_log.read_text(encoding="utf-8")

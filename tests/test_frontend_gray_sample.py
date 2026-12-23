@@ -15,10 +15,11 @@ DEPLOY = ROOT / "deploy" / "frontend"
 def test_nginx_sample_has_exact_routes_csp_credential_stripping_and_dynamic_resolver():
     conf = (DEPLOY / "nginx.server.conf").read_text(encoding="utf-8")
     assert "location = /api/v1/home {" in conf
+    assert "location ~ ^/api/v1/(?:quality|radar|reports/daily|reports/weekly)$" in conf
     assert "location ^~ /api/ { return 404; }" in conf
     assert "location ^~ /dashboard { return 404; }" in conf
     assert "location = / { try_files /index.html =404; expires -1; }" in conf
-    assert "location ~ ^/(?:news|events|research)/?$ { try_files /index.html =404; expires -1; }" in conf
+    assert "location ~ ^/(?:news|events|research|quality)/?$ { try_files /index.html =404; expires -1; }" in conf
     assert "$uri $uri/ /index.html" not in conf
     assert "location /assets/ { try_files $uri =404; expires 365d; access_log off; }" in conf
     assert "resolver 127.0.0.11 valid=10s ipv6=off;" in conf
@@ -75,7 +76,8 @@ def test_dockerfile_and_context_use_api_output_and_pinned_build_metadata():
 
 def test_runtime_config_example_only_uses_public_external_urls():
     text = (DEPLOY / "config.example.js").read_text(encoding="utf-8")
-    assert "eventsExternalUrl" in text and "researchUrl" in text
+    assert "footerLinks" in text
+    assert "eventsExternalUrl" not in text and "researchUrl" not in text
     assert "example.invalid" in text
     assert "secret" not in text.lower() and "token" not in text.lower()
 

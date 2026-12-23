@@ -2321,6 +2321,85 @@ def _dashboard_check_rows(results: list[CheckResult]) -> list[dict[str, str]]:
     return rows
 
 
+def _collect_host_metrics() -> dict[str, object]:
+    """Collect only bounded read-only host summaries for the protected ops page."""
+    def cpu_snapshot():
+        fields = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]
+        values = [int(value) for value in fields[:8]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return sum(values), idle
+
+    cpu_usage = None
+    try:
+        total_a, idle_a = cpu_snapshot()
+        time.sleep(0.2)
+        total_b, idle_b = cpu_snapshot()
+        delta = total_b - total_a
+        if delta > 0:
+            cpu_usage = round(max(0.0, min(100.0, (1.0 - (idle_b - idle_a) / delta) * 100.0)), 1)
+    except (OSError, ValueError, IndexError):
+        cpu_usage = None
+    load = list(os.getloadavg()) if hasattr(os, "getloadavg") else [None, None, None]
+    memory = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            value = rest.strip().split()
+            if value and key in {"MemTotal", "MemAvailable"}:
+                memory[key] = int(value[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        memory = {}
+    memory_total = memory.get("MemTotal")
+    memory_available = memory.get("MemAvailable")
+    memory_used = (
+        max(0, memory_total - memory_available)
+        if memory_total is not None and memory_available is not None
+        else None
+    )
+    disk_total = disk_used = disk_free = None
+    try:
+        stat = os.statvfs("/")
+        disk_total = int(stat.f_blocks * stat.f_frsize)
+        disk_free = int(stat.f_bavail * stat.f_frsize)
+        disk_used = max(0, disk_total - disk_free)
+    except (OSError, ValueError, OverflowError):
+        pass
+    active_users = None
+    try:
+        uids = set()
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = Path(entry.path, "loginuid").read_text(encoding="utf-8").strip()
+                uid = int(raw)
+            except (OSError, ValueError):
+                continue
+            if 0 <= uid < 0xFFFFFFFF:
+                uids.add(uid)
+        active_users = len(uids)
+    except OSError:
+        active_users = None
+    return {
+        "host": {
+            "cpu_count": os.cpu_count(),
+            "cpu_usage_pct": cpu_usage,
+            "load_1m": load[0],
+            "load_5m": load[1],
+            "load_15m": load[2],
+            "memory_total_bytes": memory_total,
+            "memory_available_bytes": memory_available,
+            "memory_used_bytes": memory_used,
+            "disk_mount": "/",
+            "disk_total_bytes": disk_total,
+            "disk_used_bytes": disk_used,
+            "disk_free_bytes": disk_free,
+            "logged_in_users": active_users,
+            "collected_at": int(time.time()),
+        }
+    }
+
+
 def _write_dashboard_snapshot(path: Path, payload: dict[str, object]) -> None:
     """Atomic replacement inside the dedicated directory; never follow links."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2361,12 +2440,13 @@ def _export_dashboard_snapshot(
         else ""
     )
     payload = {
-        "version": 1,
+        "version": 2,
         "producer": "ai-filter-ops-check",
         "started_at": started_at,
         "completed_at": completed_at,
         "release_ref": release_ref,
         "checks": _dashboard_check_rows(results),
+        "metrics": _collect_host_metrics(),
     }
     database = settings.database_path or settings.root / "data" / "cache.db"
     try:

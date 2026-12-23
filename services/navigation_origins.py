@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 def _origin(value: str) -> str | None:
     if not value or len(value) > 2048 or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
         return None
-    if any(char in value for char in "\\\"'<>%"):
+    if any(ord(char) in {34, 37, 39, 60, 62, 92} for char in value):
         return None
     try:
         parsed = urlsplit(value)
@@ -74,3 +74,42 @@ def _external_base(value: str) -> str | None:
 
 def briefing_public_base() -> str | None:
     return _external_base(os.environ.get("PUBLIC_BASE_URL", "")) or _external_base(dashboard_origin() or "")
+
+
+def reading_url() -> str | None:
+    """Return the explicitly configured, validated full public reading URL."""
+    value = os.environ.get("AI_FILTER_READING_URL", "")
+    if (
+        not value
+        or len(value) > 2048
+        or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
+        or any(ord(char) in {34, 39, 60, 62, 63, 92} for char in value)
+        or '%' in value
+    ):
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    origin = _origin(f"{parsed.scheme}://{parsed.netloc}")
+    if not origin or parsed.query or parsed.fragment:
+        return None
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass
+    path = parsed.path
+    if (
+        not path
+        or not path.startswith("/")
+        or "//" in path
+        or any(segment in {".", ".."} for segment in path.split("/"))
+        or not re.fullmatch(r"/[A-Za-z0-9._~/-]+", path)
+        or len(path) > 512
+    ):
+        return None
+    return origin + path

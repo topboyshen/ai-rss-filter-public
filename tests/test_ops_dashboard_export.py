@@ -41,18 +41,25 @@ def test_normal_run_exports_typed_snapshot_without_private_fields(host_run):
 
     path = _snapshot(host_run)
     payload = json.loads(path.read_text())
-    assert payload == {
-        "version": 1,
-        "producer": "ai-filter-ops-check",
-        "started_at": NOW,
-        "completed_at": NOW + 7,
-        "release_ref": "my-ai-filter:2026.07.19.1",
-        "checks": [
-            {"name": "release_containers", "status": "PASS"},
-            {"name": "root_disk", "status": "WARN"},
-            {"name": "backup", "status": "SKIPPED_BY_POLICY"},
-        ],
+    assert payload["version"] == 2
+    assert payload["producer"] == "ai-filter-ops-check"
+    assert payload["started_at"] == NOW
+    assert payload["completed_at"] == NOW + 7
+    assert payload["release_ref"] == "my-ai-filter:2026.07.19.1"
+    assert payload["checks"] == [
+        {"name": "release_containers", "status": "PASS"},
+        {"name": "root_disk", "status": "WARN"},
+        {"name": "backup", "status": "SKIPPED_BY_POLICY"},
+    ]
+    host = payload["metrics"]["host"]
+    assert set(host) == {
+        "cpu_count", "cpu_usage_pct", "load_1m", "load_5m", "load_15m",
+        "memory_total_bytes", "memory_used_bytes", "memory_available_bytes",
+        "disk_mount", "disk_total_bytes", "disk_used_bytes", "disk_free_bytes",
+        "logged_in_users", "collected_at",
     }
+    assert host["disk_mount"] == "/"
+    assert all("url" not in str(value).lower() and "/root" not in str(value) for value in payload.values())
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     private_state = json.loads(host_run.state_file.read_text())

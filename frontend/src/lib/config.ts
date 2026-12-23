@@ -8,10 +8,6 @@ export interface FooterLink {
 }
 
 export interface PublicConfig {
-  /** Existing research entry (reports, event selections, quality page). */
-  researchUrl: string | null
-  /** Existing public event entry; mock builds use the in-app demo instead. */
-  eventsExternalUrl: string | null
   /** Existing ICP / filing links, rendered in normal document flow at page end. */
   footerLinks: FooterLink[]
 }
@@ -29,6 +25,7 @@ export function sanitizeExternalUrl(value: unknown): string | null {
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    if (parsed.username || parsed.password) return null
     return parsed.toString()
   } catch {
     return null
@@ -48,19 +45,12 @@ function sanitizeFooterLinks(value: unknown): FooterLink[] {
   return links
 }
 
-function envString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? sanitizeExternalUrl(value) : null
-}
-
 export function resolvePublicConfig(): PublicConfig {
   const runtime =
     typeof window !== "undefined" && typeof window.__AI_FILTER_CONFIG__ === "object" && window.__AI_FILTER_CONFIG__ !== null
       ? (window.__AI_FILTER_CONFIG__ as Record<string, unknown>)
       : {}
-  const env = (import.meta.env ?? {}) as Record<string, unknown>
   return {
-    researchUrl: sanitizeExternalUrl(runtime.researchUrl) ?? envString(env.VITE_RESEARCH_URL),
-    eventsExternalUrl: sanitizeExternalUrl(runtime.eventsExternalUrl) ?? envString(env.VITE_EVENTS_EXTERNAL_URL),
     footerLinks: sanitizeFooterLinks(runtime.footerLinks),
   }
 }

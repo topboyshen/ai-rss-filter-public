@@ -77,8 +77,9 @@
             <div class="subtitle">最后更新：{{ now }} | 版本：{{ release_version }}</div>
         </div>
         <nav class="top-actions" aria-label="后台导航">
-            {% if news_home_origin %}<a class="top-link" href="{{ news_home_origin }}/" rel="noreferrer">返回新闻首页</a>{% else %}<span>新闻首页入口未配置</span>{% endif %}
+            {% if reading_url %}<a class="top-link" href="{{ reading_url }}" rel="noreferrer">返回新闻首页</a>{% elif news_home_origin %}<a class="top-link" href="{{ news_home_origin }}/" rel="noreferrer">返回新闻首页</a>{% else %}<span>新闻首页入口未配置</span>{% endif %}
             <a class="top-link" href="/dashboard/events">事件雷达</a>
+            <a class="top-link" href="/dashboard/ops">私有运维</a>
             <a class="top-link" href="/briefing?format=html">今日情报</a>
             {% if dashboard_auth_kind == 'session' %}
             <form method="post" action="/dashboard/logout">
@@ -111,7 +112,7 @@
         {% endif %}
         <div class="ops-links" aria-label="处理说明入口">
             <a class="top-link" href="/ops-feeds">零输出原因</a>
-            {% if news_home_origin %}<a class="top-link" href="{{ news_home_origin }}/quality">模型质量</a>{% else %}<span>模型质量入口未配置</span>{% endif %}
+            {% if reading_quality_url %}<a class="top-link" href="{{ reading_quality_url }}">模型质量</a>{% elif news_home_origin %}<a class="top-link" href="{{ news_home_origin }}/quality">模型质量</a>{% else %}<span>模型质量入口未配置</span>{% endif %}
             <a class="top-link" href="/dashboard/neutral-records">保守处理记录</a>
             <a class="top-link" href="/dashboard/rejections">被拒文章</a>
         </div>

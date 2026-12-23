@@ -61,18 +61,15 @@ docker build -f deploy/frontend/Dockerfile -t ai-filter-frontend:gray-example .
 
 ## 旧入口与运行时配置
 
-- 正式 API 构建中导航「事件」、新闻标题与「事件详情」按钮指向 `/config.js` 配置的
-  `eventsExternalUrl`：列表 `/dashboard/events`，详情
-  `/dashboard/events?event_id=…&tab=overview#event-detail`（旧服务保留 308/404/503 语义）。
-- 未配置 `eventsExternalUrl` 或 `researchUrl` 时隐藏对应导航/事件操作并显示清晰空态，不生成死链接；
-  研究入口 `/research` 仍可显示空态或跨站入口。`footerLinks` 保留备案链接。
-- `/config.js` 是同源外部脚本（CSP 允许），默认文件不包含任何地址；部署时用
-  `config.example.js` 的结构替换，可设置 `eventsExternalUrl`、`researchUrl`、`footerLinks`。
-  也可在构建时使用 `VITE_EVENTS_EXTERNAL_URL` / `VITE_RESEARCH_URL`。禁止从 Host、内网地址、
-  请求参数或前端密钥推导来源。
-- 旧 Glance/Today/日报/周报入口保持不变；新版事件入口仅链接到既有公开事件服务（如
-  `ops/public_events`）。无参 `GET /dashboard/events/today`、`daily`、`weekly` 由旧服务继续提供；
-  新版不改写它们的路径或查询参数。
+- 正式 API 构建中导航「事件」「研究」「模型质量」均使用站内路由；事件页通过同源只读
+  `GET /api/v1/radar` 提供重点映射、全部事件、分页、详情、市场反应与历史相似；研究与模型质量分别使用
+  `/api/v1/reports/daily|weekly` 与 `/api/v1/quality`。首页仍使用 `GET /api/v1/home`。
+- 事件接口：`scope=all（默认）|mapped` 仅接受枚举值；`event_id`、`cursor`、`limit`、`tab`、`has_stocks`
+  经过严格校验；重复或未知参数返回真实 400，不存在的规范事件返回 404，超限返回 429，暂时不可用返回 503。
+  旧 `/dashboard/events`、`daily`、`weekly`、Today 与管理登录仍由原服务保留。
+- `/config.js` 只保留 `footerLinks`（项目主页、备案链接等公开 http(s) 目标），已删除不再使用的外跳配置；
+  禁止从 Host、内网地址、请求参数或前端密钥推导来源或写入路径到仅接受来源的变量。
+- 静态资源按内容哈希保留旧发布资源，切换与回退时旧标签页仍可加载；旧 Glance 页面路径由 NPM 精确跳转到新版。
 
 ## 灰度覆盖与开关（`docker-compose.gray.example.yml`）
 
