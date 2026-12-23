@@ -643,6 +643,9 @@ def test_burst_pending_drains_without_refetch_and_cross_midnight_keeps_items(har
     assert harness.calls["score"] == score_after_first + 2
     links = [f"https://www.safe.gov.cn/test/x{i:02d}.html" for i in range(1, 11)]
     assert all(database.get_publication_metadata_for_source(link, SAFE)["source_date"] == "2026-12-22" for link in links)
+    window = client_get("/filter", {"url": SAFE})
+    assert window.headers["X-Filter-State"] == "complete"
+    assert len(_links(window)) == 10
 
     # A later page for the new natural day can still deliver its own increment.
     harness.pages["safe-data"] = _safe_page([
@@ -1509,3 +1512,135 @@ def test_r1_fixed_migration_creates_publication_tables_idempotently(tmp_path, mo
         },
     )
     assert database.get_publication_metadata_for_source(link, SAFE)["published_at"] is None
+
+
+def test_r1_blacklist_terminal_confirms_with_normal_item_and_next_listing(harness):
+    h = harness
+    h.cfg["_blacklist_re"] = re.compile("风险提示")
+    assert _run_worker(h)[1:] == (None, None)
+    stats, error, incomplete = _run_worker(h, [
+        ("risk01", "外汇业务风险提示"),
+        ("normal01", "服务贸易数据解读"),
+    ])
+    assert error is None and incomplete is None
+    assert stats["blacklist_hits"] == 1 and stats["passed"] == 1
+    risk_link = "https://www.safe.gov.cn/test/risk01.html"
+    normal_link = "https://www.safe.gov.cn/test/normal01.html"
+    assert database.get_cached_entry(normal_link) is not None
+    decision = database.get_terminal_decision(
+        risk_link, h.cfg["scoring_strategy_version"], SAFE,
+    )
+    assert decision["terminal_reason"] == "blacklist"
+    assert decision["raw_title"] == "外汇业务风险提示"
+    snap = scrapling.state_snapshot(scrapling.runtime_state_path(), "safe-data")
+    assert snap["counts"]["delivered"] == 2 and snap["open_batch_id"] is None
+    stats, error, incomplete = _run_worker(h, [("later01", "后续正常新增")])
+    assert error is None and incomplete is None and stats["passed"] == 1
+    assert database.get_cached_entry("https://www.safe.gov.cn/test/later01.html")
+
+
+def test_r1_ledger_only_cross_origin_reuse_retains_source_observation(harness):
+    h = harness
+    link = "https://www.safe.gov.cn/test/cross-reuse.html"
+    title = "跨源复用文章"
+    h.calls["control"] = _control_rss(link=link, title=title)
+    control = h.cfg["feeds"][2]
+    stats, error, incomplete = refresh._refresh_one_feed(
+        control, h.cfg, control["name"],
+    )
+    assert error is None and incomplete is None and stats["passed"] == 1
+    assert h.calls["score"] == 1
+    with database.get_connection() as conn:
+        conn.execute("DELETE FROM news_cache WHERE link=?", (link,))
+        conn.commit()
+    verdict = database.get_latest_signal_verdict(
+        link, h.cfg["scoring_strategy_version"],
+    )
+    assert verdict and verdict["title_status"] == "unique"
+    assert _run_worker(h)[1:] == (None, None)
+    h.pages["safe-data"] = _safe_page([("cross-reuse", "2026-12-22", title)])
+    stats, error, incomplete = refresh._refresh_one_feed(
+        h.cfg["feeds"][0], h.cfg, h.cfg["feeds"][0]["name"],
+    )
+    assert error is None and incomplete is None and stats["passed"] == 1
+    assert h.calls["score"] == 1
+    assert len(h.calls["notify"]) == 1
+    meta = database.get_publication_metadata_for_source(link, SAFE)
+    assert meta and meta["published_precision"] == "day"
+    assert meta["source_date"] == "2026-12-22" and meta["published_at"] is None
+    sources = {row["feed_url"] for row in database.get_article_sources(link)}
+    assert sources == {SAFE, CONTROL_FEED}
+    snap = scrapling.state_snapshot(scrapling.runtime_state_path(), "safe-data")
+    assert snap["counts"]["delivered"] == 1 and snap["open_batch_id"] is None
+
+
+def test_r1_source_specific_dates_do_not_borrow_other_source(harness, monkeypatch):
+    import sqlite3
+    from utils import helpers
+
+    h = harness
+    link = "https://www.safe.gov.cn/test/crossdate.html"
+    h.calls["control"] = _control_rss(link=link, title="跨源日期验证")
+    control = h.cfg["feeds"][2]
+    assert refresh._refresh_one_feed(control, h.cfg, control["name"])[1:] == (None, None)
+    assert h.calls["score"] == 1
+    assert _run_worker(h)[1:] == (None, None)
+    h.pages["safe-data"] = _safe_page([("crossdate", "2026-12-22", "跨源日期验证")])
+    stats, error, incomplete = refresh._refresh_one_feed(
+        h.cfg["feeds"][0], h.cfg, h.cfg["feeds"][0]["name"],
+    )
+    assert error is None and incomplete is None and stats["passed"] == 1
+    assert database.get_publication_metadata_for_source(link, SAFE)["published_at"] is None
+    assert database.get_publication_metadata_for_source(link, CONTROL_FEED)["published_at"] is not None
+    for path, params in (
+        ("/filter", {"url": SAFE}),
+        ("/cached_feed", {"url": SAFE}),
+        ("/feed/rss", {"url": SAFE}),
+        ("/filter/multi", {"urls": SAFE}),
+    ):
+        response = client_get(path, params)
+        assert response.status_code == 200, (path, response.status_code)
+        entries = _links(response)
+        assert entries and all(e.get("published_parsed") is None for e in entries), (path, entries)
+
+    def metadata_unavailable(*_args, **_kwargs):
+        raise sqlite3.OperationalError("temporarily unavailable")
+
+    monkeypatch.setattr(
+        database.DB, "get_publication_metadata_by_links", metadata_unavailable,
+    )
+    helpers._cache = MemoryCache()
+    with database.get_connection() as conn:
+        conn.execute("DELETE FROM rss_round_cache")
+        conn.commit()
+    aggregate = client_get("/feed/rss", {"url": "all"})
+    assert aggregate.status_code == 503 or not any(
+        e.get("published_parsed") or e.get("published") or e.get("updated")
+        for e in _links(aggregate)
+    )
+    single = client_get("/filter", {"url": SAFE})
+    assert single.status_code in {200, 503}
+    if single.status_code == 200:
+        assert all(e.get("published_parsed") is None for e in _links(single))
+
+
+def test_r1_fixed_template_policy_fields_are_locked():
+    cfg = config_module.load_config()
+    cfg["feeds"].extend(_scrapling_feeds())
+    config_module._validate_config_shape(cfg)
+    for key, value in (
+        ("prompt", "industry"),
+        ("pass_threshold", 6.2),
+        ("notify_threshold", 9.3),
+        ("aggregation_threshold", 7.0),
+        ("irrelevance_floor", 4.0),
+        ("tier", "analysis"),
+        ("name", "改名来源"),
+    ):
+        changed = deepcopy(cfg)
+        changed["feeds"][-2][key] = value
+        with pytest.raises(config_module.ConfigError):
+            config_module._validate_config_shape(changed)
+    disabled = deepcopy(cfg)
+    disabled["feeds"][-2]["enabled"] = False
+    config_module._validate_config_shape(disabled)
