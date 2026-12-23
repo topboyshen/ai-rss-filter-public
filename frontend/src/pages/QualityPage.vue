@@ -16,12 +16,18 @@ const overview = computed(() => quality.value?.overview ?? null)
 const PATH_LABELS: Record<string, string> = {
   llm: "模型直接结果",
   stage2: "二阶段模型结果",
+  fixed_safe_neutral: "保守中性",
+  insufficient_input: "信息不足（0分）",
+  local_reject: "本地拒绝规则",
+  market_flash: "行情快讯规则",
+  fast_pass: "本地快速规则",
   fallback_local: "本地兜底",
   parse_error: "处理异常",
   quality_quarantine: "隔离待处理",
-  insufficient_input: "信息不足（0分）",
-  fixed_safe_neutral: "固定保守中性",
+  similarity: "相似结果复用",
+  radar: "雷达修订",
   non_substantive: "非实质内容",
+  unknown_path: "未知路径",
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -164,6 +170,41 @@ const FIELD_LABELS: Record<string, string> = {
   valid_score: "有效评分",
   valid_score_signals: "有效评分样本",
   proxy_mapped_signals: "有行情代理样本",
+  theme_follow_rate: "72小时主题复现",
+  theme_follow_samples: "已观察满72小时样本",
+  theme_follow_pending_samples: "待观察样本",
+  theme_follow_unique_days: "成熟信号自然日",
+  theme_follow_sample_sufficient: "主题复现资格",
+  win_rate: "胜率",
+  win_rate_ci95: "胜率近似95%CI",
+  unique_days: "独立结果日",
+  effective_days: "有效日数",
+}
+
+const PENDING_METRIC = "待积累"
+const RETURN_AVERAGE_RE = /^((?:clustered_)?(?:t[0-2]_)?)avg_(signal|excess)_return_pct$/
+
+function maskedValue(row: Record<string, unknown>, key: string): unknown {
+  let flagKey: string | null = null
+  if (key.endsWith("_win_rate")) {
+    flagKey = `${key.slice(0, -"_win_rate".length)}_sample_sufficient`
+  } else if (key.endsWith("_win_rate_ci95")) {
+    flagKey = `${key.slice(0, -"_win_rate_ci95".length)}_sample_sufficient`
+  } else {
+    const match = RETURN_AVERAGE_RE.exec(key)
+    if (match) flagKey = `${match[1]}${match[2]}_return_sample_sufficient`
+    else if (key === "theme_follow_rate") flagKey = "theme_follow_sample_sufficient"
+  }
+  if (flagKey && row[flagKey] !== true) return PENDING_METRIC
+  return row[key]
+}
+
+function displayRow(row: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(row)) {
+    out[key] = maskedValue(row, key)
+  }
+  return out
 }
 
 function valueText(obj: Record<string, unknown>, key: string): string {
@@ -187,17 +228,18 @@ const overviewPaths = computed<Array<{ key: string; label: string; count: number
     .filter(([, value]) => typeof value === "number")
     .map(([key, value]) => ({ key, label: PATH_LABELS[key] ?? key, count: Number(value) }))
 })
+const overviewTotal = computed(() => overviewPaths.value.reduce((total, item) => total + item.count, 0))
 const buckets = computed<Array<{ title: string; rows: Array<{ key: string; label: string; value: string }> }>>(() =>
   (Array.isArray(score.value.buckets) ? score.value.buckets : []).map((raw) => {
     const row = asRecord(raw)
-    return { title: scalar(row.bucket), rows: recordEntries(row) }
+    return { title: scalar(row.bucket), rows: recordEntries(displayRow(row)) }
   }),
 )
 const themes = computed<Array<{ title: string; rows: Array<{ key: string; label: string; value: string }> }>>(() => {
   const map = asRecord(score.value.theme_win_rates)
   return Object.entries(map).slice(0, 20).map(([theme, raw]) => ({
     title: theme,
-    rows: recordEntries(raw),
+    rows: recordEntries(displayRow(asRecord(raw))),
   }))
 })
 const relationRows = computed(() => (Array.isArray(mapping.value.relation_rows) ? mapping.value.relation_rows : []).map((raw) => {
@@ -311,6 +353,7 @@ function retry(): void {
               <ul class="mt-1 grid grid-cols-1 gap-x-4 gap-y-0.5 pl-4 text-muted sm:grid-cols-2">
                 <li v-for="item in overviewPaths" :key="item.key">{{ item.label }} {{ item.count }} 条</li>
               </ul>
+              <p class="mt-1 text-muted" data-testid="quality-overview-total">基础评分记录合计 {{ overviewTotal }} 条。</p>
               <p class="mt-2 text-muted">调用次数、校验尝试与基础评分记录为不同计量单位，不能组成逐条对应的通过率漏斗；保守中性不是模型错误率。</p>
             </template>
           </div>
@@ -333,7 +376,7 @@ function retry(): void {
           <div class="rounded border border-rule p-3"><div class="text-muted">证据与覆盖</div><div class="mt-1 font-semibold">证据完备率 {{ valueText(mapping, "evidence_coverage") }}%</div><div class="text-muted">明确映射覆盖 {{ valueText(mapping, "formal_mapping_coverage") }}% · 事件 {{ valueText(mapping, "unique_events") }} · 证券 {{ valueText(mapping, "unique_securities") }}</div></div>
           <div class="rounded border border-rule p-3"><div class="text-muted">调参资格（评分阈值）</div><div class="mt-1 font-semibold">{{ valueText(optimizationValue, "stage_label") }}</div><div class="text-muted">{{ valueText(optimizationValue, "recommendation") }}</div></div>
           <div class="rounded border border-rule p-3"><div class="text-muted">调参资格（映射策略）</div><div class="mt-1 font-semibold">{{ valueText(mappingOptimizationValue, "stage_label") }}</div><div class="text-muted">{{ valueText(mappingOptimizationValue, "recommendation") }}</div></div>
-          <div class="rounded border border-rule p-3"><div class="text-muted">研究与映射口径</div><div class="mt-1 font-semibold">{{ valueText(score, "selection_policy") }}</div><div class="text-muted">最低分 {{ valueText(score, "min_score") }} · 代理覆盖 {{ valueText(mapping, "evidence_coverage") }}% · 仅事后关联，不代表未来表现</div></div>
+          <div class="rounded border border-rule p-3"><div class="text-muted">研究与映射口径</div><div class="mt-1 font-semibold">{{ valueText(score, "selection_policy") }}</div><div class="text-muted">最低分 {{ valueText(score, "min_score") }} · 行情代理覆盖率 {{ valueText(score, "proxy_coverage") }}% · 证据完备率 {{ valueText(mapping, "evidence_coverage") }}% · 仅事后关联，不代表未来表现</div></div>
         </div>
         <p class="mt-2 text-[13px] text-muted">样本达标不代表模型质量合格；调参资格只表示统计条件，仍需结果日分块留出验证，系统不会自动应用参数。</p>
         <RouterLink to="/events?scope=mapped" class="link touch-target mt-2 inline-flex min-h-11 items-center text-sm font-semibold">查看映射样本与事件证据 →</RouterLink>

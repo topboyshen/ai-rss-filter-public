@@ -1,5 +1,6 @@
 """Bounded scoring-resolution labels shared by scoring and persistence."""
 
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -276,3 +277,120 @@ def score_path_reading_label(value: object) -> str:
     """Reading-surface explanation for a persisted path; never guess."""
     spec = SCORE_PATH_SPECS.get(normalize_score_path(value))
     return spec.reading_label if spec else "未知路径"
+
+# Public aggregate classification. Internal score paths may be renamed or
+# extended; every recognized path maps to exactly one bounded public category.
+PUBLIC_OVERVIEW_CATEGORY_LABELS = (
+    ("llm", "模型直接结果"),
+    ("stage2", "二阶段模型结果"),
+    ("fixed_safe_neutral", "保守中性"),
+    ("insufficient_input", "信息不足（0分）"),
+    ("local_reject", "本地拒绝规则"),
+    ("market_flash", "行情快讯规则"),
+    ("fast_pass", "本地快速规则"),
+    ("fallback_local", "本地兜底"),
+    ("parse_error", "处理异常"),
+    ("quality_quarantine", "隔离待处理"),
+    ("similarity", "相似结果复用"),
+    ("radar", "雷达修订"),
+    ("non_substantive", "非实质内容"),
+    ("unknown_path", "未知路径"),
+)
+PUBLIC_OVERVIEW_CATEGORY_LABEL_BY_KEY = dict(PUBLIC_OVERVIEW_CATEGORY_LABELS)
+PUBLIC_OVERVIEW_UNKNOWN_CATEGORY = "unknown_path"
+_PUBLIC_OVERVIEW_ORDER = {
+    key: index for index, (key, _label) in enumerate(PUBLIC_OVERVIEW_CATEGORY_LABELS)
+}
+PUBLIC_OVERVIEW_PATH_CATEGORY = {
+    "llm": "llm",
+    "stage2": "stage2",
+    "fast_pass": "fast_pass",
+    "local_reject": "local_reject",
+    "fallback_local": "fallback_local",
+    "parse_error": "parse_error",
+    "quality_quarantine": "quality_quarantine",
+    "similarity": "similarity",
+    "radar": "radar",
+    **{path: "fixed_safe_neutral" for path in FIXED_SAFE_NEUTRAL_SCORE_PATHS},
+    **{path: "insufficient_input" for path in INSUFFICIENT_INPUT_SCORE_PATHS.values()},
+    **{path: "market_flash" for path in MARKET_FLASH_PATHS},
+}
+if set(PUBLIC_OVERVIEW_PATH_CATEGORY) != RECOGNIZED_SCORE_PATHS:
+    raise RuntimeError("public overview path classification is incomplete")
+if not set(PUBLIC_OVERVIEW_PATH_CATEGORY.values()) <= set(
+    PUBLIC_OVERVIEW_CATEGORY_LABEL_BY_KEY
+):
+    raise RuntimeError("public overview category label is missing")
+
+
+def classify_public_overview_paths(raw_paths: object) -> dict[str, int]:
+    """Map internal or legacy public path counts into bounded public categories.
+
+    Unknown keys never leak: their counts aggregate under ``unknown_path``.
+    Invalid shapes raise instead of silently dropping observations.
+    """
+    if not isinstance(raw_paths, dict):
+        raise ValueError("final_paths must be a mapping")
+    counts: dict[str, int] = {}
+    for key, value in raw_paths.items():
+        if not isinstance(key, str) or type(value) is not int or value < 0:
+            raise ValueError("invalid final_paths count")
+        normalized = normalize_score_path(key)
+        category = PUBLIC_OVERVIEW_PATH_CATEGORY.get(normalized)
+        if category is None:
+            if normalized in PUBLIC_OVERVIEW_CATEGORY_LABEL_BY_KEY:
+                category = normalized
+            else:
+                category = PUBLIC_OVERVIEW_UNKNOWN_CATEGORY
+        counts[category] = counts.get(category, 0) + value
+    return {
+        key: counts[key]
+        for key in sorted(counts, key=lambda name: _PUBLIC_OVERVIEW_ORDER.get(name, 999))
+    }
+
+
+PUBLIC_METRIC_MIN_SAMPLES = 30
+PUBLIC_METRIC_MIN_RESULT_DAYS = 30
+PUBLIC_METRIC_PENDING_LABEL = "待积累"
+_RETURN_AVERAGE_RE = re.compile(
+    r"((?:clustered_)?(?:t[0-2]_)?)avg_(signal|excess)_return_pct\Z"
+)
+
+
+def metric_sample_sufficient(samples: object, unique_days: object) -> bool:
+    """Direction and return display threshold: 30 samples and 30 result days."""
+    return (
+        type(samples) is int and type(unique_days) is int
+        and samples >= PUBLIC_METRIC_MIN_SAMPLES
+        and unique_days >= PUBLIC_METRIC_MIN_RESULT_DAYS
+    )
+
+
+def mask_unqualified_quality_metrics(row: dict) -> dict:
+    """Hide governed metric values unless their explicit eligibility is true.
+
+    Sample counts, days and eligibility fields stay intact. A real zero stays
+    visible when eligible; a missing eligibility field fails closed.
+    """
+    if not isinstance(row, dict):
+        return row
+    masked = dict(row)
+    for key in row:
+        if not isinstance(key, str):
+            continue
+        flag_key = None
+        if key.endswith("_win_rate"):
+            flag_key = key[:-len("_win_rate")] + "_sample_sufficient"
+        elif key.endswith("_win_rate_ci95"):
+            flag_key = key[:-len("_win_rate_ci95")] + "_sample_sufficient"
+        else:
+            match = _RETURN_AVERAGE_RE.fullmatch(key)
+            if match:
+                flag_key = (
+                    f"{match.group(1)}{match.group(2)}_return_sample_sufficient"
+                )
+            elif key == "theme_follow_rate":
+                flag_key = "theme_follow_sample_sufficient"
+        if flag_key is not None and row.get(flag_key) is not True:
+            masked[key] = None
+    return masked

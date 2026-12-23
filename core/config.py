@@ -376,6 +376,7 @@ def _strategy_code_fingerprint() -> str:
         "d5f79f5ff865030f0293730859568e3fc4e78ce3c3de76a66b288c03619203c8",
         "3bfb07eab49beb40a727b3e4a1faa2064e52ea494be4e61a07b807ea7d841bdf",
         "b69af3316a7960b065c01f45f6e985d73ce10d6ed4373586048fbf40bd962637",
+        "2f18ab668b832cdf2f0281b153b82a51e13b835f32e2cf92fb65960479edef2f",
     }:
         return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict

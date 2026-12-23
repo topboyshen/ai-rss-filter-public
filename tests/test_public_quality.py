@@ -3,6 +3,8 @@ import os
 import time
 from datetime import datetime, timezone
 
+import pytest
+
 from services import dashboard_snapshots as ds
 from services import public_quality as pq
 
@@ -43,10 +45,25 @@ def _result():
         "buckets": [{
             "bucket": "8.0-8.9", "samples": 12, "avg_score": 8.4,
             "mapping_coverage": 83.3, "direction_win_rate": 55.0,
+            "direction_samples": 12, "direction_unique_days": 8,
+            "direction_sample_sufficient": False,
             "t1_direction_win_rate": 58.3, "t1_direction_samples": 12,
+            "t1_direction_unique_days": 8, "t1_direction_sample_sufficient": False,
+            "t1_avg_signal_return_pct": 1.234, "t1_signal_return_samples": 12,
+            "t1_signal_return_unique_days": 8,
+            "t1_signal_return_sample_sufficient": False,
+            "theme_follow_rate": 50.0, "theme_follow_samples": 12,
+            "theme_follow_unique_days": 8, "theme_follow_sample_sufficient": False,
             "top_themes": [{"theme": "储能", "count": 4}],
         }],
-        "theme_win_rates": {"储能": {"count": 8, "t1_win_rate": 60.0, "asset_symbols": ["300750"]}},
+        "theme_win_rates": {"储能": {
+            "count": 8, "t1_win_rate": 60.0, "t1_samples": 8,
+            "t1_unique_days": 6, "t1_sample_sufficient": False,
+            "t1_avg_signal_return_pct": 0.5, "t1_signal_return_samples": 8,
+            "t1_signal_return_unique_days": 6,
+            "t1_signal_return_sample_sufficient": False,
+            "asset_symbols": ["300750"],
+        }},
         "model_version": "private-model-name",
         "article_id": "private-article-id",
         "raw_url": "https://private.invalid/secret",
@@ -107,7 +124,11 @@ def test_projection_is_strict_whitelist_and_keeps_missing_values():
     assert "/private/x" not in encoded
     assert "private title" not in encoded
     assert "private error" not in encoded
-    assert payload["overview"]["final_paths"] == {"llm": 3, "stage2": 1, "fallback_local": 1, "fixed_safe_neutral": 2}
+    assert payload["overview"]["final_paths"] == {
+        "llm": 3, "stage2": 1, "fixed_safe_neutral": 2,
+        "fallback_local": 1, "unknown_path": 9,
+    }
+    assert sum(payload["overview"]["final_paths"].values()) == 16
     assert payload["overview"]["transport_failed"] == 2
     # missing overview fields remain null / section unavailable, never fabricated
     missing = pq.build_public_quality_payload(_result(), _mapping(), {"available": True, "hours": 24, "strategy_version": "other"})
@@ -178,3 +199,342 @@ def test_invalidation_marker_blocks_and_restores(tmp_path, monkeypatch):
         receipt.keep_invalidated()
     kept = pq.read_public_quality(directory=directory, expected_release_version="test-release", expected_revision="rev-1")
     assert kept["status"] == 503 and kept["reason"] == "invalidated"
+
+
+# ---- H3: public path classification reconciles every recognized path -------
+
+from scoring_provenance import (  # noqa: E402
+    PUBLIC_OVERVIEW_PATH_CATEGORY,
+    RECOGNIZED_SCORE_PATHS,
+    classify_public_overview_paths,
+    mask_unqualified_quality_metrics,
+    metric_sample_sufficient,
+)
+from services import model_quality_overview as overview  # noqa: E402
+
+
+def _populated_paths():
+    paths = {
+        "llm": 11, "stage2": 4,
+        "llm_safe_neutral_contract": 3, "llm_safe_neutral_grounding": 2,
+        "llm_safe_neutral_initial": 1, "stage2_safe_neutral_contract": 1,
+        "stage2_safe_neutral_grounding": 1, "stage2_safe_neutral_initial": 1,
+        "insufficient_input": 5, "stage2_insufficient_input": 2,
+        "local_reject": 6, "market_flash_rule": 3,
+        "stage2_market_flash_rule": 1, "fast_pass": 2,
+        "fallback_local": 1, "parse_error": 1, "quality_quarantine": 1,
+        "radar": 1, "similarity": 2, "brand_new_private_path": 7,
+    }
+    return paths
+
+
+def test_public_overview_paths_map_real_names_exclusively_and_count_unknown():
+    assert set(PUBLIC_OVERVIEW_PATH_CATEGORY) == set(RECOGNIZED_SCORE_PATHS)
+    raw = _populated_paths()
+    mapped = classify_public_overview_paths(raw)
+    assert sum(mapped.values()) == sum(raw.values())
+    assert mapped["llm"] == 11 and mapped["stage2"] == 4
+    assert mapped["fixed_safe_neutral"] == 9
+    assert mapped["insufficient_input"] == 7
+    assert mapped["local_reject"] == 6
+    assert mapped["market_flash"] == 4
+    assert mapped["fast_pass"] == 2
+    assert mapped["unknown_path"] == 7
+    assert "brand_new_private_path" not in mapped
+    assert set(mapped) <= {
+        "llm", "stage2", "fixed_safe_neutral", "insufficient_input",
+        "local_reject", "market_flash", "fast_pass", "fallback_local",
+        "parse_error", "quality_quarantine", "radar", "similarity",
+        "unknown_path",
+    }
+
+
+def test_overview_public_json_and_rendered_page_preserve_totals(monkeypatch):
+    raw = _populated_paths()
+    snapshot = {
+        "available": True, "hours": 24, "strategy_version": "score-v1",
+        "transport": [], "validation": [], "final_paths": raw,
+        "observed_at": "2026-12-23T00:00:00+00:00",
+    }
+    monkeypatch.setattr(overview, "process_role", lambda: "worker")
+    monkeypatch.setattr(overview, "score_quality_snapshot", lambda *_a: snapshot)
+    collected = overview.collect_processing_overview("score-v1")
+    assert sum(collected["final_paths"].values()) == sum(raw.values()) == 56
+    assert "brand_new_private_path" not in json.dumps(collected)
+    payload = pq.build_public_quality_payload(_result(), _mapping(), collected)
+    assert payload["overview"]["final_paths"] == collected["final_paths"]
+    assert sum(payload["overview"]["final_paths"].values()) == 56
+    html = overview.render_quality_overview({
+        "strategy_version": "score-v1",
+        "mapping_version": "map-v1",
+        "cohort_history": {
+            "current_version": "score-v1", "current_mapping_version": "map-v1",
+            "current_scored_signals": 1, "current_selected_signals": 0,
+        },
+        "_processing_overview": collected,
+    })
+    assert "基础评分记录 56 条" in html
+    assert "未知路径 7" in html
+    assert "二阶段模型结果 4" in html
+    assert "保守中性 9" in html
+    assert "信息不足（0分）7" in html
+    assert "本地拒绝规则 6" in html
+    assert "行情快讯规则 4" in html
+    assert "brand_new_private_path" not in html
+
+
+# ---- H4: per-metric eligibility hides insufficient values ------------------
+
+def _quality_bucket(*, direction_samples, direction_days, direction_flag,
+                    return_samples, return_days, return_flag,
+                    theme_samples, theme_days, theme_flag,
+                    value=97.5, fill_flag=True):
+    row = {
+        "bucket": "9.0+", "samples": 30, "avg_score": 9.2,
+        "direction_win_rate": value, "direction_samples": direction_samples,
+        "direction_unique_days": direction_days,
+        "direction_win_rate_ci95": {"lower": 1.0, "upper": 2.0},
+        "asset_t1_direction_win_rate": value,
+        "asset_t1_direction_samples": direction_samples,
+        "asset_t1_direction_unique_days": direction_days,
+        "asset_t1_direction_win_rate_ci95": {"lower": 1.0, "upper": 2.0},
+        "t1_avg_signal_return_pct": value,
+        "t1_signal_return_samples": return_samples,
+        "t1_signal_return_unique_days": return_days,
+        "t1_avg_excess_return_pct": value,
+        "t1_excess_return_samples": return_samples,
+        "t1_excess_return_unique_days": return_days,
+        "theme_follow_rate": value,
+        "theme_follow_samples": theme_samples,
+        "theme_follow_unique_days": theme_days,
+    }
+    if fill_flag:
+        row.update({
+            "direction_sample_sufficient": direction_flag,
+            "asset_t1_direction_sample_sufficient": direction_flag,
+            "t1_signal_return_sample_sufficient": return_flag,
+            "t1_excess_return_sample_sufficient": return_flag,
+            "theme_follow_sample_sufficient": theme_flag,
+        })
+    return row
+
+
+@pytest.mark.parametrize("samples,days,flag,visible", [
+    (1, 1, False, False),
+    (30, 29, False, False),
+    (30, 30, True, True),
+    (30, 30, False, False),
+    (29, 30, False, False),
+])
+def test_public_quality_hides_ineligible_metric_values_and_keeps_counts(
+    samples, days, flag, visible,
+):
+    result = _result()
+    result["buckets"] = [_quality_bucket(
+        direction_samples=samples, direction_days=days, direction_flag=flag,
+        return_samples=samples, return_days=days, return_flag=flag,
+        theme_samples=samples, theme_days=days, theme_flag=flag,
+    )]
+    result["theme_win_rates"] = {"储能": {
+        "count": 8, "t1_win_rate": 97.5, "t1_samples": samples,
+        "t1_unique_days": days, "t1_sample_sufficient": flag,
+        "t1_avg_signal_return_pct": 97.5,
+        "t1_signal_return_samples": samples,
+        "t1_signal_return_unique_days": days,
+        "t1_signal_return_sample_sufficient": flag,
+    }}
+    payload = pq.build_public_quality_payload(result, _mapping(), _overview())
+    bucket = payload["score_backtest"]["buckets"][0]
+    theme = payload["score_backtest"]["theme_win_rates"]["储能"]
+    expected = 97.5 if visible else None
+    assert bucket["direction_win_rate"] == expected
+    assert bucket["asset_t1_direction_win_rate"] == expected
+    assert bucket["t1_avg_signal_return_pct"] == expected
+    assert bucket["t1_avg_excess_return_pct"] == expected
+    assert bucket["theme_follow_rate"] == expected
+    assert theme["t1_win_rate"] == expected
+    assert theme["t1_avg_signal_return_pct"] == expected
+    assert bucket["direction_samples"] == samples
+    assert bucket["direction_unique_days"] == days
+    assert bucket["asset_t1_direction_samples"] == samples
+    assert bucket["asset_t1_direction_unique_days"] == days
+    assert bucket["t1_signal_return_samples"] == samples
+    assert bucket["t1_signal_return_unique_days"] == days
+    assert bucket["theme_follow_samples"] == samples
+    assert bucket["theme_follow_unique_days"] == days
+    assert bucket["t1_signal_return_sample_sufficient"] is flag
+    assert bucket["asset_t1_direction_sample_sufficient"] is flag
+    assert bucket["theme_follow_sample_sufficient"] is flag
+    assert theme["t1_signal_return_samples"] == samples
+    assert theme["t1_signal_return_unique_days"] == days
+
+
+def test_public_quality_missing_eligibility_fails_closed():
+    result = _result()
+    result["buckets"] = [_quality_bucket(
+        direction_samples=30, direction_days=30, direction_flag=True,
+        return_samples=30, return_days=30, return_flag=True,
+        theme_samples=30, theme_days=30, theme_flag=True,
+        fill_flag=False,
+    )]
+    result["theme_win_rates"] = {"储能": {
+        "count": 8, "t1_win_rate": 97.5, "t1_samples": 30,
+        "t1_unique_days": 30, "t1_avg_signal_return_pct": 97.5,
+        "t1_signal_return_samples": 30, "t1_signal_return_unique_days": 30,
+    }}
+    payload = pq.build_public_quality_payload(result, _mapping(), _overview())
+    bucket = payload["score_backtest"]["buckets"][0]
+    theme = payload["score_backtest"]["theme_win_rates"]["储能"]
+    assert bucket["direction_win_rate"] is None
+    assert bucket["asset_t1_direction_win_rate"] is None
+    assert bucket["t1_avg_signal_return_pct"] is None
+    assert bucket["theme_follow_rate"] is None
+    assert theme["t1_win_rate"] is None
+    assert theme["t1_avg_signal_return_pct"] is None
+    assert bucket["direction_samples"] == bucket["t1_signal_return_samples"] == 30
+    assert bucket["theme_follow_unique_days"] == 30
+
+
+def test_public_quality_keeps_qualified_real_zero_values():
+    result = _result()
+    result["buckets"] = [_quality_bucket(
+        direction_samples=30, direction_days=30, direction_flag=True,
+        return_samples=30, return_days=30, return_flag=True,
+        theme_samples=30, theme_days=30, theme_flag=True,
+        value=0.0,
+    )]
+    result["theme_win_rates"] = {"储能": {
+        "count": 8, "t1_win_rate": 0.0, "t1_samples": 30,
+        "t1_unique_days": 30, "t1_sample_sufficient": True,
+        "t1_avg_signal_return_pct": 0.0,
+        "t1_signal_return_samples": 30,
+        "t1_signal_return_unique_days": 30,
+        "t1_signal_return_sample_sufficient": True,
+    }}
+    payload = pq.build_public_quality_payload(result, _mapping(), _overview())
+    bucket = payload["score_backtest"]["buckets"][0]
+    theme = payload["score_backtest"]["theme_win_rates"]["储能"]
+    assert bucket["direction_win_rate"] == 0.0
+    assert bucket["asset_t1_direction_win_rate"] == 0.0
+    assert bucket["t1_avg_signal_return_pct"] == 0.0
+    assert bucket["theme_follow_rate"] == 0.0
+    assert theme["t1_win_rate"] == 0.0
+    assert theme["t1_avg_signal_return_pct"] == 0.0
+
+
+def test_metric_threshold_helper_requires_both_counts():
+    assert metric_sample_sufficient(30, 30)
+    assert not metric_sample_sufficient(30, 29)
+    assert not metric_sample_sufficient(29, 30)
+    assert not metric_sample_sufficient(1, 1)
+    assert not metric_sample_sufficient(True, 30)
+    masked = mask_unqualified_quality_metrics({
+        "direction_win_rate": 98.0, "direction_samples": 30,
+        "direction_unique_days": 24, "direction_sample_sufficient": False,
+        "direction_win_rate_ci95": {"lower": 1, "upper": 2},
+    })
+    assert masked["direction_win_rate"] is None
+    assert masked["direction_win_rate_ci95"] is None
+    assert masked["direction_samples"] == 30
+    assert masked["direction_unique_days"] == 24
+
+
+def test_ledger_public_payload_and_totals_reconcile_without_selection_drift(
+    isolate_ai_filter_db, monkeypatch,
+):
+    from db import database
+    from db.score_quality import read_score_quality
+
+    database.init_db()
+    strategy = "classification:fixture"
+    mapping = "map:fixture"
+    now = int(time.time())
+    samples = [
+        ("u1", "llm", 1, 8.0),
+        ("u2", "llm", 0, 4.0),
+        ("u3", "stage2", 1, 7.5),
+        ("u4", "llm_safe_neutral_contract", 0, 4.0),
+        ("u5", "stage2_safe_neutral_grounding", 0, 4.0),
+        ("u6", "insufficient_input", 0, 0.0),
+        ("u7", "stage2_insufficient_input", 0, 0.0),
+        ("u8", "local_reject", 0, 2.0),
+        ("u9", "market_flash_rule", 0, 3.0),
+        ("u10", "stage2_market_flash_rule", 0, 3.0),
+        ("u11", "fast_pass", 0, 8.0),
+        ("u12", "unmapped_internal_path", 0, 5.0),
+    ]
+    with database.get_connection() as conn:
+        for index, (link, score_path, selected, score) in enumerate(samples):
+            conn.execute(
+                "INSERT INTO backtest_signals ("
+                "signal_key, link, available_at, scored_at, recorded_at, score, "
+                "direction, strategy_version, mapping_version, score_path, "
+                "aggregation_threshold, selected, is_similarity_copy, signal_stage"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'base')",
+                (
+                    f"fixture-signal-{index}", link, now, now, now, score,
+                    "中性", strategy, mapping, score_path, 6.0, selected,
+                ),
+            )
+        conn.commit()
+    with database.get_connection() as conn:
+        before = [tuple(row) for row in conn.execute(
+            "SELECT signal_key, link, selected, score_path, strategy_version "
+            "FROM backtest_signals ORDER BY signal_key"
+        )]
+
+    raw = read_score_quality(24, strategy)
+    assert sum(raw["final_paths"].values()) == 12
+    assert raw["final_paths"]["stage2_insufficient_input"] == 1
+
+    monkeypatch.setattr(overview, "process_role", lambda: "worker")
+    collected = overview.collect_processing_overview(strategy)
+    assert collected["available"] is True
+    assert sum(collected["final_paths"].values()) == 12
+    assert collected["final_paths"] == {
+        "llm": 2, "stage2": 1, "fixed_safe_neutral": 2,
+        "insufficient_input": 2, "local_reject": 1, "market_flash": 2,
+        "fast_pass": 1, "unknown_path": 1,
+    }
+    payload = pq.build_public_quality_payload(
+        {"strategy_version": strategy, "mapping_version": mapping},
+        {"strategy_version": strategy, "mapping_version": mapping, "data_complete": True},
+        collected,
+    )
+    assert payload["overview"]["final_paths"] == collected["final_paths"]
+    encoded = json.dumps(payload)
+    for internal in ("stage2_insufficient_input", "unmapped_internal_path",
+                     "llm_safe_neutral_contract", "stage2_safe_neutral_grounding"):
+        assert internal not in encoded
+    html = overview.render_quality_overview({
+        "strategy_version": strategy, "mapping_version": mapping,
+        "_processing_overview": collected,
+    })
+    assert "基础评分记录 12 条" in html
+    assert "信息不足（0分）2" in html and "未知路径 1" in html
+    assert "unmapped_internal_path" not in html
+
+    with database.get_connection() as conn:
+        after = [tuple(row) for row in conn.execute(
+            "SELECT signal_key, link, selected, score_path, strategy_version "
+            "FROM backtest_signals ORDER BY signal_key"
+        )]
+        selected = [tuple(row) for row in conn.execute(
+            "SELECT signal_key, link FROM backtest_signals "
+            "WHERE selected = 1 ORDER BY signal_key"
+        )]
+    assert after == before
+    assert selected == [("fixture-signal-0", "u1"), ("fixture-signal-2", "u3")]
+    assert "quality-overview-total" not in html  # server HTML stays structural
+
+
+def test_batch_b_digest_mapping_is_exact_and_scoring_neutral(monkeypatch):
+    import importlib
+
+    config = importlib.import_module("core.config")
+    digest = "2f18ab668b832cdf2f0281b153b82a51e13b835f32e2cf92fb65960479edef2f"
+    monkeypatch.setattr(config, "_strategy_code_digest", lambda: digest)
+    assert config._strategy_code_fingerprint() == "23367c0cabf5"
+    near = digest[:-1] + "0"
+    monkeypatch.setattr(config, "_strategy_code_digest", lambda: near)
+    assert config._strategy_code_fingerprint() == near[:12]

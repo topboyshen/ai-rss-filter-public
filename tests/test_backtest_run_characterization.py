@@ -19,12 +19,12 @@ from services import backtest
 _TZ = ZoneInfo("Asia/Shanghai")
 _NOW = int(datetime(2026, 9, 10, 8, tzinfo=_TZ).timestamp())
 _GOLDEN = {
-    "snapshot": "e73a8ccaf64710c25f770f803949a1967172a59d4546979e59893e384fcaf85e",
-    "two_tuple": "fc09dc238d2f9b919f5f606d8b3ca38740124a0b72abd25d60d3933a9f7172ae",
-    "exploratory_zero": "b9bfb7aad9f7631dc93206a64262eeafc1b2a5bb86e4589bf6686aaa8ba390da",
-    "exploratory_threshold": "6040bd8423211e48aa215bb6d8cdd47d03f2e6b79cf5d09f41de927f8e1aeb23",
-    "legacy": "06a8ad6bd4b00b8060aba546121a6bc306a75b6fce4a46dd2c76b8559848c16a",
-    "empty": "a8d6bdfb489206fb773e1f6d02feacae455b5bec0b10d7a99a835c9f2f767326",
+    "snapshot": "9b3157996d28161c8f561d1f3d93ed8b0ae932f2aec5d4293e82f71eaf86b1b0",
+    "two_tuple": "8401b4f172baf9e01c57c3f3b5e0366dbb2a36f0fc21acb5fdcfe741e96a7ccf",
+    "exploratory_zero": "6a898524456d5b55306582647b0719eaf5a0b5ec9363d2c1c3368deff4d75e4b",
+    "exploratory_threshold": "9d3fa8bff0a97250e6eddaa7ed0ddd2509c0b8cf9c26bfd6aed609bd80b18da1",
+    "legacy": "72db4c075cac650ae79288a2f53d8c930315c1b0f4b58898100b7d8a08b19091",
+    "empty": "d6818e66a4ba24d1f87b3098cd346b8acf0ef1a2c9ce121933e0e4e49ec74b5a",
 }
 
 

@@ -94,12 +94,22 @@ def test_aggregate_allowlist_and_separate_processing_categories(monkeypatch):
     assert set(data) == {"available", "hours", "strategy_version", "observed_at", "transport_attempts",
                          "transport_succeeded", "transport_failed", "validation_attempts", "final_paths"}
     assert data["transport_failed"] == 2 and data["validation_attempts"] == 7
+    assert data["final_paths"] == {
+        "llm": 2, "stage2": 1, "fixed_safe_neutral": 6,
+        "insufficient_input": 8, "local_reject": 8, "fast_pass": 4,
+        "fallback_local": 1, "parse_error": 3, "quality_quarantine": 2,
+        "unknown_path": 500,
+    }
+    assert sum(data["final_paths"].values()) == 535
     assert "secret" not in json.dumps(data)
     html = _render(data)
-    assert "实质模型结果 3" in html and "保守中性 6" in html
-    assert "信息不足（0分）8" in html
-    assert "本地兜底 1" in html and "处理异常 3" in html and "隔离待处理 2" in html
-    assert "其他已识别路径 12" in html and "基础评分记录 35 条" in html
+    for expected in (
+        "基础评分记录 535 条", "模型直接结果 2", "二阶段模型结果 1",
+        "保守中性 6", "信息不足（0分）8", "本地拒绝规则 8",
+        "本地快速规则 4", "本地兜底 1", "处理异常 3", "隔离待处理 2",
+        "未知路径 500",
+    ):
+        assert expected in html
     assert "校验尝试 7 次" in html and "不是模型错误率" in html
     assert "secret" not in html
 
