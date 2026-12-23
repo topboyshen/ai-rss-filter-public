@@ -24,8 +24,11 @@
 `score_deferred_unadmitted`。未完成评分的源保持部分完成状态，不发布该源的
 完整结果缓存。采集时间和评分完成度分开记录。所有源已抓取且只剩已入队工作时，
 `collection_complete=true`，允许推进 `last_full_refresh`。明确配置
-`readiness.accept_rss_overflow=true` 后，尾部未入队可按有界抽样处理并告警，
-主批递延未入队仍阻断采集时间推进。
+`readiness.accept_rss_overflow=true` 后，只有刷新结果 `rss_overflow_unadmitted_reasons`
+明确且全部归因于单源主动限额（`overflow_source_limit`）的尾部未入队才可按有界抽样
+处理并保留警告与计数。尾部容量耗尽、锁忙、写失败、日志损坏、重复读取失败、原因缺失、
+未知原因或与限额混合都继续阻断采集时间推进与就绪。主批递延未入队仍阻断。未执行持久
+交接的普通读取把尾部条目记为未入队（`overflow_source_limit`），不再误报为已入队。
 
 ## 身份、预算与结果
 

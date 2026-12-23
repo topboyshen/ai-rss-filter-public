@@ -7,7 +7,7 @@
   "db/database.py:_event_core_startup_preflight": 125,
   "db/database.py:_init_backtest_signals": 147,
   "db/database.py:_init_future_prices": 211,
-  "db/database.py:_insert_backtest_signal_impl": 299,
+  "db/database.py:_insert_backtest_signal_impl": 298,
   "db/database.py:_quality_repair_real_mapping_semantics": 132,
   "db/database.py:set_cached_entry": 253,
   "db/database.py:store_future_prices": 184,

@@ -86,7 +86,7 @@ def overflow_state(
                 return record.data["state"]
     except OSError as exc:
         if details is not None:
-            details[link] = "storage_busy" if isinstance(exc, store.ContinuationBusy) else "storage_unavailable"
+            details[link] = _lock_failure_detail(strategy, link, exc) or "storage_unavailable"
         logger.warning("[NaturalContinuation] overflow journal unavailable")
         return "unadmitted"
     if source_rejection:

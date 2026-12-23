@@ -181,8 +181,14 @@ def _refresh_status(enabled, succeeded, partial, continuations):
     return "success"
 
 
+def _merge_unadmitted_reasons(target, stats):
+    for reason, count in (stats.get("rss_overflow_unadmitted_reasons") or {}).items():
+        if isinstance(reason, str) and type(count) is int and count >= 0:
+            target[reason] = target.get(reason, 0) + count
+
+
 def _collection_complete(status, result, cfg):
-    """A full source round, including bounded sampling, advances freshness."""
+    """Advance freshness only for complete collection or explicit cap sampling."""
     return status == "success" or (
         status == "partial"
         and deferred_only_partial(
@@ -195,13 +201,10 @@ def _collection_complete(status, result, cfg):
 def _execute_feed_refresh():
     """处理全部启用源并返回可持久化的刷新结果。
 
-    完整抓取并完成评分、但没有文章通过筛选的源仍算成功。未识别来源行或
-    待评分条目归入 ``partial_sources``，保留可用内容但不写完整结果缓存。
-    ``succeeded_sources``、``partial_sources``、``failed_sources`` 分别计完整、
-    部分完成、失败的源，三者之和为启用源总数；未识别行与待评分条目另行汇总。
-    全部源采集完成后允许推进采集时间，已持久入队的待评分条目仍记为部分完成。
-    存在可用内容时返回 ``partial``，全部拉取/解析失败才返回 ``failed``。
-    """
+    完整抓取并完成评分、但没有文章通过筛选的源仍算成功。未识别来源行或待评分条目
+    归入 ``partial_sources``，保留可用内容但不写完整结果缓存。成功、部分、失败源数分别
+    统计；全部源采集完成后允许推进采集时间，已持久入队或明确单源限额抽样的待处理
+    条目仍记为部分完成。存在可用内容时返回 ``partial``，全部失败才返回 ``failed``。"""
     cfg = resolve_scoring_contract(_cfg(), register_snapshot=True)
     feeds = cfg.get("feeds", [])
     enabled_feeds = [feed for feed in feeds if feed.get("enabled", True)]
@@ -216,6 +219,7 @@ def _execute_feed_refresh():
         "rss_overflow_admitted_pending", "missing_cached_verdict",
         "head_entries", "rss_overflow_pending", "rss_overflow_unadmitted",
     ), 0)
+    overflow_reasons = {}
     failures: list[dict[str, str]] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
     logger.info("[Refresh] refresh_id=%s", refresh_id)
@@ -234,6 +238,7 @@ def _execute_feed_refresh():
                 score_terminal_unscored += int(stats.get("score_terminal_unscored", 0))
                 for key in totals:
                     totals[key] += int(stats.get(key, 0))
+                _merge_unadmitted_reasons(overflow_reasons, stats)
                 if incomplete and not error:
                     partial_sources += 1
                 if error or incomplete:
@@ -278,6 +283,7 @@ def _execute_feed_refresh():
             "failures": failures,
             "score_continuations": continuations,
             "overflow_reconciliation": overflow_reconciliation.safe_flush(tracker),
+            "rss_overflow_unadmitted_reasons": dict(sorted(overflow_reasons.items())),
             **totals,
         }
         # The source pull can be complete while scoring is still queued.  Keep

@@ -577,6 +577,7 @@ def init_db() -> None:
             _init_market_prices(cursor)
             _init_future_prices(cursor)
             _init_backtest_signals(cursor)
+            _init_signal_title_bindings(cursor)
             init_score_explanation_storage(cursor)
             _init_backtest_signal_securities(cursor)
             _init_score_bridge(cursor)
@@ -1476,6 +1477,83 @@ def _init_backtest_signals(cursor) -> None:
         "('backtest_signals_started_at', ?)",
         (str(int(time.time())),),
     )
+
+
+def _init_signal_title_bindings(cursor) -> None:
+    """Bind each new base decision to the exact frozen publisher snapshot.
+
+    Absence is a legacy decision: readers keep the bounded uniqueness scan.
+    The binding is additive and records the existing evidence claim key; the
+    prior evidence row itself stays immutable and is verified again on read.
+    """
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS backtest_signal_title_bindings (
+            ledger_signal_id INTEGER PRIMARY KEY
+                REFERENCES backtest_signals(id) ON DELETE CASCADE,
+            strategy_version TEXT NOT NULL,
+            link TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            claim_key TEXT NOT NULL CHECK (length(claim_key) BETWEEN 1 AND 512),
+            snapshot_hash TEXT NOT NULL CHECK (
+                length(snapshot_hash) = 64 AND
+                snapshot_hash NOT GLOB '*[^0-9a-f]*'
+            ),
+            bound_at INTEGER NOT NULL
+                CHECK (typeof(bound_at) = 'integer' AND bound_at >= 0),
+            binding_source TEXT NOT NULL DEFAULT 'decision'
+                CHECK (binding_source IN ('decision', 'recovery'))
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_signal_title_bindings_lookup "
+        "ON backtest_signal_title_bindings(strategy_version, link, event_id)"
+    )
+
+
+def _bind_frozen_signal_title(
+    conn: sqlite3.Connection,
+    ledger_signal_id: int,
+    signal: Dict[str, Any],
+    event_id: str,
+    revision_key: str,
+) -> None:
+    """Persist the exact title evidence associated with one base decision."""
+    from core.source_contract import ARTICLE_CLAIM_PREFIX
+
+    if str(revision_key or "base") != "base" or signal.get("auto_revision"):
+        return
+    strategy = str(signal.get("strategy_version") or "").strip()
+    link = str(signal.get("link") or "").strip()
+    headline = normalize_evidence_text(str(signal.get("raw_title") or ""))[:4000].rstrip()
+    if not strategy or not link or not event_id or not headline:
+        return
+    snapshot_hash = snapshot_digest(headline)
+    claim_key = f"{ARTICLE_CLAIM_PREFIX}{snapshot_hash}"
+    row = conn.execute(
+        "SELECT claim_key, claim_text, snapshot_text, snapshot_hash "
+        "FROM event_evidence WHERE event_id = ? AND source_uri = ? "
+        "AND claim_key = ? AND source_type = 'article' AND mapping_id IS NULL LIMIT 1",
+        (event_id, link, claim_key),
+    ).fetchone()
+    if row is None or tuple(row) != (claim_key, headline, headline, snapshot_hash):
+        return
+    params = (
+        int(ledger_signal_id), strategy, link, event_id,
+        claim_key, snapshot_hash, int(time.time()),
+    )
+    sql = (
+        "INSERT OR IGNORE INTO backtest_signal_title_bindings ("
+        "ledger_signal_id, strategy_version, link, event_id, claim_key, "
+        "snapshot_hash, bound_at, binding_source"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, 'decision')"
+    )
+    try:
+        conn.execute(sql, params)
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        _init_signal_title_bindings(conn.cursor())
+        conn.execute(sql, params)
 
 
 def _init_backtest_signal_securities(cursor) -> None:
@@ -4126,9 +4204,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
     mapping_version = str(signal.get("mapping_version") or "").strip()
     mapped_theme = str(signal.get("mapped_theme") or "").strip()
     backtest_symbol = str(signal.get("backtest_symbol") or "").strip() or None
-    score_path, signal_stage, auto_revision = _signal_revision_policy(
-        signal, score=score, raw_direction=raw_direction,
-    )
+    score_path, signal_stage, auto_revision = _signal_revision_policy(signal, score=score, raw_direction=raw_direction)
     quality_repair = signal_stage == "quality_repair"
     provenance_preserving_revision = auto_revision and signal_stage in {
         "quality_quarantine", "quality_repair",
@@ -4362,6 +4438,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         return False
     ledger_signal_id = int(cursor.lastrowid)
     write_ledger_score_explanation(conn, ledger_signal_id, signal)
+    _bind_frozen_signal_title(conn, ledger_signal_id, signal, event_id, revision_key)
     _freeze_backtest_signal_securities(
         conn,
         ledger_signal_id=ledger_signal_id,
@@ -4457,6 +4534,7 @@ def store_backtest_signal(signal: Dict[str, Any]) -> bool:
         with get_connection() as conn:
             cursor = conn.cursor()
             _init_backtest_signals(cursor)
+            _init_signal_title_bindings(cursor)
             init_score_explanation_storage(cursor)
             init_event_core_schema(conn)
             _init_backtest_signal_securities(cursor)

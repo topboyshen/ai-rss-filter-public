@@ -6,7 +6,9 @@ not authorize rematerializing old evidence or changing its frozen payload.
 
 from __future__ import annotations
 
+import hashlib
 import re
+import unicodedata
 from collections.abc import Iterable
 
 
@@ -53,3 +55,37 @@ def mapping_contract_status(
     if not is_current_mapping_writer(version):
         return "legacy_unknown"
     return "current" if version in current_versions else "historical"
+
+
+def normalize_article_snapshot(value: object) -> str:
+    """Canonical stored publisher snapshot form: NFC, then strip."""
+    if value is None:
+        value = ""
+    return unicodedata.normalize("NFC", str(value)).strip()
+
+
+def article_snapshot_digest(text: object) -> str:
+    """SHA-256 of the canonical snapshot text; never hash a display wrapper."""
+    return hashlib.sha256(
+        normalize_article_snapshot(text).encode("utf-8")
+    ).hexdigest()
+
+
+def valid_article_snapshot(
+    claim_key: object, claim_text: object, snapshot_text: object, snapshot_hash: object,
+) -> bool:
+    """Verify one stored source snapshot and its versioned claim identity."""
+    if not all(isinstance(value, str) for value in (
+        claim_key, claim_text, snapshot_text, snapshot_hash,
+    )):
+        return False
+    if not is_current_article_claim(claim_key) or len(snapshot_hash) != 64:
+        return False
+    if not 1 <= len(claim_text) <= 4000 or len(snapshot_text) > 32000:
+        return False
+    if claim_text != snapshot_text:
+        return False
+    if snapshot_text != normalize_article_snapshot(snapshot_text):
+        return False
+    digest = article_snapshot_digest(snapshot_text)
+    return snapshot_hash == digest and claim_key == ARTICLE_CLAIM_PREFIX + digest

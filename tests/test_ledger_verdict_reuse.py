@@ -110,7 +110,7 @@ def test_changed_headline_cannot_inherit_a_frozen_verdict(pipeline, revised):  #
 
 
 @pytest.mark.parametrize("fault", [
-    "missing", "ambiguous",
+    "missing",
     {"claim_text": "unverified"},
     {"snapshot_text": "unverified"},
     {"snapshot_hash": "0" * 64, "claim_key": ARTICLE_CLAIM_PREFIX + "0" * 64},
@@ -126,23 +126,17 @@ def test_uncertain_title_blocks_display_and_rescoring(pipeline, fault):  # noqa:
     signals = _rows()[1]
     base, = signals
     with database.get_connection() as conn:
-        if fault == "ambiguous":
-            database._record_article_evidence(
-                conn, event_id=base["event_id"], link=LINK, raw_title="another headline",
-                feed_url=FEED, summary="", announcement_at=None, observed_at=base["available_at"],
+        # Simulate a damaged bound snapshot without disabling the snapshot
+        # immutability trigger used by the actual writer.
+        row = dict(conn.execute(
+            "SELECT * FROM event_evidence WHERE source_uri=? AND source_type='article'", (LINK,),
+        ).fetchone())
+        conn.execute("DELETE FROM event_evidence WHERE evidence_id=?", (row["evidence_id"],))
+        if fault != "missing":
+            row.update(fault)
+            conn.execute(
+                f"INSERT INTO event_evidence VALUES ({','.join('?' * len(row))})", tuple(row.values()),
             )
-        else:
-            # Simulate a legacy or damaged import without disabling the snapshot
-            # immutability trigger used by the actual writer.
-            row = dict(conn.execute(
-                "SELECT * FROM event_evidence WHERE source_uri=? AND source_type='article'", (LINK,),
-            ).fetchone())
-            conn.execute("DELETE FROM event_evidence WHERE evidence_id=?", (row["evidence_id"],))
-            if fault != "missing":
-                row.update(fault)
-                conn.execute(
-                    f"INSERT INTO event_evidence VALUES ({','.join('?' * len(row))})", tuple(row.values()),
-                )
         conn.commit()
     assert p.run(persist=False) == (None, "missing_cached_verdict")
     assert processor._feed_overflow_outcome(

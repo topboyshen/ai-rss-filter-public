@@ -81,10 +81,76 @@ def rss_overflow_sampling_enabled(config: dict | None) -> bool:
     return bool(readiness.get("accept_rss_overflow", False))
 
 
+RSS_OVERFLOW_CAP_SAMPLING_REASON = "overflow_source_limit"
+_OVERFLOW_UNADMITTED_REASONS = frozenset({
+    "overflow_journal_full", "overflow_invalid_payload", "overflow_journal_invalid",
+    "overflow_journal_quarantined", "overflow_storage_busy",
+    "overflow_storage_unavailable", "overflow_duplicate_read_failed",
+    "overflow_unknown", RSS_OVERFLOW_CAP_SAMPLING_REASON,
+})
+
+
+def overflow_unadmitted_classification(attempt) -> dict:
+    """Strictly classify persisted unadmitted overflow reasons.
+
+    Only an explicit, complete ``overflow_source_limit`` breakdown can become
+    bounded sampling.  Missing, unknown, malformed, mixed or storage reasons
+    stay failures so a real tail write fault is never hidden by the flag.
+    """
+    result = {
+        "total": 0, "sampled": 0, "failures": 0,
+        "reasons_known": True, "reasons": {},
+    }
+    if not isinstance(attempt, dict):
+        result["reasons_known"] = False
+        return result
+    raw_total = attempt.get("rss_overflow_unadmitted", 0)
+    if raw_total is None:
+        raw_total = 0
+    if type(raw_total) is int and raw_total >= 0:
+        total = raw_total
+    else:
+        try:
+            total = max(0, int(raw_total))
+        except (TypeError, ValueError):
+            total = 0
+        result["reasons_known"] = False
+        result["total"] = result["failures"] = total
+        return result
+    result["total"] = total
+    raw = attempt.get("rss_overflow_unadmitted_reasons")
+    reasons = {}
+    known = True
+    if raw is not None:
+        if not isinstance(raw, dict):
+            known = False
+        else:
+            for key, value in raw.items():
+                if (
+                    not isinstance(key, str)
+                    or key not in _OVERFLOW_UNADMITTED_REASONS
+                    or type(value) is not int or value < 0
+                ):
+                    known = False
+                    break
+                if value:
+                    reasons[key] = value
+    if known and sum(reasons.values()) != total:
+        known = False
+    result["reasons_known"] = known
+    if known:
+        result["reasons"] = dict(sorted(reasons.items()))
+        result["sampled"] = reasons.get(RSS_OVERFLOW_CAP_SAMPLING_REASON, 0)
+        result["failures"] = total - result["sampled"]
+    else:
+        result["failures"] = total
+    return result
+
+
 def deferred_only_partial(
     attempt: dict | None, *, accept_rss_overflow: bool = False
 ) -> bool:
-    """A partial refresh caused only by queued work or bounded sampling is not degraded.
+    """A partial refresh caused only by queued work or explicit cap sampling.
 
     Deferred entries are retried by the continuation worker.  They remain
     visible in ``score_deferred_entries`` and the continuation journal, but
@@ -92,18 +158,24 @@ def deferred_only_partial(
     error exists.  The full source pull did complete, so the refresh timestamp
     may advance even though the scoring status stays partial.
 
-    ``accept_rss_overflow`` treats the configured per-source entry cap as
-    sampling: articles refused by the cap remain visible in
-    ``rss_overflow_unadmitted`` and readiness warnings, but they do not make
-    the collection incomplete.  An unadmitted scoring deferral still does.
+    ``accept_rss_overflow`` accepts only an explicit per-attempt breakdown
+    whose unadmitted tail entries are all attributed to the configured
+    per-source cap (``overflow_source_limit``).  Storage failures, missing or
+    unknown reasons, and mixed causes stay incomplete.
     """
     if not isinstance(attempt, dict) or attempt.get("status") != "partial":
         return False
     rejected = ["failed_sources", "entry_errors", "score_deferred_unadmitted"]
-    if not accept_rss_overflow:
-        rejected.append("rss_overflow_unadmitted")
     if any(int(attempt.get(key) or 0) for key in rejected):
         return False
+    classification = overflow_unadmitted_classification(attempt)
+    if classification["total"]:
+        if (
+            not accept_rss_overflow
+            or not classification["reasons_known"]
+            or classification["failures"] != 0
+        ):
+            return False
     if int(attempt.get("source_unrecognized_entries") or 0) != 0:
         return False
     if int(attempt.get("source_invalid_entries") or 0) != 0:
@@ -210,15 +282,25 @@ def unadmitted_count(
 ) -> int:
     """Count unadmitted work that must still degrade readiness.
 
-    ``accept_rss_overflow`` excludes the bounded per-source RSS cap, which is
-    reported as a warning instead.  Unadmitted scoring stays in the count.
+    ``accept_rss_overflow`` excludes only explicit ``overflow_source_limit``
+    entries.  Storage failures, mixed or unknown reasons and unadmitted
+    scoring stay in the count.
     """
     if not isinstance(attempt, dict):
         return 0
-    keys = ("score_deferred_unadmitted",)
-    if not accept_rss_overflow:
-        keys = ("rss_overflow_unadmitted", "score_deferred_unadmitted")
-    return sum(max(0, int(attempt.get(key) or 0)) for key in keys)
+
+    def _count(key):
+        try:
+            return max(0, int(attempt.get(key) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    deferred = _count("score_deferred_unadmitted")
+    classification = overflow_unadmitted_classification(attempt)
+    overflow = classification["total"]
+    if accept_rss_overflow and classification["reasons_known"]:
+        overflow = classification["failures"]
+    return deferred + overflow
 
 
 def queue_assessment(
@@ -250,10 +332,12 @@ def queue_assessment(
     rss_unadmitted = max(
         0, int((attempt or {}).get("rss_overflow_unadmitted") or 0)
     )
+    overflow_classification = overflow_unadmitted_classification(attempt)
     if (
         accept_rss_overflow
         and has_feeds
-        and rss_unadmitted
+        and overflow_classification["reasons_known"]
+        and overflow_classification["sampled"] > 0
         and status in ("partial", "failed")
     ):
         warnings.append("rss_overflow_sampled")
@@ -286,6 +370,10 @@ def queue_assessment(
     )
     if rss_unadmitted:
         view["rss_overflow_unadmitted"] = rss_unadmitted
+        view["rss_overflow_cap_sampled"] = overflow_classification["sampled"]
+        view["rss_overflow_unadmitted_failures"] = overflow_classification["failures"]
+        if overflow_classification["reasons_known"]:
+            view["rss_overflow_unadmitted_reasons"] = overflow_classification["reasons"]
     if deferred_unadmitted:
         view["score_deferred_unadmitted"] = deferred_unadmitted
     total_unadmitted = rss_unadmitted + deferred_unadmitted

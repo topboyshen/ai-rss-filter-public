@@ -133,7 +133,7 @@ def _event_runtime(conn, now):
 def _market_ledgers(conn, now):
     cursor = conn.cursor()
     for initializer in (db._init_market_prices, db._init_future_prices, db._init_backtest_signals,
-                        db.init_score_explanation_storage, db._init_backtest_signal_securities,
+                        db._init_signal_title_bindings, db.init_score_explanation_storage, db._init_backtest_signal_securities,
                         db._init_score_bridge, db._init_event_reference_triggers):
         initializer(cursor)
     integration_outbox.init_integration_signal_outbox(conn, now=now, backfill=False, trim=False)

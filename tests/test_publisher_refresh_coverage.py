@@ -284,6 +284,7 @@ def _overflow_attempt(**overrides):
         "score_deferred_unadmitted": 0,
         "rss_overflow_pending": 3,
         "rss_overflow_unadmitted": 2,
+        "rss_overflow_unadmitted_reasons": {"overflow_source_limit": 2},
         "score_continuations": {
             "errors": 0,
             "terminal_unscored": 0,
@@ -338,6 +339,38 @@ def test_rss_overflow_acceptance_does_not_hide_unadmitted_scoring(monkeypatch):
 
     assert info["degraded"] is True
     assert info["warnings"] == ["rss_overflow_sampled"]
+
+
+def test_rss_overflow_sampling_does_not_hide_tail_storage_failure(monkeypatch):
+    info = _staleness_with(
+        monkeypatch,
+        _overflow_attempt(rss_overflow_unadmitted_reasons={
+            "overflow_storage_unavailable": 2,
+        }),
+        {
+            "feeds": [{"enabled": True}],
+            "staleness_warn_seconds": 10**9,
+            "readiness": {"accept_rss_overflow": True},
+        },
+    )
+
+    assert info["degraded"] is True
+    assert info["warnings"] == []
+    assert "unadmitted_unresolved" in info["degraded_reasons"]
+
+
+def test_rss_overflow_sampling_rejects_unknown_and_missing_reasons(monkeypatch):
+    cfg = {
+        "feeds": [{"enabled": True}],
+        "staleness_warn_seconds": 10**9,
+        "readiness": {"accept_rss_overflow": True},
+    }
+    missing = _overflow_attempt(rss_overflow_unadmitted_reasons=None)
+    assert _staleness_with(monkeypatch, missing, cfg)["degraded"] is True
+    unknown = _overflow_attempt(rss_overflow_unadmitted_reasons={"overflow_other": 2})
+    assert _staleness_with(monkeypatch, unknown, cfg)["degraded"] is True
+    short = _overflow_attempt(rss_overflow_unadmitted_reasons={"overflow_source_limit": 1})
+    assert _staleness_with(monkeypatch, short, cfg)["degraded"] is True
 
 
 def test_rss_overflow_sampling_flag_defaults_off():

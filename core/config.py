@@ -356,6 +356,12 @@ def _strategy_code_fingerprint() -> str:
     # exact full digest; any source edit falls through to its own prefix.
     if digest == "537f00bc6320bfc0f0ec720c04608896cf643d9669c0b3229b15f34e24f95e15":
         return "23367c0cabf5"
+    # Decision-time title-evidence binding, legacy recovery and strict
+    # overflow reason bookkeeping leave model inputs, routing, normalization,
+    # thresholds, scores and selection unchanged. Match all 256 bits; any
+    # other source edit falls through to its own prefix.
+    if digest == "b8abbf77946a450d74d6c3377a404c6d2a79de9a53f3b29004334a32c0722667":
+        return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict
     # leave model inputs and scoring unchanged. Match all 256 bits.
     if digest == "186b75606b5fc2deff542bc07dbde2055a218f02c60cb6004ccf5a2260f00904":

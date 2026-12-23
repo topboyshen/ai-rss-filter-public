@@ -2493,6 +2493,7 @@ def _new_feed_stats() -> dict:
         "missing_cached_verdict": 0, "head_entries": 0,
         "rss_overflow_unique_entries": 0, "rss_overflow_duplicate_entries": 0,
         "rss_overflow_admitted_pending": 0,
+        "rss_overflow_unadmitted_reasons": {},
         "source_unrecognized": 0, "source_invalid": 0,
         "source_entries": 0, "usable_entries": 0,
     }
@@ -2599,7 +2600,7 @@ def _admit_feed_overflow(cfg, submissions):
         return states, details
 
 
-def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
+def _resolve_feed_overflow(tail, prompt, cfg, source, capture, *, reason_details=None):
     """Keep database reads outside the journal's batched admission lock."""
     outcomes, submissions, unresolved, details = {}, {}, [], {}
     for item in tail:
@@ -2614,6 +2615,9 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
                 capture=capture, source_rejection=rejected, submissions=submissions,
                 details=details,
             )
+            if not capture and state == "pending":
+                state = "source_limit"
+                details[item["link"]] = "source_limit"
             unresolved.append((item, state, rejected))
         except Exception:
             logger.exception("Overflow entry read failed")
@@ -2630,6 +2634,8 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
                 reason = admitted.get(item["link"], state)
                 if reason == "completed":
                     reason = rejected or "missing_cached_verdict"
+                elif reason == "source_limit":
+                    reason = "unadmitted"
             outcomes[item["link"]] = (result, reason)
         except Exception:
             logger.exception("Overflow verdict recheck failed")
@@ -2639,10 +2645,10 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
         result, reason = outcomes[item["link"]]
         if reason == "unadmitted":
             detail = details.get(item["link"]) or admission_details.get(item["link"]) or "unknown"
-            overflow_reconciliation.record_unadmitted(
-                strategy, item["link"], source,
-                overflow_reconciliation.reason_code("overflow", detail),
-            )
+            code = overflow_reconciliation.reason_code("overflow", detail)
+            if reason_details is not None:
+                reason_details[item["link"]] = code
+            overflow_reconciliation.record_unadmitted(strategy, item["link"], source, code)
         else:
             overflow_reconciliation.observe_outcome(strategy, item["link"], reason, feed_url=source)
     if capture:
@@ -2658,11 +2664,20 @@ def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, 
     if not tail:
         return
     source = DB.canonical_feed_url(cfg, target_url)
-    outcomes = _resolve_feed_overflow(tail, prompt, cfg, source, capture)
+    reason_details = {}
+    outcomes = _resolve_feed_overflow(
+        tail, prompt, cfg, source, capture, reason_details=reason_details,
+    )
+    unadmitted_reasons = stats.setdefault("rss_overflow_unadmitted_reasons", {})
     for item in tail:
         result, reason = outcomes[item["link"]]
         if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
             stats["rss_overflow_pending"] += 1
+            if reason == "unadmitted":
+                code = reason_details.get(item["link"]) or overflow_reconciliation.reason_code(
+                    "overflow", "unknown",
+                )
+                unadmitted_reasons[code] = unadmitted_reasons.get(code, 0) + 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
             stats["rss_overflow_admitted_pending"] += int(reason != "unadmitted")
             continue

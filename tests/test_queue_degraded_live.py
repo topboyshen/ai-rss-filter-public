@@ -37,10 +37,16 @@ def attempt(**changes):
     return base | changes
 
 
-def unadmitted_attempt():
-    """The 00:05 shape: 128 admitted, the rest refused by the cap."""
+def unadmitted_attempt(reason="overflow_journal_full"):
+    """The 00:05 shape: 128 admitted, the rest failed tail admission."""
     return attempt(status="partial", succeeded_sources=1, partial_sources=1,
-                   rss_overflow_pending=293, rss_overflow_unadmitted=119)
+                   rss_overflow_pending=293, rss_overflow_unadmitted=119,
+                   rss_overflow_unadmitted_reasons={reason: 119})
+
+
+def cap_sampled_attempt():
+    """Only the configured per-source cap refused these tail entries."""
+    return unadmitted_attempt("overflow_source_limit")
 
 
 def deferred_only_attempt():
@@ -79,16 +85,47 @@ def test_deferred_unadmitted_alone_also_keeps_degraded_after_drain():
 
 
 def test_configured_bounded_rss_overflow_is_a_warning_not_degraded():
-    result = assess(unadmitted_attempt(), live(active=0), accept_rss_overflow=True)
+    result = assess(cap_sampled_attempt(), live(active=0), accept_rss_overflow=True)
     assert result["degraded"] is False
     assert result["reasons"] == []
     assert result["warnings"] == ["rss_overflow_sampled"]
     assert result["live_queue"]["rss_overflow_unadmitted"] == 119
+    assert result["live_queue"]["rss_overflow_cap_sampled"] == 119
+    assert result["live_queue"]["rss_overflow_unadmitted_failures"] == 0
     assert result["live_queue"]["unadmitted_at_last_refresh"] == 119
 
 
+def test_storage_tail_failure_is_never_downgraded_to_sampling():
+    result = assess(unadmitted_attempt(), live(active=0), accept_rss_overflow=True)
+    assert result["degraded"] is True
+    assert "last_refresh_partial" in result["reasons"]
+    assert "unadmitted_unresolved" in result["reasons"]
+    assert result["warnings"] == []
+    assert result["live_queue"]["rss_overflow_unadmitted_failures"] == 119
+
+
+def test_missing_or_mixed_unadmitted_reasons_fail_closed():
+    missing = attempt(status="partial", succeeded_sources=1, partial_sources=1,
+                      rss_overflow_pending=3, rss_overflow_unadmitted=2)
+    assert assess(missing, live(active=0), accept_rss_overflow=True)["degraded"] is True
+    mixed = cap_sampled_attempt() | {
+        "rss_overflow_unadmitted_reasons": {
+            "overflow_source_limit": 118, "overflow_storage_unavailable": 1,
+        },
+    }
+    result = assess(mixed, live(active=0), accept_rss_overflow=True)
+    assert result["degraded"] is True and result["reasons"]
+    assert result["warnings"] == ["rss_overflow_sampled"]
+    assert result["live_queue"]["rss_overflow_cap_sampled"] == 118
+    assert result["live_queue"]["rss_overflow_unadmitted_failures"] == 1
+    unknown = cap_sampled_attempt() | {
+        "rss_overflow_unadmitted_reasons": {"overflow_source_limit": 118},
+    }
+    assert assess(unknown, live(active=0), accept_rss_overflow=True)["degraded"] is True
+
+
 def test_bounded_rss_overflow_does_not_excuse_entry_errors():
-    att = unadmitted_attempt() | {"entry_errors": 1}
+    att = cap_sampled_attempt() | {"entry_errors": 1}
     result = assess(att, live(active=0), accept_rss_overflow=True)
     assert result["degraded"] is True
     assert "last_refresh_partial" in result["reasons"]
@@ -96,7 +133,7 @@ def test_bounded_rss_overflow_does_not_excuse_entry_errors():
 
 
 def test_bounded_rss_overflow_does_not_accept_deferred_unadmitted():
-    att = unadmitted_attempt() | {"score_deferred_unadmitted": 1}
+    att = cap_sampled_attempt() | {"score_deferred_unadmitted": 1}
     result = assess(att, live(active=0), accept_rss_overflow=True)
     assert result["degraded"] is True
     assert "unadmitted_unresolved" in result["reasons"]
@@ -104,16 +141,18 @@ def test_bounded_rss_overflow_does_not_accept_deferred_unadmitted():
 
 
 def test_bounded_rss_overflow_default_remains_degraded():
-    result = assess(unadmitted_attempt(), live(active=0))
+    result = assess(cap_sampled_attempt(), live(active=0))
     assert result["degraded"] is True
     assert "unadmitted_unresolved" in result["reasons"]
     assert result["warnings"] == []
 
 
 def test_deferred_only_partial_accepts_bounded_overflow_only_when_configured():
-    att = unadmitted_attempt()
+    att = cap_sampled_attempt()
     assert rs.deferred_only_partial(att) is False
     assert rs.deferred_only_partial(att, accept_rss_overflow=True) is True
+    storage = unadmitted_attempt("overflow_storage_unavailable")
+    assert rs.deferred_only_partial(storage, accept_rss_overflow=True) is False
 
 
 def test_rss_overflow_sampling_enabled_reads_config():

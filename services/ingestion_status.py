@@ -52,6 +52,12 @@ _PUBLIC_CONTINUATION_INTS = (
 )
 _PUBLIC_REMAINING_INTS = ("total", "active", "due", "terminal")
 _PUBLIC_FAILURE_NAMES = 50
+_PUBLIC_OVERFLOW_REASONS = frozenset({
+    "overflow_journal_full", "overflow_invalid_payload", "overflow_journal_invalid",
+    "overflow_journal_quarantined", "overflow_storage_busy",
+    "overflow_storage_unavailable", "overflow_duplicate_read_failed",
+    "overflow_unknown", "overflow_source_limit",
+})
 
 
 def public_refresh_attempt(attempt: object) -> dict | None:
@@ -77,6 +83,15 @@ def public_refresh_attempt(attempt: object) -> dict | None:
         value = attempt.get(field)
         if type(value) is int:
             public[field] = value
+    raw_reasons = attempt.get("rss_overflow_unadmitted_reasons")
+    if isinstance(raw_reasons, dict):
+        reasons = {
+            key: value for key, value in raw_reasons.items()
+            if isinstance(key, str) and key in _PUBLIC_OVERFLOW_REASONS
+            and type(value) is int and value >= 0
+        }
+        if len(reasons) == len(raw_reasons):
+            public["rss_overflow_unadmitted_reasons"] = dict(sorted(reasons.items()))
     failures = attempt.get("failures")
     if isinstance(failures, list):
         names: list[str] = []

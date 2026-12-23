@@ -18,6 +18,7 @@
 | [新版公开阅读端灰度样例](../deploy/frontend/README.md) | 前端与发布人员 | 正式 API 构建、nginx 路由与 CSP、运行时 `config.js`、灰度覆盖与静态发布回退 |
 | [模型质量与数据契约](model-quality.md) | 读者、策略与审计开发者 | 评分解释、历史后验、版本隔离和研究门槛 |
 | [保守处理记录](neutral-records.md) | 读者与排查人员 | 登录入口、已记录原因、当前契约及有界只读查询 |
+| [标题证据绑定与存量恢复](title-binding-recovery.md) | 评分、审计与运维人员 | 新决策证据绑定、只读预检、隔离解除前提与回退边界 |
 | [新闻处理与模型调用关联](news-processing-trace.md) | 评分与成本排查人员 | 新闻执行、既有调用日志与最终处理结果的关联及未知用量边界 |
 | [Webhook 持久交接](durable-webhook-handoff.md) | 接收集成与发布人员 | 原始消息回执、严格同步、幂等、拒收保全及回退边界 |
 | [首次被拒证据留存](first-rejection-retention.md) | 评分与审计开发者 | 可回放的首次被拒证据表、上限、追加型触发器、回放工具与隐私边界 |
