@@ -1040,7 +1040,42 @@ def _publish_home_projection(
     return report
 
 
-def _recent_model_quality_snapshot(directory: Path, contract: tuple[str, str]) -> dict | None:
+def _public_quality_matches_snapshot(
+    snapshot: dict[str, Any], *, db_path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Confirm the reader artifact is the valid twin of the reusable HTML snapshot."""
+    try:
+        from services import public_quality
+
+        directory = public_quality.public_quality_dir(db_path=db_path)
+        expected_revision = (os.environ.get("AI_FILTER_REVISION") or "").strip() or None
+        result = public_quality.read_public_quality(
+            directory=directory,
+            now=_parse_timestamp(_utc_now(), "now").timestamp(),
+            expected_release_version=_current_release_version(),
+            expected_revision=expected_revision,
+        )
+        if result.get("status") != 200 or result.get("state") != "ready":
+            return False
+        body = result.get("body")
+        return (
+            isinstance(body, dict)
+            and body.get("schema_version") == public_quality.PUBLIC_QUALITY_SCHEMA_VERSION
+            and body.get("generated_at") == snapshot.get("generated_at")
+            and body.get("published_at") == snapshot.get("published_at")
+            and body.get("strategy_version") == snapshot.get("strategy_version")
+            and body.get("mapping_version") == snapshot.get("mapping_version")
+        )
+    except Exception:
+        return False
+
+
+def _recent_model_quality_snapshot(
+    directory: Path,
+    contract: tuple[str, str],
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+) -> dict | None:
     """Reuse only a verified publication, keeping its original age across restarts."""
     snapshot = read_dashboard_snapshot(
         "model_quality", snapshot_dir=directory, expected_contract=contract,
@@ -1053,6 +1088,8 @@ def _recent_model_quality_snapshot(directory: Path, contract: tuple[str, str]) -
     # Leave room for the next scheduled sweep when Web has a shorter stale threshold.
     interval = min(MODEL_QUALITY_REFRESH_SECONDS, snapshot_max_age_seconds() / 2)
     if published <= now and (now - generated).total_seconds() < interval:
+        if not _public_quality_matches_snapshot(snapshot, db_path=db_path):
+            return None
         return snapshot
     return None
 
@@ -1121,7 +1158,9 @@ def _build_one_dashboard_snapshot(
         version_before = _pragma_data_version(connection)
         contract_before = _current_model_quality_contract()
         if invalidation_before is None:
-            recent = _recent_model_quality_snapshot(snapshot_directory, contract_before)
+            recent = _recent_model_quality_snapshot(
+                snapshot_directory, contract_before, db_path=db_path,
+            )
             if recent is not None:
                 return recent
         rendered = _render_card(card)

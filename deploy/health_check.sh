@@ -809,30 +809,67 @@ check_reading_surface() {
     api_state=$(python3 - "$api_code" "$api_file" <<'PY2'
 import json, sys
 code, path = sys.argv[1], sys.argv[2]
+
+def result(kind, detail=""):
+    print(kind + ((" " + detail) if detail else ""))
+    raise SystemExit(0)
+
+if code not in {"200", "503"}:
+    result("invalid")
 try:
-    data = json.load(open(path, encoding="utf-8"))
-except Exception:
-    print("invalid")
-    raise SystemExit(0)
-if not isinstance(data, dict) or data.get("schema_version") != 1:
-    print("invalid")
-    raise SystemExit(0)
+    with open(path, encoding="utf-8") as stream:
+        raw = stream.read(262145)
+except (OSError, UnicodeError):
+    result("invalid")
+if len(raw) > 262144 or not raw.strip() or raw.lstrip().startswith("<"):
+    result("invalid")
+try:
+    data = json.loads(raw)
+except (json.JSONDecodeError, ValueError):
+    result("invalid")
+if (
+    not isinstance(data, dict)
+    or set(data) != {"schema_version", "as_of", "modules"}
+    or type(data.get("schema_version")) is not int
+    or data["schema_version"] != 1
+    or (data.get("as_of") is not None and not isinstance(data.get("as_of"), str))
+):
+    result("invalid")
 modules = data.get("modules")
-if not isinstance(modules, dict) or set(modules) != {"news", "briefing", "event_changes"}:
-    print("invalid")
-    raise SystemExit(0)
+expected = ("news", "briefing", "event_changes")
+if not isinstance(modules, dict) or set(modules) != set(expected):
+    result("invalid")
 states = {}
-for key, item in modules.items():
-    if not isinstance(item, dict) or item.get("state") not in {"ready", "stale", "unavailable"}:
-        print("invalid")
-        raise SystemExit(0)
-    states[key] = "%s/%s" % (item.get("state"), item.get("ingestion_state") or "-")
-if code == "200" and all(item.get("state") != "unavailable" for item in modules.values()):
-    print("ok " + ",".join("%s=%s" % (k, states[k]) for k in ("news", "briefing", "event_changes")))
-elif code in {"200", "503"} and all(item.get("state") == "unavailable" for item in modules.values()):
-    print("unavailable")
-else:
-    print("invalid")
+for key in expected:
+    item = modules[key]
+    if not isinstance(item, dict):
+        result("invalid")
+    state = item.get("state")
+    ingestion = item.get("ingestion_state")
+    if state not in {"ready", "stale", "unavailable"}:
+        result("invalid")
+    if ingestion is not None and not isinstance(ingestion, str):
+        result("invalid")
+    generated = item.get("generated_at")
+    if generated is not None and not isinstance(generated, str):
+        result("invalid")
+    if "data" not in item or not (item.get("data") is None or isinstance(item.get("data"), dict)):
+        result("invalid")
+    states[key] = "%s/%s" % (state, ingestion or "-")
+detail = ",".join("%s=%s" % (key, states[key]) for key in expected)
+readable = [key for key in expected if modules[key]["state"] != "unavailable"]
+stale = [key for key in expected if modules[key]["state"] == "stale"]
+if code == "503":
+    if readable:
+        result("invalid")
+    result("unavailable")
+if not readable:
+    result("invalid")
+if len(readable) < len(expected):
+    result("partial", detail)
+if stale:
+    result("stale", detail)
+result("complete", detail)
 PY2
 )
     rm -f -- "$page_file" "$api_file"
@@ -842,15 +879,26 @@ PY2
         return 1
     fi
     case "$api_state" in
-        ok\ *)
-            throttled_log "reading-surface.data" 1800 "INFO: reading surface available; ${api_state#ok }"
+        complete\ *)
+            throttled_log "reading-surface.data.complete" 1800 \
+                "INFO: reading surface available (complete); ${api_state#complete }"
+            ;;
+        partial\ *)
+            throttled_log "reading-surface.data.partial" 1800 \
+                "INFO: reading surface available (partial degraded; data state only; no restart); ${api_state#partial }"
+            ;;
+        stale\ *)
+            throttled_log "reading-surface.data.stale" 1800 \
+                "INFO: reading surface available (stale; data state only; no restart); ${api_state#stale }"
             ;;
         unavailable)
-            throttled_log "reading-surface.data" 1800 "INFO: reading page available; home API contract all unavailable (data state only; no restart)"
+            throttled_log "reading-surface.data.unavailable" 1800 \
+                "INFO: reading page available; home API contract all unavailable (data state only; no restart)"
             ;;
         *)
             overall_status=1
-            throttled_log "reading-surface.api" 600 "WARN: reading API check failed (HTTP ${api_code}); invalid contract or unexpected response"
+            throttled_log "reading-surface.api" 600 \
+                "WARN: reading API check failed (HTTP ${api_code}); invalid contract or unexpected response"
             return 1
             ;;
     esac
