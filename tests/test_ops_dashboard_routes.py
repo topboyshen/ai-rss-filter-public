@@ -175,3 +175,139 @@ def test_build_ops_page_data_reads_snapshot_metrics_and_six_observations(tmp_pat
     assert all(item["degraded"] is False for item in data["source_observations"])
     assert data["ops_summary"]["pass_rate"] == "90.0%"
     assert data["ops_summary"]["last_refresh"] == "12-22 09:38"
+
+
+def test_ops_page_formatting_and_host_metric_views():
+    from services import ops_dashboard_page as ops_page
+
+    assert ops_page._bytes_text("bad") == "未知"
+    assert ops_page._bytes_text(0) == "0 B"
+    assert ops_page._bytes_text(1536) == "1.5 KiB"
+    assert ops_page._bytes_text(1024 ** 2 * 3) == "3.0 MiB"
+    assert ops_page._bytes_text(1024 ** 3 * 2) == "2.0 GiB"
+    assert ops_page._bytes_text(1024 ** 4 * 2) == "2.0 TiB"
+    assert ops_page._ratio_text(True, 10) == "未知"
+    assert ops_page._ratio_text(1, 0) == "未知"
+    assert ops_page._ratio_text(1, 4) == "25.0%"
+    assert ops_page._freshness_time_text(None) == "无记录"
+    assert ops_page._freshness_time_text("") == "无记录"
+    assert ops_page._freshness_time_text("not-a-date") == "无记录"
+    assert ops_page._freshness_time_text(0) == "01-01 08:00"
+    assert ops_page._freshness_time_text("0") == "01-01 08:00"
+    assert ops_page._freshness_time_text("2026-12-22T09:38:11+00:00") == "12-22 17:38"
+    assert ops_page._freshness_time_text("2026-12-22T09:38:11") == "12-22 09:38"
+    assert ops_page._host_metrics_view(None)["available"] is False
+    unknown = ops_page._host_metrics_view({"host": {"cpu_count": 0, "cpu_usage_pct": None,
+                                                    "memory_total_bytes": 0, "disk_total_bytes": 0,
+                                                    "logged_in_users": -1, "collected_at": 0}})
+    assert unknown["cpu"] == "未知" and unknown["memory"] == "未知" and unknown["disk"] == "未知"
+    assert unknown["users"] == "未知" and unknown["checked_at"] == "未知"
+    valid = ops_page._host_metrics_view({"host": {
+        "cpu_count": 2, "cpu_usage_pct": 12.5, "load_1m": 0.2, "load_5m": 0.1, "load_15m": 0.1,
+        "memory_total_bytes": 4096, "memory_used_bytes": 2048,
+        "disk_total_bytes": 1000, "disk_used_bytes": 500,
+        "logged_in_users": 2, "collected_at": 1_800_000_000,
+    }})
+    assert valid["available"] is True and "50.0%" in valid["memory"] and "2 个登录用户" in valid["users"]
+    assert valid["checked_at"] != "未知"
+
+
+def test_feed_rows_age_buckets_and_malformed_rows(monkeypatch):
+    from services import ops_dashboard_page as ops_page
+    import routes.dashboard_routes as dashboard_routes
+
+    now = 1_800_000_000
+    rows = [
+        ("short",),
+        ("https://a.invalid", "源A", now - 10, 1, 1, 0, 3, 2, 8.5, "", 0, now - 10),
+        ("https://b.invalid", None, now - 300, 1, 0, 1, 1, 0, None, "err", 2, now - 300),
+        ("https://c.invalid", "源C", now - 5000, 1, 1, 0, 1, 1, 9.0, "", 0, now - 5000),
+        ("https://d.invalid", "源D", now - 200000, 1, 1, 0, 1, 1, 9.0, "", 0, now - 200000),
+        ("https://e.invalid", "源E", 0, 1, 1, 0, 1, 1, 9.0, "", 0, 0),
+    ]
+    details = {"https://a.invalid": {"rate_text": "66.7%", "threshold": 1, "breakdown_text": "明细", "zero_output_reason": "原因"}}
+    monkeypatch.setattr(dashboard_routes, "_ops_cached_value", lambda key, ttl, loader: (rows, details))
+    monkeypatch.setattr(dashboard_routes, "_feed_health_badge", lambda *args: ("正常", "#0", "#1"))
+    monkeypatch.setattr(ops_page, "feed_data_health", lambda row, cfg: {})
+    result = ops_page._feed_rows({}, now)
+    assert [item["age"] for item in result] == ["刚刚", "5分钟前", "1小时前", "2天前", "无数据"]
+    assert result[0]["rate_text"] == "66.7%" and result[1]["has_error"] is True
+    assert result[1]["avg_score"] == "—" and result[2]["name"] == "源C"
+
+
+def test_source_observations_fallback_skip_and_failure(monkeypatch):
+    from services import ops_dashboard_page as ops_page
+
+    now = 1_800_000_000
+    long_title = "标" * 120
+    def cached(cfg, **kw):
+        if kw["feed_url"].endswith("/cls/telegraph/watch"):
+            return [
+                ("https://ok.invalid/a", long_title, "", 8.5, "", "", "", now - 1),
+                ("http://[bad", "坏链接", "", "bad", "", "", "", now - 2),
+                ("short",),
+                ("https://skip.invalid", "skip \ufffd", "", 8.0, "", "", "", now - 3),
+            ]
+        if kw["feed_url"].endswith("/wallstreetcn/live"):
+            raise RuntimeError("cache down")
+        return []
+    monkeypatch.setattr(ops_page.DB, "get_entries_for_cached_rss", staticmethod(cached))
+    monkeypatch.setattr(ops_page.DB, "get_recent_entries_for_feed_preview", lambda cfg, **kw: [])
+    monkeypatch.setattr(ops_page, "format_article_display_title", lambda title, raw: title or raw)
+    monkeypatch.setattr(ops_page, "plain_text_from_markup", lambda text: text or "")
+    result = ops_page._source_observations({}, now)
+    assert len(result) == 3
+    assert len(result[0]["items"]) == 2 and result[0]["items"][0]["title"].endswith("…")
+    assert result[0]["items"][1]["url"] == "" and result[0]["items"][1]["score"] == "--"
+    assert result[1]["degraded"] is True and result[1]["note"] == "缓存读取失败，当前观察不可用"
+    assert result[2]["degraded"] is True and result[2]["items"] == []
+
+
+def test_ops_links_validation_and_build_state_branches(monkeypatch, tmp_path):
+    from services import ops_dashboard_page as ops_page
+    from db import database as database_module
+
+    assert ops_page._valid_public_url(None) == ""
+    assert ops_page._valid_public_url("ftp://x.invalid") == ""
+    assert ops_page._valid_public_url("https://user:pass@x.invalid") == ""
+    assert ops_page._valid_public_url("https://x.invalid/?a=1") == ""
+    assert ops_page._valid_public_url("https://x.invalid/#f") == ""
+    assert ops_page._valid_public_url("http://[bad") == ""
+    assert ops_page._valid_public_url("https://x.invalid/base/") == "https://x.invalid/base"
+    monkeypatch.setattr(ops_page, "dashboard_origin", lambda: "https://admin.example.test")
+    monkeypatch.setattr(ops_page, "reading_url", lambda: "https://reading.example.test/")
+    monkeypatch.setenv("AI_FILTER_RSSHUB_PUBLIC_URL", "https://rss.example.test/")
+    monkeypatch.setenv("AI_FILTER_MINIFLUX_PUBLIC_URL", "bad-url")
+    links = ops_page._links()
+    assert links["dashboard"] == "https://admin.example.test/dashboard"
+    assert links["reading_events"] == "https://reading.example.test/events"
+    assert links["rsshub_health"] == "https://rss.example.test/healthz"
+    assert links["miniflux"] == "" and links["digest"].startswith("https://admin.example.test/digest")
+
+    monkeypatch.setattr(database_module, "DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setattr(ops_page, "_cfg", lambda: {})
+    monkeypatch.setattr(ops_page, "release_version", lambda: "my-ai-filter:test")
+    monkeypatch.setattr(ops_page.DB, "get_stats", lambda: None)
+    monkeypatch.setattr(ops_page, "_feed_rows", lambda cfg, now: [])
+    monkeypatch.setattr(ops_page, "_source_observations", lambda cfg, now: [])
+    import routes.dashboard_routes as dashboard_routes
+    monkeypatch.setattr(dashboard_routes, "_ops_cached_value", lambda key, ttl, loader: ([], {}))
+    service = {"status": "ok", "label": "ok", "detail": "d", "checked_at": "-",
+               "checks": [{"name": "release_containers", "label": "检查通过"}]}
+    monkeypatch.setattr(ops_page, "collect_service_probes", lambda now=None: [{"key": "process", "label": "进程", "status": "ok", "label_text": "可访问", "detail": "HTTP 200", "latency_ms": 1, "checked_at": int(now), "note": "n"}])
+    monkeypatch.setattr(ops_page, "build_dashboard_ops", lambda *a, **k: {
+        "service": service, "news": {"status": "ok", "label": "正常", "detail": "d", "attempt_time": ""},
+        "queue": {"status": "ok", "label": "正常", "detail": "d"},
+        "attention": [], "market": [],
+    })
+    for stale, degraded, running, expected in [
+        (False, False, True, "刷新中"), (True, False, False, "数据过期"),
+        (False, True, False, "部分源异常"), (False, False, False, "运行正常"),
+    ]:
+        monkeypatch.setattr(ops_page, "_staleness_info", lambda cfg, s=stale, d=degraded: {"stale": s, "degraded": d, "last_full_refresh_at": None})
+        monkeypatch.setattr(ops_page, "is_refresh_job_running", lambda r=running: r)
+        data = ops_page.build_ops_page_data(now=1_800_000_000)
+        assert data["ops_summary"]["status_text"] == expected
+        assert data["ops_summary"]["pass_rate"] == "0.0%"
+        assert "宿主发布与容器检查" in data["services"][0]["note"]
+        assert len(data["ops_summary"]["api_detail"]) > 0

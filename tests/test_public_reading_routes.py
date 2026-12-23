@@ -95,3 +95,66 @@ def test_proxy_errors_are_real_json_states_and_slots_are_bounded(app, monkeypatc
     finally:
         slots.release()
         slots.release()
+
+
+def test_request_guard_rejects_body_and_long_query(app, monkeypatch):
+    monkeypatch.setattr(api, "_fetch_events", lambda *a, **k: (200, b"{}", {}))
+    client = _client(app)
+    assert client.get("/api/v1/radar", data=b"x").status_code == 400
+    assert client.get("/api/v1/radar?x=" + "a" * 1030).status_code == 400
+    assert client.post("/api/v1/reports/daily").status_code == 405
+
+
+def test_proxy_handles_value_error_and_unexpected_status(app, monkeypatch):
+    client = _client(app)
+    monkeypatch.setattr(api, "_fetch_events", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad query")))
+    bad = client.get("/api/v1/radar")
+    assert bad.status_code == 400 and bad.get_json()["error"] == "invalid_query"
+    monkeypatch.setattr(api, "_fetch_events", lambda *a, **k: (999, b"", {}))
+    assert client.get("/api/v1/radar").status_code == 503
+    monkeypatch.setattr(api, "_fetch_events", lambda *a, **k: (201, b"{}", {}))
+    assert client.get("/api/v1/radar").status_code == 503
+    monkeypatch.setattr(api, "_fetch_events", lambda *a, **k: (400, b"not json", {}))
+    malformed = client.get("/api/v1/radar")
+    assert malformed.status_code == 400 and malformed.get_json()["error"] == "invalid_query"
+    monkeypatch.setattr(api, "_fetch_events", lambda *a, **k: (404, b"[]", {}))
+    non_dict = client.get("/api/v1/radar")
+    assert non_dict.status_code == 404 and non_dict.get_json()["status"] == 404
+
+
+def test_unix_fetch_error_paths_and_success(tmp_path, monkeypatch):
+    import socket
+    import threading
+
+    monkeypatch.delenv("AI_FILTER_PUBLIC_EVENTS_SOCKET", raising=False)
+    with pytest.raises(api._UpstreamError):
+        api._fetch_events("/api/v1/radar", b"", 1.0)
+    path = tmp_path / "events.sock"
+    path.touch()
+    monkeypatch.setenv("AI_FILTER_PUBLIC_EVENTS_SOCKET", str(path))
+    with pytest.raises(ValueError):
+        api._fetch_events("/api/v1/radar", b"\xff", 1.0)
+    with pytest.raises(api._UpstreamError):
+        api._fetch_events("/api/v1/radar", b"", 1.0)
+    path.unlink()
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(1)
+    received = []
+    def serve():
+        conn, _ = server.accept()
+        try:
+            received.append(conn.recv(4096))
+            conn.sendall(b"HTTP/1.1 200 OK\r\nRetry-After: 5\r\nContent-Length: 2\r\n\r\n{}")
+        finally:
+            conn.close()
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        status, body, headers = api._fetch_events("/api/v1/radar", b"scope=all", 2.0)
+    finally:
+        worker.join(2)
+        server.close()
+    assert status == 200 and body == b"{}" and headers["Retry-After"] == "5"
+    assert received and b"/api/v1/radar?scope=all" in received[0]
