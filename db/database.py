@@ -2322,11 +2322,16 @@ def _init_llm_call_logs(cursor) -> None:
         ("cost_known", "INTEGER"),
         # Older writers can still append estimates without certifying both rates.
         ("cost_verified", "INTEGER"),
+        ("call_uid", "TEXT NOT NULL DEFAULT ''"),
     ):
         _add_column(cursor, "llm_call_logs", column, definition)
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_llm_call_logs_ts "
         "ON llm_call_logs(timestamp DESC)"
+    )
+    cursor.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_call_logs_call_uid "
+        "ON llm_call_logs(call_uid) WHERE call_uid <> ''"
     )
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_llm_call_logs_purpose "
@@ -5506,6 +5511,7 @@ def log_llm_call(
     processing_id: str = "",
     article_key: str = "",
     budget_reservation=None,
+    call_uid: str = "",
 ) -> int:
     """Record one physical call and return its committed log row ID."""
     bounded_attempt_kind = str(attempt_kind or "").strip().lower()
@@ -5517,6 +5523,9 @@ def log_llm_call(
     bounded_usage_status = str(usage_status or "legacy").strip().lower()
     if bounded_usage_status not in {"complete", "partial", "unavailable", "legacy"}:
         bounded_usage_status = "legacy"
+    bounded_call_uid = str(call_uid or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{32,64}", bounded_call_uid):
+        bounded_call_uid = ""
     timestamp = int(time.time())
     # Fixed stage tokens only. Callers log the token and the exception class,
     # never the exception text, so a trigger message cannot enter the warning.
@@ -5525,31 +5534,48 @@ def log_llm_call(
         try:
             with get_connection() as conn:
                 stage = "insert"
+                if bounded_call_uid:
+                    existing = conn.execute(
+                        "SELECT id FROM llm_call_logs WHERE call_uid = ?",
+                        (bounded_call_uid,),
+                    ).fetchone()
+                    if existing is not None:
+                        return int(existing["id"])
                 pricing_known = cost_known is True or _configured_pricing_known(model_name)
                 recorded_cost, recorded_cost_known = _recorded_estimated_cost(
                     estimated_cost, prompt_tokens, completion_tokens,
                     total_tokens, bounded_usage_status, success, pricing_known,
                 )
                 verified = cost_known is True and bounded_usage_status == "complete" and recorded_cost is not None
-                cursor = conn.execute(
-                    "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
-                    "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
-                    "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
-                    "format_retry, usage_status, processing_id, article_key, budget_day, cost_verified) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        timestamp, purpose, backend_name, model_name,
-                        int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
-                        recorded_cost, recorded_cost_known,
-                        int(latency_ms or 0), 1 if success else 0,
-                        error_type or "", strategy_version or "",
-                        str(request_id or "").strip()[:128], bounded_attempt_kind,
-                        bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
-                        str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
-                        budget_reservation.day if budget_reservation else None,
-                        int(verified),
-                    ),
-                )
+                try:
+                    cursor = conn.execute(
+                        "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
+                        "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
+                        "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
+                        "format_retry, usage_status, processing_id, article_key, budget_day, cost_verified, call_uid) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            timestamp, purpose, backend_name, model_name,
+                            int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
+                            recorded_cost, recorded_cost_known,
+                            int(latency_ms or 0), 1 if success else 0,
+                            error_type or "", strategy_version or "",
+                            str(request_id or "").strip()[:128], bounded_attempt_kind,
+                            bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
+                            str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
+                            budget_reservation.day if budget_reservation else None,
+                            int(verified), bounded_call_uid,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    if bounded_call_uid:
+                        existing = conn.execute(
+                            "SELECT id FROM llm_call_logs WHERE call_uid = ?",
+                            (bounded_call_uid,),
+                        ).fetchone()
+                        if existing is not None:
+                            return int(existing["id"])
+                    raise
                 stage = "budget"
                 # Keep the Dashboard's cumulative counter aligned with the
                 # authoritative attempt log for every application path (polling,
