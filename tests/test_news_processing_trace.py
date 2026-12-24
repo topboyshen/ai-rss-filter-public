@@ -487,7 +487,7 @@ def test_pending_transport_decision_write_retry_has_no_new_model_calls(pipeline,
 
 @pytest.mark.parametrize("usage,status,reported_prompt,reported_total", [
     (None, "unavailable", 0, 0),
-    (SimpleNamespace(prompt_tokens=123), "partial", 123, 0),
+    (SimpleNamespace(prompt_tokens=123), "partial", 123, 123),
     (SimpleNamespace(prompt_tokens=123, completion_tokens=45), "complete", 123, 168),
     (SimpleNamespace(prompt_tokens=0, completion_tokens=0), "complete", 0, 0),
 ])

@@ -1544,7 +1544,11 @@ def _reuse_cached_entry(ctx, cached, meta):
     title, raw_title_cached, score, tag, logic, _created_at, summary = cached[:7]
     path = meta["score_path"]
     if ctx.strategy_version:
-        latest_veto = DB.get_latest_signal_veto(ctx.entry.link, ctx.strategy_version)
+        try:
+            latest_veto = DB.get_latest_signal_veto(ctx.entry.link, ctx.strategy_version)
+        except Exception:
+            logger.warning("Failed to read frozen signal veto for cache reuse")
+            latest_veto = None
         if latest_veto and _ledger_verdict_is_explicit_veto(latest_veto):
             # A frozen same-strategy veto survives cache reason loss and later
             # writes; a cache hit cannot promote the link into a selection.
@@ -1565,7 +1569,7 @@ def _reuse_cached_entry(ctx, cached, meta):
         score=None if irrelevant else score,
         score_path=path,
         strategy_version=meta["strategy_version"],
-        reader_url=ctx.reader_url,
+        reader_url=getattr(ctx, "reader_url", ""),
     )
     # An exact-link hit on a similarity copy remains a duplicate, not a new
     # independent article or a fresh backtest sample.
@@ -1702,7 +1706,7 @@ def _persist_similar_entry(ctx, similar_info, notify_threshold):
         first_seen_at=_entry_first_seen(entry),
         backtest_signal=signal_snapshot,
         publication_metadata=_publication_metadata_for_entry(entry, cfg),
-        reader_url=ctx.reader_url,
+        reader_url=getattr(ctx, "reader_url", ""),
     )
     event_id, event_version = _persisted_event_identity(entry, write_result)
     if event_id:
@@ -2180,7 +2184,7 @@ def _commit_filtered_entry(ctx, result, meta, scored_at, snapshot):
             first_seen_at=_entry_first_seen(ctx.entry),
             backtest_signal=snapshot,
             publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
-            reader_url=ctx.reader_url,
+            reader_url=getattr(ctx, "reader_url", ""),
             **_cache_write_meta(meta),
         )
     else:
@@ -2255,7 +2259,7 @@ def _commit_scored_entry(ctx, result, meta, scored_at, snapshot, summary, notify
         ),
         backtest_signal=snapshot,
         publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
-        reader_url=ctx.reader_url,
+        reader_url=getattr(ctx, "reader_url", ""),
         **_cache_write_meta(meta),
     )
     _bind_entry_persisted_identity(ctx.entry, write_result, meta, snapshot)
@@ -2453,10 +2457,16 @@ def _observe_entry_outcome(cfg, entry, feed_url, outcome):
 
 
 def _entry_reader_url(entry) -> str:
-    raw = getattr(entry, "_reader_url", "") or getattr(entry, "reader_url", "")
-    if not raw and isinstance(entry, dict):
-        raw = entry.get("_reader_url") or entry.get("reader_url") or ""
-    return str(raw or "").strip()
+    for attr in ("_reader_url", "reader_url"):
+        value = getattr(entry, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    if isinstance(entry, dict):
+        for key in ("_reader_url", "reader_url"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
 
 
 def _entry_reader_identity(entry) -> tuple[str, str, bool]:
