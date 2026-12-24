@@ -87,7 +87,7 @@ def _require_covered_history(conn, day, token_limit, cost_limit):
     gap = conn.execute(
         "SELECT 1 FROM llm_call_logs WHERE timestamp>=? AND timestamp<? "
         "AND (budget_day IS NULL OR budget_day=?) AND ("
-        "(? AND (budget_day IS NULL OR cost_verified IS NULL) AND usage_status IS NOT 'complete') OR "
+        "(? AND (budget_day IS NULL OR cost_verified IS NULL) AND usage_status NOT IN ('complete','conflict')) OR "
         "(? AND (cost_verified IS NULL OR (budget_day IS NULL AND cost_verified IS NOT 1)))) LIMIT 1",
         (day, day + 86400, day, bool(token_limit), bool(cost_limit)),
     ).fetchone()

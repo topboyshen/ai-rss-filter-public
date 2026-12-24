@@ -1428,12 +1428,7 @@ def _init_backtest_signals(cursor) -> None:
     # Forward-compatible for databases created by the first signal-ledger
     # release candidate.  These additive migrations preserve existing base
     # snapshots and allow immutable post-score revisions such as Radar.
-    _add_column(
-        cursor,
-        "backtest_signals",
-        "revision_key",
-        "TEXT NOT NULL DEFAULT 'base'",
-    )
+    _add_column(cursor, "backtest_signals", "revision_key", "TEXT NOT NULL DEFAULT 'base'")
     _add_column(
         cursor,
         "backtest_signals",
@@ -1484,6 +1479,9 @@ def _init_backtest_signals(cursor) -> None:
         "expected_gap",
         "REAL CHECK (expected_gap IS NULL OR (typeof(expected_gap) IN ('integer', 'real') AND expected_gap >= -100 AND expected_gap <= 100))",
     )
+    _add_column(cursor, "backtest_signals", "irrelevance_veto", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(cursor, "backtest_signals", "veto_tag", "TEXT NOT NULL DEFAULT ''")
+    _add_column(cursor, "backtest_signals", "veto_logic", "TEXT NOT NULL DEFAULT ''")
     cursor.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS ux_backtest_signals_signal_key "
         "ON backtest_signals(signal_key)"
@@ -2322,6 +2320,17 @@ def _init_feed_health(cursor) -> None:
         "last_webhook_delivery_digest",
         "TEXT NOT NULL DEFAULT ''",
     )
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS webhook_delivery_accounting (
+            delivery_digest TEXT PRIMARY KEY,
+            feed_url TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_delivery_accounting_applied "
+        "ON webhook_delivery_accounting(applied_at)"
+    )
     # Legacy rows cannot reconstruct the exact historical non-empty check.
     # Seed it conservatively from last_check only when cumulative articles show
     # that the source has produced usable entries before.
@@ -2377,6 +2386,7 @@ def _init_llm_call_logs(cursor) -> None:
         ("cost_known", "INTEGER"),
         # Older writers can still append estimates without certifying both rates.
         ("cost_verified", "INTEGER"),
+        ("reported_total_tokens", "INTEGER"),
     ):
         _add_column(cursor, "llm_call_logs", column, definition)
     cursor.execute(
@@ -4165,6 +4175,19 @@ def _signal_revision_state(signal: dict, state_payload: str) -> tuple[str, int]:
     return revision_state_key, revision_seq
 
 
+def _backtest_irrelevance_veto(signal: dict, logic: str) -> tuple[bool, str, str]:
+    veto_tag = str(signal.get("veto_tag") or "")
+    veto_logic = str(signal.get("veto_logic") or "")
+    veto = bool(signal.get("irrelevance_veto")) or is_explicitly_irrelevant(
+        veto_tag, veto_logic,
+    )
+    if not veto and signal.get("event_type") is not None:
+        tag = str(signal.get("event_type") or signal.get("tag") or "")
+        if is_explicitly_irrelevant(tag, logic):
+            return True, tag, logic
+    return (veto, veto_tag, veto_logic) if veto else (False, "", "")
+
+
 def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any]) -> bool:
     """Insert one immutable signal snapshot in the caller's transaction."""
     link, strategy_version, score, threshold = _normalized_signal_score(signal)
@@ -4223,13 +4246,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         event_id, event_version = _frozen_signal_identity(conn, inherited_signal, resolved_event_id)
     else:
         event_id, event_version = resolved_event_id, resolved_event_version
-    raw_title = str(
-        signal.get("raw_title")
-        or signal.get("event_title")
-        or mapped_theme
-        or event_key
-        or link
-    )
+    raw_title = str(signal.get("raw_title") or signal.get("event_title") or mapped_theme or event_key or link)
     summary = str(signal.get("summary") or "")
     logic = str(signal.get("logic") or "")
     if not provenance_preserving_revision:
@@ -4248,11 +4265,10 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
     independence_key = str(
         event_id or signal.get("independence_key") or event_key or link
     ).strip() or link
+    irrelevance_veto, veto_tag, veto_logic = _backtest_irrelevance_veto(signal, logic)
     selected = bool(signal.get("selected", score >= threshold))
     is_similarity_copy = bool(signal.get("is_similarity_copy")) or score_path == "similarity"
-    score_confidence, mapping_confidence, mapping_relevance, expected_gap = (
-        _signal_confidence_fields(signal)
-    )
+    score_confidence, mapping_confidence, mapping_relevance, expected_gap = _signal_confidence_fields(signal)
     if quality_repair:
         _validate_quality_repair_predecessor(
             conn,
@@ -4278,6 +4294,8 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             str(signal.get("event_type") or signal.get("tag") or ""), logic
         )
         is_similarity_copy = bool(inherited_signal["is_similarity_copy"])
+    if not is_exportable_score_path(score_path) or is_similarity_copy:
+        selected = False
     if auto_revision:
         real_mapping_ids = _inherited_signal_mapping_ids(conn, inherited_signal)
     else:
@@ -4296,8 +4314,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             now=now,
         )
     if inherited_signal is not None:
-        market_reference_mapping_ids = []
-        event_mapping_id = inherited_signal["event_mapping_id"]
+        market_reference_mapping_ids, event_mapping_id = [], inherited_signal["event_mapping_id"]
     else:
         market_reference_mapping_ids = upsert_event_market_references(
             conn,
@@ -4376,8 +4393,8 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             mapping_confidence, mapping_relevance, expected_gap,
             score_path, revision_key, signal_stage, revision_seq,
             revision_state_key, independence_key, aggregation_threshold, selected,
-            is_similarity_copy
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_similarity_copy, irrelevance_veto, veto_tag, veto_logic
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(signal_key) DO NOTHING
         """,
         (
@@ -4411,6 +4428,9 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             threshold,
             1 if selected else 0,
             1 if is_similarity_copy else 0,
+            1 if irrelevance_veto else 0,
+            veto_tag,
+            veto_logic,
         ),
     )
     if cursor.rowcount <= 0:
@@ -5332,11 +5352,7 @@ def update_cached_entry_origin(
                 ).fetchone()
                 if latest is not None:
                     latest_path = normalize_score_path(latest["score_path"])
-                    if (
-                        latest_path in {"similarity", "parse_error", "quality_quarantine"}
-                        or latest_path in NON_SUBSTANTIVE_SCORE_PATHS
-                        or not is_recognized_score_path(latest_path)
-                    ):
+                    if not is_exportable_score_path(latest_path):
                         latest = None
                 if (
                     latest
@@ -5458,6 +5474,29 @@ def update_feed_health(
             # when webhook and scheduled refresh touch the same source.
             conn.execute("BEGIN IMMEDIATE")
             checked_at = int(time.time())
+            if digest:
+                applied = conn.execute(
+                    "SELECT feed_url FROM webhook_delivery_accounting "
+                    "WHERE delivery_digest=?", (digest,),
+                ).fetchone()
+                if applied is not None:
+                    if str(applied["feed_url"]) != url:
+                        conn.rollback()
+                        raise ValueError(
+                            "webhook delivery digest belongs to another feed"
+                        )
+                    conn.rollback()
+                    return
+                retention_cutoff = checked_at - 30 * 24 * 60 * 60
+                conn.execute(
+                    "DELETE FROM webhook_delivery_accounting WHERE applied_at < ?",
+                    (retention_cutoff,),
+                )
+                conn.execute(
+                    "INSERT INTO webhook_delivery_accounting "
+                    "(delivery_digest, feed_url, applied_at) VALUES (?, ?, ?)",
+                    (digest, url, checked_at),
+                )
             conn.execute(
                 "INSERT INTO feed_health (url, name, last_check, response_time_ms, "
                 "success, fail, articles_total, articles_passed, avg_score, last_error, "
@@ -5803,6 +5842,8 @@ def _recorded_estimated_cost(
         return None, 0
     if not math.isfinite(cost) or cost < 0:
         return None, 0
+    if usage_status == "conflict":
+        return (cost if cost > 0 else None), 0
     if cost > 0:
         return cost, 1
     if usage_status == "partial":
@@ -5840,6 +5881,7 @@ def log_llm_call(
     cost_known: Optional[bool] = None,
     processing_id: str = "",
     article_key: str = "",
+    reported_total_tokens: Optional[int] = None,
     budget_reservation=None,
 ) -> int:
     """Record one physical call and return its committed log row ID."""
@@ -5850,8 +5892,13 @@ def log_llm_call(
     if bounded_response_mode not in {"json_schema", "json_object", "prompt_only"}:
         bounded_response_mode = ""
     bounded_usage_status = str(usage_status or "legacy").strip().lower()
-    if bounded_usage_status not in {"complete", "partial", "unavailable", "legacy"}:
+    if bounded_usage_status not in {"complete", "partial", "unavailable", "conflict", "legacy"}:
         bounded_usage_status = "legacy"
+    bounded_reported_total = (
+        reported_total_tokens
+        if type(reported_total_tokens) is int and reported_total_tokens >= 0
+        else None
+    )
     timestamp = int(time.time())
     # Fixed stage tokens only. Callers log the token and the exception class,
     # never the exception text, so a trigger message cannot enter the warning.
@@ -5870,8 +5917,9 @@ def log_llm_call(
                     "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
                     "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
                     "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
-                    "format_retry, usage_status, processing_id, article_key, budget_day, cost_verified) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "format_retry, usage_status, processing_id, article_key, budget_day, cost_verified, "
+                    "reported_total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         timestamp, purpose, backend_name, model_name,
                         int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
@@ -5882,7 +5930,7 @@ def log_llm_call(
                         bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
                         str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
                         budget_reservation.day if budget_reservation else None,
-                        int(verified),
+                        int(verified), bounded_reported_total,
                     ),
                 )
                 stage = "budget"

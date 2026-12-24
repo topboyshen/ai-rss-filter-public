@@ -54,6 +54,7 @@ from services.score_fidelity import (
 )
 from scoring_provenance import (
     ALLOWED_SEMANTIC_RESOLUTIONS,
+    FORMAL_SIGNAL_SCORE_PATHS,
     MARKET_FLASH_VALUES,
     NON_SUBSTANTIVE_SCORE_PATHS,
     RECOGNIZED_SCORE_PATHS,
@@ -895,9 +896,11 @@ def _map_publisher_title_assets(article: dict) -> dict:
     return map_article_to_assets({**article, "tag": "", "logic": "", "summary": ""})
 
 
-def _signal_selected(score, aggregation_threshold, non_substantive, content_capped) -> bool:
-    """Capped and non-substantive results stay readable but are never highlighted."""
+def _signal_selected(score, aggregation_threshold, non_substantive, content_capped, score_path="") -> bool:
+    """Capped, non-substantive and non-formal rule results are never highlighted."""
     if non_substantive or content_capped:
+        return False
+    if normalize_score_path(score_path) not in FORMAL_SIGNAL_SCORE_PATHS:
         return False
     return float(score) >= float(aggregation_threshold)
 
@@ -1041,7 +1044,11 @@ def _build_backtest_signal_snapshot(
         "selected": _signal_selected(
             score, aggregation_threshold, non_substantive,
             content_capped or is_explicitly_irrelevant(tag, logic),
+            score_path,
         ),
+        "irrelevance_veto": is_explicitly_irrelevant(tag, logic),
+        "veto_tag": str(tag or "") if is_explicitly_irrelevant(tag, logic) else "",
+        "veto_logic": str(logic or "") if is_explicitly_irrelevant(tag, logic) else "",
         "is_similarity_copy": bool(is_similarity_copy),
     }
     if auto_revision:
@@ -1417,12 +1424,23 @@ def _prepare_entry_quality_repair(ctx, raw_title_cached, summary, meta):
     return None
 
 
+def _ledger_verdict_is_explicit_veto(verdict: dict) -> bool:
+    """Only persisted per-decision evidence, never score/selection, proves a veto."""
+    if not isinstance(verdict, dict):
+        return False
+    return bool(verdict.get("irrelevance_veto")) or is_explicitly_irrelevant(
+        verdict.get("veto_tag"), verdict.get("veto_logic"),
+    )
+
+
 def _ledger_filter_reason(link, strategy, pass_threshold):
-    verdict = DB.get_latest_signal_score(link, strategy)
+    verdict = DB.get_latest_signal_verdict(link, strategy)
     if verdict:
-        score, path = verdict
+        score, path = verdict.get("score"), normalize_score_path(verdict.get("score_path"))
         if path == "similarity":
             return "similarity"
+        if _ledger_verdict_is_explicit_veto(verdict):
+            return "filtered"
         if path in NON_SUBSTANTIVE_SCORE_PATHS or (
             path in RECOGNIZED_SCORE_PATHS and type(score) in (int, float)
             and 0 <= score < pass_threshold
@@ -1475,6 +1493,9 @@ def _ledger_verdict_outcome(ctx, verdict):
     if path in NON_SUBSTANTIVE_SCORE_PATHS or path in {
         "parse_error", "quality_quarantine",
     }:
+        _record_reused_observation(ctx)
+        return None, "filtered"
+    if _ledger_verdict_is_explicit_veto(verdict):
         _record_reused_observation(ctx)
         return None, "filtered"
     if type(score) not in (int, float) or not 0 <= score <= 10:

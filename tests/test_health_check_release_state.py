@@ -758,6 +758,18 @@ _READING_PAGE = (
 
 
 def _home_api_body(states):
+    data_by_module = {
+        "news": {"fresh_count": 0, "fallback_count": 0, "items": []},
+        "briefing": {"period_hours": 24, "themes": []},
+        "event_changes": {
+            "report_date": "2026-12-23",
+            "week": "2026-12-22",
+            "cutoff": "2026-12-23T00:00:00Z",
+            "data_state": "ready",
+            "highlights": [],
+            "corrections": [],
+        },
+    }
     modules = {}
     for module, state in states.items():
         unavailable = state == "unavailable"
@@ -767,7 +779,7 @@ def _home_api_body(states):
             "ingestion_state": None if unavailable else (
                 "complete" if state == "ready" else "incomplete"
             ),
-            "data": None if unavailable else {"items": []},
+            "data": None if unavailable else data_by_module[module],
         }
     return json.dumps({
         "schema_version": 1,
@@ -886,3 +898,55 @@ def test_health_reading_surface_rejects_ambiguity_or_spoofing_without_recovery(
     assert "reading surface available" not in text
     assert not restart_marker.exists()
     assert "compose up" not in docker_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mutation", [
+    "news_null_data", "news_empty_data", "stale_null_data", "unavailable_with_data",
+    "missing_generated", "invalid_generated", "invalid_ingestion",
+    "missing_ingestion", "unknown_key", "null_as_of", "invalid_as_of",
+    "mismatch_as_of", "all_unavailable_as_of",
+])
+def test_health_reading_surface_rejects_frontend_invalid_shapes(health_env, mutation):
+    env, _registry, _archived, docker_log, restart_marker, log = health_env
+    body = json.loads(_home_api_body({
+        "news": "ready", "briefing": "ready", "event_changes": "ready",
+    }))
+    if mutation == "news_null_data":
+        body["modules"]["news"]["data"] = None
+    elif mutation == "news_empty_data":
+        body["modules"]["news"]["data"] = {}
+    elif mutation == "stale_null_data":
+        body["modules"]["news"].update(state="stale", data=None)
+    elif mutation == "unavailable_with_data":
+        body["modules"]["news"]["state"] = "unavailable"
+    elif mutation == "missing_generated":
+        del body["modules"]["news"]["generated_at"]
+    elif mutation == "invalid_generated":
+        body["modules"]["news"]["generated_at"] = "yesterday"
+    elif mutation == "invalid_ingestion":
+        body["modules"]["news"]["ingestion_state"] = "impossible"
+    elif mutation == "missing_ingestion":
+        del body["modules"]["news"]["ingestion_state"]
+    elif mutation == "unknown_key":
+        body["modules"]["news"]["new_key"] = "x"
+    elif mutation == "null_as_of":
+        body["as_of"] = None
+    elif mutation == "invalid_as_of":
+        body["as_of"] = "no"
+    elif mutation == "mismatch_as_of":
+        body["as_of"] = "2025-01-01T00:00:00Z"
+    else:
+        body = json.loads(_home_api_body({
+            "news": "unavailable", "briefing": "unavailable", "event_changes": "unavailable",
+        }))
+        body["as_of"] = "2025-01-01T00:00:00Z"
+    _configure_reading_surface(
+        env, Path(env["HEALTH_LOG"]).parent,
+        api_status="503" if mutation == "all_unavailable_as_of" else "200",
+        api_body=json.dumps(body),
+    )
+    result = _run_health(env)
+    assert result.returncode == 1
+    assert not restart_marker.exists()
+    assert "compose up" not in docker_log.read_text(encoding="utf-8")
+    assert "reading API check failed" in log.read_text(encoding="utf-8")

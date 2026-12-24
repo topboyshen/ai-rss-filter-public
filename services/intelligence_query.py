@@ -11,6 +11,7 @@ from db.database import DB
 from db.query_support import article_source_clause, locked_read_connection, relevant_article_clause
 from db.event_core import canonical_event_id
 from scoring_provenance import (
+    FORMAL_SIGNAL_SCORE_PATHS,
     PUBLIC_SCORE_PATHS,
 )
 from utils.helpers import normalize_direction
@@ -330,7 +331,7 @@ def _source_blacklist_clause(
 
 def _read_candidates(
     cfg: dict, where: list[str], params: list, order: str, sql_limit: int,
-    *, source_urls: list[str] | None = None,
+    *, source_urls: list[str] | None = None, formal_only: bool = False,
 ) -> list[IntelligenceItem]:
     """Read items and resolve any merged event identities on the same connection."""
     strategy_params: list = []
@@ -352,14 +353,16 @@ def _read_candidates(
         public_where = list(where)
         public_params = list(params)
         if "score_path" in columns:
-            placeholders = ",".join(
-                "?" for _ in _PUBLIC_INTELLIGENCE_SCORE_PATHS
+            allowed_paths = (
+                tuple(sorted(FORMAL_SIGNAL_SCORE_PATHS))
+                if formal_only else _PUBLIC_INTELLIGENCE_SCORE_PATHS
             )
+            placeholders = ",".join("?" for _ in allowed_paths)
             public_where.append(
                 "LOWER(TRIM(COALESCE(score_path, ''))) "
                 f"IN ({placeholders})"
             )
-            public_params.extend(_PUBLIC_INTELLIGENCE_SCORE_PATHS)
+            public_params.extend(allowed_paths)
         public_where.append(relevant_article_clause(conn))
         blacklist_clause = _source_blacklist_clause(
             conn, cfg, source_urls or [], public_params,
@@ -472,9 +475,7 @@ def query_intelligence_items(
         _unique_urls([*feed_urls, canonical_feed_url(cfg, feed_url)])
         if feed_url else []
     )
-    items = _read_candidates(
-        cfg, where, params, order, sql_limit, source_urls=source_urls,
-    )
+    items = _read_candidates(cfg, where, params, order, sql_limit, source_urls=source_urls, formal_only=view != "feed_preview")
     if view == "feed_preview":
         return items[:limit]
 

@@ -10,7 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.article_identity import bound_identity_url, per_item_link, shared_section_urls
+from core.article_identity import (
+    bound_identity_url, legacy_per_item_link, per_item_link, shared_section_urls,
+)
 from core.config import config
 from core.processor import (
     SCORE_DEFERRED_REASON, SCORE_MISSING_VERDICT_REASON,
@@ -111,7 +113,7 @@ def _record_webhook_feed_health(
     feed_url: str, feed_name: str, passed_count: int, filtered_count: int,
     terminal_count: int = 0, delivery_digest: str = "",
 ) -> None:
-    """极速路由器模式：更新 feed_health（累加本次批次统计）。"""
+    """Update feed_health in the same idempotent settlement as the delivery."""
     try:
         DB.update_feed_health(
             url=feed_url,
@@ -126,6 +128,7 @@ def _record_webhook_feed_health(
         )
     except Exception as e:
         logger.error("[Webhook] Failed to update feed_health: %s", e)
+        raise
 
 
 def _checkpoint_terminal_entry(
@@ -320,6 +323,35 @@ def score_webhook_batch(
 # ``webhook_shared_section_urls`` in the config.
 
 
+_ENTRY_DATE_KEYS = (
+    "published_at", "published", "pubDate", "date_published",
+    "created_at", "updated_at", "updated",
+)
+
+
+def _entry_published_at(entry: dict) -> int | None:
+    for key in _ENTRY_DATE_KEYS:
+        published_at = _coerce_entry_epoch(entry.get(key))
+        if published_at is not None:
+            return published_at
+    return None
+
+
+def _normalized_entry(entry: dict, *, link: str, source_title: str) -> dict:
+    content = entry.get("content", "") or entry.get("summary", "")
+    if content and "<" in str(content) and ">" in str(content):
+        content = clean_html(str(content))
+    normalized = {
+        "title": _clip_text(source_title, _MAX_TITLE_CHARS),
+        "url": link,
+        "content": _clip_utf8(content, _MAX_CONTENT_BYTES),
+    }
+    published_at = _entry_published_at(entry)
+    if published_at is not None:
+        normalized["published_at"] = published_at
+    return normalized
+
+
 def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
     """Clip/clean Miniflux entries into the durable task shape."""
     shared = shared_section_urls(cfg)
@@ -327,30 +359,104 @@ def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        content = entry.get("content", "") or entry.get("summary", "")
-        if content and "<" in str(content) and ">" in str(content):
-            content = clean_html(str(content))
         source_title = plain_text_from_markup(entry.get("title", ""))
-        title = _clip_text(source_title, _MAX_TITLE_CHARS)
-        raw_url = bound_identity_url(str(entry.get("url", "") or entry.get("link", "")).strip(), _MAX_URL_CHARS)
-        link = bound_identity_url(per_item_link(entry, raw_url, source_title, shared), _MAX_URL_CHARS)
-        published_at = None
-        for key in (
-            "published_at", "published", "pubDate", "date_published",
-            "created_at", "updated_at", "updated",
-        ):
-            published_at = _coerce_entry_epoch(entry.get(key))
-            if published_at is not None:
-                break
-        normalized = {
-            "title": title,
-            "url": link,
-            "content": _clip_utf8(content, _MAX_CONTENT_BYTES),
-        }
-        if published_at is not None:
-            normalized["published_at"] = published_at
-        normalized_entries.append(normalized)
+        raw_url = str(entry.get("url", "") or entry.get("link", "")).strip()
+        link = per_item_link(entry, raw_url, source_title, shared)
+        link = bound_identity_url(link, _MAX_URL_CHARS)
+        normalized_entries.append(
+            _normalized_entry(entry, link=link, source_title=source_title)
+        )
     return normalized_entries
+
+
+def _legacy_normalize_webhook_entries(entries: list, cfg: Any) -> list:
+    """Exact pre-D normalization, used only to verify historical durable tasks."""
+    shared = shared_section_urls(cfg)
+    normalized_entries = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        source_title = plain_text_from_markup(entry.get("title", ""))
+        raw_url = _clip_text(
+            entry.get("url", "") or entry.get("link", ""), _MAX_URL_CHARS
+        )
+        link = _clip_text(
+            legacy_per_item_link(entry, raw_url, source_title, shared),
+            _MAX_URL_CHARS,
+        )
+        normalized_entries.append(
+            _normalized_entry(entry, link=link, source_title=source_title)
+        )
+    return normalized_entries
+
+
+def _legacy_published_at_projection(task: dict) -> dict | None:
+    entries = task.get("entries")
+    if not isinstance(entries, list):
+        return None
+    changed = False
+    projected = []
+    for entry in entries:
+        if (
+            isinstance(entry, dict)
+            and set(entry) == {"title", "url", "content", "published_at"}
+        ):
+            projected.append({key: entry[key] for key in ("title", "url", "content")})
+            changed = True
+        else:
+            projected.append(entry)
+    return {**task, "entries": projected} if changed else None
+
+
+def _legacy_normalized_delivery_task(payload: dict, cfg: Any) -> dict:
+    feed_info = payload.get("feed", {})
+    if not isinstance(feed_info, dict):
+        feed_info = {}
+    entries = _legacy_normalize_webhook_entries(payload["entries"], cfg)
+    raw_feed_url = _clip_text(feed_info.get("feed_url", "unknown"), _MAX_URL_CHARS)
+    return {"feed_url": DB.canonical_feed_url(cfg, raw_feed_url), "entries": entries}
+
+
+def delivery_task_variants(
+    payload: dict, *, current_task: dict | None = None, cfg: Any = None,
+) -> list[dict]:
+    """Exact current and documented historical task forms for one raw body."""
+    cfg = _cfg() if cfg is None else cfg
+    variants: list[dict] = []
+
+    def add(task: dict | None) -> None:
+        if not isinstance(task, dict):
+            return
+        if task not in variants:
+            variants.append(task)
+        projected = _legacy_published_at_projection(task)
+        if projected is not None and projected not in variants:
+            variants.append(projected)
+
+    add(current_task)
+    if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+        return variants
+    try:
+        add(normalized_delivery_task(payload, cfg=cfg))
+    except Exception:
+        pass
+    try:
+        add(_legacy_normalized_delivery_task(payload, cfg))
+    except Exception:
+        pass
+    return variants
+
+
+def delivery_task_matches(
+    payload: dict, stored_task: dict, *, current_task: dict | None = None,
+    cfg: Any = None,
+) -> bool:
+    """Only exact current/historical normalization may prove a legacy match."""
+    if not isinstance(stored_task, dict):
+        return False
+    return stored_task in delivery_task_variants(
+        payload, current_task=current_task, cfg=cfg,
+    )
 
 
 class _WebhookEntry:
@@ -393,19 +499,19 @@ def normalize_webhook_delivery(body: bytes) -> dict:
     return normalized_delivery_task(payload)
 
 
-def normalized_delivery_task(payload: dict) -> dict:
+def normalized_delivery_task(payload: dict, *, cfg: Any = None) -> dict:
     """Reconstruct the persisted task, including older deliveries accepted under a larger limit."""
-    cfg = _cfg()
+    cfg = _cfg() if cfg is None else cfg
     feed_info = payload.get("feed", {})
     if not isinstance(feed_info, dict):
         feed_info = {}
     normalized_entries = _normalize_webhook_entries(payload["entries"], cfg)
-    raw_feed_url = bound_identity_url(str(feed_info.get("feed_url", "unknown") or "").strip(), _MAX_URL_CHARS)
+    raw_feed_url = str(feed_info.get("feed_url", "unknown") or "").strip()
+    # Resolve configured aliases before bounding; alias matching must see the
+    # original upstream URL, not an already truncated digest wrapper.
+    canonical_feed_url = DB.canonical_feed_url(cfg, raw_feed_url)
     return {
-        # Canonicalize before hashing/persisting the durable task.  Otherwise
-        # Miniflux's pre-rewrite URL and the container URL can occupy two queue
-        # slots and emit the same article twice.
-        "feed_url": DB.canonical_feed_url(cfg, raw_feed_url),
+        "feed_url": bound_identity_url(canonical_feed_url, _MAX_URL_CHARS),
         "entries": normalized_entries,
     }
 

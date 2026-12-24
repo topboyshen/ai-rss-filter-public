@@ -1423,20 +1423,45 @@ def _llm_call_scope(**metadata):
         _active_llm_call_metadata.reset(token)
 
 
+def _reported_total_tokens(response) -> Optional[int]:
+    """Raw provider total as evidence; None means missing, 0 is a real zero."""
+    source = getattr(response, "usage", None)
+    value = getattr(source, "total_tokens", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 def _response_token_usage(response) -> Tuple[Dict[str, int], str]:
-    """Keep reported counts; missing counts are unknown, not proven zero cost."""
+    """Keep component counts; never trust a total below its known components."""
     source = getattr(response, "usage", None)
     known = {}
-    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    for name in ("prompt_tokens", "completion_tokens"):
         value = getattr(source, name, None)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             known[name] = value
-    if (
-        getattr(source, "total_tokens", None) is None
-        and "prompt_tokens" in known and "completion_tokens" in known
-    ):
-        known["total_tokens"] = known["prompt_tokens"] + known["completion_tokens"]
-    status = "complete" if len(known) == 3 else "partial" if known else "unavailable"
+    reported_total = _reported_total_tokens(response)
+    components = (
+        known["prompt_tokens"] + known["completion_tokens"]
+        if "prompt_tokens" in known and "completion_tokens" in known else None
+    )
+    status = "partial" if known else "unavailable"
+    if reported_total is not None:
+        if components is not None:
+            if reported_total < components:
+                known["total_tokens"] = components
+                status = "conflict"
+            else:
+                known["total_tokens"] = reported_total
+                status = "complete"
+        else:
+            known["total_tokens"] = reported_total
+            status = "partial"
+    elif components is not None:
+        known["total_tokens"] = components
+        status = "complete"
+    if components is not None and known.get("total_tokens", 0) < components:
+        known["total_tokens"] = components
     return {
         name: known.get(name, 0)
         for name in ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -1530,6 +1555,7 @@ class LLMCallResult:
     usage_status: str = "unavailable"
     call_metadata: Dict[str, Any] = field(default_factory=dict)
     cost_known: bool = False
+    reported_total_tokens: Optional[int] = None
 
     @property
     def incomplete(self) -> bool:
@@ -2348,6 +2374,7 @@ class Scorer:
                 response_mode=str(metadata.get("response_mode") or "prompt_only"),
                 format_retry=bool(metadata.get("format_retry", False)),
                 usage_status=result.usage_status if result else "unavailable",
+                reported_total_tokens=(result.reported_total_tokens if result else None),
                 processing_id=processing_id,
                 article_key=article_key,
                 **({"budget_reservation": metadata["budget_reservation"]}
@@ -2464,8 +2491,8 @@ class Scorer:
             usage, usage_status = _response_token_usage(resp)
             model_name = getattr(resp, "model", None) or backend.model
             # Capture billing metadata before accessing possibly malformed content.
-            result.usage = usage
-            result.usage_status = usage_status
+            result.usage, result.usage_status = usage, usage_status
+            result.reported_total_tokens = _reported_total_tokens(resp)
             result.model = model_name
             result.latency_ms = latency_ms
             self._record_cost(result, cfg)

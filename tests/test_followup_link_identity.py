@@ -1,0 +1,77 @@
+"""Synthetic link identity regressions for shared sections, tracking and aliases."""
+import json
+from xml.etree import ElementTree
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from core import article_identity as ai, processor
+from db import database
+from services import webhook_queue as queue, webhook_tasks as wt
+from test_cross_version_webhook_regression import (
+    _claim_execute_complete, _counts, _payload, _post_signed,
+)
+from test_webhook_shared_section_links import CountingScorer, FEED, SECTION, cfg  # noqa: F401
+from tests.test_natural_score_continuation import pipeline  # noqa: F401
+
+TITLE = "合成甲公司披露季度经营数据"
+OTHER = "合成乙公司公告资产交割"
+LONG = "https://news.example.com/story/" + "x" * 2050
+
+
+def _model(monkeypatch):
+    calls = []
+    monkeypatch.setattr(wt, "Scorer", lambda: CountingScorer(calls))
+    monkeypatch.setattr(wt, "_queue_committed_dashboard_inputs", lambda: None)
+    return calls
+
+
+def test_shared_long_section_keeps_two_items(cfg, isolated_spool, monkeypatch):  # noqa: F811
+    cfg["webhook_shared_section_urls"] = [LONG]
+    calls = _model(monkeypatch)
+    entries = [dict(url=LONG, title=TITLE, hash="h1"), dict(url=LONG, title=OTHER, hash="h2")]
+    direct = [ai.per_item_link(e, LONG, e["title"], ai.shared_section_urls(cfg)) for e in entries]
+    body = _payload(entries)
+    task = wt.normalize_webhook_delivery(body)
+    links = [e["url"] for e in task["entries"]]
+    assert _post_signed(body).status_code == 202
+    _claim_execute_complete(queue)
+    assert len(set(direct)) == len(set(links)) == 2
+    assert len(calls) == 2 and _counts()["backtest_signals"] == 2
+
+
+@pytest.mark.parametrize("kind", ["utm_source", "fragment"])
+def test_tracking_only_variants_share_identity(cfg, isolated_spool, monkeypatch, kind):  # noqa: F811
+    calls = _model(monkeypatch)
+    base = "https://news.example.com/read?id=42"
+    urls = [base + ("&utm_source=" if kind == "utm_source" else "#") + "x" * 2050 + suffix for suffix in ("a", "b")]
+    assert ai.article_identity_key(urls[0]) == ai.article_identity_key(urls[1])
+    body = _payload([dict(url=u, title=TITLE) for u in urls])
+    assert _post_signed(body).status_code == 202
+    _claim_execute_complete(queue)
+    assert len(calls) == 1 and _counts()["events"] == 1
+
+
+def test_clickable_link_keeps_article_id_and_natural_long_link_stays_deferred(pipeline, monkeypatch):  # noqa: F811
+    p = pipeline
+    p.control["mode"] = "recovered"
+    raw = "https://news.example.com/read?pad=" + "x" * 1970 + "&article_id=42&utm_source=" + "y" * 120
+    assert "article_id=42" in raw[:2048]
+    url = wt._normalize_webhook_entries([{"url": raw, "title": TITLE}], {})[0]["url"]
+    scored, reason = p.run(link=url, persist=False)
+    assert scored and reason
+    rss = processor.build_rss_xml([scored], "Feed", FEED, FEED, p.cfg)
+    target = ElementTree.fromstring(rss).findtext("channel/item/link")
+    assert parse_qs(urlsplit(target).query).get("article_id") == ["42"]
+    assert "ai_filter_long_url=" not in target
+    assert p.run(link=raw, persist=True)[1] == processor.SCORE_DEFERRED_REASON
+
+
+def test_long_feed_alias_resolves_before_length_bound(cfg, isolated_spool):  # noqa: F811
+    alias = "https://example.invalid/feed?key=" + "a" * 2050
+    cfg["_runtime_feed_url_aliases"] = {FEED: [alias]}
+    cfg["feeds"][0]["aggregation_threshold"] = 9.0
+    assert database.canonical_feed_url(cfg, alias) == FEED
+    body = json.dumps({"feed": {"feed_url": alias}, "entries": [{"url": SECTION, "hash": "x", "title": TITLE}]}).encode()
+    task = wt.normalize_webhook_delivery(body)
+    assert database.get_feed_thresholds(cfg, task["feed_url"])["aggregation"] == 9.0

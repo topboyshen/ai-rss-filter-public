@@ -250,17 +250,24 @@ def upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
 
 
 def bound_identity_url(link: str, max_chars: int = MAX_ARTICLE_LINK_CHARS) -> str:
-    """Bound an overlong URL without collapsing distinct long-link identities.
+    """Bound an overlong URL while preserving canonical article identity.
 
-    Short URLs are returned unchanged.  An overlong URL keeps a prefix and
-    gets a query parameter containing a digest of the complete original URL;
-    query parameters survive ``canonical_article_url`` fragments do not.
+    Short URLs are returned unchanged.  For an overlong URL, tracking query
+    parameters and fragments are removed first using the same canonical rule
+    as :func:`canonical_article_url`; if the semantic URL still exceeds the
+    bound, a query parameter with a digest of that canonical URL distinguishes
+    genuinely different long articles without letting transport noise create
+    duplicate identities.  This helper is deliberately not part of the score
+    fingerprint.
     """
     raw = str(link or "").strip()
     if len(raw) <= max_chars:
         return raw
-    digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:32]
-    base = raw.split("#", 1)[0]
+    canonical = canonical_article_url(raw)
+    if len(canonical) <= max_chars:
+        return canonical
+    digest = hashlib.sha256(canonical.encode("utf-8", errors="replace")).hexdigest()[:32]
+    base = canonical.split("#", 1)[0]
     param = f"ai_filter_long_url={digest}"
     separator = "&" if "?" in base else "?"
     suffix = f"{separator}{param}"
@@ -268,6 +275,30 @@ def bound_identity_url(link: str, max_chars: int = MAX_ARTICLE_LINK_CHARS) -> st
     if keep <= 0:
         return f"https://invalid.invalid/?{param}"[:max_chars]
     return f"{base[:keep]}{suffix}"
+
+
+def legacy_upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
+    """Reconstruct the pre-D item key exactly for read-only history checks."""
+    for field in ("hash", "id"):
+        value = entry.get(field)
+        if isinstance(value, bool) or value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return f"{field[0]}-{text[:_ITEM_KEY_CHARS]}"
+    digest = hashlib.sha256(normalize_identity_text(title).encode("utf-8")).hexdigest()
+    return f"t-{digest[:32]}"
+
+
+def legacy_per_item_link(
+    entry: Mapping[str, Any], url: str, title: object, shared: Mapping[str, str]
+) -> str:
+    """Reconstruct the pre-D shared-section rewrite without new bounds."""
+    key = section_url_key(url)
+    if not key or key not in shared:
+        return url
+    item = legacy_upstream_item_key(entry, title)
+    return f"{shared[key]}?{urlencode({SYNTHETIC_ITEM_PARAM: item})}"
 
 
 def per_item_link(

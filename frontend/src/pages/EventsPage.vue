@@ -25,6 +25,7 @@ const route = useRoute()
 const router = useRouter()
 
 const listEvents = ref<RadarEventSummary[] | null>(null)
+const loadedListKey = ref("")
 const listLoading = ref(false)
 const listError = ref<string | null>(null)
 const nextCursor = ref<string | null>(null)
@@ -46,6 +47,7 @@ const hasStocks = computed(() => scope.value === "all" && canonicalQuery.value.s
 const selectedId = computed(() => canonicalQuery.value.id ?? null)
 const activeTab = computed<EventTab>(() => (isEventTab(canonicalQuery.value.tab) ? canonicalQuery.value.tab : "overview"))
 const cursor = computed(() => (scope.value === "mapped" ? "" : canonicalQuery.value.cursor ?? ""))
+const currentListKey = computed(() => `${scope.value}|${hasStocks.value ? "1" : "0"}|${cursor.value}`)
 const visibleEvents = computed(() => listEvents.value ?? [])
 const tabEntries = Object.entries(EVENT_TAB_LABELS) as Array<[EventTab, string]>
 const radarMode = computed<"list" | "detail">(() => (selectedId.value ? "detail" : "list"))
@@ -118,7 +120,9 @@ function toggleStocks(): void {
   let nextId = selectedId.value
   const nextStocks = !hasStocks.value
   if (nextStocks && nextId) {
-    const current = listEvents.value?.find((item) => item.event_id === nextId)
+    const current = loadedListKey.value === currentListKey.value
+      ? listEvents.value?.find((item) => item.event_id === nextId)
+      : undefined
     if (current && !current.has_stocks) nextId = null
   }
   void router.replace({
@@ -191,6 +195,7 @@ function normalizeRoute(): void {
 async function loadList(): Promise<void> {
   listController?.abort()
   const controller = new AbortController()
+  const requestedKey = currentListKey.value
   listController = controller
   listLoading.value = true
   listError.value = null
@@ -207,11 +212,13 @@ async function loadList(): Promise<void> {
           })
     if (controller.signal.aborted) return
     listEvents.value = response.events
+    loadedListKey.value = requestedKey
     nextCursor.value = response.pagination.next_cursor ?? null
     hasMore.value = Boolean(response.pagination.has_more && response.pagination.next_cursor)
     if (scope.value === "all" && !cursor.value) cursorHistory.value = []
   } catch (error) {
     if (controller.signal.aborted) return
+    loadedListKey.value = ""
     listEvents.value = listEvents.value ?? []
     listError.value = errorText(error)
   } finally {
@@ -340,9 +347,10 @@ watch(
   { immediate: true },
 )
 watch(
-  [scope, visibleEvents, selectedId],
+  [currentListKey, loadedListKey, visibleEvents, selectedId, listLoading],
   () => {
-    if (!listEvents.value || selectedId.value) return
+    if (!listEvents.value || selectedId.value || listLoading.value) return
+    if (loadedListKey.value !== currentListKey.value) return
     if (scope.value === "all" && isDesktop() && visibleEvents.value.length > 0) {
       void router.replace({
         path: "/events",
@@ -353,10 +361,11 @@ watch(
   { immediate: true },
 )
 watch(
-  [scope, hasStocks, selectedId],
+  [currentListKey, loadedListKey, visibleEvents, selectedId, listLoading],
   () => {
     if (scope.value !== "all" || !hasStocks.value || !selectedId.value) return
-    const current = listEvents.value?.find((item) => item.event_id === selectedId.value)
+    if (listLoading.value || loadedListKey.value !== currentListKey.value) return
+    const current = visibleEvents.value.find((item) => item.event_id === selectedId.value)
     if (current && !current.has_stocks) {
       void router.replace({
         path: "/events",

@@ -283,7 +283,8 @@ def get_latest_signal_verdict(
         row = conn.execute(
             "SELECT score, score_path, score_confidence, direction, "
             "event_id, event_version, selected, is_similarity_copy, "
-            "available_at FROM backtest_signals "
+            "available_at, irrelevance_veto, veto_tag, veto_logic "
+            "FROM backtest_signals "
             "WHERE link = ? AND strategy_version = ? "
             "ORDER BY available_at DESC, id DESC LIMIT 1",
             (normalized, strategy),
