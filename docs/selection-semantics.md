@@ -55,3 +55,12 @@
 
 改动任一状态的判定、出口或指标，必须在同一个 PR 内更新本文与
 `tests/test_selection_chain_acceptance.py`，并在 PR 描述中列出受影响的出口。
+
+
+## D 批复审核修订（2026-12-24，R4）
+
+- 明确无相关（`is_explicitly_irrelevant`）的否决依据按决策和策略写入账本：`irrelevance_veto`、`veto_tag`、`veto_logic`。冷缓存、无拒绝缓存或溢出复用时按该证据继续过滤，不再因 4.9 分或 `selected=0` 推断无关；历史账本没有该证据的保持未知，不追溯补写。
+- 损坏缓存行（空路径/空分数）仍按既有审计合同 fail closed，不静默输出。
+- `market_flash_rule` / `stage2_market_flash_rule` 按正式信号资格校验：首次快照、缓存选择升级、账本复用与 Briefing/高分查询均不得把行情快讯当作 formal 选中或从 `cache_selection` 晋级；单源观察流（`feed_preview`）仍可浏览，对外导出保持不放开。
+- `update_cached_entry_origin` 同时保留 C 的 `_is_content_capped` 保护与 D 的正式路径资格检查（整合验证分支）。
+- 本批修改 `core/processor.py`（以及用量冲突校验），策略代码摘要/指纹随源码真实变化：新摘要 `c274e8505b189d2acacd003bff4234fd86072c1710559e41eada5c731ebb1d8b`，代码指纹 `c274e8505b18`；公开配置 `2026-05-19-v2:594c2fe33647`。旧策略缓存/账本不会按新策略复用；需按既有策略切换流程保留历史并接受新策略一次重算，历史缺少否决证据的记录不会被当作无关。
