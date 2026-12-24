@@ -21,6 +21,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from scoring_provenance import (
+    PUBLIC_OVERVIEW_CATEGORY_LABEL_BY_KEY,
+    classify_public_overview_paths,
+    mask_unqualified_quality_metrics,
+)
 from services import dashboard_snapshots as snapshots_store
 
 logger = logging.getLogger(__name__)
@@ -108,8 +113,10 @@ _SAFE_FIELDS = frozenset({
 
 _METRIC_FIELD_RE = re.compile(
     r"^(?:clustered_)?(?:(?:asset|benchmark)_)?(?:t[0-2]_)?"
-    r"(?:direction_(?:hits|samples|unique_days|effective_days|sample_sufficient|win_rate|win_rate_ci95)"
-    r"|(?:avg_(?:signal|excess)_return_pct|(?:signal|excess)_return_(?:samples|unique_days)))$"
+    r"(?:direction_)?(?:hits|samples|unique_days|effective_days|sample_sufficient|win_rate|win_rate_ci95)"
+    r"$|"
+    r"^(?:clustered_)?(?:t[0-2]_)?"
+    r"(?:avg_(?:signal|excess)_return_pct|(?:signal|excess)_return_(?:samples|unique_days|sample_sufficient))$"
 )
 
 _FORBIDDEN_SUBSTRINGS = (
@@ -131,10 +138,7 @@ _OVERVIEW_FIELDS = frozenset({
     "transport_attempts", "transport_succeeded", "transport_failed",
     "validation_attempts", "final_paths",
 })
-_SAFE_PATH_KEYS = frozenset({
-    "llm", "stage2", "fallback_local", "parse_error", "quality_quarantine",
-    "insufficient_input", "fixed_safe_neutral", "non_substantive",
-})
+_SAFE_PATH_KEYS = frozenset(PUBLIC_OVERVIEW_CATEGORY_LABEL_BY_KEY)
 
 _SCORE_TOP_FIELDS = (
     "mode", "validation_mode", "label", "history_status", "data_source", "note",
@@ -214,6 +218,10 @@ def _safe_scalar(value: Any) -> Any:
 def _safe_key(key: Any, *, allow_metric: bool = False) -> bool:
     if not isinstance(key, str) or not key or len(key) > 120:
         return False
+    # Bare win-rate aliases have no contract consumer; governed metrics must
+    # carry their horizon/source prefix and explicit eligibility field.
+    if key in {"win_rate", "win_rate_ci95"}:
+        return False
     if key in _SAFE_FIELDS:
         return True
     if any(part in key.casefold() for part in _FORBIDDEN_SUBSTRINGS):
@@ -279,7 +287,7 @@ def _safe_bucket_row(row: Any) -> dict[str, Any]:
                 safe = _safe_scalar(value)
                 if safe is not None or value is None:
                     out[key] = safe
-    return out
+    return mask_unqualified_quality_metrics(out)
 
 
 def _safe_theme_win_rates(value: Any) -> dict[str, Any]:
@@ -296,7 +304,7 @@ def _safe_theme_win_rates(value: Any) -> dict[str, Any]:
             safe_symbols = [s[:32] for s in symbols[:20] if isinstance(s, str)]
             safe_row["asset_symbols"] = safe_symbols
         if safe_row:
-            out[theme[:120]] = safe_row
+            out[theme[:120]] = mask_unqualified_quality_metrics(safe_row)
     return out
 
 
@@ -336,12 +344,10 @@ def _project_overview(processing_overview: Any, strategy_version: str) -> dict[s
     if not isinstance(observed, str) or not observed or len(observed) > 64:
         return base
     paths_raw = processing_overview.get("final_paths")
-    if not isinstance(paths_raw, dict):
+    try:
+        paths = classify_public_overview_paths(paths_raw)
+    except (TypeError, ValueError):
         return base
-    paths: dict[str, int] = {}
-    for key, value in paths_raw.items():
-        if isinstance(key, str) and key in _SAFE_PATH_KEYS and type(value) is int and value >= 0:
-            paths[key] = value
     return {**base, "available": True, "observed_at": observed, **counts, "final_paths": paths}
 
 

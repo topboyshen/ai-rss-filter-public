@@ -468,7 +468,8 @@ def test_worker_publishes_aggregate_allowlist_without_backend_or_article_details
     for private in (*PRIVATE_MARKERS, "private-path-sentinel"):
         assert private not in rendered.html
     assert "调用尝试 30 次" in rendered.html
-    assert "基础评分记录 20 条" in rendered.html
+    assert "基础评分记录 1007 条" in rendered.html
+    assert "未知路径 987" in rendered.html
     assert rendered.html.count('class="model-quality-overview"') == 1
     directory = tmp_path / "privacy-snapshot"
     envelope = dashboard_snapshots.write_dashboard_snapshot(
