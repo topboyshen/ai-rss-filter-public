@@ -76,8 +76,10 @@ def test_repeated_cache_write_keeps_frozen_veto_reason(database,monkeypatch):
     cfg.update(_blacklist_re=re.compile("$^"))
     scorer=_FixedScorer((5.7,"其他","与A股无关","⚖️"))
     monkeypatch.setattr(p,"send_telegram_notification",Mock())
-    entry=lambda: feedparser.FeedParserDict(title="社区举办趣味跑步活动",link=link,summary="")
-    assert p.process_entry(entry(),[],"prompt",cfg,scorer=scorer,feed_url=FEED)==(None,"filtered")
+    assert p.process_entry(
+        feedparser.FeedParserDict(title="社区举办趣味跑步活动",link=link,summary=""),
+        [],"prompt",cfg,scorer=scorer,feed_url=FEED,
+    )==(None,"filtered")
     database.set_cached_entry(
         link, "标题", "社区举办趣味跑步活动", 4.9, "其他", "有一定关联",
         strategy_version=cfg["scoring_strategy_version"], score_path="llm",

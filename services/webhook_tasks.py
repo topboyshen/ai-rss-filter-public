@@ -253,8 +253,7 @@ def score_webhook_batch(
 
             wrapper = _WebhookEntry(
                 title, link, content, published_at=entry_data.get("published_at"),
-                received_at=progress.received_at,
-                reader_url=str(entry_data.get("reader_url") or ""),
+                received_at=progress.received_at, reader_url=str(entry_data.get("reader_url") or ""),
             )
             with processing_origin("webhook"):
                 process_kwargs = {
