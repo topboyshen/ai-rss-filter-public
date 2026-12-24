@@ -296,8 +296,8 @@ def test_fingerprint_protects_legacy_sources_across_additions(harness):
     base = config_module.load_config()
     assert base.get("feeds"), "public config expected"
     assert base["scoring_contract_version"] == "2026-05-19-v2"
-    assert base["scoring_strategy_fingerprint"] == "b7754f57938c"
-    assert base["scoring_strategy_version"] == "2026-05-19-v2:b7754f57938c"
+    assert base["scoring_strategy_fingerprint"] == "d0873483d1a6"
+    assert base["scoring_strategy_version"] == "2026-05-19-v2:d0873483d1a6"
     additions = _scrapling_feeds()
     original = config_module._strategy_fingerprint(base)
     variants = []

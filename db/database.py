@@ -5603,6 +5603,9 @@ def mark_webhook_delivery_accounting_terminal(
     if not digest:
         return
     stamp = int(time.time()) if terminal_at is None else int(terminal_at)
+    db_file = os.fspath(DB_PATH)
+    if db_file != ":memory:" and not os.path.exists(db_file):
+        return
     with db_lock:
         with get_connection() as conn:
             if conn.execute(
