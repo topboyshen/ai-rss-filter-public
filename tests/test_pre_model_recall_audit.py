@@ -457,3 +457,19 @@ def test_fresh_import_does_not_load_config_database_scorer_or_app():
         timeout=10, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_local_reject_proposal_uses_regex_semantics():
+    value = snapshot(blacklist=[])
+    proposal = {
+        "blacklist_protect": [],
+        "local_reject_protect": ["减持(?:管理办法|新规)"],
+    }
+    result = audit.report(audit.load_document(value), labels(value), proposal)
+    assert result["proposal"]["newly_eligible"] == 1
+    assert result["proposal"]["newly_eligible_important"] == 1
+    assert result["proposal"]["newly_eligible_routine"] == 0
+    pair = result["pairs"][0]
+    by_title = {row["title"]: row for row in pair["rows"]}
+    assert by_title["证监会发布上市公司股东减持管理办法"]["proposed_stage"] == "model_eligible"
+    assert by_title["某公司股东减持计划实施完毕"]["proposed_stage"] == "local_reject"

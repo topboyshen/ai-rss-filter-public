@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from routes.webhook_routes import webhook_receiver
+from db import database
 from services import webhook_tasks
 from webhook_spool_support import _clear_owner_memory, _pending_files, _task
 
@@ -733,3 +734,93 @@ def test_requeued_task_goes_behind_already_queued_tasks_despite_tied_mtimes(
     requeued = json.loads((directory / expected[-1]).read_text(encoding="utf-8"))
     assert requeued["created_at"] == envelope["created_at"]
     assert requeued["enqueued_at"] > requeued["created_at"]
+
+
+def test_recovered_completed_batch_does_not_repeat_feed_health_counts(
+    isolated_spool, monkeypatch
+):
+    database.init_db()
+    webhook_queue = isolated_spool
+    task = {
+        "feed_url": "https://example.com/recovery-count",
+        "entries": [
+            {"title": "first", "url": "https://example.com/r1", "content": ""},
+            {"title": "second", "url": "https://example.com/r2", "content": ""},
+        ],
+    }
+    assert webhook_queue._persist_webhook_task(task) == "stored"
+    claimed = webhook_queue._claim_next_spooled_task(now=time.time())
+    assert claimed is not None
+    path, envelope = claimed
+
+    monkeypatch.setattr(webhook_tasks, "Scorer", lambda: object())
+    monkeypatch.setattr(
+        webhook_tasks, "_cfg",
+        lambda: {"feeds": [{"url": task["feed_url"], "name": "Example"}]},
+    )
+    monkeypatch.setattr(webhook_tasks.DB, "canonical_feed_url", lambda _cfg, url: url)
+    monkeypatch.setattr(
+        webhook_tasks.DB, "get_feed_config",
+        lambda _cfg, _url: {"name": "Example"},
+    )
+    monkeypatch.setattr(webhook_tasks.DB, "set_app_meta", lambda *_args: None)
+    monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_args: ("default", "prompt"))
+    monkeypatch.setattr(webhook_tasks, "_find_notify_threshold", lambda *_args: 9.0)
+    monkeypatch.setattr(webhook_tasks, "process_entry", lambda *_a, **_k: (None, "filtered"))
+
+    first = webhook_queue._execute_claimed_spooled_task(path, envelope)
+    assert first is True
+    persisted = webhook_queue._load_spooled_task(path)
+    assert persisted is not None and persisted.get("finish_recorded") is True
+    with database.get_connection() as connection:
+        before = connection.execute(
+            "SELECT success, fail, articles_total, articles_passed, "
+            "last_webhook_delivery_digest FROM feed_health WHERE url=?",
+            (task["feed_url"],),
+        ).fetchone()
+    assert tuple(before) == (1, 0, 2, 0, envelope["digest"])
+
+    # A recovered delivery whose durable completion failed must not apply the
+    # batch-level feed_health counters a second time.
+    with webhook_queue._locked_spool() as directory:
+        current = webhook_queue._load_spooled_task(path)
+        current["lease_until"] = 0.0
+        webhook_queue._atomic_write(directory, path, webhook_queue._canonical_json(current))
+    _clear_owner_memory(webhook_queue)
+    recovered = webhook_queue._claim_next_spooled_task(now=time.time() + 120)
+    assert recovered is not None
+    recovered_path, recovered_envelope = recovered
+    assert recovered_envelope["next_entry_index"] == len(task["entries"])
+    assert recovered_envelope.get("finish_recorded") is True
+    assert webhook_queue._execute_claimed_spooled_task(
+        recovered_path, recovered_envelope
+    ) is True
+    with database.get_connection() as connection:
+        after = connection.execute(
+            "SELECT success, fail, articles_total, articles_passed, "
+            "last_webhook_delivery_digest FROM feed_health WHERE url=?",
+            (task["feed_url"],),
+        ).fetchone()
+    assert tuple(after) == tuple(before)
+
+
+def test_feed_health_delivery_digest_is_idempotent_across_calls():
+    database.init_db()
+    url = "https://example.com/digest-idempotency"
+    digest = "b" * 64
+    database.update_feed_health(url, "Example", 0, True, 2, 1, None, delivery_digest=digest)
+    database.update_feed_health(url, "Example", 0, True, 2, 1, None, delivery_digest=digest)
+    with database.get_connection() as connection:
+        row = connection.execute(
+            "SELECT success, articles_total, articles_passed, last_webhook_delivery_digest "
+            "FROM feed_health WHERE url=?", (url,),
+        ).fetchone()
+    assert tuple(row) == (1, 2, 1, digest)
+    database.update_feed_health(url, "Example", 0, True, 1, 0, None)
+    database.update_feed_health(url, "Example", 0, True, 2, 1, None, delivery_digest=digest)
+    with database.get_connection() as connection:
+        row = connection.execute(
+            "SELECT success, articles_total, articles_passed, last_webhook_delivery_digest "
+            "FROM feed_health WHERE url=?", (url,),
+        ).fetchone()
+    assert tuple(row) == (2, 3, 1, digest)

@@ -112,6 +112,18 @@ def test_trading_calendar_result_reaches_the_allowlisted_rows():
     ]
 
 
+def test_capacity_and_restore_results_reach_the_allowlisted_rows():
+    results = [
+        monitor.CheckResult("handoff_capacity", False, "STOP closed held_new=5"),
+        monitor.CheckResult("restore_gate", False, "restore stopped stage=4 reason=capacity_stop"),
+    ]
+
+    assert monitor._dashboard_check_rows(results) == [
+        {"name": "handoff_capacity", "status": "FAIL"},
+        {"name": "restore_gate", "status": "FAIL"},
+    ]
+
+
 def test_db_maintenance_result_reaches_the_allowlisted_rows():
     result = monitor.CheckResult(
         "db_maintenance",

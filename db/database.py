@@ -2316,6 +2316,12 @@ def _init_feed_health(cursor) -> None:
         "last_nonempty_at",
         "INTEGER NOT NULL DEFAULT 0",
     )
+    _add_column(
+        cursor,
+        "feed_health",
+        "last_webhook_delivery_digest",
+        "TEXT NOT NULL DEFAULT ''",
+    )
     # Legacy rows cannot reconstruct the exact historical non-empty check.
     # Seed it conservatively from last_check only when cumulative articles show
     # that the source has produced usable entries before.
@@ -5324,6 +5330,14 @@ def update_cached_entry_origin(
                     "ORDER BY available_at DESC, id DESC LIMIT 1",
                     (str(link), strategy_version),
                 ).fetchone()
+                if latest is not None:
+                    latest_path = normalize_score_path(latest["score_path"])
+                    if (
+                        latest_path in {"similarity", "parse_error", "quality_quarantine"}
+                        or latest_path in NON_SUBSTANTIVE_SCORE_PATHS
+                        or not is_recognized_score_path(latest_path)
+                    ):
+                        latest = None
                 if (
                     latest
                     and not bool(latest["selected"])
@@ -5425,10 +5439,18 @@ def record_score(score: float) -> None:
 def update_feed_health(
     url: str, name: str, response_time_ms: int, success: bool,
     articles_total: int, articles_passed: int,
-    avg_score: Optional[float], error: Optional[str] = None
+    avg_score: Optional[float], error: Optional[str] = None,
+    delivery_digest: str = "",
 ) -> None:
     successful_nonempty = bool(success and articles_total > 0)
     initial_empty_checks = 1 if success and articles_total == 0 else 0
+    digest = (
+        delivery_digest.strip()
+        if isinstance(delivery_digest, str) and re.fullmatch(
+            r"[0-9a-f]{64}", delivery_digest.strip()
+        )
+        else ""
+    )
     with db_lock:
         with get_connection() as conn:
             # Acquire SQLite's cross-process writer lock before sampling time.
@@ -5439,8 +5461,8 @@ def update_feed_health(
             conn.execute(
                 "INSERT INTO feed_health (url, name, last_check, response_time_ms, "
                 "success, fail, articles_total, articles_passed, avg_score, last_error, "
-                "consecutive_empty_checks, last_nonempty_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "consecutive_empty_checks, last_nonempty_at, last_webhook_delivery_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(url) DO UPDATE SET "
                 "name=excluded.name, last_check=excluded.last_check, "
                 "response_time_ms=excluded.response_time_ms, "
@@ -5457,11 +5479,18 @@ def update_feed_health(
                 "last_nonempty_at=CASE "
                 "WHEN excluded.success=1 AND excluded.articles_total>0 "
                 "THEN excluded.last_check "
-                "ELSE COALESCE(feed_health.last_nonempty_at, 0) END",
+                "ELSE COALESCE(feed_health.last_nonempty_at, 0) END, "
+                "last_webhook_delivery_digest=CASE "
+                "WHEN excluded.last_webhook_delivery_digest='' "
+                "THEN feed_health.last_webhook_delivery_digest "
+                "ELSE excluded.last_webhook_delivery_digest END "
+                "WHERE excluded.last_webhook_delivery_digest='' "
+                "OR feed_health.last_webhook_delivery_digest != excluded.last_webhook_delivery_digest",
                 (url, name, checked_at, response_time_ms,
                  1 if success else 0, 0 if success else 1,
                  articles_total, articles_passed, avg_score, error,
-                 initial_empty_checks, checked_at if successful_nonempty else 0)
+                 initial_empty_checks, checked_at if successful_nonempty else 0,
+                 digest)
             )
             conn.commit()
 

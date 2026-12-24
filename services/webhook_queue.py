@@ -1590,6 +1590,21 @@ def _persist_claim_progress(
         return False
 
 
+def _mark_finish_recorded(path: Path, digest: str, owner: str) -> bool:
+    """Remember that batch-level side effects ran so recovery does not repeat them."""
+    try:
+        with _locked_spool() as directory:
+            envelope = _load_spooled_task(path)
+            if envelope is None or envelope.get("owner") != owner:
+                return False
+            envelope["finish_recorded"] = True
+            _atomic_write(directory, path, _canonical_json(envelope))
+        return True
+    except Exception:
+        logger.exception("[Webhook] failed to persist finish marker for %s", digest)
+        return False
+
+
 def _execute_claimed_spooled_task(path: Path, envelope: dict) -> bool | str | _ScoreBudgetRetry:
     """Execute one claimed task with a durable per-entry progress cursor."""
     task = envelope["task"]
@@ -1623,6 +1638,9 @@ def _execute_claimed_spooled_task(path: Path, envelope: dict) -> bool | str | _S
             raise RuntimeError("could not persist webhook entry progress")
 
     terminal_count = len(_terminal_outcomes(envelope))
+    entries = task.get("entries") or []
+    if envelope.get("finish_recorded") and start_index >= len(entries):
+        return webhook_tasks._WEBHOOK_PARTIAL if terminal_count else True
     if terminal_count:
         # A previous attempt may have renamed but failed directory sync.
         _fsync_directory(path.parent, strict=True)
@@ -1634,8 +1652,13 @@ def _execute_claimed_spooled_task(path: Path, envelope: dict) -> bool | str | _S
         checkpoint=persist,
         received_at=int(envelope.get("created_at") or time.time()),
         receipt_contract=(envelope.get("receipt_context") or {}).get("strategy"),
+        delivery_digest=digest,
     )
-    return _execute_spooled_task(task, progress=batch)
+    result = _execute_spooled_task(task, progress=batch)
+    if result is True or result == webhook_tasks._WEBHOOK_PARTIAL:
+        if not _mark_finish_recorded(path, digest, owner):
+            return False
+    return result
 
 
 def _submit_claimed_task(

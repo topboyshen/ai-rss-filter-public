@@ -83,6 +83,7 @@ class WebhookBatchProgress:
     terminal: int = 0
     receipt_contract: str | None = None
     received_at: int | None = None
+    delivery_digest: str = ""
 
 
 def _clip_text(value: Any, max_chars: int) -> str:
@@ -108,7 +109,7 @@ def _queue_committed_dashboard_inputs() -> None:
 
 def _record_webhook_feed_health(
     feed_url: str, feed_name: str, passed_count: int, filtered_count: int,
-    terminal_count: int = 0,
+    terminal_count: int = 0, delivery_digest: str = "",
 ) -> None:
     """极速路由器模式：更新 feed_health（累加本次批次统计）。"""
     try:
@@ -121,6 +122,7 @@ def _record_webhook_feed_health(
             articles_passed=passed_count,
             avg_score=None,
             error=f"终止未评分 {terminal_count} 条" if terminal_count else None,
+            delivery_digest=delivery_digest,
         )
     except Exception as e:
         logger.error("[Webhook] Failed to update feed_health: %s", e)
@@ -142,7 +144,9 @@ def _checkpoint_terminal_entry(
     })
 
 
-def _finish_webhook_batch(feed_url, feed_name, passed, filtered, terminal) -> bool | str:
+def _finish_webhook_batch(
+    feed_url, feed_name, passed, filtered, terminal, *, delivery_digest: str = "",
+) -> bool | str:
     # Ingestion is not a full source sweep and cannot clear a failed refresh.
     if passed + filtered > 0:
         try:
@@ -150,9 +154,15 @@ def _finish_webhook_batch(feed_url, feed_name, passed, filtered, terminal) -> bo
         except Exception as exc:
             logger.error("[Webhook] Failed to update ingestion timestamp: %s", exc)
     if terminal:
-        _record_webhook_feed_health(feed_url, feed_name, passed, filtered, terminal)
+        _record_webhook_feed_health(
+            feed_url, feed_name, passed, filtered, terminal,
+            delivery_digest=delivery_digest,
+        )
     else:
-        _record_webhook_feed_health(feed_url, feed_name, passed, filtered)
+        _record_webhook_feed_health(
+            feed_url, feed_name, passed, filtered,
+            delivery_digest=delivery_digest,
+        )
     logger.info("[Webhook] Batch done: %d passed, %d filtered, %d terminal from %s",
                 passed, filtered, terminal, feed_url)
     return _WEBHOOK_PARTIAL if terminal else True
@@ -288,7 +298,7 @@ def score_webhook_batch(
 
             # Atomic input revisions survive a later batch failure.
             progress_callback(entry_index + 1, passed_count, filtered_count)
-        return _finish_webhook_batch(feed_url, feed_name, passed_count, filtered_count, terminal_count)
+        return _finish_webhook_batch(feed_url, feed_name, passed_count, filtered_count, terminal_count, delivery_digest=progress.delivery_digest)
     except Exception as e:
         if _is_sqlite_locked(e):
             # Keep wrapped exceptions (including pending acknowledgements)
@@ -322,7 +332,15 @@ def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
             content = clean_html(str(content))
         source_title = plain_text_from_markup(entry.get("title", ""))
         title = _clip_text(source_title, _MAX_TITLE_CHARS)
-        url = _clip_text(entry.get("url", "") or entry.get("link", ""), _MAX_URL_CHARS)
+        raw_url = str(entry.get("url", "") or entry.get("link", "")).strip()
+        if len(raw_url) > _MAX_URL_CHARS:
+            raise WebhookPayloadError("Entry URL too long", 413)
+        try:
+            link = per_item_link(entry, raw_url, source_title, shared)
+        except ValueError:
+            raise WebhookPayloadError("Entry URL too long", 413) from None
+        if len(link) > _MAX_URL_CHARS:
+            raise WebhookPayloadError("Entry URL too long", 413)
         published_at = None
         for key in (
             "published_at", "published", "pubDate", "date_published",
@@ -333,7 +351,7 @@ def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
                 break
         normalized = {
             "title": title,
-            "url": _clip_text(per_item_link(entry, url, source_title, shared), _MAX_URL_CHARS),
+            "url": link,
             "content": _clip_utf8(content, _MAX_CONTENT_BYTES),
         }
         if published_at is not None:
@@ -389,9 +407,9 @@ def normalized_delivery_task(payload: dict) -> dict:
     if not isinstance(feed_info, dict):
         feed_info = {}
     normalized_entries = _normalize_webhook_entries(payload["entries"], cfg)
-    raw_feed_url = _clip_text(
-        feed_info.get("feed_url", "unknown"), _MAX_URL_CHARS
-    )
+    raw_feed_url = str(feed_info.get("feed_url", "unknown") or "").strip()
+    if len(raw_feed_url) > _MAX_URL_CHARS:
+        raise WebhookPayloadError("Feed URL too long", 413)
     return {
         # Canonicalize before hashing/persisting the durable task.  Otherwise
         # Miniflux's pre-rewrite URL and the container URL can occupy two queue

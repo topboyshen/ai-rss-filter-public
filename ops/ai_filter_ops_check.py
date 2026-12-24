@@ -2284,7 +2284,7 @@ _DASHBOARD_CHECK_NAMES = frozenset({
     "metrics", "notification_transport", "backup", "restore_drill",
     "offsite_upload", "event_enrichment", "db_maintenance", "market_timer",
     "market_history", "trading_calendar", "root_disk", "release_containers",
-    "web_ingress",
+    "web_ingress", "handoff_capacity", "restore_gate",
 })
 _DASHBOARD_CHECK_ALIASES = {
     "check_offsite": "offsite_upload",

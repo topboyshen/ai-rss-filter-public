@@ -329,6 +329,7 @@ def build_ops_page_data(*, now: float | None = None) -> dict:
         "host_service": dashboard_ops["service"],
         "news": dashboard_ops["news"],
         "queue": dashboard_ops["queue"],
+        "market": dashboard_ops.get("market") or [],
         "attention": dashboard_ops["attention"],
         "feeds": _feed_rows(cfg, current),
         "source_observations": _source_observations(cfg, current),

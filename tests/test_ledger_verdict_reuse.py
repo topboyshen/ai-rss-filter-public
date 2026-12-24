@@ -335,3 +335,26 @@ def test_refresh_reuses_ledger_pass_in_head_or_overflow(
         assert "8.0" in passed[0].title
         assert len(_rows()[1]) == 1
     assert len(p.calls) == paid
+
+
+def test_partial_cache_row_falls_back_to_valid_ledger_verdict(pipeline):  # noqa: F811
+    p = pipeline
+    _score_through_continuation(p)
+    _cache, signals = _rows()
+    paid = len(p.calls)
+    for column, value in (
+        ("score_path", ""),
+        ("score_path", "unrecognized_path"),
+        ("score", 99.0),
+    ):
+        with database.get_connection() as connection:
+            connection.execute(
+                f"UPDATE news_cache SET {column}=? WHERE link=?", (value, LINK),
+            )
+            connection.commit()
+        result, reason = p.run(persist=False)
+        assert reason == "cache"
+        assert result is not None and "8.0" in result.title
+        assert result._raw_title == TITLE
+        assert len(p.calls) == paid
+        assert _rows()[1] == signals

@@ -278,10 +278,19 @@ def _local_hit(title: str, document: dict, extra_protect):
     rules = document["local_reject_rules"]
     if not rules["enabled"]:
         return None
-    protect = [*rules["protect_keywords"], *extra_protect]
+    protect = list(rules["protect_keywords"])
+    extra_patterns = [
+        _compile(pattern, "local_reject_protect")
+        for pattern in extra_protect if pattern
+    ]
     for index, rule in enumerate(rules["rules"]):
         keywords = [*protect, *rule["protect_keywords"]]
         if any(word and word in title for word in keywords):
+            continue
+        # Proposal protections are regexes (normalized title), matching the
+        # documented blacklist_protect semantics; runtime protect_keywords
+        # remain literal substrings, matching processor._match_local_reject.
+        if any(pattern.search(title) for pattern in extra_patterns):
             continue
         if document["_local_res"][index].search(title):
             return {

@@ -381,6 +381,10 @@ def _strategy_code_fingerprint() -> str:
         # and detached public response copies; scoring inputs and outputs stay
         # unchanged for all existing sources.
         "3f53da69cbff33ddb81acee7291df507021460d748eb7bc054c2df8ab6a8e466",
+        # Batch D cache/verdict fallback: an unusable partial cache row
+        # reuses the committed ledger verdict; model inputs, routing,
+        # thresholds and normal score outputs stay unchanged.
+        "6a224198cad12259047fb693e2e3683f48a3f64ca28499d3aa01a172050ea906",
     }:
         return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict

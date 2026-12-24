@@ -45,6 +45,8 @@ _ARTICLE_IDENTITY_DOMAIN = b"ai-filter-article-observation-v1\0"
 DEFAULT_SHARED_SECTION_URLS = ("https://www.cls.cn/telegraph",)
 SYNTHETIC_ITEM_PARAM = "ai_filter_item"
 _ITEM_KEY_CHARS = 128
+_ITEM_KEY_DIGEST_CHARS = 32
+MAX_ARTICLE_LINK_CHARS = 2048
 
 
 class ArticleIdentity(NamedTuple):
@@ -227,7 +229,9 @@ def upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
     """Stable per-item key: Miniflux entry hash, else entry id, else title digest.
 
     The title fallback hashes the NFC form, so the same headline delivered in
-    a different Unicode normalisation form keeps the same identity.
+    a different Unicode normalisation form keeps the same identity.  Upstream
+    hash/id values longer than the legacy bound are hashed with a distinct
+    prefix instead of being truncated, so two long values cannot collide.
     """
     for field in ("hash", "id"):
         value = entry.get(field)
@@ -235,7 +239,12 @@ def upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
             continue
         text = str(value).strip()
         if text:
-            return f"{field[0]}-{text[:_ITEM_KEY_CHARS]}"
+            if len(text) <= _ITEM_KEY_CHARS:
+                return f"{field[0]}-{text}"
+            digest = hashlib.sha256(
+                text.encode("utf-8", errors="replace")
+            ).hexdigest()[:_ITEM_KEY_DIGEST_CHARS]
+            return f"{field[0]}~{digest}"
     digest = hashlib.sha256(normalize_identity_text(title).encode("utf-8")).hexdigest()
     return f"t-{digest[:32]}"
 
@@ -253,7 +262,10 @@ def per_item_link(
     if not key or key not in shared:
         return url
     item = upstream_item_key(entry, title)
-    return f"{shared[key]}?{urlencode({SYNTHETIC_ITEM_PARAM: item})}"
+    link = f"{shared[key]}?{urlencode({SYNTHETIC_ITEM_PARAM: item})}"
+    if len(link) > MAX_ARTICLE_LINK_CHARS:
+        raise ValueError("per-item link exceeds the article URL bound")
+    return link
 
 
 def article_identity(

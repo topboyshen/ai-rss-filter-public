@@ -61,7 +61,7 @@ GOLDEN_LINKS = [(({'hash': 'abc123'}, 'https://www.cls.cn/telegraph', '标题一
             'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'},
    'https://www.cls.cn/telegraph/',
    '标题'),
-  'https://www.cls.cn/telegraph?ai_filter_item=h-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'),
+  'https://www.cls.cn/telegraph?ai_filter_item=h~aa20c23e3201834050679e1d88941b9a'),
  (({'id': 42}, 'HTTPS://WWW.CLS.CN/telegraph', 't'),
   'https://www.cls.cn/telegraph?ai_filter_item=i-42'),
  (({'hash': True, 'id': 7}, 'https://www.cls.cn/telegraph', 't'),
@@ -270,3 +270,37 @@ def test_webhook_receipt_clock_is_bound_outside_the_task_identity():
     )
     assert wrapper.published_at == 100
     assert wrapper.received_at == 1_700_000_100
+
+
+def test_overlong_upstream_item_keys_hash_without_prefix_collision():
+    shared = ai.shared_section_urls({})
+    first = ai.per_item_link(
+        {"hash": "a" * 200 + "one"}, "https://www.cls.cn/telegraph", "t", shared,
+    )
+    second = ai.per_item_link(
+        {"hash": "a" * 200 + "two"}, "https://www.cls.cn/telegraph", "t", shared,
+    )
+    assert first != second
+    assert "h~" in first and "h~" in second
+    assert ai.article_identity_key(first) != ai.article_identity_key(second)
+
+
+def test_overlong_links_and_section_urls_are_rejected_not_truncated():
+    from services import webhook_tasks
+
+    for url in (
+        "https://example.test/article?id=" + "a" * 2050,
+        "https://example.test/article?id=" + "a" * 2050 + "b",
+    ):
+        with pytest.raises(webhook_tasks.WebhookPayloadError) as error:
+            webhook_tasks._normalize_webhook_entries([{"title": "x", "url": url}], {})
+        assert error.value.status == 413
+    with pytest.raises(ValueError):
+        ai.per_item_link(
+            {"hash": "h1"},
+            "https://www.cls.cn/" + "p" * 2050,
+            "t",
+            ai.shared_section_urls({"webhook_shared_section_urls": [
+                "https://www.cls.cn/" + "p" * 2050,
+            ]}),
+        )
