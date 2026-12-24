@@ -9,7 +9,7 @@
   "db/database.py:_init_future_prices": 211,
   "db/database.py:_insert_backtest_signal_impl": 303,
   "db/database.py:_quality_repair_real_mapping_semantics": 132,
-  "db/database.py:set_cached_entry": 263,
+  "db/database.py:set_cached_entry": 253,
   "db/database.py:store_future_prices": 184,
   "db/database.py:update_cached_entry_score_states": 196,
   "db/event_core.py:record_event_mapping_replay": 164,

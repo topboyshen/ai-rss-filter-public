@@ -5019,6 +5019,29 @@ def _persist_cache_publication_metadata(
     )
 
 
+def _latest_signal_transition_row(
+    conn: sqlite3.Connection, link: str, strategy_version: str,
+):
+    return conn.execute(
+        "SELECT score_path, irrelevance_veto, veto_tag, veto_logic "
+        "FROM backtest_signals "
+        "WHERE link = ? AND strategy_version = ? "
+        "ORDER BY available_at DESC, id DESC LIMIT 1",
+        (link, str(strategy_version or "")),
+    ).fetchone()
+
+
+def _frozen_cache_labels(row, tag: str, logic: str) -> tuple[str, str]:
+    if row is None:
+        return tag, logic
+    frozen_veto, _, _ = _backtest_irrelevance_veto(
+        dict(row), str(row["veto_logic"] or "")
+    )
+    if frozen_veto and not is_explicitly_irrelevant(tag, logic):
+        return str(row["veto_tag"] or tag), str(row["veto_logic"] or logic)
+    return tag, logic
+
+
 def set_cached_entry(
     link: str, title: str, raw_title: str, score: float,
     tag: str, logic: str, summary: str = "", feed_url: str = "",
@@ -5125,26 +5148,16 @@ def set_cached_entry(
                     score_path,
                     source="news cache upsert",
                 )
-            latest_signal_path = conn.execute(
-                "SELECT score_path, irrelevance_veto, veto_tag, veto_logic "
-                "FROM backtest_signals "
-                "WHERE link = ? AND strategy_version = ? "
-                "ORDER BY available_at DESC, id DESC LIMIT 1",
-                (link, str(strategy_version or "")),
-            ).fetchone()
+            latest_signal_path = _latest_signal_transition_row(
+                conn, link, str(strategy_version or "")
+            )
             if latest_signal_path is not None:
                 _reject_non_substantive_path_transition(
                     latest_signal_path["score_path"],
                     score_path,
                     source="cache/ledger replay",
                 )
-                frozen_veto, _, _ = _backtest_irrelevance_veto(
-                    dict(latest_signal_path),
-                    str(latest_signal_path["veto_logic"] or ""),
-                )
-                if frozen_veto and not is_explicitly_irrelevant(tag, logic):
-                    tag = str(latest_signal_path["veto_tag"] or tag)
-                    logic = str(latest_signal_path["veto_logic"] or logic)
+                tag, logic = _frozen_cache_labels(latest_signal_path, tag, logic)
             quarantined_identity: Optional[Tuple[str, int]] = None
             if quality_repair:
                 quarantined = conn.execute(
