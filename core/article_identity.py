@@ -47,6 +47,10 @@ SYNTHETIC_ITEM_PARAM = "ai_filter_item"
 _ITEM_KEY_CHARS = 128
 _ITEM_KEY_DIGEST_CHARS = 32
 MAX_ARTICLE_LINK_CHARS = 2048
+# Reader-facing original links get bounded headroom over the internal
+# identity/evidence key.  Links beyond this are unsupported for reading and
+# must degrade explicitly instead of exposing a truncated identity URL.
+MAX_READER_URL_CHARS = 4096
 
 
 class ArticleIdentity(NamedTuple):
@@ -186,6 +190,30 @@ def is_safe_article_url(link: object) -> bool:
         and parsed.username is None
         and parsed.password is None
     )
+
+
+def reader_article_url(link: object) -> str:
+    """Return a reader-clickable canonical HTTP(S) target, or "" if unsupported.
+
+    The internal event/evidence key remains bounded separately.  A reader
+    target is only produced when the complete canonical URL fits the explicit
+    reader limit; callers must degrade when this returns empty rather than
+    exposing the internal bounded identity as an original address.
+    """
+    raw = str(link or "").strip()
+    if not raw:
+        return ""
+    try:
+        canonical = canonical_article_url(raw)
+    except (ValueError, UnicodeError):
+        return ""
+    if (
+        not canonical
+        or len(canonical) > MAX_READER_URL_CHARS
+        or not is_safe_article_url(canonical)
+    ):
+        return ""
+    return canonical
 
 
 def section_url_key(url: object) -> str | None:

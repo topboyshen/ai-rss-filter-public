@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.article_identity import (
-    bound_identity_url, legacy_per_item_link, per_item_link, shared_section_urls,
+    MAX_READER_URL_CHARS, bound_identity_url, legacy_per_item_link,
+    per_item_link, reader_article_url, shared_section_urls,
 )
 from core.config import config
 from core.processor import (
@@ -253,6 +254,7 @@ def score_webhook_batch(
             wrapper = _WebhookEntry(
                 title, link, content, published_at=entry_data.get("published_at"),
                 received_at=progress.received_at,
+                reader_url=str(entry_data.get("reader_url") or ""),
             )
             with processing_origin("webhook"):
                 process_kwargs = {
@@ -353,7 +355,7 @@ def _normalized_entry(entry: dict, *, link: str, source_title: str) -> dict:
 
 
 def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
-    """Clip/clean Miniflux entries into the durable task shape."""
+    """Clip/clean Miniflux entries and separate reader targets from keys."""
     shared = shared_section_urls(cfg)
     normalized_entries = []
     for entry in entries:
@@ -361,11 +363,28 @@ def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
             continue
         source_title = plain_text_from_markup(entry.get("title", ""))
         raw_url = str(entry.get("url", "") or entry.get("link", "")).strip()
-        link = per_item_link(entry, raw_url, source_title, shared)
-        link = bound_identity_url(link, _MAX_URL_CHARS)
-        normalized_entries.append(
-            _normalized_entry(entry, link=link, source_title=source_title)
-        )
+        composed = per_item_link(entry, raw_url, source_title, shared)
+        if len(composed) <= _MAX_URL_CHARS:
+            normalized_entries.append(
+                _normalized_entry(entry, link=composed, source_title=source_title)
+            )
+            continue
+        identity_url = bound_identity_url(composed, _MAX_URL_CHARS)
+        reader_url = reader_article_url(composed)
+        if reader_url and reader_url == identity_url:
+            normalized_entries.append(
+                _normalized_entry(entry, link=reader_url, source_title=source_title)
+            )
+            continue
+        if not reader_url:
+            raise WebhookPayloadError(
+                "article URL exceeds supported reader length", 413,
+                max_reader_url_chars=MAX_READER_URL_CHARS,
+            )
+        item = _normalized_entry(entry, link=reader_url, source_title=source_title)
+        item["identity_url"] = identity_url
+        item["reader_url"] = reader_url
+        normalized_entries.append(item)
     return normalized_entries
 
 
@@ -464,13 +483,14 @@ class _WebhookEntry:
 
     def __init__(
         self, title: str, link: str, summary: str = "",
-        published_at=None, received_at=None,
+        published_at=None, received_at=None, reader_url: str = "",
     ):
         self.title = title
         self.link = link
         self.summary = summary
         self.published_at = published_at
         self.received_at = received_at
+        self.reader_url = reader_url
 
     def get(self, key: str, default: Any = None) -> Any:
         return getattr(self, key, default)
@@ -510,9 +530,30 @@ def normalized_delivery_task(payload: dict, *, cfg: Any = None) -> dict:
     # Resolve configured aliases before bounding; alias matching must see the
     # original upstream URL, not an already truncated digest wrapper.
     canonical_feed_url = DB.canonical_feed_url(cfg, raw_feed_url)
+    # A configured source keeps its resolvable identity even when its URL is
+    # longer than the generic unknown-feed bound. Unconfigured values remain
+    # bounded as before; no configured threshold silently falls back to 6.0.
+    task_feed_url = (
+        canonical_feed_url
+        if DB.get_feed_config(cfg, canonical_feed_url)
+        else bound_identity_url(canonical_feed_url, _MAX_URL_CHARS)
+    )
+    durable_entries = []
+    for item in normalized_entries:
+        if "identity_url" not in item:
+            durable_entries.append(item)
+            continue
+        durable = {
+            key: value for key, value in item.items()
+            if key not in {"identity_url", "reader_url"}
+        }
+        durable["url"] = item["identity_url"]
+        if item.get("reader_url"):
+            durable["reader_url"] = item["reader_url"]
+        durable_entries.append(durable)
     return {
-        "feed_url": bound_identity_url(canonical_feed_url, _MAX_URL_CHARS),
-        "entries": normalized_entries,
+        "feed_url": task_feed_url,
+        "entries": durable_entries,
     }
 
 

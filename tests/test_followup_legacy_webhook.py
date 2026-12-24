@@ -102,3 +102,46 @@ def test_legacy_partial_receipt_does_not_block_unrelated_deliveries(cfg, isolate
         other = _payload([{"title": f"unrelated {index}", "url": f"https://example.invalid/short/{index}"}])
         assert _post_signed(other).status_code == 202
     assert len(calls) == 0
+
+
+def _disjoint_payload(kind, suffix):
+    if kind == "url":
+        entry = {"title": TITLE, "url": LONG + suffix}
+    else:
+        entry = {"title": TITLE, "url": SECTION, kind: "h" * 128 + suffix}
+    return _payload([entry])
+
+
+def _disjoint_old_task(kind):
+    if kind == "url":
+        entry = {"title": TITLE, "url": LONG[:2048], "content": ""}
+    else:
+        key = ("h-" if kind == "hash" else "i-") + "h" * 128
+        entry = {"title": TITLE, "url": f"{SECTION}?ai_filter_item={key}", "content": ""}
+    return {"feed_url": FEED, "entries": [entry]}
+
+
+@pytest.mark.parametrize("kind", ["url", "hash", "id"])
+@pytest.mark.parametrize("phase", ["new_only", "old_completed", "old_pending"])
+def test_disjoint_long_identities_never_reuse_another_delivery(
+    cfg, isolated_spool, monkeypatch, kind, phase,  # noqa: F811
+):
+    calls = _model(monkeypatch)
+    first = _disjoint_payload(kind, "first")
+    second = _disjoint_payload(kind, "second")
+    assert wt.normalize_webhook_delivery(first) != wt.normalize_webhook_delivery(second)
+    if phase != "new_only":
+        assert queue._persist_webhook_delivery(_disjoint_old_task(kind), first)[0] == "stored"
+    if phase == "old_completed":
+        _claim_execute_complete(queue)
+    if phase == "new_only":
+        assert _post_signed(first).status_code == 202
+        _claim_execute_complete(queue)
+    response = _post_signed(second)
+    assert response.status_code == 202
+    if phase != "old_pending":
+        _claim_execute_complete(queue)
+    else:
+        _claim_execute_complete(queue)
+        _claim_execute_complete(queue)
+    assert len(calls) == 2 and _counts()["events"] == 2

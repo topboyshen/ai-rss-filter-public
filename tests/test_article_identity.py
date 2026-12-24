@@ -295,11 +295,19 @@ def test_overlong_links_and_section_urls_keep_distinct_bounded_identities():
     normalized = webhook_tasks._normalize_webhook_entries(
         [{"title": "x", "url": url} for url in urls], {},
     )
-    bounded = [entry["url"] for entry in normalized]
+    bounded = [entry["identity_url"] for entry in normalized]
     assert [len(url) for url in bounded] == [2048, 2048]
     assert bounded[0] != bounded[1]
     assert "ai_filter_long_url=" in bounded[0]
     assert ai.article_identity_key(bounded[0]) != ai.article_identity_key(bounded[1])
+    assert normalized[0]["url"] != normalized[1]["url"]
+    assert normalized[0]["url"] == urls[0] and normalized[1]["url"] == urls[1]
+    durable = webhook_tasks.normalized_delivery_task({
+        "feed": {"feed_url": "unknown"},
+        "entries": [{"title": "x", "url": url} for url in urls],
+    })
+    assert [len(entry["url"]) for entry in durable["entries"]] == [2048, 2048]
+    assert [entry["reader_url"] for entry in durable["entries"]] == urls
 
     long_section = "https://www.cls.cn/" + "p" * 2050
     shared = ai.shared_section_urls({"webhook_shared_section_urls": [long_section]})

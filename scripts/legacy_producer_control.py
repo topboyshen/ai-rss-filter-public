@@ -87,7 +87,7 @@ def _only_restored_health_job(cron, children):
     need(len(jobs) == 1 and jobs[0].get("uid") == legacy.ROOT_UID
          and jobs[0].get("command_sha256") == digest(b"bash\0" + path + b"\0")
          and entry["sha256"] == digest(b"* * * * * " + path + b"\n")
-         and executable["sha256"] == "cc49511bfc1fd7d7fed555234ddfb240667467213f6fc4654ecf2b0eb685be30",
+         and executable["sha256"] == "5d33cb8e0c2402b8a148375bb14dfdf93ef240ed62ad1bfe279da82e15de639d",
          "unexpected job during cron restoration")
     legacy._bound(executable, executable=True)
 

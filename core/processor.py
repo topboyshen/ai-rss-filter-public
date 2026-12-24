@@ -28,6 +28,10 @@ from utils.helpers import (
     clean_title_for_compare, max_entries_for_feed_url,
     normalize_direction, direction_emoji, plain_text_from_markup,
 )
+from core.article_identity import (
+    MAX_ARTICLE_LINK_CHARS, MAX_READER_URL_CHARS,
+    bound_identity_url, canonical_article_url,
+)
 from core.relevance import is_explicitly_irrelevant
 from core.scorer import (
     ScoreFlightRetryable,
@@ -1046,6 +1050,7 @@ def _build_backtest_signal_snapshot(
             content_capped or is_explicitly_irrelevant(tag, logic),
             score_path,
         ),
+        "content_capped": bool(content_capped),
         "irrelevance_veto": is_explicitly_irrelevant(tag, logic),
         "veto_tag": str(tag or "") if is_explicitly_irrelevant(tag, logic) else "",
         "veto_logic": str(logic or "") if is_explicitly_irrelevant(tag, logic) else "",
@@ -1178,6 +1183,7 @@ def _refresh_cached_entry_origin(
     score,
     score_path: str,
     strategy_version: str,
+    reader_url: str = "",
 ) -> None:
     """Repair cache provenance, requiring actionable selection to commit."""
     # Scoring can be reused, but publication metadata must follow the
@@ -1205,6 +1211,7 @@ def _refresh_cached_entry_origin(
                 created_at=published_at,
                 feed_url=feed_url,
                 backtest_selection=selection_upgrade,
+                **({"reader_url": reader_url} if reader_url else {}),
             )
         except Exception:
             logger.warning(
@@ -1245,6 +1252,7 @@ class _EntryContext:
     quality_repair: bool = False
     quality_repair_summary: str = ""
     similarity_identity: Any = None
+    reader_url: str = ""
 
 
 class _SimilarityIdentitySnapshot:
@@ -1535,6 +1543,12 @@ def _ledger_verdict_outcome(ctx, verdict):
 def _reuse_cached_entry(ctx, cached, meta):
     title, raw_title_cached, score, tag, logic, _created_at, summary = cached[:7]
     path = meta["score_path"]
+    if ctx.strategy_version:
+        latest_veto = DB.get_latest_signal_veto(ctx.entry.link, ctx.strategy_version)
+        if latest_veto and _ledger_verdict_is_explicit_veto(latest_veto):
+            # A frozen same-strategy veto survives cache reason loss and later
+            # writes; a cache hit cannot promote the link into a selection.
+            return None, "filtered"
     if path not in RECOGNIZED_SCORE_PATHS or (
         path != "similarity" and path not in NON_SUBSTANTIVE_SCORE_PATHS
         and (type(score) not in (int, float) or not 0 <= score <= 10)
@@ -1551,6 +1565,7 @@ def _reuse_cached_entry(ctx, cached, meta):
         score=None if irrelevant else score,
         score_path=path,
         strategy_version=meta["strategy_version"],
+        reader_url=ctx.reader_url,
     )
     # An exact-link hit on a similarity copy remains a duplicate, not a new
     # independent article or a fresh backtest sample.
@@ -1687,6 +1702,7 @@ def _persist_similar_entry(ctx, similar_info, notify_threshold):
         first_seen_at=_entry_first_seen(entry),
         backtest_signal=signal_snapshot,
         publication_metadata=_publication_metadata_for_entry(entry, cfg),
+        reader_url=ctx.reader_url,
     )
     event_id, event_version = _persisted_event_identity(entry, write_result)
     if event_id:
@@ -2164,6 +2180,7 @@ def _commit_filtered_entry(ctx, result, meta, scored_at, snapshot):
             first_seen_at=_entry_first_seen(ctx.entry),
             backtest_signal=snapshot,
             publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
+            reader_url=ctx.reader_url,
             **_cache_write_meta(meta),
         )
     else:
@@ -2238,6 +2255,7 @@ def _commit_scored_entry(ctx, result, meta, scored_at, snapshot, summary, notify
         ),
         backtest_signal=snapshot,
         publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
+        reader_url=ctx.reader_url,
         **_cache_write_meta(meta),
     )
     _bind_entry_persisted_identity(ctx.entry, write_result, meta, snapshot)
@@ -2434,6 +2452,45 @@ def _observe_entry_outcome(cfg, entry, feed_url, outcome):
         logger.warning("[OverflowReconciliation] entry outcome not tracked")
 
 
+def _entry_reader_url(entry) -> str:
+    raw = getattr(entry, "_reader_url", "") or getattr(entry, "reader_url", "")
+    if not raw and isinstance(entry, dict):
+        raw = entry.get("_reader_url") or entry.get("reader_url") or ""
+    return str(raw or "").strip()
+
+
+def _entry_reader_identity(entry) -> tuple[str, str, bool]:
+    """Return (processing_link, reader_link, mutated_processing_link).
+
+    Durable webhook tasks carry the bounded internal link plus a separate
+    reader_url. Direct callers may hand a complete canonical URL longer than
+    the internal bound; it is mapped to the same bounded identity for storage
+    while the original target stays available to the returned reading entry.
+    """
+    link = str(getattr(entry, "link", "") or "").strip()
+    explicit = _entry_reader_url(entry)
+    if explicit:
+        return link, explicit, False
+    if MAX_ARTICLE_LINK_CHARS < len(link) <= MAX_READER_URL_CHARS:
+        try:
+            if canonical_article_url(link) == link:
+                internal = bound_identity_url(link, MAX_ARTICLE_LINK_CHARS)
+                if internal and internal != link:
+                    return internal, link, True
+        except Exception:
+            pass
+    return link, "", False
+
+
+def _restore_reader_outcome(outcome, reader_link: str):
+    if reader_link and isinstance(outcome, tuple) and outcome and outcome[0] is not None:
+        try:
+            outcome[0].link = reader_link
+        except Exception:
+            pass
+    return outcome
+
+
 def process_entry(
     entry,
     recent_entries: list,
@@ -2452,6 +2509,15 @@ def process_entry(
     """Process one RSS item through ordered phases, preserving each early exit."""
     few_shot_context = _validate_entry_feedback_context(cfg, few_shot_context)
     coordination_deadline = bounded_coordination_deadline(coordination_deadline)
+    original_link = str(getattr(entry, "link", "") or "")
+    internal_link, reader_link, mutated_link = _entry_reader_identity(entry)
+    if mutated_link:
+        entry.link = internal_link
+    if reader_link:
+        try:
+            entry._reader_url = reader_link
+        except Exception:
+            pass
 
     def run(original, prompt, source, context):
         threshold = notify_threshold
@@ -2473,7 +2539,7 @@ def process_entry(
                 few_shot_context, run, capture=persist_deferred,
             )
             _observe_entry_outcome(cfg, entry, feed_url, outcome)
-            return outcome
+            return _restore_reader_outcome(outcome, reader_link)
     except ScoringTransportRetryable as exc:
         # Only the link-lock acquisition reaches this boundary. Scoring and
         # flight retryables are converted by _traced_process_entry above.
@@ -2492,7 +2558,13 @@ def process_entry(
             few_shot_context, defer_without_scoring, capture=True,
         )
         _observe_entry_outcome(cfg, entry, feed_url, outcome)
-        return outcome
+        return _restore_reader_outcome(outcome, reader_link)
+    finally:
+        if mutated_link:
+            try:
+                entry.link = original_link
+            except Exception:
+                pass
 
 
 def _record_terminal_outcome(strategy, link, cause):
@@ -2576,6 +2648,7 @@ def _process_entry_phases(
         # Persisted prompt_key names the text this call hands to the model.
         prompt_name=prompt_name_for_body(prompt_text, feed_url, cfg),
         similarity_identity=similarity_identity,
+        reader_url=_entry_reader_url(entry),
     )
     cached_result = _process_entry_cache(ctx, link_cache)
     if cached_result is not None:
@@ -2948,6 +3021,7 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
             raw_title=raw_title, source_summary=summary,
             pass_threshold=_pass_threshold_for_feed(cfg, feed_url),
             strategy_version=strategy, prompt_name="",
+            reader_url=_entry_reader_url(entry),
         )
         outcome = _ledger_verdict_outcome(ctx, verdict)
         if outcome[1] == SCORE_MISSING_VERDICT_REASON:
@@ -2963,6 +3037,7 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
         entry=entry, cfg=cfg, feed_url=DB.canonical_feed_url(cfg, feed_url),
         raw_title=raw_title, source_summary=summary, pass_threshold=_pass_threshold_for_feed(cfg, feed_url),
         strategy_version=strategy, prompt_name="",
+        reader_url=_entry_reader_url(entry),
     )
     return _reuse_cached_entry(ctx, cached, meta)
 

@@ -93,6 +93,24 @@ def _require_covered_history(conn, day, token_limit, cost_limit):
     ).fetchone()
     if gap:
         raise BudgetUnavailable("unverified daily model history", day + 86400)
+    # A prior same-day row with contradictory complete usage cannot be
+    # reconciled into a trustworthy token balance without rewriting history.
+    # Pause admission for the rest of that UTC day instead of undercounting
+    # known components (for example 100+200 components with total=0).
+    contradiction = conn.execute(
+        "SELECT 1 FROM llm_call_logs WHERE timestamp>=? AND timestamp<? "
+        "AND (budget_day IS NULL OR budget_day=?) AND ("
+        "usage_status='conflict' OR ("
+        "usage_status='complete' AND ("
+        "(prompt_tokens > 0 OR completion_tokens > 0) AND "
+        "total_tokens < prompt_tokens + completion_tokens) "
+        "OR (reported_total_tokens IS NOT NULL AND "
+        "reported_total_tokens < prompt_tokens + completion_tokens)"
+        ")) LIMIT 1",
+        (day, day + 86400, day),
+    ).fetchone()
+    if contradiction:
+        raise BudgetUnavailable("conflicting daily model history", day + 86400)
 
 
 def _check_dimensions(day, previous, limits):

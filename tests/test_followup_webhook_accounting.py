@@ -148,3 +148,46 @@ def test_sqlite_lock_during_actual_health_write(setup, monkeypatch):
     assert q.lookup_delivery_receipt(raw)["state"] != "completed"
     run(q, now=time.time()+120)
     assert counts() == (1, 0, 1, 0) and len(calls) == 1
+
+
+def test_inflight_delivery_accounting_survives_retention_and_other_batch(setup, monkeypatch):
+    q, calls = setup
+    a = delivery(q, 1)
+    b = delivery(q, 2)
+    original = q._atomic_write
+
+    def interrupt(directory, path, payload):
+        if json.loads(payload).get("finish_recorded") is True:
+            raise OSError("synthetic persisted counters, marker interrupted")
+        return original(directory, path, payload)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(q, "_atomic_write", interrupt)
+        first, ok = run(q)
+    assert not ok and counts() == (1, 0, 1, 0)
+    assert q.lookup_delivery_receipt(a)["state"] == "accepted"
+    later = time.time() + 31 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    second, ok = run(q)
+    assert ok is True and second["digest"] != first["digest"]
+    assert counts() == (2, 0, 2, 0)
+    with database.get_connection() as conn:
+        assert conn.execute("SELECT count(*) FROM webhook_delivery_accounting").fetchone()[0] == 2
+    retry, ok = run(q)
+    assert ok is True and retry["digest"] == first["digest"]
+    assert retry["next_entry_index"] == 1
+    assert q.lookup_delivery_receipt(a)["state"] == q.lookup_delivery_receipt(b)["state"] == "completed"
+    assert len(calls) == 2 and counts() == (2, 0, 2, 0)
+
+
+def test_terminal_delivery_accounting_expires_only_after_retention(setup, monkeypatch):
+    q, calls = setup
+    delivery(q, 1)
+    assert run(q)[1] is True and counts() == (1, 0, 1, 0)
+    later = time.time() + 31 * 86400
+    monkeypatch.setattr(time, "time", lambda: later)
+    delivery(q, 2)
+    assert run(q)[1] is True and counts() == (2, 0, 2, 0)
+    with database.get_connection() as conn:
+        digests = [row[0] for row in conn.execute("SELECT delivery_digest FROM webhook_delivery_accounting")]
+    assert len(digests) == 1

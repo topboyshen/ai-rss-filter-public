@@ -15,7 +15,9 @@ from core.relevance import is_explicitly_irrelevant
 from typing import Optional, Tuple, List, Dict, Any
 from urllib.parse import quote
 
-from core.article_identity import article_identity_key, is_safe_article_url
+from core.article_identity import (
+    MAX_READER_URL_CHARS, article_identity_key, is_safe_article_url,
+)
 from db.llm_budget import account as account_llm_budget
 from db.article_queries import (
     get_cached_entry,
@@ -24,6 +26,7 @@ from db.article_queries import (
     get_article_sources,
     get_latest_signal_score,
     get_latest_signal_verdict,
+    get_latest_signal_veto,
     get_latest_signal_score_path,
     get_direct_equity_mentions_batch as get_direct_equity_mentions_batch,
     get_similarity_identity_rows,
@@ -813,7 +816,8 @@ def _init_news_cache(cursor) -> None:
         ("score_confidence", "REAL DEFAULT 0"), ("review_reason", "TEXT DEFAULT ''"),
         ("direction", "TEXT DEFAULT '中性'"),
         ("event_id", "TEXT"), ("event_version", "INTEGER NOT NULL DEFAULT 0"),
-        ("safe_neutral_reason", "TEXT DEFAULT ''")
+        ("safe_neutral_reason", "TEXT DEFAULT ''"),
+        ("reader_url", "TEXT")
     ]
     for col_name, col_type in columns:
         _add_column(cursor, "news_cache", col_name, col_type)
@@ -2331,6 +2335,7 @@ def _init_feed_health(cursor) -> None:
         "CREATE INDEX IF NOT EXISTS idx_webhook_delivery_accounting_applied "
         "ON webhook_delivery_accounting(applied_at)"
     )
+    _add_column(cursor, "webhook_delivery_accounting", "terminal_at", "INTEGER")
     # Legacy rows cannot reconstruct the exact historical non-empty check.
     # Seed it conservatively from last_check only when cumulative articles show
     # that the source has produced usable entries before.
@@ -4266,6 +4271,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         event_id or signal.get("independence_key") or event_key or link
     ).strip() or link
     irrelevance_veto, veto_tag, veto_logic = _backtest_irrelevance_veto(signal, logic)
+    content_capped = bool(signal.get("content_capped", False))
     selected = bool(signal.get("selected", score >= threshold))
     is_similarity_copy = bool(signal.get("is_similarity_copy")) or score_path == "similarity"
     score_confidence, mapping_confidence, mapping_relevance, expected_gap = _signal_confidence_fields(signal)
@@ -4290,11 +4296,17 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         # frozen policy contract.  It cannot silently adopt a newer feed
         # threshold or alter duplicate/canonical semantics.
         threshold = float(inherited_signal["aggregation_threshold"])
-        selected = score >= threshold and not is_explicitly_irrelevant(
-            str(signal.get("event_type") or signal.get("tag") or ""), logic
+        selected = (
+            score >= threshold
+            and not is_explicitly_irrelevant(
+                str(signal.get("event_type") or signal.get("tag") or ""), logic
+            )
+            and not irrelevance_veto
+            and not content_capped
         )
         is_similarity_copy = bool(inherited_signal["is_similarity_copy"])
-    if not is_exportable_score_path(score_path) or is_similarity_copy:
+    if (not is_exportable_score_path(score_path) or is_similarity_copy
+            or irrelevance_veto or content_capped):
         selected = False
     if auto_revision:
         real_mapping_ids = _inherited_signal_mapping_ids(conn, inherited_signal)
@@ -5021,6 +5033,7 @@ def set_cached_entry(
     backtest_signal: Optional[Dict[str, Any]] = None,
     score_explanation: Optional[Dict[str, Any]] = None,
     telegram_notice: Optional[tuple[str, str]] = None, publication_metadata: Optional[Dict[str, Any]] = None,
+    reader_url: str = "",
 ) -> Tuple[str, int]:
     score_path = normalize_score_path(score_path)
     if score_path and not is_recognized_score_path(score_path):
@@ -5113,7 +5126,8 @@ def set_cached_entry(
                     source="news cache upsert",
                 )
             latest_signal_path = conn.execute(
-                "SELECT score_path FROM backtest_signals "
+                "SELECT score_path, irrelevance_veto, veto_tag, veto_logic "
+                "FROM backtest_signals "
                 "WHERE link = ? AND strategy_version = ? "
                 "ORDER BY available_at DESC, id DESC LIMIT 1",
                 (link, str(strategy_version or "")),
@@ -5124,6 +5138,13 @@ def set_cached_entry(
                     score_path,
                     source="cache/ledger replay",
                 )
+                frozen_veto, _, _ = _backtest_irrelevance_veto(
+                    dict(latest_signal_path),
+                    str(latest_signal_path["veto_logic"] or ""),
+                )
+                if frozen_veto and not is_explicitly_irrelevant(tag, logic):
+                    tag = str(latest_signal_path["veto_tag"] or tag)
+                    logic = str(latest_signal_path["veto_logic"] or logic)
             quarantined_identity: Optional[Tuple[str, int]] = None
             if quality_repair:
                 quarantined = conn.execute(
@@ -5222,6 +5243,7 @@ def set_cached_entry(
                     strategy_version, stage1_score, stage1_model, stage2_score, stage2_model,
                     float(score_confidence or 0.0), review_reason, direction,
                     event_id, event_version, safe_neutral_reason,
+                    str(reader_url or "").strip()[:MAX_READER_URL_CHARS],
                 )
             )
             if not quality_repair:
@@ -5299,6 +5321,7 @@ def update_cached_entry_origin(
     created_at: Optional[int] = None,
     feed_url: str = "",
     backtest_selection: Optional[Dict[str, Any]] = None,
+    reader_url: str = "",
 ) -> None:
     """Refresh trusted RSS metadata and atomically upgrade cached selection.
 
@@ -5322,6 +5345,9 @@ def update_cached_entry_origin(
             "THEN ? ELSE feed_url END"
         )
         params.append(str(feed_url))
+    if reader_url:
+        updates.append("reader_url = ?")
+        params.append(str(reader_url).strip()[:MAX_READER_URL_CHARS])
     if not updates and not backtest_selection:
         return
     if updates:
@@ -5354,6 +5380,12 @@ def update_cached_entry_origin(
                     latest_path = normalize_score_path(latest["score_path"])
                     if not is_exportable_score_path(latest_path):
                         latest = None
+                    else:
+                        frozen_veto, _, _ = _backtest_irrelevance_veto(
+                            dict(latest), str(latest["veto_logic"] or "")
+                        )
+                        if frozen_veto:
+                            latest = None
                 if (
                     latest
                     and not bool(latest["selected"])
@@ -5488,13 +5520,19 @@ def update_feed_health(
                     conn.rollback()
                     return
                 retention_cutoff = checked_at - 30 * 24 * 60 * 60
+                # Only tasks whose delivery is durably terminal may expire.
+                # A retryable task (its finish marker or receipt is incomplete)
+                # keeps terminal_at NULL and its accounting row is retained so
+                # a later retry cannot re-count the same batch.
                 conn.execute(
-                    "DELETE FROM webhook_delivery_accounting WHERE applied_at < ?",
+                    "DELETE FROM webhook_delivery_accounting "
+                    "WHERE terminal_at IS NOT NULL AND terminal_at < ?",
                     (retention_cutoff,),
                 )
                 conn.execute(
                     "INSERT INTO webhook_delivery_accounting "
-                    "(delivery_digest, feed_url, applied_at) VALUES (?, ?, ?)",
+                    "(delivery_digest, feed_url, applied_at, terminal_at) "
+                    "VALUES (?, ?, ?, NULL)",
                     (digest, url, checked_at),
                 )
             conn.execute(
@@ -5530,6 +5568,39 @@ def update_feed_health(
                  articles_total, articles_passed, avg_score, error,
                  initial_empty_checks, checked_at if successful_nonempty else 0,
                  digest)
+            )
+            conn.commit()
+
+
+def mark_webhook_delivery_accounting_terminal(
+    delivery_digest: str, terminal_at: Optional[int] = None,
+) -> None:
+    """Mark one delivery's accounting row eligible for retention expiry.
+
+    Call only after the receipt/task is durably terminal and can never replay.
+    Unknown or pre-upgrade rows stay NULL and are retained conservatively.
+    """
+    digest = (
+        delivery_digest.strip()
+        if isinstance(delivery_digest, str) and re.fullmatch(
+            r"[0-9a-f]{64}", delivery_digest.strip()
+        )
+        else ""
+    )
+    if not digest:
+        return
+    stamp = int(time.time()) if terminal_at is None else int(terminal_at)
+    with db_lock:
+        with get_connection() as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'webhook_delivery_accounting'"
+            ).fetchone() is None:
+                return
+            conn.execute(
+                "UPDATE webhook_delivery_accounting SET terminal_at = ? "
+                "WHERE delivery_digest = ? AND terminal_at IS NULL",
+                (stamp, digest),
             )
             conn.commit()
 
@@ -6113,6 +6184,7 @@ class DB:
     get_latest_signal_score_path = staticmethod(get_latest_signal_score_path)
     get_latest_signal_score = staticmethod(get_latest_signal_score)
     get_latest_signal_verdict = staticmethod(get_latest_signal_verdict)
+    get_latest_signal_veto = staticmethod(get_latest_signal_veto)
     get_event_identity_for_link = staticmethod(get_event_identity_for_link)
     get_canonical_event = staticmethod(get_canonical_event)
     get_cached_entries_by_links = staticmethod(get_cached_entries_by_links)
@@ -6142,6 +6214,7 @@ class DB:
     log_request = staticmethod(log_request)
     get_request_logs = staticmethod(get_request_logs)
     update_feed_health = staticmethod(update_feed_health)
+    mark_webhook_delivery_accounting_terminal = staticmethod(mark_webhook_delivery_accounting_terminal)
     get_feed_health = staticmethod(get_feed_health)
     get_app_meta = staticmethod(get_app_meta)
     set_app_meta = staticmethod(set_app_meta)

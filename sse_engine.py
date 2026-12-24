@@ -1082,7 +1082,7 @@ def _realtime_candidate_rows(conn, query, params, *, cfg, feed_urls, min_score, 
                    semantic.display_score_strategy_version, semantic.display_direction_strategy_version,
                    semantic.display_logic_strategy_version, semantic.canonical_id,
                    semantic.canonical_version, semantic.selection_identity, fresh.fresh_window,
-                   fresh.summary
+                   fresh.summary, fresh.reader_url AS reader_url
             FROM owners AS semantic JOIN owners AS fresh
               ON fresh.selection_identity = semantic.selection_identity
              AND fresh.freshness_rank = 1
@@ -1204,6 +1204,10 @@ def _load_from_db(
         if current_strategy and not {"score_path", "strategy_version"}.issubset(columns):
             return []
         public_score_path_filter, public_score_path_params = _realtime_score_path_sql(columns)
+        reader_url_projection = (
+            "cache.reader_url AS reader_url" if "reader_url" in columns
+            else "'' AS reader_url"
+        )
         strategy_params: list[object] = []
         strategy_filter = (
             _strategy_clause(cfg, strategy_params)
@@ -1232,7 +1236,8 @@ def _load_from_db(
                    {score_path_projection}, {strategy_projection},
                    {safe_neutral_projection}, {raw_score_projection}, {score_sources_projection},
                    {summary_projection},
-                   {event_graph_projection}
+                   {event_graph_projection},
+                   {reader_url_projection}
             FROM (
                 SELECT * FROM news_cache
                 WHERE created_at >= ? AND feed_url IN ({placeholders})
@@ -1262,7 +1267,7 @@ def _load_from_db(
             title_clean = _preferred_card_title(raw_title, r["title"] or "")
             if _is_realtime_card_noise({"raw_title": raw_title, "title": title_clean, "logic": r["logic"] or ""}):
                 continue
-            link = r["link"] or ""
+            link = r["reader_url"] or r["link"] or ""
             # jin10:// 协议统一替换为金十首页（浏览器不可识别的自定义协议）
             if link.startswith("jin10://"):
                 link = "https://www.jin10.com/"

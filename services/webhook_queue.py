@@ -664,6 +664,43 @@ def _legacy_published_at_projection(old_task: dict, new_task: dict) -> bool:
     return True
 
 
+def _decode_receipt_body(raw_body_b64: Any) -> bytes:
+    if not isinstance(raw_body_b64, str):
+        raise ValueError("legacy task has no verifiable delivery receipt")
+    try:
+        return base64.b64decode(raw_body_b64, validate=True)
+    except Exception as exc:
+        raise ValueError("legacy task has no verifiable delivery receipt") from exc
+
+
+def _historical_body_matches_task(
+    stored_body: bytes, incoming_body: bytes, incoming_task: dict,
+) -> bool:
+    """Confirm the original body, not just its truncated legacy task, matches."""
+    if not isinstance(stored_body, bytes) or not stored_body:
+        raise ValueError("legacy task has no verifiable delivery receipt")
+    if stored_body == incoming_body:
+        return True
+    try:
+        stored_payload = json.loads(stored_body)
+    except Exception as exc:
+        raise ValueError("legacy delivery body is not verifiable") from exc
+    if not isinstance(stored_payload, dict) or not isinstance(stored_payload.get("entries"), list):
+        raise ValueError("legacy delivery body is not verifiable")
+    try:
+        stored_current = webhook_tasks.normalized_delivery_task(stored_payload)
+    except Exception as exc:
+        raise ValueError("legacy delivery identity is not verifiable") from exc
+    return stored_current == incoming_task
+
+
+def _queue_envelope_body(envelope: dict) -> bytes:
+    context = envelope.get("receipt_context")
+    if not isinstance(context, dict):
+        raise ValueError("legacy task has no verifiable delivery receipt")
+    return _decode_receipt_body(context.get("raw_body_b64"))
+
+
 def _candidate_delivery_paths(directory: Path, digest: str) -> list[Path]:
     paths = [
         directory / f"{digest}.json",
@@ -677,7 +714,13 @@ def _find_historical_delivery_receipt(
     directory: Path, store: ReceiptStore, payload: dict, body: bytes,
     task: dict, current_digest: str,
 ) -> dict | None:
-    """Resolve a durable delivery accepted under a documented old task rule."""
+    """Resolve a durable delivery accepted under a documented old task rule.
+
+    A legacy task lost trailing bytes by design.  Matching only that bounded
+    task could merge two different long URLs, hashes or ids, so the stored
+    original body must independently normalize to the incoming task before a
+    duplicate receipt is issued.
+    """
     variants = webhook_tasks.delivery_task_variants(payload, current_task=task)
     digests = []
     for variant in variants:
@@ -696,13 +739,15 @@ def _find_historical_delivery_receipt(
             continue
         if not webhook_tasks.delivery_task_matches(payload, envelope.get("task")):
             continue
+        if not _historical_body_matches_task(
+            _queue_envelope_body(envelope), body, task,
+        ):
+            continue
         matches.append((path, envelope))
     if len(matches) > 1:
         raise ValueError("delivery has ambiguous queue state")
     if matches:
         path, envelope = matches[0]
-        if "receipt_context" not in envelope:
-            raise ValueError("legacy task has no verifiable delivery receipt")
         _confirm_spool_file(path)
         primary = _delivery_receipt(directory, envelope)
         receipt, _ = store.accept(
@@ -716,6 +761,10 @@ def _find_historical_delivery_receipt(
             continue
         if not webhook_tasks.delivery_task_matches(payload, existing.get("task"), current_task=task):
             raise ReceiptConflict("duplicate delivery identity mismatch")
+        if not _historical_body_matches_task(
+            _decode_receipt_body(existing.get("raw_body_b64")), body, task,
+        ):
+            continue
         receipt, _ = store.accept(
             body, existing["task"], strategy=existing["accepted_strategy"],
             revision=existing["accepted_revision"],
@@ -806,6 +855,14 @@ def submit_webhook_delivery(task: dict, body: bytes) -> tuple[str, dict | None]:
         return "full", None
 
 
+def _mark_delivery_accounting_terminal(digest: str) -> None:
+    """Only a durably terminal receipt may let its accounting row expire."""
+    try:
+        webhook_tasks.DB.mark_webhook_delivery_accounting_terminal(digest)
+    except Exception as exc:
+        raise OSError("failed to mark delivery accounting terminal") from exc
+
+
 def _delivery_completed_unlocked(directory: Path, path: Path, envelope: dict) -> bool:
     if "receipt_context" not in envelope:
         return False
@@ -818,6 +875,7 @@ def _delivery_completed_unlocked(directory: Path, path: Path, envelope: dict) ->
         return False
     if envelope.get("terminal_unscored") or "archive_pending" in envelope:
         raise ValueError("completion conflicts with terminal evidence")
+    _mark_delivery_accounting_terminal(str(envelope.get("digest") or path.stem))
     path.unlink()
     _fsync_directory(path.parent)
     return True
@@ -1010,6 +1068,7 @@ def _archive_terminal_unlocked(directory: Path, path: Path, envelope: dict, erro
         os.fsync(archived_file.fileno())
     _fsync_directory(target.parent, strict=True)
     _record_delivery_outcome(directory, envelope, "terminal")
+    _mark_delivery_accounting_terminal(str(envelope["digest"]))
     try:
         source.unlink()
     except FileNotFoundError:
@@ -1059,6 +1118,7 @@ def _dead_letter_unlocked(
         }
         _atomic_write(directory, path, _canonical_json(envelope))
         _record_delivery_outcome(directory, envelope, "terminal")
+        _mark_delivery_accounting_terminal(digest)
     target = (
         directory
         / _SPOOL_DLQ_DIR
@@ -1218,6 +1278,7 @@ def _complete_spooled_task(
                 receipts.pop(digest, None)
                 receipts[digest] = time.time()
                 _write_receipts_unlocked(directory, receipts)
+            _mark_delivery_accounting_terminal(digest)
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -1652,6 +1713,10 @@ def _persist_claim_progress(
             }
             if terminal_rows:
                 envelope["progress"]["terminal_unscored"] = len(terminal_rows)
+            # A legacy envelope once touched by this accounting-aware worker
+            # must never look like an untracked historical cursor-at-end task
+            # on a later retry. Persist the settlement version with the cursor.
+            envelope["accounting_version"] = 2
             _atomic_write(directory, path, _canonical_json(envelope))
             if terminal_rows:
                 # A negative outcome must be durable before a later entry runs.

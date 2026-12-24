@@ -1433,7 +1433,12 @@ def _reported_total_tokens(response) -> Optional[int]:
 
 
 def _response_token_usage(response) -> Tuple[Dict[str, int], str]:
-    """Keep component counts; never trust a total below its known components."""
+    """Keep component counts; never trust a total below known components.
+
+    A missing component keeps the ``partial`` status, but the known components
+    are still a lower bound for budget settlement.  A provider total below
+    that bound is contradictory and must not refund known usage.
+    """
     source = getattr(response, "usage", None)
     known = {}
     for name in ("prompt_tokens", "completion_tokens"):
@@ -1441,8 +1446,9 @@ def _response_token_usage(response) -> Tuple[Dict[str, int], str]:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             known[name] = value
     reported_total = _reported_total_tokens(response)
+    known_sum = sum(known.values()) if known else 0
     components = (
-        known["prompt_tokens"] + known["completion_tokens"]
+        known_sum
         if "prompt_tokens" in known and "completion_tokens" in known else None
     )
     status = "partial" if known else "unavailable"
@@ -1455,13 +1461,17 @@ def _response_token_usage(response) -> Tuple[Dict[str, int], str]:
                 known["total_tokens"] = reported_total
                 status = "complete"
         else:
-            known["total_tokens"] = reported_total
+            # Missing one component: preserve partial status while retaining
+            # the credible known-component sum as the lower bound.
+            known["total_tokens"] = max(reported_total, known_sum)
             status = "partial"
     elif components is not None:
         known["total_tokens"] = components
         status = "complete"
-    if components is not None and known.get("total_tokens", 0) < components:
-        known["total_tokens"] = components
+    elif known:
+        known["total_tokens"] = known_sum
+    if known.get("total_tokens", 0) < known_sum:
+        known["total_tokens"] = known_sum
     return {
         name: known.get(name, 0)
         for name in ("prompt_tokens", "completion_tokens", "total_tokens")

@@ -75,3 +75,57 @@ def test_long_feed_alias_resolves_before_length_bound(cfg, isolated_spool):  # n
     body = json.dumps({"feed": {"feed_url": alias}, "entries": [{"url": SECTION, "hash": "x", "title": TITLE}]}).encode()
     task = wt.normalize_webhook_delivery(body)
     assert database.get_feed_thresholds(cfg, task["feed_url"])["aggregation"] == 9.0
+
+
+def test_long_configured_feed_preserves_threshold_identity(cfg, isolated_spool):  # noqa: F811
+    source = "https://feed.example.com/long?key=" + "x" * 2100
+    cfg["feeds"][0]["url"] = source
+    cfg["feeds"][0]["aggregation_threshold"] = 9.0
+    body = json.dumps({"feed": {"feed_url": source}, "entries": [{"url": SECTION, "hash": "x", "title": TITLE}]}).encode()
+    task = wt.normalize_webhook_delivery(body)
+    assert task["feed_url"] == source
+    assert database.get_feed_thresholds(cfg, task["feed_url"])["aggregation"] == 9.0
+
+
+def test_semantic_long_canonical_separates_reader_and_identity(pipeline):  # noqa: F811
+    from services.home_projection import _news_public_link
+    from services.intelligence_query import query_briefing_tuples
+
+    p = pipeline
+    p.control["mode"] = "recovered"
+    raw = "https://news.example.com/read?pad=" + "x" * 1970 + "&article_id=42&source_type=" + "y" * 120
+    helper = wt._normalize_webhook_entries([{"url": raw, "title": TITLE}], {})[0]
+    assert helper["url"] == raw and helper["reader_url"] == raw
+    assert len(helper["identity_url"]) <= ai.MAX_ARTICLE_LINK_CHARS
+    assert helper["identity_url"] != raw
+    task = wt.normalize_webhook_delivery(json.dumps({
+        "feed": {"feed_url": p.cfg["feeds"][0]["url"]},
+        "entries": [{"url": raw, "title": TITLE}],
+    }).encode())
+    durable = task["entries"][0]
+    assert durable["url"] == helper["identity_url"]
+    assert len(durable["url"]) <= ai.MAX_ARTICLE_LINK_CHARS
+    assert durable["reader_url"] == raw
+    scored, reason = p.run(link=helper["url"], persist=False)
+    assert scored and reason
+    rss = processor.build_rss_xml([scored], "Feed", FEED, FEED, p.cfg)
+    target = ElementTree.fromstring(rss).findtext("channel/item/link")
+    assert parse_qs(urlsplit(target).query).get("article_id") == ["42"]
+    assert target == _news_public_link(raw)
+    with database.get_connection() as conn:
+        row = conn.execute(
+            "SELECT link, reader_url FROM news_cache WHERE reader_url=?", (raw,),
+        ).fetchone()
+    assert row is not None and row["link"] == helper["identity_url"]
+    assert row["reader_url"] == raw
+    rows = query_briefing_tuples(p.cfg, hours=48, limit=20)
+    assert any(row[0] == raw for row in rows)
+
+
+def test_unsupported_reader_length_is_rejected_not_truncated(cfg, isolated_spool):  # noqa: F811
+    raw = "https://news.example.com/read?pad=" + "x" * ai.MAX_READER_URL_CHARS
+    body = json.dumps({"feed": {"feed_url": FEED}, "entries": [{"url": raw, "title": TITLE}]}).encode()
+    with pytest.raises(wt.WebhookPayloadError) as caught:
+        wt.normalize_webhook_delivery(body)
+    assert caught.value.status == 413
+    assert caught.value.payload.get("max_reader_url_chars") == ai.MAX_READER_URL_CHARS

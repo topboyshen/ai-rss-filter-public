@@ -807,7 +807,7 @@ check_reading_surface() {
         curl --silent --show-error --noproxy '*' --max-redirs 0 --connect-timeout 2 --max-time 6 \
         --output "$api_file" --write-out '%{http_code}' "$api_url" 2>/dev/null) || api_code="000"
     api_state=$(python3 - "$api_code" "$api_file" <<'PY2'
-import datetime, json, math, re, sys
+import datetime, json, math, re, sys, unicodedata
 from urllib.parse import unquote, urlsplit
 code, path = sys.argv[1], sys.argv[2]
 
@@ -898,6 +898,64 @@ def date_only(value):
 def valid_uuid(value):
     return value is None or (isinstance(value, str) and UUID.fullmatch(value) is not None)
 
+SENSITIVE_QUERY_WORDS = (
+    "apikey", "accesskey", "token", "authorization", "password", "passwd",
+    "secret", "signature", "credential", "session", "jwt", "bearer",
+)
+
+def sensitive_query_key(key):
+    decoded = key
+    for _ in range(3):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if "%" in decoded:
+        return True
+    normalized = re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", decoded).lower())
+    return normalized in {"key", "sig", "auth"} or any(
+        word in normalized for word in SENSITIVE_QUERY_WORDS
+    )
+
+def private_hostname(hostname):
+    host = (hostname or "").lower().rstrip(".")
+    if not host or "%" in host:
+        return True
+    if host == "localhost" or any(
+        host.endswith(suffix)
+        for suffix in (".localhost", ".local", ".internal", ".lan", ".home", ".localdomain")
+    ):
+        return True
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*", bare, re.I):
+        try:
+            parts = [
+                int(part, 16) if part.lower().startswith("0x") else int(part, 10)
+                for part in bare.split(".")
+            ]
+        except ValueError:
+            return True
+        if len(parts) != 4 or any(part < 0 or part > 255 for part in parts):
+            return True
+        first, second, third = parts[:3]
+        if first in (0, 10, 127) or first >= 224:
+            return True
+        if first == 100 and 64 <= second <= 127: return True
+        if first == 169 and second == 254: return True
+        if first == 172 and 16 <= second <= 31: return True
+        if first == 192 and second == 168: return True
+        if first == 192 and second == 0 and third == 0: return True
+        if first == 198 and second in (18, 19): return True
+        return False
+    if ":" in bare:
+        if bare in {"::", "::1"}:
+            return True
+        lower = bare.lower()
+        if lower.startswith(("fc", "fd", "fe80", "ff")):
+            return True
+        return re.fullmatch(r"[0-9a-f:]+", lower) is None
+    return "." not in host
+
 def public_url(value):
     if not isinstance(value, str) or not value or re.search(r"\s", value):
         return False
@@ -905,51 +963,21 @@ def public_url(value):
         return False
     try:
         parts = urlsplit(value)
-        host = (parts.hostname or "").lower().rstrip(".")
+        _ = parts.port
     except ValueError:
         return False
+    host = (parts.hostname or "").lower().rstrip(".")
     if parts.scheme.lower() not in {"http", "https"} or not host:
         return False
     if parts.username is not None or parts.password is not None:
         return False
-    if host in {"localhost"} or any(host.endswith(s) for s in (".localhost", ".local", ".internal", ".lan", ".home", ".localdomain")):
-        return False
-    if not host or "%" in host or "." not in host:
-        return False
-    try:
-        if re.fullmatch(r"[0-9.]+", host):
-            octets = [int(x) for x in host.split(".")]
-            if len(octets) != 4 or any(x < 0 or x > 255 for x in octets):
-                return False
-            first, second, third = octets[:3]
-            if first in (0, 10, 127) or first >= 224:
-                return False
-            if first == 100 and 64 <= second <= 127: return False
-            if first == 169 and second == 254: return False
-            if first == 172 and 16 <= second <= 31: return False
-            if first == 192 and second == 168: return False
-            if first == 192 and second == 0 and third == 0: return False
-            if first == 198 and second in (18, 19): return False
-    except ValueError:
-        return False
-    if host.startswith("fc") or host.startswith("fd") or host.startswith("fe80") or host.startswith("ff"):
+    if private_hostname(host):
         return False
     for component in (parts.query, parts.fragment):
         if not component:
             continue
         for parameter in component.replace(";", "&").split("&"):
-            if not parameter:
-                continue
-            key = parameter.split("=", 1)[0]
-            for _ in range(3):
-                decoded = unquote(key)
-                if decoded == key:
-                    break
-                key = decoded
-            if "%" in key:
-                return False
-            normalized = re.sub(r"[^a-z0-9]", "", key.normalize("NFKC").lower())
-            if normalized in {"key", "sig", "auth"} or any(word in normalized for word in SENSITIVE):
+            if parameter and sensitive_query_key(parameter.split("=", 1)[0]):
                 return False
     return True
 

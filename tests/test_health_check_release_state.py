@@ -950,3 +950,40 @@ def test_health_reading_surface_rejects_frontend_invalid_shapes(health_env, muta
     assert not restart_marker.exists()
     assert "compose up" not in docker_log.read_text(encoding="utf-8")
     assert "reading API check failed" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("address", "valid"), [
+    ("https://news.example.org/story", True),
+    ("https://news.example.org/story?article_id=42", True),
+    ("https://news.example.org/section?ai_filter_item=h-a", True),
+    ("https://news.example.org/story#details", True),
+    ("https://fcast.example.org/story", True),
+    ("https://news.example.org:invalid/story", False),
+    ("https://news.example.org/story?api_key=synthetic", False),
+])
+def test_health_reader_links_match_frontend_unicode_and_host_rules(
+    health_env, address, valid
+):
+    env, _registry, _archived, docker_log, restart_marker, log = health_env
+    body = json.loads(_home_api_body({
+        "news": "ready", "briefing": "ready", "event_changes": "ready",
+    }))
+    body["modules"]["news"]["data"]["items"].append({
+        "event_id": "00000000-0000-4000-8000-000000000001",
+        "title": "Synthetic policy meeting",
+        "url": address,
+        "source": "Example News",
+        "first_seen_at": "2026-12-23T00:00:00Z",
+        "importance_score": 8.0,
+        "direction": "看多",
+        "section": "市场",
+    })
+    _configure_reading_surface(
+        env, Path(env["HEALTH_LOG"]).parent,
+        api_status="200", api_body=json.dumps(body),
+    )
+    result = _run_health(env)
+    assert result.returncode == (0 if valid else 1)
+    assert "Traceback" not in result.stderr
+    assert not restart_marker.exists()
+    assert "compose up" not in docker_log.read_text(encoding="utf-8")

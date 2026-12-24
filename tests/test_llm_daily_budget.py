@@ -344,3 +344,23 @@ def test_invalid_warn_threshold_is_rejected():
     assert llm_budget.status(
         {"cost_control": {"daily_call_limit": 5, "warn_threshold": "0.8"}}
     ) == "invalid"
+
+
+@pytest.mark.parametrize("legacy_budget_day", [True, False])
+def test_contradictory_same_day_history_pauses_admission(dispatch, legacy_budget_day):
+    call, hits, backend, _ = dispatch
+    now = int(llm_budget.time.time())
+    day = now // 86400 * 86400
+    with database.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO llm_call_logs(timestamp,purpose,backend_name,model_name,"
+            "prompt_tokens,completion_tokens,total_tokens,budget_day,usage_status) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (now, "score", backend.name, backend.model, 100, 200, 0,
+             day if legacy_budget_day else None, "complete"),
+        )
+        conn.commit()
+    cfg = {"cost_control": {"daily_token_limit": 320, "daily_call_limit": 10}}
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert hits == []

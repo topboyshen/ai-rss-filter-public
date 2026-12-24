@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from core.config import config as runtime_config
+from core.article_identity import MAX_READER_URL_CHARS
 from core.asset_mapping import get_mapping_version
 from core.source_contract import (
     ARTICLE_CLAIM_PREFIX,
@@ -440,7 +441,7 @@ def _safe_external_url(value: object) -> str:
     raw = "" if value is None else str(value).strip()
     if (
         not raw
-        or len(raw) > 2048
+        or len(raw) > MAX_READER_URL_CHARS
         or "\\" in raw
         or any(ord(character) < 0x20 or ord(character) == 0x7F for character in raw)
     ):

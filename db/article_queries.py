@@ -299,6 +299,25 @@ def get_latest_signal_verdict(
     return verdict
 
 
+def get_latest_signal_veto(
+    link: str, strategy_version: str,
+) -> Optional[Dict[str, Any]]:
+    """Narrow frozen-veto lookup for cache reuse without full ledger replay."""
+    normalized = str(link or "").strip()
+    strategy = str(strategy_version or "").strip()
+    if not normalized or not strategy:
+        return None
+    with locked_read_connection() as conn:
+        row = conn.execute(
+            "SELECT irrelevance_veto, veto_tag, veto_logic "
+            "FROM backtest_signals "
+            "WHERE link = ? AND strategy_version = ? "
+            "ORDER BY available_at DESC, id DESC LIMIT 1",
+            (normalized, strategy),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def get_latest_signal_score(link: str, strategy_version: str) -> Optional[Tuple[float, str]]:
     """Read the frozen score and path for one link and exact strategy."""
     verdict = get_latest_signal_verdict(link, strategy_version)

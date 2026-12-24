@@ -44,9 +44,15 @@ class IntelligenceItem:
     event_id: str = ""
     event_version: int = 0
     first_seen_at: int = 0
+    reader_url: str = ""
+
+    def _display_row(self, values: tuple) -> tuple:
+        if not self.reader_url:
+            return values
+        return _PublicLinkRow((self.reader_url, *values[1:]), internal_link=self.link)
 
     def as_briefing_tuple(self) -> tuple:
-        return (
+        return self._display_row((
             self.link,
             self.title,
             self.raw_title,
@@ -60,7 +66,7 @@ class IntelligenceItem:
             self.event_id,
             self.event_version,
             self.first_seen_at,
-        )
+        ))
 
     def as_feed_tuple(self, *, include_event_identity: bool = False) -> tuple:
         legacy = (
@@ -74,12 +80,12 @@ class IntelligenceItem:
             self.created_at,
         )
         if not include_event_identity:
-            return legacy
-        return (*legacy, self.event_id, self.event_version)
+            return self._display_row(legacy)
+        return self._display_row((*legacy, self.event_id, self.event_version))
 
     def as_article_dict(self) -> dict:
         return {
-            "link": self.link,
+            "link": self.reader_url or self.link,
             "title": self.title,
             "raw_title": self.raw_title,
             "score": self.score,
@@ -93,6 +99,15 @@ class IntelligenceItem:
             "event_version": self.event_version,
             "first_seen_at": self.first_seen_at,
         }
+
+
+class _PublicLinkRow(tuple):
+    """Keep the legacy tuple shape while binding public to internal links."""
+
+    def __new__(cls, values: tuple, *, internal_link: str):
+        row = super().__new__(cls, values)
+        row.internal_link = internal_link
+        return row
 
 
 def _unique_urls(urls: Iterable[str]) -> list[str]:
@@ -263,6 +278,9 @@ def _rows_to_items(rows, conn=None) -> list[IntelligenceItem]:
                 first_seen_at=(
                     int(r[12] or 0) if len(r) > 12 and r[12] is not None else 0
                 ),
+                reader_url=(
+                    str(r[13] or "").strip() if len(r) > 13 and r[13] is not None else ""
+                ),
             )
         )
     return items
@@ -371,9 +389,11 @@ def _read_candidates(
             public_where.append(blacklist_clause)
         public_params.extend(strategy_params)
         public_params.append(sql_limit)
+        reader_projection = "reader_url" if "reader_url" in columns else "NULL"
         sql = (
             "SELECT link, title, raw_title, score, tag, logic, summary, "
-            f"created_at, feed_url, direction, {event_projection}, {_first_seen_projection(conn)} "
+            f"created_at, feed_url, direction, {event_projection}, {_first_seen_projection(conn)}, "
+            f"{reader_projection} "
             f"FROM news_cache WHERE {' AND '.join(public_where)} {strategy_clause}"
             f"ORDER BY {order_clause} LIMIT ?"
         )
