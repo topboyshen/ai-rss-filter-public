@@ -675,7 +675,7 @@ def test_batch_b_r1_digest_mapping_is_exact_and_scoring_neutral(monkeypatch):
 
     config = importlib.import_module("core.config")
     actual = config._strategy_code_digest()
-    assert actual == "6a224198cad12259047fb693e2e3683f48a3f64ca28499d3aa01a172050ea906"
+    assert actual == "3f53da69cbff33ddb81acee7291df507021460d748eb7bc054c2df8ab6a8e466"
     assert config._strategy_code_fingerprint() == "23367c0cabf5"
     assert config._strategy_fingerprint({"threshold": {"pass": 7}}) == "10f5f0054842"
     near = actual[:-1] + ("0" if actual[-1] != "0" else "1")

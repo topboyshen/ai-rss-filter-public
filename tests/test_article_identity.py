@@ -285,22 +285,30 @@ def test_overlong_upstream_item_keys_hash_without_prefix_collision():
     assert ai.article_identity_key(first) != ai.article_identity_key(second)
 
 
-def test_overlong_links_and_section_urls_are_rejected_not_truncated():
+def test_overlong_links_and_section_urls_keep_distinct_bounded_identities():
     from services import webhook_tasks
 
-    for url in (
+    urls = [
         "https://example.test/article?id=" + "a" * 2050,
         "https://example.test/article?id=" + "a" * 2050 + "b",
-    ):
-        with pytest.raises(webhook_tasks.WebhookPayloadError) as error:
-            webhook_tasks._normalize_webhook_entries([{"title": "x", "url": url}], {})
-        assert error.value.status == 413
-    with pytest.raises(ValueError):
-        ai.per_item_link(
-            {"hash": "h1"},
-            "https://www.cls.cn/" + "p" * 2050,
-            "t",
-            ai.shared_section_urls({"webhook_shared_section_urls": [
-                "https://www.cls.cn/" + "p" * 2050,
-            ]}),
-        )
+    ]
+    normalized = webhook_tasks._normalize_webhook_entries(
+        [{"title": "x", "url": url} for url in urls], {},
+    )
+    bounded = [entry["url"] for entry in normalized]
+    assert [len(url) for url in bounded] == [2048, 2048]
+    assert bounded[0] != bounded[1]
+    assert "ai_filter_long_url=" in bounded[0]
+    assert ai.article_identity_key(bounded[0]) != ai.article_identity_key(bounded[1])
+
+    long_section = "https://www.cls.cn/" + "p" * 2050
+    shared = ai.shared_section_urls({"webhook_shared_section_urls": [long_section]})
+    first = ai.per_item_link({"hash": "h1"}, long_section, "t", shared)
+    second = ai.per_item_link({"hash": "h2"}, long_section, "t", shared)
+    assert len(first) == len(second) == 2048
+    assert first != second
+    assert ai.article_identity_key(first) != ai.article_identity_key(second)
+
+    long_feed = webhook_tasks._normalize_webhook_entries([], {})
+    assert long_feed == []
+    assert len(ai.bound_identity_url("https://feeds.example/" + "f" * 3000)) == 2048

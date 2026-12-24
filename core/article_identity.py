@@ -249,6 +249,27 @@ def upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
     return f"t-{digest[:32]}"
 
 
+def bound_identity_url(link: str, max_chars: int = MAX_ARTICLE_LINK_CHARS) -> str:
+    """Bound an overlong URL without collapsing distinct long-link identities.
+
+    Short URLs are returned unchanged.  An overlong URL keeps a prefix and
+    gets a query parameter containing a digest of the complete original URL;
+    query parameters survive ``canonical_article_url`` fragments do not.
+    """
+    raw = str(link or "").strip()
+    if len(raw) <= max_chars:
+        return raw
+    digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:32]
+    base = raw.split("#", 1)[0]
+    param = f"ai_filter_long_url={digest}"
+    separator = "&" if "?" in base else "?"
+    suffix = f"{separator}{param}"
+    keep = max_chars - len(suffix)
+    if keep <= 0:
+        return f"https://invalid.invalid/?{param}"[:max_chars]
+    return f"{base[:keep]}{suffix}"
+
+
 def per_item_link(
     entry: Mapping[str, Any], url: str, title: object, shared: Mapping[str, str]
 ) -> str:
@@ -256,16 +277,15 @@ def per_item_link(
 
     A query parameter is used rather than a ``#fragment`` because
     :func:`canonical_article_url` drops fragments, which would collapse
-    distinct items into one event again.
+    distinct items into one event again.  Overlong results retain identity
+    through :func:`bound_identity_url` rather than silent truncation.
     """
     key = section_url_key(url)
     if not key or key not in shared:
         return url
     item = upstream_item_key(entry, title)
     link = f"{shared[key]}?{urlencode({SYNTHETIC_ITEM_PARAM: item})}"
-    if len(link) > MAX_ARTICLE_LINK_CHARS:
-        raise ValueError("per-item link exceeds the article URL bound")
-    return link
+    return bound_identity_url(link)
 
 
 def article_identity(

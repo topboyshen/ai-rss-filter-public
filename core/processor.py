@@ -1511,19 +1511,6 @@ def _ledger_verdict_outcome(ctx, verdict):
     return frozen, "cache"
 
 
-def _reused_ledger_verdict_outcome(ctx, verdict):
-    """Classify a committed verdict for cache-miss or unusable-cache reuse."""
-    outcome = _ledger_verdict_outcome(ctx, verdict)
-    if outcome[1] == "missing_cached_verdict":
-        reason = _ledger_missing_reason(verdict)
-        if reason in _TITLE_BINDING_MISSING_REASONS:
-            raise natural_scoring.CommittedVerdictUnavailable(reason)
-        # An unreadable score/path stays an ordinary error: it is not a
-        # deterministic title-binding failure and must not be isolated as one.
-        raise ValueError("committed score lacks a verifiable verdict")
-    return outcome
-
-
 def _reuse_cached_entry(ctx, cached, meta):
     title, raw_title_cached, score, tag, logic, _created_at, summary = cached[:7]
     path = meta["score_path"]
@@ -1531,14 +1518,6 @@ def _reuse_cached_entry(ctx, cached, meta):
         path != "similarity" and path not in NON_SUBSTANTIVE_SCORE_PATHS
         and (type(score) not in (int, float) or not 0 <= score <= 10)
     ):
-        # Cache is a bounded read model: an unusable partial row must not
-        # override a valid committed ledger verdict for this strategy.
-        if not ctx.quality_repair and ctx.strategy_version:
-            verdict = DB.get_latest_signal_verdict(ctx.entry.link, ctx.strategy_version)
-            if verdict is not None:
-                mark_news_processing_reuse("ledger")
-                _clear_transport_retry(ctx)
-                return _reused_ledger_verdict_outcome(ctx, verdict)
         reason = _ledger_filter_reason(ctx.entry.link, ctx.strategy_version, ctx.pass_threshold)
         if reason:
             return None, reason
@@ -2696,7 +2675,15 @@ def _reuse_committed_verdict(ctx):
         return None
     mark_news_processing_reuse("ledger")
     _clear_transport_retry(ctx)
-    return _reused_ledger_verdict_outcome(ctx, verdict)
+    outcome = _ledger_verdict_outcome(ctx, verdict)
+    if outcome[1] == "missing_cached_verdict":
+        reason = _ledger_missing_reason(verdict)
+        if reason in _TITLE_BINDING_MISSING_REASONS:
+            raise natural_scoring.CommittedVerdictUnavailable(reason)
+        # An unreadable score/path stays an ordinary error: it is not a
+        # deterministic title-binding failure and must not be isolated as one.
+        raise ValueError("committed score lacks a verifiable verdict")
+    return outcome
 
 
 def _validated_feed_entries(feed) -> list:

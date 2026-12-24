@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.article_identity import per_item_link, shared_section_urls
+from core.article_identity import bound_identity_url, per_item_link, shared_section_urls
 from core.config import config
 from core.processor import (
     SCORE_DEFERRED_REASON, SCORE_MISSING_VERDICT_REASON,
@@ -332,15 +332,8 @@ def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
             content = clean_html(str(content))
         source_title = plain_text_from_markup(entry.get("title", ""))
         title = _clip_text(source_title, _MAX_TITLE_CHARS)
-        raw_url = str(entry.get("url", "") or entry.get("link", "")).strip()
-        if len(raw_url) > _MAX_URL_CHARS:
-            raise WebhookPayloadError("Entry URL too long", 413)
-        try:
-            link = per_item_link(entry, raw_url, source_title, shared)
-        except ValueError:
-            raise WebhookPayloadError("Entry URL too long", 413) from None
-        if len(link) > _MAX_URL_CHARS:
-            raise WebhookPayloadError("Entry URL too long", 413)
+        raw_url = bound_identity_url(str(entry.get("url", "") or entry.get("link", "")).strip(), _MAX_URL_CHARS)
+        link = bound_identity_url(per_item_link(entry, raw_url, source_title, shared), _MAX_URL_CHARS)
         published_at = None
         for key in (
             "published_at", "published", "pubDate", "date_published",
@@ -407,9 +400,7 @@ def normalized_delivery_task(payload: dict) -> dict:
     if not isinstance(feed_info, dict):
         feed_info = {}
     normalized_entries = _normalize_webhook_entries(payload["entries"], cfg)
-    raw_feed_url = str(feed_info.get("feed_url", "unknown") or "").strip()
-    if len(raw_feed_url) > _MAX_URL_CHARS:
-        raise WebhookPayloadError("Feed URL too long", 413)
+    raw_feed_url = bound_identity_url(str(feed_info.get("feed_url", "unknown") or "").strip(), _MAX_URL_CHARS)
     return {
         # Canonicalize before hashing/persisting the durable task.  Otherwise
         # Miniflux's pre-rewrite URL and the container URL can occupy two queue
