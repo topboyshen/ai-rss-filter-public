@@ -32,9 +32,11 @@ from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from db.database import _normalized_article_identity
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-_IDENTITY_TYPE = "article_url_sha256"
+from core.article_identity import ARTICLE_IDENTITY_TYPE, article_identity_key
+
 _DIGEST_PREFIX = b"ai-filter-article-observation-v1\0"
 _REQUIRED_TABLES = frozenset(
     {"events", "event_identities", "event_evidence", "news_cache"}
@@ -128,7 +130,7 @@ def _source_urls(conn: sqlite3.Connection) -> dict[str, set[str]]:
 
 
 def _current_digest(link: str) -> str:
-    return _normalized_article_identity(link)[1]
+    return article_identity_key(link)[1]
 
 
 def _identity_rows(conn: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -137,7 +139,7 @@ def _identity_rows(conn: sqlite3.Connection) -> list[tuple[str, str]]:
         for key, event_id in conn.execute(
             "SELECT identity_key, event_id FROM event_identities "
             "WHERE identity_type = ?",
-            (_IDENTITY_TYPE,),
+            (ARTICLE_IDENTITY_TYPE,),
         )
     ]
 
