@@ -16,7 +16,9 @@ def test_nginx_sample_has_exact_routes_csp_credential_stripping_and_dynamic_reso
     conf = (DEPLOY / "nginx.server.conf").read_text(encoding="utf-8")
     assert "location = /api/v1/home {" in conf
     assert "location ~ ^/api/v1/(?:quality|radar|reports/daily|reports/weekly)$" in conf
-    assert "location ^~ /api/ { return 404; }" in conf
+    # A ^~ prefix would skip the regex and return 404 for all four reading APIs.
+    assert "location /api/ { return 404; }" in conf
+    assert "location ^~ /api" not in conf
     assert "location ^~ /dashboard { return 404; }" in conf
     assert "location = / { try_files /index.html =404; expires -1; }" in conf
     assert "location ~ ^/(?:news|events|research|quality)/?$ { try_files /index.html =404; expires -1; }" in conf

@@ -100,8 +100,9 @@ def pytest_unconfigure(config):
     """Remove the collection-safe database only after all fixture teardown."""
     shutil.rmtree(_TEST_SESSION_DB_DIR, ignore_errors=True)
 
+
 @pytest.fixture(autouse=True)
-def isolate_restore_and_capacity_paths(monkeypatch):
+def isolate_restore_and_capacity_paths(monkeypatch, request):
     """Never let controller or capacity unit tests use host production paths or Docker."""
     try:
         from ops import staged_restore as restore
@@ -111,7 +112,11 @@ def isolate_restore_and_capacity_paths(monkeypatch):
         from ops import handoff_capacity as capacity
     except Exception:
         capacity = None
-    root = Path(tempfile.mkdtemp(prefix="ai-filter-isolated-paths-"))
+    # Keep the short, private path separate from the test's own tmp_path.
+    # Register before setup so failures before yield also release the tree.
+    directory = tempfile.TemporaryDirectory(prefix="ai-filter-isolated-paths-")
+    request.addfinalizer(directory.cleanup)
+    root = Path(directory.name)
     undeclared_host_calls = []
     if restore is not None and hasattr(restore, "run_system"):
         real_subprocess_run = restore.subprocess.run

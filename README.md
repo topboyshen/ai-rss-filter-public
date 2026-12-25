@@ -5,7 +5,7 @@
 > 面向 A 股研究的 AI 财经情报与新闻阅读工具。
 
 这是经过脱敏的独立公开代码起点，原私有仓库及其历史证据仍保留。
-不附带生产数据库、新闻采集批次、模型原始输出或私人持仓；在线演示：https://jiejiezi.top
+不附带生产数据库、新闻采集批次、模型原始输出或私人持仓。
 公开与 CI 不会自动部署。详见[公开分发边界](docs/public-distribution.md)。
 
 AI-RSS-Filter 聚合 RSS、RSSHub 与 Webhook 财经信息，通过本地规则和分层
@@ -13,7 +13,16 @@ LLM 路由辅助筛选，提供新闻首页、主题简报、事件雷达及质�
 目标是让重要信息更容易发现、减少重复与表达误导，并能追溯到来源记录、评分契约
 和映射版本。证券关联与历史后验用于辅助核对，不证明个股受益或可交易收益。
 
-部署后的页面入口：新闻首页 `/`、事件雷达 `/events`、模型质量 `/quality`、运维面板 `/ops`。
+[打开阅读站](https://www.jiejiezi.top/reading/) · [本地启动](#本地-api-开发) · [文档索引](docs/index.md) · [日常运维](ops/DAILY-OPS.md)
+
+| 想做什么 | 从哪里开始 |
+|---|---|
+| 看快讯、核实原文 | [快讯](https://www.jiejiezi.top/reading/news) · [事件雷达](https://www.jiejiezi.top/reading/events) |
+| 看日报、周报和样本质量 | [研究](https://www.jiejiezi.top/reading/research) · [模型质量](https://www.jiejiezi.top/reading/quality) |
+| 排查漏稿、续评或调用用量 | [刷新状态](docs/readiness-rss-overflow.md) · [暂存与恢复](docs/ingestion-recovery.md) · [调用预算](docs/scoring-call-budget.md) |
+| 开发和部署 | [系统架构](docs/architecture.md) · [阅读端](frontend/README.md) · [发布与恢复](docs/deployment-and-recovery.md) |
+
+在线演示挂载于 `/reading/`。独立前端样例从 `/` 提供页面。运维面板位于受保护的应用入口 `/dashboard/ops`。
 
 > 本项目只输出情报和历史旁证，不执行交易，不构成投资建议。Quant 市场数据、
 > 模型质量结论不能回写既有评分或自动修改生产策略。
@@ -32,8 +41,6 @@ LLM 路由辅助筛选，提供新闻首页、主题简报、事件雷达及质�
 
 ## 如何阅读与核对
 
-在配套的 Glance 新闻与研究面板中：
-
 - **先读具体新闻**：标题、来源与北京时间“收录”时间优先；方向、入选依据及规则池
   默认折叠，桌面与手机均可展开。收录时间不是新闻首发时间。
 - **用简报查看主线**：预览复用主题中的既有代表新闻，保留原文链接与来源限制；
@@ -51,7 +58,7 @@ LLM 路由辅助筛选，提供新闻首页、主题简报、事件雷达及质�
 首页还按时间窗、去重和来源配额选卡，且快照未必已反映最新输入：
 **未显示不能据此判断未采集、未评分或没有研究价值**。
 分数与方向是系统输出，不是已验证的准确率、投资胜率或收益预测。
-Glance 的布局、样式和应用镜像需分别安装生效；仓库主线有代码也不代表某个站点已部署。
+公开阅读端、事件查询服务和主应用分别部署。核对版本时应同时检查页面、接口和最新快照。
 
 ## 工作流程
 
@@ -72,8 +79,8 @@ flowchart LR
 ```
 
 生产环境由 Flask/Gunicorn API、后台 Worker、Redis AOF 共享缓存、SQLite 与 Nginx
-网关组成。仓库提供轮询式 HTML widget 和 RSS；
-外部部署可用 Glance 展示，并用 Miniflux 作为深度阅读与 Webhook 入口。
+网关组成。独立阅读端使用同源只读接口，另有 HTML 卡片和 RSS 可供订阅。
+Miniflux 可作为独立的订阅和 Webhook 入口。
 
 ## 核心模块与边界
 
@@ -190,9 +197,17 @@ dirty build 与外部 Compose build 均不被收据授权；部署和回滚不�
 
 ## 常用只读接口
 
+默认 [应用](app.py)注册首页接口。完整阅读站还需要[独立读取服务](deploy/frontend/README.md)注册
+[质量、雷达和报告路由](routes/public_reading_routes.py)，并接入质量快照与事件服务。
+下表按应用和阅读站合并列出路径，实际开放范围取决于各自的网关和配置。
+
 | 接口 | 认证 | 用途 |
 |---|---|---|
-| `GET /glance-sse` | 无 | 启用快照时读取默认生产新闻首页产物 |
+| `GET /api/v1/home` | 无 | 读取已发布的首页快讯、简报与事件变化快照 |
+| `GET /api/v1/radar` | 无 | 读取事件列表、详情与来源 |
+| `GET /api/v1/reports/daily`、`GET /api/v1/reports/weekly` | 无 | 读取日报与周报 |
+| `GET /api/v1/quality` | 无 | 读取公开质量快照 |
+| `GET /glance-sse` | 无 | 兼容旧版 HTML 卡片 |
 | `GET /briefing-card?min_score=7&limit=12` | 无 | 启用快照时读取默认生产简报预览产物 |
 | `GET /feed/rss` | 无 | 从数据库缓存导出最低分与主题切片 |
 | `GET /events/rss` | 无 | 按事件重要度和方向导出事件 RSS |
@@ -200,6 +215,7 @@ dirty build 与外部 Compose build 均不被收据授权；部署和回滚不�
 | `GET /score-backtest` | 无 | 评分与个股映射后验状态 |
 | `GET /event-radar-card` | 无 | 只读事件雷达卡片 |
 | `GET /dashboard` | API Key 或浏览器 Session | 管理面板、成本与反馈 |
+| `GET /dashboard/ops` | API Key 或浏览器 Session | 运行状态、来源和告警 |
 | `GET /dashboard/neutral-records` | API Key 或浏览器 Session | 有界查看当前评分契约的保守处理记录 |
 | `GET /integration/v1/signals` | 独立 Bearer token | AI → Quant 不可变信号修订流 |
 
@@ -237,29 +253,16 @@ AI ↔ Quant 的双向边界、游标和恢复语义见 [Quant 集成契约](doc
 
 ## 仓库结构
 
-| 路径 | 职责 |
+| 工作范围 | 入口 |
 |---|---|
-| `core/` | 评分、提示词、Briefing、主题与资产规则 |
-| `db/` | SQLite 数据访问、稳定事件核心与 Outbox |
-| `routes/` | HTTP、Dashboard、Feed、Webhook 与集成接口 |
-| `services/` | 后验、事件查询、Quant 旁证和后台服务 |
-| `workers/` | 收盘行情与证券主数据采集 |
-| `ops/` | systemd、备份、恢复演练、监控与漂移检查 |
-| `tests/` | 单元、集成、安全、迁移与发布测试 |
+| API、后台与计划任务 | [app.py](app.py) · [worker_main.py](worker_main.py) · [workers/](workers/) |
+| 采集、评分与业务规则 | [core/](core/) · [services/](services/) · [config/](config/) |
+| 数据库与事件记录 | [db/](db/) · [数据边界](docs/data-boundaries.md) |
+| 页面、接口与模板 | [frontend/](frontend/) · [routes/](routes/) · [templates/](templates/) |
+| 工具、发布和运维 | [scripts/](scripts/) · [deploy/](deploy/) · [ops/](ops/) |
+| 测试和 CI | [tests/](tests/) · [工作流](.github/workflows/) · [验证范围](docs/ci-validation.md) |
 
-## 文档导航
-
-- [文档索引](docs/index.md)
-- [架构说明](docs/architecture.md)
-- [数据边界](docs/data-boundaries.md)
-- [部署说明](docs/deployment.md)
-- [新闻首页、手机布局与配套 Glance 配置](ops/GLANCE-READING.md)
-- [模型质量与数据契约](docs/model-quality.md)
-- [保守处理记录与登录入口](docs/neutral-records.md)
-- [Quant 集成契约](docs/quant-integration.md)
-- [部署、迁移与恢复](docs/deployment-and-recovery.md)
-- [日常操作入口](ops/DAILY-OPS.md)
-- [主机运维](ops/README.md)
+[按任务查找全部文档](docs/index.md)，包括评分口径、模型用量、数据恢复和独立服务。历史部署资料单列在[归档目录](docs/archive/README.md)。
 
 ## 测试
 

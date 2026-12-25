@@ -1,9 +1,19 @@
-# AI Filter 公开阅读端（Batch 03 集成版）
+# AI Filter 公开阅读端
 
-Vue 3 + TypeScript + Vite + Vue Router + Tailwind CSS 的独立 SPA。阅读原型覆盖今日 `/`、快讯 `/news`、
-事件 `/events`、研究 `/research`；正式 API 构建（`build:api`）只调用同源 `GET /api/v1/home`，
-移除全部模拟数据、样稿栏与合成事件详情，并把事件操作链接到原公开事件服务。仓库只包含通用实现、
-部署样例、离线合成数据与合成测试，不包含生产配置、订阅地址、账号凭据或现场记录。
+这是基于 Vue 3、TypeScript、Vite、Vue Router 和 Tailwind CSS 的独立阅读站。
+本地体验可在 `frontend/` 下运行 `npm ci` 和 `npm run dev`，打开 `http://127.0.0.1:5173/` 查看合成数据。
+如需接入真实服务，请使用 `npm run build:api` 并参考[同源代理与部署样例](../deploy/frontend/README.md)。
+
+| 页面 | 站内路径 | 正式构建使用的同源只读接口 |
+|---|---|---|
+| 今日、快讯 | `/`、`/news` | `GET /api/v1/home` |
+| 事件列表与详情 | `/events` | `GET /api/v1/radar` |
+| 研究 | `/research` | `GET /api/v1/reports/daily`、`GET /api/v1/reports/weekly` |
+| 模型质量 | `/quality` | `GET /api/v1/quality` |
+
+以上路径相对于站点挂载点。挂载在 `/reading/` 时，事件页为 `/reading/events`，接口仍从 `/api/v1/` 访问。
+入口见[路由表](src/router/index.ts)、[首页客户端](src/api/homeClient.ts)和[事件、研究与质量客户端](src/api/reading.ts)。
+首页契约见[接口说明](../docs/home-api.md)与 [JSON Schema](contracts/home.v1.schema.json)。
 
 ## 环境与版本
 
@@ -21,19 +31,22 @@ npm run test:unit
 npm run build:api             # 正式 API 构建 -> dist-api（关闭 mock/样稿/合成场景）
 npm run verify:release-build  # 检查 dist-api 无合成标记、同源脚本与 api 清单
 npm run check:bundle          # dist-api 首屏 JS gzip 预算（含 /config.js 与 /theme-init.js）
+npx playwright install chromium firefox webkit   # 首次运行浏览器测试前安装
 npm run smoke:release         # 真实 dist-api 浏览器冒烟（合成同源 API/config）
-npm run build                 # mock 构建 -> dist-mock，用于四浏览器回归
-npx playwright install chromium firefox webkit   # 仅首次；测试环境需能启动浏览器
+npm run build                 # mock 构建 -> dist-mock，用于桌面和手机回归
 npm run test:e2e
 npm run preview                                  # dist-mock: http://127.0.0.1:4173
 ```
 
-`npm run build:api` 写入 `dist-api/`，`npm run build` 写入 `dist-mock/`，两者互不覆盖；各自生成
-`build-info.json`（`mode`/`data_source`、提交 SHA、分支、Node 版本、`package-lock.json` SHA-256、产物清单与
-聚合摘要）。正式构建在 `vite --mode api` 下把合成数据源、模拟会话、样稿组件和站内事件页替换为无操作桩或外链页，
-并用 `__AI_FILTER_MOCK__` 编译期常量移除 mock 分支。数据源模式由 Vite mode 决定，外部 `VITE_DATA_SOURCE` 与
-mode 冲突时构建直接失败；Playwright 明确预览 `dist-mock`。清单不包含运行时配置 `config.js`：它是部署自有文件，
-构建时提供默认模板，发布后可按部署替换（详见 `deploy/frontend/README.md`）。
+[Vite 配置](vite.config.ts)依据构建模式选择数据源。通常可以留空 `VITE_DATA_SOURCE`。
+该变量仅用于校验，与构建模式冲突时会报错。
+
+- `npm run build:api` 指定 `--mode api`，保留站内事件、研究和质量页，移除模拟数据与样稿组件。
+  `npm run smoke:release` 使用 Chromium 和合成接口验证 `dist-api/`。
+- `npm run build` 使用合成数据，`npm run test:e2e` 和 `npm run preview` 读取 `dist-mock/`。
+
+两种构建的输出互不覆盖。各自的 `build-info.json` 记录模式、数据源、提交、分支、Node 版本、
+依赖锁文件摘要、产物清单和聚合摘要。可替换的 `config.js` 单独管理。
 
 ## 目录
 
@@ -44,8 +57,8 @@ frontend/
     api/                契约类型、运行时校验、HTTP 客户端、合成数据源
     components/         展示组件（页头、简报、事件变化、原文对话框等）
     composables/        共享首页数据流、主题、路由位置记忆、事件详情加载
-    lib/                格式化、筛选、状态文案、公开配置、外部事件链接
-    pages/              今日 / 快讯 / 事件（或外链页）/ 研究 / 404
+    lib/                格式化、筛选、状态文案、公开配置、事件路由参数
+    pages/              今日 / 快讯 / 事件 / 研究 / 模型质量 / 404
     router/             路由表
     styles/main.css     Tailwind 4 入口与浅色/深色语义变量
     stubs/              正式构建使用的无操作/空数据桩
@@ -56,13 +69,10 @@ frontend/
   scripts/              构建信息、首屏体积、正式构建检查、发布包浏览器冒烟
 ```
 
-部署样例（nginx 路由/CSP、灰度 Compose 覆盖、runtime `config.js`、静态发布与回退脚本）位于仓库根目录
-[`deploy/frontend/`](../deploy/frontend/README.md)。
-
 ## 合成数据与模拟场景
 
-`VITE_DATA_SOURCE` 未设置（默认）时为 `mock` 模式：数据来自 `src/api/synthetic/`，全部为虚构示例
-（`*.example.invalid`）。顶部「交互样稿」状态栏只在 mock 模式渲染，可切换：
+本地开发和 mock 构建使用 `src/api/synthetic/` 中的虚构示例。
+顶部「交互样稿」状态栏只在 mock 模式显示，可切换以下场景。
 
 | 场景 | 行为 |
 |---|---|
@@ -79,19 +89,12 @@ frontend/
 | 限流 429 / 数据损坏 / 断网 | 保留已显示内容并标注「本地留存内容」 |
 | 有新版本（直达） | `/?scenario=update` 首次加载基线，约 0.7 秒后模拟收到新版 |
 
-`VITE_DATA_SOURCE=api`（或 `vite --mode api` / `npm run build:api`）会启用同源 `GET /api/v1/home`
-客户端并关闭 mock 模式；顶部「交互样稿」状态栏与合成数据源只在 mock 模式挂载，正式构建中由
-`verify:release-build` 检查不残留合成/样稿标记。Playwright 回归与 `npm run preview` 使用 mock 构建。
-
-## 公开入口与运行时配置
-
-站内导航包含「今日、快讯、事件、研究、模型质量」五个路由；事件列表/详情、研究与报告、模型质量均由同源
-只读 API 提供，正式 API 构建不包含模拟事件、模拟原文或调试开关。旧 Glance 外跳配置已删除。
+## 运行时配置
 
 - `window.__AI_FILTER_CONFIG__.footerLinks`：`[{ label, href }]`，用于保留现有项目主页与备案链接，位于文档流末尾。
   链接只接受 `http(s)`，且不包含凭据；无配置时不渲染占位链接。
 - `/config.js` 是同源外部脚本，在 `index.html` 中先于主题初始化加载；默认文件不包含任何地址或密钥。
-  运行时配置不属于不可变构建摘要，发布后替换规则见 `deploy/frontend/README.md`。
+  发布后替换规则见[部署样例](../deploy/frontend/README.md)。只填写公开信息，勿放入私有订阅地址或凭据。
 
 ## 关键行为
 
@@ -106,11 +109,3 @@ frontend/
 - 轮询：共享单请求；可见时最快 30 秒一次；自动重试不早于上次请求加 30 秒且不早于 `Retry-After`，
   手动重试尊重限流等待；隐藏暂停；仅新增可读正文进入待确认版本，模块失效/过期/采集状态立即提示。
 - 无障碍：跳过正文链接、可见焦点、44px 手机触控目标、减少动效、320px 无横向溢出；颜色对比度由单元测试检查。
-
-## 已知范围（Batch 03）
-
-- 正式 API 构建读取同源 `GET /api/v1/home`，不包含后端、生产数据库或生产配置；接口契约见
-  [`docs/home-api.md`](../docs/home-api.md) 与 `contracts/`。
-- mock 模式的事件详情仍使用合成演示数据，不是真实雷达 API；正式 API 构建将事件入口链接到既有公开事件站点。
-- 部署样例与灰度 Compose 覆盖只用于隔离环境演示，不代表生产部署已经执行；不得直接套用到生产。
-- 私有 feed URL、账号凭据与生产配置未进入本目录。合成截图仅作内部审核附件，不随源码提交宿主证据。
