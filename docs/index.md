@@ -12,6 +12,7 @@
 | 分数、方向或入选结果有疑问 | [入选规则](selection-semantics.md) | [保守处理记录](neutral-records.md) · [模型质量](model-quality.md) |
 | 模型重试或用量有疑问 | [调用预算](scoring-call-budget.md) | [物理调用与日志关联](news-processing-trace.md) |
 | 阅读站只有首页可用 | [前端网关与接口](../deploy/frontend/README.md) | [独立事件服务](../ops/public_events/README.md) · [质量和事件路由](../routes/public_reading_routes.py) |
+| 重启后提示收盘任务缺少完成时间 | [收盘收据与运行状态](../ops/DAILY-OPS.md) | [交易日历](trading-calendar.md) · [监控核验逻辑](../ops/ai_filter_ops_check.py) |
 | 需要发布或回退 | [部署入口](../DEPLOYMENT.md) | [发布顺序](deployment.md) · [迁移与恢复](deployment-and-recovery.md) |
 
 ## 开发与验证
@@ -22,7 +23,23 @@
 | 阅读端 | [前端开发](../frontend/README.md) · [首页接口契约](../frontend/contracts/home.v1.md) · [首页事件变化](../ops/HOME-EVENT-CHANGES.md) |
 | 测试 | [CI 验证范围](ci-validation.md) · [增量 lint 基线](lint-baseline.md) · [技术债记录](TECHNICAL_DEBT.md) |
 | 测试数据 | [证书样例](../tests/fixtures/certifi/README.md) · [事件关系样例](../tests/fixtures/event_layer_possible_same/README.md) · [Webhook 容量基线](../tests/fixtures/webhook_capacity_baseline/README.md) |
-| 工程维护 | [功能去向](unification-inventory.md) · [运行镜像依赖](runtime-image-dependencies.md) · [RSSHub 兼容镜像](../deploy/rsshub-compat/README.md) |
+| 工程维护 | [常用脚本](#常用脚本) · [功能去向](unification-inventory.md) · [运行镜像依赖](runtime-image-dependencies.md) · [RSSHub 兼容镜像](../deploy/rsshub-compat/README.md) · [手动发布](ci-validation.md#manual-rsshub-image-publication) |
+
+## 常用脚本
+
+在仓库根目录使用 Python 3.11。核查数据时显式传入目标文件或目录，避免混淆开发检出和运行目录。
+命令中的 `$DB`、`$REFRESH_ID` 和 `$REGISTRY` 分别指向要核查的 SQLite 文件、刷新批次编号和发布记录目录。
+
+| 要核查什么 | 命令或入口 | 结果 |
+|---|---|---|
+| 某轮刷新和模型调用 | [`python -I scripts/query_refresh_batch.py "$REFRESH_ID" --db "$DB"`](../scripts/query_refresh_batch.py) | 只读汇总批次及调用数量 |
+| 文章身份是否需要补齐 | [`python -I scripts/audit_article_identity_backfill.py --db "$DB" --json`](../scripts/audit_article_identity_backfill.py) | 对照新旧规则，输出计数，保留原数据 |
+| 收盘行情覆盖 | [`python -I scripts/replay_market_close_coverage.py --db "$DB"`](../scripts/replay_market_close_coverage.py) | 只读比较当日与历史待补行情 |
+| 交易日历 | [`python -I scripts/check_trading_calendar.py`](../scripts/check_trading_calendar.py) | 核查仓库中的日历格式与日期覆盖 |
+| 当前版本与发布记录 | [`python -I scripts/release_status.py --registry "$REGISTRY"`](../scripts/release_status.py) | 从已有文件读取版本和门禁证据 |
+| Scrapling 采集 | [本地 HTML 回放](../scripts/replay_scrapling_feeds.py) · [单个来源探测](../scripts/probe_scrapling_feed.py) | 用 `--help` 核对配置和输出路径。回放使用独立状态文件，`--live` 会访问网络 |
+
+本地测试见[测试入口](../README.md#测试)。旧 Glance 配置生成器只用于[历史复现](../ops/GLANCE-READING.md)。
 
 ## 新闻、评分与研究
 

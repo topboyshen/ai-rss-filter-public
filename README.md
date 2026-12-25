@@ -13,7 +13,7 @@ LLM 路由辅助筛选，提供新闻首页、主题简报、事件雷达及质�
 目标是让重要信息更容易发现、减少重复与表达误导，并能追溯到来源记录、评分契约
 和映射版本。证券关联与历史后验用于辅助核对，不证明个股受益或可交易收益。
 
-[打开阅读站](https://www.jiejiezi.top/reading/) · [本地启动](#本地-api-开发) · [文档索引](docs/index.md) · [日常运维](ops/DAILY-OPS.md)
+[打开阅读站](https://www.jiejiezi.top/reading/) · [本地启动](#本地-api-开发) · [测试](#测试) · [文档索引](docs/index.md) · [日常运维](ops/DAILY-OPS.md)
 
 | 想做什么 | 从哪里开始 |
 |---|---|
@@ -158,11 +158,16 @@ curl -fsS 'http://127.0.0.1:5000/feed/rss?min_score=8&hours=48'
 和 Compose manifest 发布。未配置 LLM Key 时，本地规则仍可工作，但模型评分、复核和
 摘要能力会降级。Quant 与 Telegram 均为可选能力。
 
-### 完整生产部署
+### 本地阅读端
 
-生产使用不可变镜像引用和归档 Compose manifest：
+在 `frontend/` 目录使用 Node.js 22 和 npm 10。执行 `npm ci`、`npm run dev` 后，
+打开 [本地阅读站](http://127.0.0.1:5173/) 查看合成数据。对接真实 API 时，
+请按[阅读端指南](frontend/README.md)构建并配置[同源代理](deploy/frontend/README.md)。
 
-首次在发布主机准备独立的 Python 3.11 门禁环境（不要复用旧的 3.10 `.venv`）：
+## 测试
+
+在仓库根目录使用独立的 Python 3.11 环境。开发中可以先运行一组相关测试，例如
+`python -m pytest tests/test_integration.py`。发布脚本的专项测试和全量测试使用以下隔离入口。
 
 ```bash
 python3.11 -m venv .venv-release-gate
@@ -177,10 +182,21 @@ python3.11 -m venv .venv-release-gate
 ./scripts/run-release-tests.sh full     # 完整测试及覆盖率
 ```
 
-两种入口都保留 `AI_FILTER_TEST_PYTHON=/绝对路径/bin/python` 显式覆盖，适用于 CI 或
-已准备好的独立环境。依赖按 `requirements.txt` 安装，其中 Redis 客户端固定为
-`redis==8.2.1`。直接执行 `pytest` 使用当前 shell 的解释器，不会自动切换虚拟环境；
-`run-release-tests.sh` 的成功结果不生成正式发布收据。
+已有独立环境时，可用 `AI_FILTER_TEST_PYTHON=/绝对路径/bin/python` 指定解释器。
+[生产依赖](requirements-prod.txt)和[测试依赖](requirements.txt)分别维护。
+`run-release-tests.sh` 只验证代码。正式发布收据由发布门禁生成。
+
+| 改动范围 | 从哪里验证 |
+|---|---|
+| 阅读端 | 在 `frontend/` 运行 `npm run typecheck`、`npm run lint`、`npm run test:unit`，再按[构建与浏览器验证](deploy/frontend/README.md#构建候选包)检查正式包和模拟包 |
+| 数据采集与恢复 | [首次启动](tests/test_integration.py) · [批次核对](tests/test_ingestion_round_reconciliation.py) · [文章身份](tests/test_article_identity_backfill_audit.py) |
+| 主机及发布 | [主机监控](tests/test_ops_monitor.py) · [日历](tests/test_trading_calendar.py) · [发布状态](tests/test_release_status.py) |
+| CI 与兼容层 | [自动验证范围](docs/ci-validation.md) · [手动发布 RSSHub 镜像](docs/ci-validation.md#manual-rsshub-image-publication) |
+
+## 完整生产部署
+
+生产使用不可变镜像和归档的 Compose 清单。在目标 Linux 主机上准备[隔离测试环境](#测试)，
+以覆盖 `flock`、`/proc`、systemd 和 cron。
 
 准备好环境后，按[日常操作入口](ops/DAILY-OPS.md)依次执行发布门禁、`build`、`deploy`、
 `verify`；该页集中维护完整命令和基于 `current`/`previous` 的回退步骤。
@@ -259,19 +275,10 @@ AI ↔ Quant 的双向边界、游标和恢复语义见 [Quant 集成契约](doc
 | 采集、评分与业务规则 | [core/](core/) · [services/](services/) · [config/](config/) |
 | 数据库与事件记录 | [db/](db/) · [数据边界](docs/data-boundaries.md) |
 | 页面、接口与模板 | [frontend/](frontend/) · [routes/](routes/) · [templates/](templates/) |
-| 工具、发布和运维 | [scripts/](scripts/) · [deploy/](deploy/) · [ops/](ops/) |
+| 工具、发布和运维 | [脚本索引](docs/index.md#常用脚本) · [deploy/](deploy/) · [ops/](ops/) |
 | 测试和 CI | [tests/](tests/) · [工作流](.github/workflows/) · [验证范围](docs/ci-validation.md) |
 
 [按任务查找全部文档](docs/index.md)，包括评分口径、模型用量、数据恢复和独立服务。历史部署资料单列在[归档目录](docs/archive/README.md)。
-
-## 测试
-
-```bash
-python -m pytest
-```
-
-生产发布前还应在 Linux 上执行全量测试，以覆盖 `flock`、`/proc`、systemd/cron 资产和
-发布脚本语义。
 
 ## 许可证
 

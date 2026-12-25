@@ -3,24 +3,29 @@
 本页只回答四件事：看状态、怎么发布、怎么恢复、失败后怎么办。
 发布与回滚的完整契约见 [deployment-and-recovery.md](../docs/deployment-and-recovery.md) 与 [README.md](README.md)。
 
-**历史核验记录**：2026-09-19，`my-ai-filter:2026.09.19.52`（运行提交 `736b320`）；当前运行版本以下方发布合同查询为准。
-**命令约定**：标【只读】的可随时执行；标【操作】的会改变运行版本，必须逐步确认、逐步执行，
-不要整段粘贴后任其跑完。
+请先核对运行版本。标【只读】的命令可随时执行。标【操作】的命令涉及发布或回退，
+请逐步确认结果后再继续。
 
 ## 1. 看状态【只读】
 
 | 想知道 | 去哪里看 | 命令／位置（仓库根下） |
 |---|---|---|
-| 当前运行版本 | 发布合同 | `sed -n '1,2p' data/releases/current.state` |
+| 当前和上一版本、发布锁 | [发布状态](../scripts/release_status.py) | `python3.11 scripts/release_status.py` |
 | 应用是否健康 | 健康入口 | `curl -fsS http://127.0.0.1:5000/health` |
 | 容器状态与镜像 | Docker | `docker ps --format '{{.Names}} {{.Status}}'` |
 | 最近发布记录 | 发布历史 | `tail -3 data/releases/history.tsv` |
 | **新闻刷新**最近完整时间与 stale/degraded | 就绪接口 | `curl -fsS http://127.0.0.1:5000/readiness`（`last_full_refresh_at`、`seconds_since_full_refresh`、`refresh_in_progress`） |
 | **收盘采集**最近收据 | 收盘工件 | `ls -t data/market_close/*_last.json` 后查看对应文件 |
+| 源码中的交易日历是否覆盖 30 天后的年份 | [日历维护](../docs/trading-calendar.md) | `python3.11 -I scripts/check_trading_calendar.py` |
 | 零输出原因 | Feed 源健康面板 | `/ops-feeds` |
 | 评分可用性 | 模型质量接口 | `/score-quality`（需请求头携带 API key；不要把密钥放进 URL） |
-| 保守处理的已记录原因 | 保守处理记录 | 模型质量页 → 保守处理记录，需登录或有效请求头 |
+| 保守处理的已记录原因 | [保守处理记录](../docs/neutral-records.md) | 从主应用后台 `/dashboard` 或 `/dashboard/ops` 打开 `/dashboard/neutral-records`，需登录或有效请求头 |
 
+- 发布状态默认读取脚本所在检出的 `data/releases`。若源码和运行数据分开存放，
+  请追加 `--registry /实际运行目录/data/releases`。缺少发布记录时先核对输出中的目录。
+- 主机重启后，若 systemd 丢失收盘服务的完成时间，`market_timer` 会核对服务退出状态、
+  预期交易日、基准行情和采集收据。全部符合时显示警告。检查失败时仍需排查。
+  用 `ops/verify.sh` 核对主机上安装的日历与当前检出是否一致。
 - **新闻刷新与收盘采集是两套工件，不能互证**：`data/market_close/*_last.json` 只证明收盘任务结果；
   新闻刷新看 `/readiness`。
 - 健康 cron 除镜像 digest 与健康状态外，还会比对归档 manifest 明确声明的只读挂载/配置

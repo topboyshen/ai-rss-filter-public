@@ -24,10 +24,14 @@ npm run build                 # -> dist-mock
 npm run test:e2e              # Playwright 明确预览 dist-mock
 ```
 
-或从仓库根构建不可变前端镜像（构建上下文为仓库根）：
+也可在仓库根目录构建前端镜像。显式传入 Git 版本信息，避免镜像标签和
+`build-info.json` 中的版本显示为 `unknown`。
 
 ```bash
-docker build -f deploy/frontend/Dockerfile -t ai-filter-frontend:gray-example .
+docker build -f deploy/frontend/Dockerfile \
+  --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD)" \
+  -t ai-filter-frontend:isolated .
 ```
 
 `frontend/vite.config.ts` 由 Vite mode 决定数据源：`--mode api` 锁定 API 构建，默认构建为 mock；外部
@@ -76,6 +80,19 @@ docker build -f deploy/frontend/Dockerfile -t ai-filter-frontend:gray-example .
   ETag/304 与短 `Cache-Control` 仅验证接口语义，不代表轮询复用共享缓存。后续若启用共享缓存，需另行实测
   同键并发回源次数、故障不缓存、模块过期与北京时间零点边界。
 
+### 将阅读站挂载到 `/reading/`
+
+上面的 Nginx 样例从根路径提供页面。若外层网关使用 `/reading/`，请同时处理以下三项。
+
+1. 将 `/reading` 重定向至 `/reading/`，转发页面和静态资源时去掉 `/reading` 前缀。
+2. 在返回给浏览器的入口 HTML 的 `<head>` 开头提供 `<base href="/reading/">`，
+   使站内路由和资源路径使用同一前缀。保持磁盘上的原始构建产物和清单不变。
+3. API 请求仍走站点根下的 `/api/v1/`。在浏览器中直接打开 `/reading/events?scope=mapped`
+   和 `/reading/quality`，检查页面、懒加载资源及站内导航链接。
+
+可用 `npm run smoke:release` 在 `frontend/` 中复核两种挂载方式。
+合成网关的路由和断言见[浏览器冒烟测试](../../frontend/scripts/smoke-release-build.mjs)。
+
 ## 事件参数与运行时配置
 
 - 事件接口支持 `scope=all`（默认）和 `scope=mapped`。读取服务会校验 `event_id`、`cursor`、`limit`、
@@ -98,16 +115,12 @@ docker compose -f docker-compose.yml \
   --env-file deploy/frontend/.env.gray.example config --quiet
 ```
 
-隔离实际运行时，用本仓库源码构建本地测试镜像（不要使用 `example.invalid` 引用），并在一次性环境覆盖
-`IMAGE_REF` 与 `FRONTEND_IMAGE_REF`：
+隔离运行时，先按[构建候选包](#构建候选包)生成前端镜像，再从仓库根目录构建后端镜像。
+在一次性环境中用这两个本地镜像替换 `example.invalid` 占位值。
 
 ```bash
-docker build -f deploy/frontend/Dockerfile \
-  --build-arg GIT_COMMIT=$(git rev-parse HEAD) \
-  --build-arg GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD) \
-  -t ai-filter-frontend:isolated .
 docker build --build-arg AI_FILTER_BUILD_VERSION=isolated \
-  --build-arg AI_FILTER_BUILD_GIT_SHA=$(git rev-parse HEAD) \
+  --build-arg AI_FILTER_BUILD_GIT_SHA="$(git rev-parse HEAD)" \
   -t ai-filter-backend:isolated .
 # 之后在一次性环境变量中设置：
 # IMAGE_REF=ai-filter-backend:isolated
