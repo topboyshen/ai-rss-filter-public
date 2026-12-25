@@ -1,14 +1,15 @@
 """Regression coverage for the optional, presentation-only homepage skin."""
 
 from copy import deepcopy
-from pathlib import Path
 import re
 
 import pytest
 import yaml
 
-from scripts.prepare_glance_reading import main, reading_layout
-from test_home_glance_layout import (
+from scripts.legacy_glance.prepare_glance_reading import main, reading_layout
+
+from . import GLANCE
+from .test_home_glance_layout import (
     MOBILE_STYLE_ID,
     _config,
     _custom_config,
@@ -17,7 +18,7 @@ from test_home_glance_layout import (
 
 
 SKIN_STYLE_ID = "ai-filter-reading-skin-v1"
-SKIN_PATH = Path(__file__).resolve().parents[1] / "scripts" / "glance_reading_skin.css"
+SKIN_PATH = GLANCE / "glance_reading_skin.css"
 
 
 def _skin_style_block():

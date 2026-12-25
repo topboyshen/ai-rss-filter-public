@@ -1,10 +1,11 @@
 """Static boundaries for the opt-in site skin; actual layout has visual QA."""
 
-from pathlib import Path
 import re
 
+from . import GLANCE, ROOT
 
-CSS_PATH = Path(__file__).resolve().parents[1] / "scripts" / "glance_institutional_site.css"
+
+CSS_PATH = GLANCE / "glance_institutional_site.css"
 
 
 def _css():
@@ -116,7 +117,7 @@ def test_unknown_and_research_cautions_keep_visible_contrasting_hues():
 def test_feed_rows_reflow_without_clipping_or_reordering_their_content():
     css = _css()
     grid_contract = 'div[style*="grid-template-columns:minmax(150px,1.3fr) 82px 52px 100px 88px"]'
-    renderer = (CSS_PATH.parents[1] / "routes" / "dashboard_routes.py").read_text(encoding="utf-8")
+    renderer = (ROOT / "routes" / "dashboard_routes.py").read_text(encoding="utf-8")
     assert "grid-template-columns:minmax(150px,1.3fr) 82px 52px 100px 88px" in renderer
     feed_rules = [(selector, body) for selector, body in _rules() if grid_contract in selector]
     assert feed_rules

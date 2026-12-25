@@ -1,18 +1,18 @@
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 import yaml
 
-from scripts.prepare_glance_reading import main, reading_layout
+from scripts.legacy_glance.prepare_glance_reading import main, reading_layout
+
+from . import GLANCE
 
 
 MOBILE_STYLE_ID = "ai-filter-reading-mobile-v1"
 
 
 def _mobile_style_block():
-    css = (Path(__file__).resolve().parents[1] / "scripts" /
-           "glance_reading_mobile.css").read_text(encoding="utf-8")
+    css = (GLANCE / "glance_reading_mobile.css").read_text(encoding="utf-8")
     return f'<style id="{MOBILE_STYLE_ID}">\n{css}</style>'
 
 
@@ -233,9 +233,8 @@ def test_invalid_candidate_never_changes_source_or_output(tmp_path, invalid, out
 
 
 def test_mobile_navigation_touch_targets_and_closed_menu_rules():
-    scripts = Path(__file__).resolve().parents[1] / "scripts"
-    mobile = (scripts / "glance_reading_mobile.css").read_text(encoding="utf-8")
-    skin = (scripts / "glance_reading_skin.css").read_text(encoding="utf-8")
+    mobile = (GLANCE / "glance_reading_mobile.css").read_text(encoding="utf-8")
+    skin = (GLANCE / "glance_reading_skin.css").read_text(encoding="utf-8")
     assert (
         ".mobile-navigation:not(:has(.mobile-navigation-page-links-input:checked)) "
         ".mobile-navigation-page-links" in mobile

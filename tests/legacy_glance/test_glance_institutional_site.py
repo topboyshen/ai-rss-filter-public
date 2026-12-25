@@ -2,7 +2,6 @@
 
 from copy import deepcopy
 from html.parser import HTMLParser
-from pathlib import Path
 import subprocess
 import sys
 from urllib.parse import quote
@@ -10,12 +9,14 @@ from urllib.parse import quote
 import pytest
 import yaml
 
-from scripts.glance_institutional import MASTHEAD_CLASS, page_slug
-from scripts.glance_institutional_site import SHELL_CLASS, STYLE_ID, site_layout, site_style_block
-from scripts.prepare_glance_reading import reading_layout
-from scripts.prepare_glance_site import main
-from test_glance_institutional import _conflicting_config as _conflicting_home
-from test_home_glance_layout import _config, _custom_config
+from scripts.legacy_glance.glance_institutional import MASTHEAD_CLASS, page_slug
+from scripts.legacy_glance.glance_institutional_site import SHELL_CLASS, STYLE_ID, site_layout, site_style_block
+from scripts.legacy_glance.prepare_glance_reading import reading_layout
+from scripts.legacy_glance.prepare_glance_site import main
+
+from . import GLANCE
+from .test_glance_institutional import _conflicting_config as _conflicting_home
+from .test_home_glance_layout import _config, _custom_config
 
 
 class _HTML(HTMLParser):
@@ -226,7 +227,7 @@ def test_site_cli_private_exclusive_candidate_and_legacy_generator_refuses_site(
     config = _installed_home()
     source.write_text(yaml.safe_dump(config), encoding="utf-8")
     source_bytes = source.read_bytes()
-    script = Path(__file__).resolve().parents[1] / "scripts" / "prepare_glance_site.py"
+    script = GLANCE / "prepare_glance_site.py"
     result = subprocess.run([sys.executable, str(script), str(source), str(output)],
                             check=True, capture_output=True, text=True)
 

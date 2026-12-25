@@ -2,6 +2,8 @@
 
 # Glance 新闻首页阅读布局
 
+当前阅读站使用 [Vue 前端](../frontend/README.md)。旧版的[离线生成器和样式](../scripts/legacy_glance/)与[布局回归](../tests/legacy_glance/)集中存放。历史配置的复现方法见下文。
+
 ## 改动与边界
 
 首页采用“新闻主列 + 紧凑简报侧栏”；移动端两列连续排列，新闻之后依次是简报、市场与入口，不依赖底部切列按钮。指数位于次级折叠区；雷达、模型质量使用既有独立页面；原首页服务监控移至既有运维页。
@@ -18,7 +20,7 @@
 使用已有 Glance 配置的本地副本，指定一个尚不存在的输出文件：
 
 ```sh
-python scripts/prepare_glance_reading.py <本地配置副本.yml> <新的候选配置.yml>
+python scripts/legacy_glance/prepare_glance_reading.py <本地配置副本.yml> <新的候选配置.yml>
 ```
 
 该命令只生成候选文件，不连接服务器、不覆盖输入、不重启服务。配置可能含主机地址或密钥：输入与候选都应留在私有目录，不提交 Git、不贴入 PR。
@@ -41,7 +43,7 @@ python scripts/prepare_glance_reading.py <本地配置副本.yml> <新的候选�
 ### 可选的首页阅读样式（只生成候选）
 
 ```sh
-python scripts/prepare_glance_reading.py <本地配置副本.yml> <新的候选配置.yml> --reading-skin
+python scripts/legacy_glance/prepare_glance_reading.py <本地配置副本.yml> <新的候选配置.yml> --reading-skin
 ```
 
 `--reading-skin` 将 `glance_reading_skin.css` 作为版本化 `ai-filter-reading-skin-v1` 样式加入候选。默认命令仍只做原有布局；已经加入的阅读样式在重复生成时保留且不叠加。样式内容或标记冲突会停止，不覆盖用户修改。生成器、手机 CSS 与阅读样式 CSS 应来自同一提交。
@@ -57,7 +59,7 @@ python scripts/prepare_glance_reading.py <本地配置副本.yml> <新的候选�
 ### 可选的机构式新闻与研究首页（只生成候选）
 
 ```sh
-python scripts/prepare_glance_reading.py <本地配置副本.yml> <新的候选配置.yml> --institutional-style
+python scripts/legacy_glance/prepare_glance_reading.py <本地配置副本.yml> <新的候选配置.yml> --institutional-style
 ```
 
 `--institutional-style` 为独立选择，不能与 `--reading-skin` 同时使用。未选择它时仍执行原有布局；当前版本生成的机构式候选在默认命令或重复选择该参数时保持不变。这个步骤仅生成本地配置，未安装、未发布、未重启或重载服务。
@@ -74,7 +76,7 @@ python scripts/prepare_glance_reading.py <本地配置副本.yml> <新的候选�
 ### 四个 Glance 主板块的统一外观（只生成候选）
 
 ```sh
-python scripts/prepare_glance_site.py <本地配置副本.yml> <新的候选配置.yml>
+python scripts/legacy_glance/prepare_glance_site.py <本地配置副本.yml> <新的候选配置.yml>
 ```
 
 新命令明确选择四页公共外观：新闻首页、`events`、`quality`、`ops` 共用字标、导航、字体、颜色及基础卡片样式。页面名称、路径及导航顺序沿用配置，每页只选中自己的导航项；其他额外页面不添加外壳。首页的重点新闻、分栏与侧栏布局仍限定在首页，不把整份首页 CSS 全局放开。
