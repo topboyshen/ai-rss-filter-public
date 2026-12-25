@@ -3,8 +3,6 @@
 from utils.environment import bounded_env_int
 
 bind = "0.0.0.0:5000"
-# The API serves only bounded HTTP requests. The Glance widget is a short-lived
-# SQLite-backed response rather than a streaming connection.
 workers = bounded_env_int("WEB_CONCURRENCY", 1, 1, 4)
 worker_class = "gthread"
 # Rate limits and lightweight caches are process-local, so production keeps a

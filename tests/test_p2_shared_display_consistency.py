@@ -2,6 +2,7 @@
 
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from flask import Flask
@@ -10,8 +11,10 @@ import db.database as database
 import routes.event_radar_routes as radar
 import sse_engine
 from db.event_core import resolve_or_create_event, upsert_event_evidence
+from news_projection_support import project_news
 from routes.browser_auth import DashboardAuth
-from services import dashboard_snapshots
+from routes.home_routes import home_bp
+from services import dashboard_snapshots, home_snapshots
 
 NOW = 1795838400
 FEEDS = ["https://feeds.example.test/a", "https://feeds.example.test/b"]
@@ -88,7 +91,7 @@ def test_realtime_snapshot_web_and_radar_share_one_fixture(
         raise AssertionError("The synthetic fixture must stay offline")
 
     monkeypatch.setattr(socket.socket, "connect", reject_network)
-    monkeypatch.setattr(sse_engine.time, "time", lambda: NOW)
+    monkeypatch.setattr(sse_engine, "time", SimpleNamespace(time=lambda: NOW))
     monkeypatch.setattr(
         sse_engine,
         "load_config",
@@ -132,9 +135,7 @@ def test_realtime_snapshot_web_and_radar_share_one_fixture(
         __name__, template_folder=str(Path(__file__).resolve().parents[1] / "templates")
     )
     app.config["TESTING"] = True
-    from routes.dashboard_routes import glance_sse_widget
-
-    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
+    app.register_blueprint(home_bp)
     app.register_blueprint(radar.event_radar_bp)
     client = app.test_client()
 
@@ -144,40 +145,26 @@ def test_realtime_snapshot_web_and_radar_share_one_fixture(
     monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:test-p2")
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
 
-    live = client.get("/glance-sse")
-    assert live.status_code == 200
-    assert "X-Card-Snapshot-State" not in live.headers
-    built = dashboard_snapshots._build_one_dashboard_snapshot(
-        "realtime", snapshot_dir=snapshot_dir
-    )
-    persisted = dashboard_snapshots.read_dashboard_snapshot(
-        "realtime", snapshot_dir=snapshot_dir
-    )
-    assert persisted is not None
-    assert persisted["html"] == built["html"]
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
+    live = project_news(sse_engine.build_news_source())
+    dashboard_snapshots._build_one_dashboard_snapshot("realtime", snapshot_dir=snapshot_dir)
+    stored = home_snapshots.read_home_module_snapshot("news", snapshot_dir=snapshot_dir)
+    assert stored is not None
+    assert not (snapshot_dir / "realtime.json").exists()
 
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
-    web = client.get("/glance-sse")
+    web = client.get("/api/v1/home")
     assert web.status_code == 200
-    assert web.headers["X-Card-Snapshot-State"] == "ready"
-    shown_copies = []
-    for html in (
-        live.get_data(as_text=True),
-        persisted["html"],
-        web.get_data(as_text=True),
-    ):
-        assert html.count("<article") == 3
-        selected = [
-            key
-            for key, link, title, _ in copies
-            if f'href="{link}"' in html and title in html
-        ]
-        assert len(selected) == 1
-        shown_copies.append(selected[0])
-        for _, link, title, _ in conflicts:
-            assert f'href="{link}"' in html
-            assert title in html
-    assert len(set(shown_copies)) == 1
+    news = web.get_json()["modules"]["news"]
+    assert news["state"] == "ready"
+    assert news == stored["module_payload"]
+    assert news["data"] == live
+    items = news["data"]["items"]
+    assert len(items) == news["data"]["fresh_count"] == 3
+    shown = {(item["url"], item["title"]) for item in items}
+    assert sum((link, title) in shown for _, link, title, _ in copies) == 1
+    for _, link, title, _ in conflicts:
+        assert (link, title) in shown
 
     for event_id, link, _, summary in copies + conflicts:
         response = client.get(

@@ -184,7 +184,7 @@ def _clock_label(timestamp: int | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
     return datetime.fromtimestamp(int(timestamp), REPORT_TZ).strftime(fmt)
 
 
-# Shared with stream/card/glance display folding. Numbers keep sign/decimals/
+# Shared with stream/card display folding. Numbers keep sign/decimals/
 # units ("1.5%" != "15%"); other punctuation is ignored for identity only.
 _KEY_TOKEN_RE = display_title_fold.KEY_TOKEN_RE
 _SIGN_TRANSLATION = display_title_fold.SIGN_TRANSLATION

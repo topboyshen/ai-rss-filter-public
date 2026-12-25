@@ -159,7 +159,7 @@ def run_business(*, activation=None) -> int:
                 raise RuntimeError("activated worker stopped before confirmed opening")
             activation.pulse()
 
-    # Bootstrap the fixed Glance cards in the single maintenance lane.  The
+    # Bootstrap dashboard and home publication in the single maintenance lane.  The
     # durable task survives a worker restart, coalesces with refresh-triggered
     # publication, and never makes the Web process compute on a public GET.
     try:

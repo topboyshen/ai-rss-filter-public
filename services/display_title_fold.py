@@ -194,25 +194,6 @@ def fold_event_stream_items(
     )
 
 
-def fold_briefing_rows(
-    rows: list[tuple], *, limit: int | None = None, title_index: int = 2
-) -> list[tuple]:
-    """Phase-1 fold for briefing/glance row tuples.
-
-    Prefer ``raw_title`` (index 2) when present, else ``title`` (index 1).
-    """
-
-    def title_of(row: tuple) -> object:
-        raw = row[title_index] if len(row) > title_index else ""
-        title = row[1] if len(row) > 1 else ""
-        return raw or title
-
-    # Tuples are immutable; count_attr is skipped.
-    return fold_by_normalized_headline(
-        rows, title_of=title_of, limit=limit, count_attr=None
-    )
-
-
 def fold_possible_same_report_entries(
     entries: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
@@ -300,7 +281,6 @@ def fold_possible_same_report_entries(
 __all__ = [
     "KEY_TOKEN_RE",
     "SIGN_TRANSLATION",
-    "fold_briefing_rows",
     "fold_by_normalized_headline",
     "fold_event_stream_items",
     "fold_possible_same_report_entries",

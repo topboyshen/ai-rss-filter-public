@@ -10,7 +10,7 @@
 |---|---|
 | 阶段验收 | [最终状态](FINAL_STATUS.txt) · [完成摘要](COMPLETION_SUMMARY.txt) · [阶段报告](FINAL_REPORT.md) |
 | 优化与重构 | [优化摘要](OPTIMIZATION_SUMMARY.txt) · [改进记录](IMPROVEMENTS.md) · [重构计划](REFACTOR_PLAN.md) |
-| 旧部署与页面 | [早期部署记录](DEPLOYMENT.md) · [已退役的 Glance](../../ops/GLANCE-READING.md) · [历史巡检](../../ops/VPS巡检总结-20260823.md) |
+| 旧部署与巡检 | [早期部署记录](DEPLOYMENT.md) · [历史巡检](../../ops/VPS巡检总结-20260823.md) |
 | 研究原型 | [历史实验索引](legacy-experiments/README.md) |
 
 [返回当前文档索引](../index.md)

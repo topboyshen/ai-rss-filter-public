@@ -43,7 +43,7 @@ users). It does not export raw diagnostic details, secrets or host paths.
 does not change the checker's existing alert or exit decisions. The protected
 `/dashboard/ops` page reads the snapshot without executing checks; missing,
 malformed, version-mismatched, stale-over-90-minute or wrong-release data is
-shown as unknown. Glance has been retired; no Glance check or prewarm unit remains.
+shown as unknown.
 
 The authenticated dashboard reads this file without running checks. Missing,
 invalid, older-than-90-minute or different-release snapshots display as unknown.

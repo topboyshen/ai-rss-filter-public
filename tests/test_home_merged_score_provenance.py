@@ -7,6 +7,7 @@ import time
 import pytest
 
 import sse_engine
+from news_projection_support import project_news
 from db.event_core import init_event_core_schema, merge_events, resolve_or_create_event
 
 
@@ -69,12 +70,11 @@ def _fixture_database(tmp_path, monkeypatch, *, merged, rescore=False, source_ve
     return path
 
 
-@pytest.mark.parametrize("reading", [False, True])
 @pytest.mark.parametrize("rescore, source_version", [
     (False, HISTORICAL), (True, HISTORICAL), (False, CURRENT), (False, ""),
 ])
 def test_merged_priority_does_not_borrow_root_contract(
-    tmp_path, monkeypatch, reading, rescore, source_version,
+    tmp_path, monkeypatch, rescore, source_version,
 ):
     path = _fixture_database(tmp_path, monkeypatch, merged=True, rescore=rescore,
                              source_version=source_version)
@@ -91,14 +91,14 @@ def test_merged_priority_does_not_borrow_root_contract(
     assert entry["_score_sources"]["direction"]["version"] == CURRENT
     assert entry["_score_sources"]["logic"]["version"] == CURRENT
     assert entry["_score_contract_state"] == "unknown"
-    html = sse_engine._render_cards(entries, reading=reading)
-    assert "评分契约未记录，当前有效性未知" in html
-    assert "评分来源：当前评分契约" not in html
+    monkeypatch.setattr(sse_engine, "load_config", lambda: cfg)
+    [item] = project_news(sse_engine.build_news_source(min_score=8))["items"]
+    assert item["importance_score"] == 9.0
+    assert item["uncertainty"] == "评分来源：评分契约未记录，当前有效性未知"
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
-@pytest.mark.parametrize("reading", [False, True])
-def test_unmerged_current_priority_remains_current(tmp_path, monkeypatch, reading):
+def test_unmerged_current_priority_remains_current(tmp_path, monkeypatch):
     path = _fixture_database(tmp_path, monkeypatch, merged=False)
     before = hashlib.sha256(path.read_bytes()).hexdigest()
     cfg = {"scoring_strategy_version": CURRENT, "threshold": {"pass": 7},
@@ -106,5 +106,8 @@ def test_unmerged_current_priority_remains_current(tmp_path, monkeypatch, readin
     entries = sse_engine._load_from_db(cfg=cfg, min_score=7.0, strict=True)
     assert len(entries) == 1 and entries[0]["score"] == 7.0
     assert entries[0]["_score_contract_state"] == "current"
-    assert "评分来源：当前评分契约" in sse_engine._render_cards(entries, reading=reading)
+    monkeypatch.setattr(sse_engine, "load_config", lambda: cfg)
+    [item] = project_news(sse_engine.build_news_source(min_score=7))["items"]
+    assert item["importance_score"] == 7.0
+    assert item["uncertainty"] == "评分来源：当前评分契约"
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before

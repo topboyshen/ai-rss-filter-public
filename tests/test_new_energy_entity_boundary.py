@@ -9,8 +9,6 @@ from core.asset_mapping import (
 from db import database
 from db.event_core import resolve_or_create_event, upsert_security
 from services.news_mentions import attach_title_mentions
-import sse_engine
-from test_home_news_reading import _entry
 
 
 NUMBER_TITLES = (
@@ -116,15 +114,18 @@ def test_card_lookup_and_persistent_event_writer_share_the_boundary(
         assert [row[0] for row in rows] == expected
 
 
-@pytest.mark.parametrize("reading", [False, True])
 @pytest.mark.parametrize("title,matched", (
     (INDUSTRY_TITLES[0], False),
     (ISSUER_TITLES[5], True),
 ))
-def test_real_lookup_result_reaches_both_card_layouts(new_energy_master, reading, title, matched):
-    html = sse_engine._render_cards(attach_title_mentions([_entry(title)]), reading=reading)
-    assert title in html
-    assert ("标题提及：国新能源（600617·SSE）" in html) is matched
+def test_news_entries_keep_real_lookup_result(new_energy_master, title, matched):
+    entry, = attach_title_mentions([{"raw_title": title}])
+    result = entry["_title_equity_mentions"]
+    assert result["raw_title"] == title
+    assert result["status"] == "ok"
+    assert [item["security_id"] for item in result["mentions"]] == (
+        ["SSE:600617"] if matched else []
+    )
 
 
 def test_rejected_country_occurrence_does_not_hide_another_company(new_energy_master):

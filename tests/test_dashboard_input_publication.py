@@ -2,15 +2,15 @@
 import importlib
 import os
 import time
-from html import escape
 from types import SimpleNamespace
 
 from flask import Flask
 import pytest
 
-from services import webhook_tasks
 from db import database
+from routes.home_routes import home_bp
 from services import dashboard_snapshot_updates as updates
+from services import home_snapshots, webhook_tasks
 
 
 @pytest.fixture
@@ -355,52 +355,65 @@ def test_partial_batch_committed_first_entry_still_queues_publication(publicatio
     assert _pending_task(webhook)["realtime_input_revision"] == 1
 
 
-def test_real_cache_to_three_card_files_to_read_only_web(publication, monkeypatch):
-    import routes.dashboard_routes as dashboard
+def _published_news():
+    stored = home_snapshots.read_home_module_snapshot("news")
+    assert stored is not None
+    return stored["module_payload"]
+
+
+def _web_news(monkeypatch):
+    monkeypatch.setenv("AI_FILTER_ROLE", "web")
+    web = Flask("read-only-publication")
+    web.register_blueprint(home_bp)
+    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))
+    monkeypatch.setattr(database, "get_connection", lambda: pytest.fail("Web DB write"))
+    response = web.test_client().get("/api/v1/home")
+    assert response.status_code == 200
+    news = response.get_json()["modules"]["news"]
+    assert news["state"] == "ready"
+    assert news["generated_at"]
+    return news
+
+
+def test_real_cache_to_snapshots_to_read_only_web(publication, monkeypatch, tmp_path):
     import services.dashboard_snapshots as snapshots
-    import sse_engine
 
     webhook, _clock = publication
     _cache()
-
-    def render_cache():
-        with database.get_read_only_connection() as conn:
-            titles = conn.execute("SELECT raw_title FROM news_cache").fetchall()
-        cards_html = "<article>" + "".join(escape(row[0]) for row in titles) + "</article>"
-        return sse_engine._render_realtime_widget(
-            cards_html, [{"source": "测试来源"} for _row in titles], len(titles), 0, None,
-        )
-
-    _install_reading_renderers(monkeypatch, render_cache)
+    _install_reading_renderers(monkeypatch)
     assert webhook._execute_spooled_task({
         "task_type": "dashboard_realtime_refresh", "snapshot_version": 1,
     }) is True
     assert updates.realtime_revision_status()["published"] == 1
     assert snapshots.read_dashboard_snapshot("model_quality") is None
-    for card in updates.REALTIME_CARDS:
+    for card in ("briefing", "event_radar"):
         assert "浦发银行发布第1份年度报告" in snapshots.read_dashboard_snapshot(card)["html"]
-    stored_html = snapshots.read_dashboard_snapshot("realtime")["html"]
-    assert 'dashboard-snapshot-time' not in stored_html
+    assert not (tmp_path / "snapshots" / "realtime.json").exists()
+    news = _published_news()
+    [item] = news["data"]["items"]
+    assert item["title"] == "浦发银行发布第1份年度报告"
+    assert item["url"] == "https://example.test/1"
+    assert _web_news(monkeypatch) == news
 
-    monkeypatch.setenv("AI_FILTER_ROLE", "web")
-    web = Flask("read-only-publication")
-    web.add_url_rule("/glance-sse", "glance", lambda: dashboard._dashboard_snapshot_response(
-        "realtime", title="Priority Intelligence", cache_seconds=30,
-    ))
-    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web must not query DB"))
-    monkeypatch.setattr(database, "get_connection", lambda: pytest.fail("Web must not write DB"))
-    response = web.test_client().get("/glance-sse")
-    assert response.status_code == 200
-    assert response.headers["X-Card-Snapshot-State"] == "ready"
-    assert response.headers["X-Card-Snapshot-Generated-At"]
-    assert "浦发银行发布第1份年度报告" in response.get_data(as_text=True)
-    assert "页面数据快照：" in response.get_data(as_text=True)
-    assert "北京时间；非新闻发布时间" in response.get_data(as_text=True)
-    from test_snapshot_time_layout import _without_clock, _root_signature
 
-    rendered = response.get_data(as_text=True)
-    assert _without_clock(rendered) == stored_html
-    assert _root_signature(rendered) == _root_signature(stored_html)
+def test_disabled_news_projection_acknowledges_inputs_without_selecting_news(
+    publication, monkeypatch, tmp_path,
+):
+    from services import briefing, event_home_digest
+    import sse_engine
+
+    webhook, _clock = publication
+    _cache()
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "0")
+    monkeypatch.setattr(sse_engine, "build_news_source", lambda: pytest.fail("unexpected news read"))
+    monkeypatch.setattr(briefing, "render_default_briefing_card", lambda: "<div>briefing</div>")
+    monkeypatch.setattr(event_home_digest, "render_home_event_card", lambda: ("<div>events</div>", "complete"))
+    assert webhook._execute_spooled_task({
+        "task_type": "dashboard_realtime_refresh", "snapshot_version": 1,
+    })
+    assert updates.realtime_revision_status()["published"] == 1
+    for name in ("home_news.v1.json", "realtime.json"):
+        assert not (tmp_path / "snapshots" / name).exists()
 
 
 def _collection_attempt(status="success"):
@@ -412,19 +425,32 @@ def _collection_attempt(status="success"):
             "failures": [] if not failed else [{"source": "异常发布方"}]}
 
 
-def _install_reading_renderers(monkeypatch, render):
-    from services import briefing, event_home_digest
+def _install_reading_renderers(monkeypatch):
+    """Keep the news selector and publisher real. Isolate the two sibling cards."""
+    from services import briefing, event_home_digest, market_quotes
     import sse_engine
 
-    monkeypatch.setattr(briefing, "render_default_briefing_card", render)
-    monkeypatch.setattr(sse_engine, "render_realtime_card", lambda *, strict: render())
-    monkeypatch.setattr(event_home_digest, "render_home_event_card", lambda: (render(), "complete"))
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
+    monkeypatch.setattr(sse_engine, "load_config", lambda: {
+        "scoring_strategy_version": "test-contract", "threshold": {"pass": 7},
+        "feeds": [{"name": "测试来源", "url": "https://example.test/rss"}],
+    })
 
+    def render_cache():
+        with database.get_read_only_connection() as conn:
+            titles = conn.execute("SELECT raw_title FROM news_cache").fetchall()
+        return "<article>" + "".join(row[0] for row in titles) + "</article>"
 
-def _coverage_publication_html():
-    import sse_engine
-
-    return sse_engine._render_realtime_widget("<article>新闻保持可读</article>", [], 0, 0, None)
+    monkeypatch.setattr(market_quotes, "latest_public_market_quotes", lambda: None)
+    monkeypatch.setattr(briefing, "render_default_briefing_card_with_home", lambda: (
+        render_cache(), {"result": {"themes": []}, "period_hours": 24},
+    ))
+    monkeypatch.setattr(event_home_digest, "render_home_event_card_with_home", lambda: (
+        render_cache(), "complete", {
+            "date": "2026-12-21", "week": "2026-12-21", "cutoff": int(time.time()),
+            "data_state": "ok", "highlights": [], "corrections": [],
+        },
+    ))
 
 
 def test_identical_collection_payload_does_not_republish_but_new_attempt_does(publication):
@@ -456,17 +482,14 @@ def test_collection_metadata_and_obligation_roll_back_together(publication, monk
 
 
 def test_all_failed_without_news_reaches_existing_worker_queue_and_file_only_web(publication, monkeypatch):
-    import routes.dashboard_routes as dashboard
-    import services.dashboard_snapshots as snapshots
     import worker_main
 
     webhook, clock = publication
-    _install_reading_renderers(monkeypatch, _coverage_publication_html)
+    _install_reading_renderers(monkeypatch)
     success = _collection_attempt()
     database.record_refresh_attempt(success, successful_at=success["finished_at"])
     assert webhook._execute_spooled_task({"task_type": "dashboard_realtime_refresh", "snapshot_version": 1})
-    complete_html = snapshots.read_dashboard_snapshot("realtime")["html"]
-    assert 'data-state="complete"' in complete_html and "20/20" in complete_html
+    assert _published_news()["ingestion_state"] == "complete"
     database.record_refresh_attempt(_collection_attempt("failed"))
     assert updates.realtime_revision_status()["input"] == 2
     assert updates.realtime_revision_status()["published"] == 1
@@ -479,58 +502,56 @@ def test_all_failed_without_news_reaches_existing_worker_queue_and_file_only_web
     assert not worker_main._dashboard_retry_thread.is_alive()
     assert webhook._execute_spooled_task(_pending_task(webhook))
     assert updates.realtime_revision_status()["published"] == 2
-    artifact = snapshots.read_dashboard_snapshot("realtime")["html"]
-    assert 'data-state="incomplete"' in artifact and "0/20" in artifact and "20/20" not in artifact
-    monkeypatch.setenv("AI_FILTER_ROLE", "web")
-    web = Flask("coverage-file-only")
-    web.add_url_rule("/glance-sse", "glance", lambda: dashboard._dashboard_snapshot_response(
-        "realtime", title="News", cache_seconds=30,
-    ))
-    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))
-    monkeypatch.setattr(database, "get_connection", lambda: pytest.fail("Web DB write"))
-    response = web.test_client().get("/glance-sse")
-    assert response.status_code == 200 and response.headers["X-Card-Snapshot-State"] == "ready"
-    assert response.headers["X-Card-Ingestion-State"] == "incomplete"
-    assert "0/20" in response.get_data(as_text=True)
-    assert "新闻保持可读" in response.get_data(as_text=True)
+    news = _published_news()
+    assert news["ingestion_state"] == "incomplete"
+    assert news["data"] == {"items": [], "fresh_count": 0, "fallback_count": 0}
+    assert _web_news(monkeypatch) == news
 
 
 def test_failed_coverage_publication_keeps_latest_attempt_pending(publication, monkeypatch):
-    import services.dashboard_snapshots as snapshots
-
     webhook, _clock = publication
+    _install_reading_renderers(monkeypatch)
     database.record_refresh_attempt(_collection_attempt("failed"))
-    monkeypatch.setattr(snapshots, "build_realtime_dashboard_snapshots", lambda: {
-        "ok": [], "failed": ["realtime"], "deferred": [],
-    })
-    assert not webhook._execute_spooled_task({"task_type": "dashboard_realtime_refresh", "snapshot_version": 1})
+    publish = home_snapshots.write_home_module_snapshot
+
+    def fail_news(module, *args, **kwargs):
+        if module == "news":
+            raise OSError("news publication interrupted")
+        return publish(module, *args, **kwargs)
+
+    task = {"task_type": "dashboard_realtime_refresh", "snapshot_version": 1}
+    with monkeypatch.context() as patch:
+        patch.setattr(home_snapshots, "write_home_module_snapshot", fail_news)
+        assert not webhook._execute_spooled_task(task)
     assert updates.realtime_revision_status() == {"input": 1, "published": 0, "published_at": 0}
+    assert home_snapshots.read_home_module_snapshot("news") is None
+    assert webhook._execute_spooled_task(task)
+    assert updates.realtime_revision_status()["published"] == 1
+    assert _published_news()["ingestion_state"] == "incomplete"
 
 
 def test_new_partial_during_publication_is_not_acknowledged_as_old_complete(publication, monkeypatch):
-    import services.dashboard_snapshots as snapshots
-
     webhook, _clock = publication
-    _install_reading_renderers(monkeypatch, _coverage_publication_html)
-    render = snapshots._render_card
+    _install_reading_renderers(monkeypatch)
     database.record_refresh_attempt(_collection_attempt())
-    changed = []
+    publish = home_snapshots.write_home_module_snapshot
 
-    def partial_after_realtime(card):
-        if card == "event_radar" and not changed:
-            result = {**_collection_attempt("failed"), "status": "partial",
-                      "succeeded_sources": 19, "failed_sources": 1}
-            database.record_refresh_attempt(result)
-            changed.append(True)
-        return render(card)
+    def partial_after_news(module, *args, **kwargs):
+        artifact = publish(module, *args, **kwargs)
+        if module == "news":
+            database.record_refresh_attempt({
+                **_collection_attempt("failed"), "status": "partial",
+                "succeeded_sources": 19, "failed_sources": 1,
+            })
+        return artifact
 
-    monkeypatch.setattr(snapshots, "_render_card", partial_after_realtime)
     task = {"task_type": "dashboard_realtime_refresh", "snapshot_version": 1}
-    assert webhook._execute_spooled_task(task)
+    with monkeypatch.context() as patch:
+        patch.setattr(home_snapshots, "write_home_module_snapshot", partial_after_news)
+        assert webhook._execute_spooled_task(task)
     assert updates.realtime_revision_status()["input"] == 2
     assert updates.realtime_revision_status()["published"] == 1
-    assert 'data-state="complete"' in snapshots.read_dashboard_snapshot("realtime")["html"]
+    assert _published_news()["ingestion_state"] == "complete"
     assert webhook._execute_spooled_task(task)
     assert updates.realtime_revision_status()["published"] == 2
-    artifact = snapshots.read_dashboard_snapshot("realtime")["html"]
-    assert 'data-state="incomplete"' in artifact and "19/20" in artifact and "20/20" not in artifact
+    assert _published_news()["ingestion_state"] == "incomplete"

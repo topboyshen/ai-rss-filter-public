@@ -218,7 +218,7 @@ def _news_fixture():
     return entries, cfg
 
 
-def test_news_dual_output_matches_html_order_and_counts(projection_env, monkeypatch):
+def test_news_publishes_only_json_with_order_and_counts(projection_env, monkeypatch):
     directory, database = projection_env
     import sse_engine
 
@@ -253,27 +253,22 @@ def test_news_dual_output_matches_html_order_and_counts(projection_env, monkeypa
     envelope = snapshots._build_one_dashboard_snapshot(
         "realtime", snapshot_dir=directory, db_path=database,
     )
-    html_snapshot = snapshots.read_dashboard_snapshot(
-        "realtime", snapshot_dir=directory, db_path=database,
-        expected_release_version=VERSION,
-    )
-    html = html_snapshot["html"]
-    assert html == envelope["html"]
+    assert not (directory / "realtime.json").exists()
+    assert "html" not in envelope and "html_sha256" not in envelope
+    assert load_calls[0]["strict"] is True
     assert len(load_calls) == 1 and len(coverage_calls) == 1
     read = _read(directory, "news")
     payload, artifact = read["module_payload"], read["artifact"]
     assert payload["ingestion_state"] == "incomplete"
     assert payload["generated_at"] == envelope["generated_at"]
-    assert artifact["snapshot_html_sha256"] == envelope["html_sha256"]
+    assert "snapshot_html_sha256" not in artifact
+    assert artifact["content_sha256"] == home_projection.home_payload_sha256(payload)
     data = payload["data"]
     assert data["fresh_count"] == 3 and data["fallback_count"] == 1
     assert len(data["items"]) == 4
-    rendered = [
-        (url, unescape(title)) for url, title in re.findall(
-            r'<h3[^>]*><a href="([^"]+)"[^>]*>([^<]+)</a></h3>', html
-        )
+    assert [(item["url"], item["title"]) for item in data["items"]] == [
+        (row["link"], row["title"]) for row in entries
     ]
-    assert [(item["url"], item["title"]) for item in data["items"]] == rendered
     assert [item["section"] for item in data["items"]] == [
         "fresh_strong", "fresh_strong", "fresh_observe", "fallback_observe",
     ]
@@ -293,7 +288,6 @@ def test_news_dual_output_matches_html_order_and_counts(projection_env, monkeypa
     assert data["items"][0]["direction"] == "看多"
     assert data["items"][0]["reason"] == "强信号 · 统一强信号 ≥8.5"
     assert "评分来源：" in data["items"][0]["uncertainty"]
-    assert "测试来源" in html and "看多" in html
 
 
 def _briefing_context():
@@ -516,7 +510,8 @@ def test_projection_switch_defaults_off_and_drills_off_on_off(projection_env, mo
         "ok": ["briefing", "realtime", "event_radar"],
         "failed": [], "deferred": [], "errors": {},
     }
-    assert project_calls == [] and rendered_calls == ["briefing", "realtime", "event_radar"]
+    assert project_calls == [] and rendered_calls == ["briefing", "event_radar"]
+    assert not (directory / "realtime.json").exists()
     assert not list(directory.glob("home_*.json"))
 
     monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
@@ -920,24 +915,8 @@ def test_artifact_reader_rejects_private_and_signed_links(projection_env):
         ) is None
 
 
-def test_legacy_and_dual_renderers_produce_identical_html(monkeypatch, database):
-    import sse_engine
+def test_briefing_and_event_projections_leave_html_unchanged(monkeypatch, database):
     from services import briefing
-
-    entries, cfg = _news_fixture()
-    monkeypatch.setattr(sse_engine.time, "time", lambda: NOW_NEWS)
-    monkeypatch.setattr(sse_engine, "load_config", lambda: cfg)
-    monkeypatch.setattr(
-        sse_engine, "_load_from_db", lambda **kwargs: copy.deepcopy(entries)
-    )
-    monkeypatch.setattr(
-        "services.news_mentions.attach_title_mentions", lambda items: list(items)
-    )
-    monkeypatch.setattr("db.event_queries.get_event_references", lambda ids: {})
-    old_news = sse_engine.render_realtime_card(strict=True)
-    new_news, news_source = sse_engine.render_realtime_card_with_home()
-    assert new_news == old_news
-    assert news_source["fresh_count"] == 3 and news_source["fallback_count"] == 1
 
     result = _briefing_result()
     monkeypatch.setattr(briefing, "default_hours", lambda: 24)
@@ -1001,7 +980,7 @@ def test_event_projection_rejects_unsafe_source_without_leaking_value():
     assert "127.0.0.1" not in str(raised.value)
 
 
-def test_realtime_build_records_unconfirmed_new_file_without_failing_card(
+def test_unconfirmed_publication_retries_json_only_news(
     projection_env, monkeypatch
 ):
     directory, database = projection_env
@@ -1033,12 +1012,12 @@ def test_realtime_build_records_unconfirmed_new_file_without_failing_card(
     result = snapshots.build_realtime_dashboard_snapshots(
         snapshot_dir=directory, db_path=database,
     )
-    assert result["ok"] == ["briefing", "realtime", "event_radar"]
-    assert result["failed"] == [] and result["deferred"] == []
+    assert result["ok"] == ["briefing", "event_radar"]
+    assert result["failed"] == ["realtime"] and result["deferred"] == []
     summary = result["home_projection"]
     assert summary["failed"] == ["briefing", "event_changes", "news"]
     assert set(summary["artifact_state"].values()) == {"new_visible_unconfirmed"}
-    for card in ("briefing", "realtime", "event_radar"):
+    for card in ("briefing", "event_radar"):
         assert snapshots.read_dashboard_snapshot(
             card, snapshot_dir=directory, db_path=database,
             expected_release_version=VERSION,
@@ -1072,7 +1051,6 @@ def test_projection_rejects_unencoded_whitespace_in_every_public_url(module):
 def test_invalid_whitespace_url_preserves_previous_and_only_degrades_its_module(
     projection_env, monkeypatch, card, module,
 ):
-    import sse_engine
     from home_contract_fixture import (
         INVALID_URL, NOW, projection_sources,
     )
@@ -1092,15 +1070,22 @@ def test_invalid_whitespace_url_preserves_previous_and_only_degrades_its_module(
     )
     monkeypatch.setattr(snapshots, "_render_card", lambda _card: rendered)
     monkeypatch.setattr(snapshots, "_utc_now", lambda: "2026-12-19T10:00:10+08:00")
-    monkeypatch.setattr(
-        sse_engine, "prepend_realtime_ingestion_coverage",
-        lambda html: (html, "complete"),
-    )
+    monkeypatch.setattr("services.ingestion_status.read_refresh_coverage", lambda: ("complete", ""))
+
+    def publish(report):
+        def build():
+            return snapshots._build_one_dashboard_snapshot(
+                card, snapshot_dir=directory, db_path=database, projection_report=report,
+            )
+
+        if module == "news":
+            with pytest.raises(snapshots.DashboardSnapshotBuildError, match="news publication failed"):
+                build()
+        else:
+            assert build()["html"]
+
     report = {}
-    snapshot = snapshots._build_one_dashboard_snapshot(
-        card, snapshot_dir=directory, db_path=database, projection_report=report,
-    )
-    assert snapshot["html"]
+    publish(report)
     assert report["status"] == "failed"
     assert report["artifact_state"] == "previous_preserved"
     assert target.read_bytes() == before
@@ -1109,9 +1094,7 @@ def test_invalid_whitespace_url_preserves_previous_and_only_degrades_its_module(
 
     target.unlink()
     second_report = {}
-    snapshots._build_one_dashboard_snapshot(
-        card, snapshot_dir=directory, db_path=database, projection_report=second_report,
-    )
+    publish(second_report)
     assert second_report["status"] == "failed"
     assert not target.exists()
     response = home_snapshots.build_home_response(
@@ -1125,3 +1108,20 @@ def test_invalid_whitespace_url_preserves_previous_and_only_degrades_its_module(
     for other in ("news", "briefing", "event_changes"):
         if other != module:
             assert body["modules"][other]["state"] == "ready"
+
+@pytest.mark.parametrize("module", ["briefing", "event_changes", "news"])
+def test_only_news_allows_an_absent_html_digest(projection_env, module):
+    directory, _ = projection_env
+    _write_valid(directory, module)
+    path = directory / home_snapshots._ARTIFACT_FILES[module]
+    artifact = json.loads(path.read_bytes())
+    assert _read(directory, module)
+    artifact["snapshot_html_sha256"] = None
+    path.write_text(json.dumps(artifact))
+    assert _read(directory, module) is None
+    del artifact["snapshot_html_sha256"]
+    path.write_text(json.dumps(artifact))
+    assert bool(_read(directory, module)) == (module == "news")
+    artifact["content_sha256"] = "0" * 64
+    path.write_text(json.dumps(artifact))
+    assert _read(directory, module) is None

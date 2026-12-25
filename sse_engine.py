@@ -1,18 +1,12 @@
-"""Render the short-lived ``/glance-sse`` HTML polling widget.
-
-The historical name is retained for the public route.  This module does not
-implement Server-Sent Events; Glance polls SQLite-backed HTML every 30 seconds.
-"""
+"""Select and prepare SQLite-backed news for the public home projection."""
 
 import math
 import time
 import logging
 import re as _re
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
 from core.config import load_config
 from core.briefing_copies import display_copy_key
 from core.relevance import is_explicitly_irrelevant
@@ -28,19 +22,10 @@ from services.score_fidelity import (
 )
 from services.news_reading import (
     attach_score_contract_labels,
-    render_evidence_context,
     preferred_news_title,
-    render_news_card,
     restore_reading_titles,
-    score_contract_label,
 )
-from utils.helpers import (
-    escape_html,
-    escape_xml,
-    normalize_direction,
-    plain_text_from_markup,
-    safe_http_url,
-)
+from utils.helpers import normalize_direction, plain_text_from_markup
 
 logger = logging.getLogger(__name__)
 _PUBLIC_REALTIME_SCORE_PATHS = tuple(sorted(
@@ -59,6 +44,7 @@ _TAG_DISPLAY_MAP = {
 
 # 重复前缀清洗（如 颠覆颠覆→颠覆）
 _TAG_DEDUP_RE = _re.compile(r'(.{2,3})\1')
+
 
 def _normalize_tag(tag: str) -> str:
     """标准化标签显示：英文→中文、长标签截断、空标签隐藏"""
@@ -184,20 +170,12 @@ def _sanitize_card_logic(logic: str) -> str:
 
     return _clip_text(logic_clean, _LOGIC_MAX_LEN)
 
-# ── Glance 卡片端点 ──────────────────────────────────────
 # 先展示近 12 小时信号，不足时再用 48 小时内内容补位。
 REALTIME_PRIMARY_HOURS = 12
 REALTIME_FEED_HOURS = 48
 REALTIME_MAX_PER_SOURCE = 2
 REALTIME_CARD_LIMIT = 15
 REALTIME_STRONG_SCORE = 8.5
-
-_REALTIME_SECTION_LABELS = {
-    "fresh_strong": "近12小时 · 强信号",
-    "fresh_observe": "近12小时 · 重点观察",
-    "fallback_strong": "12–48小时回看 · 强信号",
-    "fallback_observe": "12–48小时回看 · 重点观察",
-}
 
 _SOURCE_BRAND_MARKERS = (
     (("wallstreetcn", "华尔街见闻"), "华尔街见闻"),
@@ -225,45 +203,6 @@ def _entry_timestamp(entry: dict) -> int:
         return int(ts)
     except (TypeError, ValueError):
         return 0
-
-
-_CARD_TZ = ZoneInfo("Asia/Shanghai")
-
-
-def _card_ingest_time_label(time_ts, *, now_ts: Optional[int] = None) -> str:
-    """Format the first-sighting timestamp for Glance.
-
-    The card passes article_sources.first_seen_at, not publisher time.  The
-    visible label must say so, and must include a calendar day so overnight
-    cards are not read as "this morning".
-    """
-    try:
-        stamp = int(time_ts or 0)
-    except (TypeError, ValueError):
-        return ""
-    if stamp <= 0:
-        return ""
-    moment = datetime.fromtimestamp(stamp, _CARD_TZ)
-    if now_ts is None:
-        now_stamp = time.time()
-    else:
-        try:
-            now_stamp = int(now_ts)
-        except (TypeError, ValueError):
-            return ""
-        if now_stamp <= 0:
-            return ""
-    now = datetime.fromtimestamp(now_stamp, _CARD_TZ)
-    clock = moment.strftime("%H:%M")
-    delta_days = (now.date() - moment.date()).days
-    if delta_days == 0:
-        day = "今天"
-    elif delta_days == 1:
-        day = "昨天"
-    else:
-        day = moment.strftime("%m-%d")
-    return f"收录 {day} {clock}"
-
 
 
 NEUTRAL_EVIDENCE_HINTS = {
@@ -517,63 +456,11 @@ def _is_realtime_card_noise(entry: dict) -> bool:
     return False
 
 
-_UNMAPPED_TITLE_NOTE = "标题未匹配到现有主题规则，暂不展示资产关联"
-_UNMAPPED_TITLE_READING_STYLE = (
-    "body:has(.ai-home-institutional-masthead) #sse-container "
-    "> .home-news-card:nth-of-type(1) > .home-news-unmapped-note "
-    "{color:#d0dbe1 !important;}"
-)
-
-
-def _render_unmapped_title_note() -> str:
-    """Single-line Glance copy when the title matches no theme rule."""
-    return (
-        '<div class="home-news-unmapped-note" '
-        'style="margin-top:8px;color:var(--color-text-subdue,inherit);'
-        'font-size:11px;line-height:1.5;">'
-        f'{escape_html(_UNMAPPED_TITLE_NOTE)}</div>'
-    )
-
-
-def _render_rule_pool_details(
-    assets: str,
-    sectors: str,
-    stocks: str,
-    score_reason: str,
-    watch: str,
-    mapping_note: str,
-    mapped_theme: str = "",
-) -> str:
-    """Collapsed Glance block for theme background / rule-pool examples."""
-    theme_line = (
-        f'标题匹配主题：{escape_html(mapped_theme)}（规则标签，不是本文点名）<br>'
-        if str(mapped_theme or "").strip()
-        else ""
-    )
-    return (
-        f'<details style="margin-top:8px;">'
-        f'<summary style="cursor:pointer;color:var(--color-text-subdue,inherit);'
-        f'font-size:11px;font-weight:700;line-height:1.5;user-select:none;">'
-        f'主题背景／规则池（非本文点名、不代表受益）</summary>'
-        f'<div style="margin-top:6px;color:var(--color-text-subdue,inherit);font-size:11px;'
-        f'line-height:1.5;background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 4%),0.24);'
-        f'border-radius:9px;padding:7px 8px;">{theme_line}'
-        f'主题资产参考：{escape_html(assets)}<br>'
-        f'相关板块：{escape_html(sectors)}<br>规则池示例：{escape_html(stocks)}<br>'
-        f'主题背景（规则生成）：{escape_html(score_reason)}<br>'
-        f'待核对事项：{escape_html(watch)}{mapping_note}</div>'
-        f'</details>'
-    )
-
-
-def _prepare_renderable_entries(entries: list[dict]) -> list[dict]:
-    """Normalize card entries once for HTML and the public JSON projection."""
-    renderable = []
+def _prepare_news_entries(entries: list[dict]) -> list[dict]:
+    """Normalize selected entries for the public news projection."""
+    prepared = []
     for entry in entries:
-        # Public cards may display model-derived ``tag``/``logic``, but those
-        # fields are not evidence for an asset template.  Recompute every
-        # mapping field from the bounded publisher-owned title fields so a
-        # hallucinated label cannot turn an unrelated article into an AI card.
+        # Only publisher-owned title fields can supply asset mapping evidence.
         enriched = enrich_article_analysis(entry, trusted_only=True)
         title = _preferred_card_title(
             enriched.get("raw_title", ""), enriched.get("title", "")
@@ -583,48 +470,8 @@ def _prepare_renderable_entries(entries: list[dict]) -> list[dict]:
         reading_title = enriched.get("_reading_title") or preferred_news_title(
             enriched.get("raw_title", ""), enriched.get("title", "")
         )
-        renderable.append({**enriched, "title": title, "_reading_title": reading_title})
-    return renderable
-
-
-def _render_cards(entries: list[dict], *, reading: bool = False) -> str:
-    """将条目列表渲染为 HTML 卡片"""
-    return _render_prepared_cards(_prepare_renderable_entries(entries), reading=reading)
-
-
-def _render_prepared_cards(renderable: list[dict], *, reading: bool = False) -> str:
-    if not renderable:
-        return ""
-
-    cards = []
-    section_counts: dict[str, int] = {}
-    for entry in renderable:
-        section = str(entry.get("_realtime_section") or "")
-        if section in _REALTIME_SECTION_LABELS:
-            section_counts[section] = section_counts.get(section, 0) + 1
-    last_section = ""
-    for e in renderable:
-        section = str(e.get("_realtime_section") or "")
-        if section in _REALTIME_SECTION_LABELS and section != last_section:
-            section_label = _REALTIME_SECTION_LABELS[section]
-            section_count = section_counts.get(section, 0)
-            cards.append(
-                '<div style="display:flex;align-items:center;gap:8px;margin:12px 2px 8px;'
-                'color:var(--color-text-subdue,inherit);font-size:11px;font-weight:850;'
-                'letter-spacing:.04em;">'
-                f'<span>{escape_html(section_label)}</span>'
-                '<span style="height:1px;flex:1;background:rgba(148,163,184,.22);"></span>'
-                f'<span>{section_count}条</span></div>'
-            )
-            last_section = section
-        cards.append(_render_one_card(e, reading=reading))
-    return "".join(cards)
-
-
-def _public_card_link(raw_link: str) -> str:
-    if raw_link.startswith("jin10://") or not raw_link:
-        return "https://www.jin10.com/"
-    return safe_http_url(raw_link)
+        prepared.append({**enriched, "title": title, "_reading_title": reading_title})
+    return prepared
 
 
 def _card_level(score: float) -> str:
@@ -654,102 +501,6 @@ def _card_time_timestamp(entry: dict):
 
 def _card_display_title(entry: dict, title: str) -> str:
     return preferred_news_title(title=entry.get("_reading_title", title))
-
-
-def _render_one_card(e: dict, *, reading: bool = False) -> str:
-    """Share trusted metadata and rule-pool construction across both layouts."""
-    from services.news_mentions import render_title_mentions
-
-    selection_threshold = e.get("_selection_threshold")
-    score = float(e.get("importance_score", e.get("score", 0)) or 0)
-    direction = _card_direction(e)
-    level = _card_level(score)
-    if score >= 8.5:
-        accent, badge_bg = "#f87171", "rgba(248,113,113,.13)"
-    elif score >= 7.5:
-        accent, badge_bg = "#fbbf24", "rgba(251,191,36,.13)"
-    else:
-        accent, badge_bg = "#94a3b8", "rgba(148,163,184,.13)"
-    direction_color = (
-        "#f87171" if direction == "看多"
-        else "#60a5fa" if direction == "看空"
-        else "#94a3b8"
-    )
-    direction_border = direction_color + "4d"
-    raw_link = e.get("link") or ""
-    title = e["title"]
-    source = str(e.get("source") or "").strip()
-    # Only the trusted title mapping may supply the public taxonomy.
-    mapped_theme = str(e.get("mapped_theme") or "").strip()
-    try:
-        mapping_confidence = float(e.get("mapping_confidence") or 0.0)
-    except (TypeError, ValueError):
-        mapping_confidence = 0.0
-    has_trusted_mapping = bool(
-        mapping_confidence > 0.0
-        and mapped_theme not in {"", "主题"}
-        and (str(e.get("assets") or "").strip() or str(e.get("sectors") or "").strip())
-    )
-    tag = _normalize_tag(mapped_theme) if has_trusted_mapping else ""
-    link = _public_card_link(raw_link)
-    time_ts = _card_time_timestamp(e)
-    time_str = _card_ingest_time_label(time_ts)
-    selection_reason = _card_selection_reason(score, selection_threshold)
-    meta = " · ".join(
-        [str(x) for x in (source, level, selection_reason, time_str,
-                         _neutral_evidence_note(e), score_contract_label(e)) if x]
-    )
-    duplicate_note = f" · 合并{e.get('duplicate_count')}条" if int(e.get("duplicate_count") or 1) > 1 else ""
-    title_mentions_html, replaces_unmapped = render_title_mentions(e)
-    if has_trusted_mapping:
-        rule_pool_html = _render_rule_pool_details(
-            e.get("assets", "") or "暂无可信映射",
-            e.get("sectors", "") or "暂无可信映射",
-            e.get("stocks", "") or "未提供个股示例",
-            e.get("score_reason", ""),
-            e.get("watch", ""),
-            "<br>仅按标题匹配主题；背景不是本条新闻的评分依据，示例不代表本文提及或已确认受益。",
-            tag,
-        )
-    elif replaces_unmapped:
-        rule_pool_html = ""
-    else:
-        rule_pool_html = _render_unmapped_title_note()
-    rule_pool_html = title_mentions_html + rule_pool_html
-    if reading:
-        return render_news_card(
-            title=_card_display_title(e, title), link=link,
-            source=source, time_label=time_str, score=score, direction=direction,
-            selection_reason=selection_reason, level=level, evidence_note=_neutral_evidence_note(e),
-            duplicate_note=duplicate_note, rule_pool_html=rule_pool_html,
-            score_source_label=score_contract_label(e),
-            evidence_context_html=render_evidence_context(e),
-        )
-    return (
-        f'<article style="position:relative;overflow:hidden;border-radius:16px;'
-        f'padding:14px 14px 12px;margin-bottom:11px;'
-        f'background:linear-gradient(180deg,hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 7%),0.66),hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 2%),0.42));'
-        f'border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.13);'
-        f'box-shadow:0 12px 30px rgba(0,0,0,.14);backdrop-filter:blur(10px);">'
-        f'<div style="position:absolute;left:0;top:0;bottom:0;width:3px;background:{accent};opacity:.9;"></div>'
-        f'<div style="display:flex;gap:12px;align-items:flex-start;">'
-        f'<div style="flex:1;min-width:0;">'
-        f'<a href="{escape_html(link)}" target="_blank" rel="noopener noreferrer" style="display:-webkit-box;color:var(--color-text-base,inherit);'
-        f'font-size:14px;font-weight:750;text-decoration:none;line-height:1.48;letter-spacing:-.01em;overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word;">{escape_html(title)}</a>'
-        f'<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">'
-        f'<span style="display:inline-flex;padding:2px 7px;border-radius:999px;border:1px solid {direction_border};color:{direction_color};font-size:11px;font-weight:800;">{escape_html(direction)}</span>'
-        f'<span style="font-size:11px;color:var(--color-text-subdue,inherit);font-weight:600;">{escape_html(meta)}{escape_html(duplicate_note)}</span>'
-        f'</div>'
-        + rule_pool_html
-        + render_evidence_context(e)
-        + f'</div>'
-        f'<div style="flex-shrink:0;text-align:right;">'
-        f'<div style="background:{badge_bg};color:{accent};padding:4px 8px;border-radius:999px;'
-        f'border:1px solid {accent}33;font-size:12px;font-weight:850;">重要度 {score:.1f}/10</div>'
-        f'</div></div></article>'
-    )
-
-
 
 
 def _row_safe_neutral_reason(row) -> str:
@@ -887,7 +638,7 @@ def _cache_card_entry(row, *, title, raw_title, link, event_id, event_version, f
     except (IndexError, KeyError, TypeError, ValueError):
         first_seen_at = 0
     # Display-only dedupe evidence from this row and its own source claim.
-    # It never enters the rendered card.
+    # The public projection omits this evidence.
     try:
         summary_evidence = str(row["summary"] or "")
     except (IndexError, KeyError, TypeError):
@@ -1157,7 +908,7 @@ def _load_from_db(
     *,
     strict: bool = False,
 ) -> list[dict]:
-    """从 SQLite 加载高分条目作为卡片缓存回退"""
+    """从 SQLite 只读加载实时高分条目。"""
     conn = None
     try:
         import sqlite3
@@ -1296,76 +1047,19 @@ def _load_from_db(
             conn.close()
 
 
-READING_WINDOW_START = _re.compile(
-    r'\s*<div class="home-news-reading"[^>]*>\s*<div\b[^>]*>\s*<div>'
-    r'\s*<div class="home-news-window"[^>]*>[^<]*(?=</div>|<span\b)'
-)
-
-
-_INGESTION_COVERAGE = _re.compile(
-    r'<span class="dashboard-ingestion-coverage"(?P<attributes>[^>]*)>[^<]*</span>'
-)
-_INGESTION_STATE = _re.compile(r'\bdata-state="([^"]*)"')
-
-
-def _insert_realtime_ingestion_coverage(html: str, state: str, text: str) -> tuple[str, str]:
-    """Publish coverage inside the edition header, not a new grid sibling."""
-    window = READING_WINDOW_START.match(html)
-    if window is None:
-        return html, "unknown"
-    annotation = (
-        f'<span class="dashboard-ingestion-coverage" data-state="{state}" role="status" '
-        'style="display:block;font-size:12px;line-height:1.7;max-width:100%;'
-        'white-space:normal;overflow-wrap:anywhere;'
-        'color:var(--color-text-subdue,inherit);">'
-        f'{escape_xml(text)}（随页面快照发布）</span>'
-    )
-    return html[:window.end()] + annotation + html[window.end():], state
-
-
-def prepend_realtime_ingestion_coverage(html: str) -> tuple[str, str]:
-    """Worker/live builds read once; production Web uses the published marker."""
-    from services.ingestion_status import read_refresh_coverage
-
-    state, text = read_refresh_coverage()
-    return _insert_realtime_ingestion_coverage(html, state, text)
-
-
-def published_realtime_ingestion_coverage(html: str) -> tuple[str, str]:
-    """Only infer whitelisted state from the digest-validated snapshot HTML."""
-    from services.ingestion_status import describe_refresh_coverage
-
-    markers = list(_INGESTION_COVERAGE.finditer(html))
-    if len(markers) == 1:
-        states = list(_INGESTION_STATE.finditer(markers[0].group("attributes")))
-        if len(states) == 1 and states[0].group(1) in {"complete", "incomplete", "unknown", "noop"}:
-            return html, states[0].group(1)
-    # Old/invalid artifacts have no trustworthy coverage. Never query DB on
-    # the Web path or preserve a contradictory completeness claim.
-    html = _INGESTION_COVERAGE.sub("", html)
-    state, text = describe_refresh_coverage(None)
-    return _insert_realtime_ingestion_coverage(html, state, text)
-
-
-def _realtime_reading_selection(
-    *, feed_url: str | None, min_score: float | None, strict: bool,
-) -> tuple[list[dict], int, int, float | None]:
-    """Load and select home news once for the HTML card and JSON projection."""
+def build_news_source(
+    *, feed_url: str | None = None, min_score: float | None = None, strict: bool = True,
+) -> dict:
+    """Prepare news entries and counts. By default a failed load preserves the last snapshot."""
+    if min_score is not None:
+        if not isinstance(min_score, (int, float)) or not 0.0 <= min_score <= 10.0:
+            raise ValueError("min_score must be a finite number from 0 through 10")
     cfg = load_config()
-    # 按源过滤时仅用 DB；未配置或 disabled 的来源请求直接 fail closed。
-    request_feed_cfg = _enabled_feed_config(cfg, feed_url) if feed_url else {}
-    loader_kwargs = {
-        "limit": 30,
-        "min_score": min_score,
-        "feed_url": feed_url,
-        "cfg": cfg,
-    }
-    if strict:
-        loader_kwargs["strict"] = True
-    db_entries = (
-        _load_from_db(**loader_kwargs)
-        if not feed_url or request_feed_cfg
-        else []
+    if feed_url and not _enabled_feed_config(cfg, feed_url):
+        return {"entries": [], "fresh_count": 0, "fallback_count": 0}
+
+    db_entries = _load_from_db(
+        limit=30, min_score=min_score, feed_url=feed_url, cfg=cfg, strict=strict,
     )
 
     from db.database import get_feed_thresholds
@@ -1377,7 +1071,6 @@ def _realtime_reading_selection(
         if not _entry_matches_public_contract(entry, cfg):
             continue
         if not _enabled_feed_config(cfg, entry.get("feed_url", "")):
-            # This also rejects stale Redis/card-cache events from test/ad-hoc feeds.
             continue
         threshold = (
             float(min_score)
@@ -1421,71 +1114,8 @@ def _realtime_reading_selection(
     from services.news_mentions import attach_title_mentions
 
     selected = attach_title_mentions(selected)
-    return selected, fresh_count, fallback_count, min_score
-
-
-def render_realtime_card(
-    *, feed_url: str | None = None, min_score: float | None = None, strict: bool = False,
-) -> str:
-    """Render the news card, raising on SQLite errors for last-good publication."""
-    selected, fresh_count, fallback_count, min_score = _realtime_reading_selection(
-        feed_url=feed_url, min_score=min_score, strict=strict,
-    )
-    cards_html = _render_cards(selected, reading=True)
-    return _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score)
-
-
-def render_realtime_card_with_home() -> tuple[str, dict]:
-    """Render the default homepage card and keep the same prepared inputs."""
-    selected, fresh_count, fallback_count, min_score = _realtime_reading_selection(
-        feed_url=None, min_score=None, strict=True,
-    )
-    renderable = _prepare_renderable_entries(selected)
-    cards_html = _render_prepared_cards(renderable, reading=True)
-    html = _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score)
-    return html, {
-        "entries": renderable,
+    return {
+        "entries": _prepare_news_entries(selected),
         "fresh_count": fresh_count,
         "fallback_count": fallback_count,
     }
-
-
-def _render_realtime_widget(cards_html, selected, fresh_count, fallback_count, min_score):
-    """News reading shell using the existing counts and empty-state condition."""
-    from services.news_mentions import TITLE_MENTIONS_READING_STYLE
-
-    source_count = len({_source_bucket(entry) for entry in selected})
-    if fallback_count and fresh_count:
-        freshness_label = f"近{REALTIME_PRIMARY_HOURS}h {fresh_count}条 · {REALTIME_FEED_HOURS}h回看 {fallback_count}条"
-    elif fallback_count:
-        freshness_label = f"近{REALTIME_PRIMARY_HOURS}h暂无过阈 · {REALTIME_FEED_HOURS}h回看 {fallback_count}条"
-    else:
-        freshness_label = f"近{REALTIME_PRIMARY_HOURS}h {fresh_count}条"
-    if source_count:
-        freshness_label += f" · {source_count}个订阅源"
-    empty_condition = (
-        f"≥{min_score:.1f}分"
-        if min_score is not None
-        else "达到当前来源门槛的"
-    )
-    empty_html = (
-        '<div style="color:var(--color-text-subdue,inherit);padding:28px 12px;text-align:center;'
-        'border:1px dashed rgba(148,163,184,.5);border-radius:16px;line-height:1.6;">'
-        f'近{REALTIME_FEED_HOURS}小时暂无{escape_html(empty_condition)}重点情报<br>'
-        '<span style="font-size:12px;opacity:.85;">新评分会实时出现在此；也可查看「今日情报 Briefing」</span>'
-        '</div>'
-    )
-
-    return f"""<div class="home-news-reading" style="padding:2px 2px 8px;">
-  <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 11px;gap:10px;">
-    <div>
-      <div class="home-news-window" style="font-size:12px;color:var(--color-text-subdue,inherit);line-height:1.7;">{freshness_label}</div>
-      <div style="font-size:11px;color:var(--color-text-subdue,inherit);line-height:1.7;">阅读优先级，不代表买入强度</div>
-    </div>
-    <div style="font-size:11px;color:var(--color-text-subdue,inherit);white-space:nowrap;">视图缓存30s</div>
-  </div>
-  <div id="sse-container">
-{cards_html or empty_html}
-  </div>
-  <style>{_UNMAPPED_TITLE_READING_STYLE}{TITLE_MENTIONS_READING_STYLE}</style>
-</div>"""

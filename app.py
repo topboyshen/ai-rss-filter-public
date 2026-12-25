@@ -5,7 +5,7 @@ from flask import Flask, Response, request, abort
 
 from routes.feed_routes import feed_bp
 from routes.admin_routes import admin_bp
-from routes.dashboard_routes import dash_bp, glance_sse_widget
+from routes.dashboard_routes import dash_bp
 from routes.event_radar_routes import event_radar_bp
 from routes.event_workbench_tracking_routes import event_workbench_tracking_bp
 from routes.home_routes import home_bp
@@ -57,7 +57,7 @@ def initialize_app(*, slot=None, attempt=0) -> None:
 # maintenance database explicitly. Importing this module no longer calls it.
 init_db = initialize_app
 
-# CORS: glance 等前端 SPA 可跨域访问只读端点
+# CORS: 允许的前端应用可跨域访问只读端点
 def _append_vary(response, value):
     values = {
         item.strip()
@@ -127,8 +127,6 @@ app.register_blueprint(jin10_bp)
 app.register_blueprint(neutral_records_bp)
 app.register_blueprint(rejection_review_bp)
 
-# Glance polls this short-lived, SQLite-backed HTML endpoint every 30 seconds.
-app.add_url_rule("/glance-sse", "glance_sse", glance_sse_widget, methods=["GET"])
 
 if __name__ == "__main__":
     initialize_app()

@@ -4,11 +4,11 @@ import socket
 import sqlite3
 import uuid
 
-from flask import Flask
 import pytest
 
 import db.database as database
 import sse_engine
+from news_projection_support import project_news
 
 
 NOW = 2_000_000_000
@@ -23,7 +23,6 @@ def news_db(tmp_path, monkeypatch):
         raise AssertionError("External network is forbidden")
 
     monkeypatch.setattr(socket.socket, "connect", forbidden)
-    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
     monkeypatch.setattr(sse_engine.time, "time", lambda: NOW)
     monkeypatch.setattr(sse_engine, "load_config", lambda: CFG)
     monkeypatch.setattr(database, "get_direct_equity_mentions_batch", lambda titles: [
@@ -55,8 +54,6 @@ def _insert(path, key, *, age=60, score=8.6, feed=A, title=None, parent=None, ve
 
 @pytest.mark.parametrize("old_age", [60, 20 * 3600])
 def test_one_source_cannot_hide_another_sources_fresh_card(news_db, old_age):
-    from routes.dashboard_routes import glance_sse_widget
-
     for index in range(240):
         _insert(news_db, f"old-{index}", age=old_age + index, score=9.0)
     _insert(news_db, "fresh", feed=B, title="最新央行操作安排已公布")
@@ -67,11 +64,9 @@ def test_one_source_cannot_hide_another_sources_fresh_card(news_db, old_age):
     assert len(selected) == 3
     assert any(entry["title"] == "最新央行操作安排已公布" for entry in selected)
     assert (fresh, fallback) == ((3, 0) if old_age == 60 else (1, 2))
-    app = Flask(__name__)
-    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
-    html = app.test_client().get("/glance-sse").get_data(as_text=True)
-    assert "最新央行操作安排已公布" in html
-    assert "近12h暂无过阈" not in html
+    news = project_news(sse_engine.build_news_source())
+    assert (news["fresh_count"], news["fallback_count"]) == (fresh, fallback)
+    assert [item["title"] for item in news["items"]] == [entry["title"] for entry in selected]
 
 
 def test_canonical_copies_do_not_consume_candidate_slots_or_issue_per_row_queries(news_db, monkeypatch):

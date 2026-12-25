@@ -223,7 +223,6 @@ dirty build 与外部 Compose build 均不被收据授权；部署和回滚不�
 | `GET /api/v1/radar` | 无 | 读取事件列表、详情与来源 |
 | `GET /api/v1/reports/daily`、`GET /api/v1/reports/weekly` | 无 | 读取日报与周报 |
 | `GET /api/v1/quality` | 无 | 读取公开质量快照 |
-| `GET /glance-sse` | 无 | 兼容旧版 HTML 卡片 |
 | `GET /briefing-card?min_score=7&limit=12` | 无 | 启用快照时读取默认生产简报预览产物 |
 | `GET /feed/rss` | 无 | 从数据库缓存导出最低分与主题切片 |
 | `GET /events/rss` | 无 | 按事件重要度和方向导出事件 RSS |

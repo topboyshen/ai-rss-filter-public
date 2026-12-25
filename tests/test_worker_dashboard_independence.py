@@ -36,7 +36,9 @@ assert webhook_queue._execute_spooled_task({"task_type": "briefing_refresh", "ca
 result = snapshots.build_all_dashboard_snapshots()
 cards = ["briefing", "realtime", "event_radar", "model_quality"]
 assert result["ok"] == cards, result
-for card in cards:
+from services.home_snapshots import read_home_module_snapshot
+assert read_home_module_snapshot("news")["module_payload"]["data"]["items"] == []
+for card in snapshots.CARD_PATHS:
     envelope = snapshots.read_dashboard_snapshot(card)
     assert envelope and envelope["card"] == card and envelope["html"], card
 assert not network, network
@@ -48,6 +50,7 @@ assert not network, network
             "PATH": os.defpath,
             "HOME": str(tmp_path),
             "AI_FILTER_ROLE": "worker",
+            "AI_FILTER_HOME_PROJECTION": "1",
             "AI_FILTER_VERSION": "worker-test",
             "AI_FILTER_DB_PATH": str(tmp_path / "empty.db"),
             "AI_FILTER_DASHBOARD_SNAPSHOTS": "1",

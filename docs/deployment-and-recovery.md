@@ -310,7 +310,7 @@ notes:
 - SQLite 仍是单 Writer 数据库；持续写竞争出现时应评估 PostgreSQL。
 - Redis 使用 AOF `everysec`，只承载会话、限流和短期共享缓存。
 - 公开阅读端轮询 [`/api/v1/home`](home-api.md)。接口读取 Worker 发布的 JSON 快照，
-  请求期间不查询 SQLite。旧版 HTML 卡片仍可通过 `/glance-sse` 兼容接口读取。
+  请求期间不查询 SQLite。
 - Web 缓存缺失的 RSS/LLM 慢路径有并发上限，避免挤占 Dashboard 与缓存读取。
 - Event Radar 使用 keyset pagination；事件修订可能在不同页面请求间改变排序。
 

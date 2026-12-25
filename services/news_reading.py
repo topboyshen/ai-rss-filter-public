@@ -2,42 +2,7 @@
 
 import re
 
-from scoring_provenance import normalize_score_path, score_path_reading_label
-from services.score_fidelity import score_fidelity_view
-from utils.helpers import escape_html, plain_text_from_markup
-
-
-def render_evidence_context(entry: dict) -> str:
-    """Show only persisted path metadata; do not infer per-field score ownership."""
-    raw_title = entry.get("raw_title")
-    # Older projections collapse absent/NULL titles to "". Neither absence
-    # nor an empty display value establishes what the scorer originally saw.
-    has_title = isinstance(raw_title, str) and bool(plain_text_from_markup(raw_title).strip())
-    path = normalize_score_path(entry.get("score_path"))
-    path_label = score_path_reading_label(path)
-    # Reason labels stay on the card note; this panel only adds numeric fidelity.
-    view = score_fidelity_view(entry)
-    score_bits = []
-    if view.get("original_score") is not None:
-        score_bits.append(f"模型原始分 {float(view['original_score']):.1f}")
-    if view.get("is_degraded") and view.get("final_score") is not None:
-        score_bits.append(f"最终分 {float(view['final_score']):.1f}")
-    lines = (
-        "本卡片提供原始标题" if has_title else "标题缺失",
-        "评分时使用的正文范围：未记录，无法从本卡片确认",
-        "缓存处理路径：" + path_label,
-        "当前展示分数与方向的逐项生成来源未确认；分数仅为阅读优先级",
-        *(("；".join(score_bits),) if score_bits else ()),
-        "保守中性是处理结果，不表示新闻不重要",
-        "标题点名仅说明提及，不支持投资结论；主题背景与规则池不是本文点名或受益证据",
-    )
-    return (
-        '<details class="home-news-evidence" style="margin-top:8px;">'
-        '<summary style="cursor:pointer;font-size:11px;">证据与处理范围</summary>'
-        '<div style="margin-top:6px;font-size:11px;line-height:1.7;">'
-        + "<br>".join(escape_html(line) for line in lines)
-        + '</div></details>'
-    )
+from utils.helpers import plain_text_from_markup
 
 
 def preferred_news_title(raw_title: str = "", title: str = "") -> str:
@@ -169,37 +134,3 @@ def restore_reading_titles(selected: list[dict], candidates: list[dict]) -> list
             result["_score_sources"] = _restore_score_sources(entry, owners)
         restored.append(result)
     return restored
-
-
-def render_news_card(
-    *, title, link, source, time_label, score, direction, selection_reason,
-    level, evidence_note, duplicate_note, rule_pool_html, score_source_label="",
-    evidence_context_html="",
-) -> str:
-    """Render supplied card facts; analysis stays in native closed details."""
-    metadata = " · ".join(str(value) for value in (source, time_label) if value)
-    explanation = " · ".join(
-        str(value) for value in (direction, level, selection_reason, evidence_note, score_source_label)
-        if value
-    ) + duplicate_note
-    return (
-        '<article class="home-news-card" style="padding:18px 0 20px;'
-        'border-bottom:1px solid rgba(148,163,184,.18);">'
-        '<h3 style="margin:0;font-size:18px;font-weight:650;line-height:1.65;overflow-wrap:anywhere;">'
-        f'<a href="{escape_html(link)}" target="_blank" rel="noopener noreferrer" '
-        'style="display:block;color:var(--color-text-base,inherit);text-decoration:none;">'
-        f'{escape_html(title)}</a></h3>'
-        '<div class="home-news-meta" style="margin-top:10px;font-size:13px;line-height:1.7;'
-        'color:var(--color-text-subdue,inherit);overflow-wrap:anywhere;">'
-        f'{escape_html(metadata)}</div>'
-        '<div class="home-news-priority" style="margin-top:4px;font-size:11px;line-height:1.7;'
-        'color:var(--color-text-subdue,inherit);">'
-        f'阅读优先级 {score:.1f}/10</div>'
-        '<details class="home-news-context" style="margin-top:10px;">'
-        '<summary style="cursor:pointer;color:var(--color-text-subdue,inherit);'
-        'font-size:11px;line-height:1.7;">方向与入选依据</summary>'
-        '<div style="margin-top:6px;font-size:12px;line-height:1.7;'
-        'color:var(--color-text-subdue,inherit);">'
-        f'{escape_html(explanation)}</div></details>'
-        f'{evidence_context_html}{rule_pool_html}</article>'
-    )

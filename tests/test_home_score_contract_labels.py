@@ -6,10 +6,10 @@ import sqlite3
 import time
 
 import pytest
-from flask import Flask
 
 import sse_engine
 from services import news_reading
+from news_projection_support import project_item, project_news
 
 
 CURRENT = "2026-05-19-v2:current-full-fingerprint"
@@ -63,7 +63,6 @@ def _database(tmp_path, monkeypatch, *, cache_version=CURRENT, event_version=CUR
     return path
 
 
-@pytest.mark.parametrize("reading", [False, True])
 @pytest.mark.parametrize("case, expected_state, expected_label", [
     ({}, "current", "评分来源：当前评分契约"),
     ({"event_version": HISTORICAL}, "historical", HISTORICAL_LABEL),
@@ -74,7 +73,7 @@ def _database(tmp_path, monkeypatch, *, cache_version=CURRENT, event_version=CUR
     ({"with_event_strategy": False}, "unknown", UNKNOWN_LABEL),
 ])
 def test_real_sqlite_mixed_score_sources_keep_values_and_disclose_contract(
-    tmp_path, monkeypatch, reading, case, expected_state, expected_label,
+    tmp_path, monkeypatch, case, expected_state, expected_label,
 ):
     path = _database(tmp_path, monkeypatch, **case)
     before = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -88,38 +87,35 @@ def test_real_sqlite_mixed_score_sources_keep_values_and_disclose_contract(
     assert entry["strategy_version"] == case.get("cache_version", CURRENT)
     assert entry["_score_contract_state"] == expected_state
     unchanged = deepcopy(entries)
-    html = sse_engine._render_cards(entries, reading=reading)
+    monkeypatch.setattr(sse_engine, "_load_from_db", lambda **_kwargs: entries)
+    monkeypatch.setattr(sse_engine, "load_config", _cfg)
+    [item] = project_news(sse_engine.build_news_source())["items"]
 
     assert entries == unchanged
-    assert expected_label in html
-    assert "标题匹配主题：创新药（规则标签，不是本文点名）" in html
-    score_area, theme_area = html.split("主题背景／规则池", 1)
-    assert expected_label in score_area
-    assert HISTORICAL_LABEL not in theme_area and UNKNOWN_LABEL not in theme_area
-    if reading:
-        assert expected_label not in html.split("<details", 1)[0]
-        assert expected_label in html.split("方向与入选依据", 1)[1]
+    assert expected_label in item["uncertainty"]
+    assert item["importance_score"] == entry["score"]
+    assert item["direction"] == entry["direction"]
+    assert item["title"] == TITLE
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
-@pytest.mark.parametrize("reading", [False, True])
-def test_missing_render_sidecar_is_unknown_not_current_or_title_mapping(reading):
-    entry = {"title": TITLE, "raw_title": TITLE, "score": 8.0, "direction": "中性",
-             "link": "https://news.example/one", "strategy_version": CURRENT,
-             "_title_equity_mentions": {"status": "ok", "raw_title": TITLE,
-                                        "mentions": [{"name": "示例药业", "ticker": "688001",
-                                                      "exchange": "SSE"}]}}
-    html = sse_engine._render_cards([entry], reading=reading)
-    assert UNKNOWN_LABEL in html
-    assert "评分来源：当前评分契约" not in html
-    assert "标题提及：示例药业（688001·SSE）" in html
-    assert UNKNOWN_LABEL not in html.split('class="home-news-title-mentions"', 1)[1]
+def test_missing_score_sidecar_is_unknown_even_with_a_company_match():
+    from test_home_news_reading import _entry
+
+    entry = _entry(TITLE, strategy_version=CURRENT, _title_equity_mentions={
+        "status": "ok", "raw_title": TITLE,
+        "mentions": [{"name": "示例药业", "ticker": "688001", "exchange": "SSE"}],
+    })
+    item = project_item(entry)
+    assert item["uncertainty"] == f"评分来源：{UNKNOWN_LABEL}"
+    assert "688001" not in str(item)
 
 
 def _source_entry(*, score, direction, version, timestamp):
     entry = {"title": TITLE, "raw_title": TITLE, "score": score,
              "importance_score": score, "direction": direction, "logic": "保持理由",
-             "time": timestamp, "link": f"https://news.example/{timestamp}", "feed_url": FEED,
+             "time": timestamp, "source": "测试发布方", "_realtime_section": "fresh_observe",
+             "link": f"https://news.example/{timestamp}", "feed_url": FEED,
              "_score_sources": {key: {"version": version, "value": value}
                                 for key, value in (("score", score), ("direction", direction),
                                                    ("logic", "保持理由"))}}
@@ -142,8 +138,7 @@ def test_dedupe_score_identity_stays_with_displayed_importance_not_freshest_copy
     assert prepared[0]["_score_sources"]["score"]["version"] == HISTORICAL
     assert prepared[0]["_score_sources"]["direction"]["version"] == CURRENT
     assert prepared[0]["_score_contract_state"] == "historical"
-    for reading in (False, True):
-        assert HISTORICAL_LABEL in sse_engine._render_cards(prepared, reading=reading)
+    assert HISTORICAL_LABEL in project_item(prepared[0])["uncertainty"]
 
 
 def test_source_binding_and_current_configuration_missing_fail_unknown():
@@ -162,45 +157,35 @@ def test_conflicting_semantic_owners_are_unknown_after_dedupe_not_latest_identit
     assert prepared[0]["_score_contract_state"] == "unknown"
 
 
-@pytest.mark.parametrize("reading", [False, True])
-def test_rendering_supplied_contract_metadata_never_opens_database(monkeypatch, reading):
+def test_projecting_supplied_contract_metadata_never_opens_database(monkeypatch):
     entry = _source_entry(score=8.0, direction="中性", version=HISTORICAL, timestamp=1)
     prepared = news_reading.attach_score_contract_labels([entry], _cfg())
 
     def forbidden(*_args, **_kwargs):
-        pytest.fail("The renderer must not load a database or current configuration")
+        pytest.fail("The projection must not load a database or current configuration")
 
     monkeypatch.setattr(sqlite3, "connect", forbidden)
     monkeypatch.setattr(sse_engine, "load_config", forbidden)
-    assert HISTORICAL_LABEL in sse_engine._render_cards(prepared, reading=reading)
+    assert HISTORICAL_LABEL in project_item(prepared[0])["uncertainty"]
 
 
-def test_live_route_uses_actual_event_score_contract_without_writes(tmp_path, monkeypatch):
-    from routes.dashboard_routes import glance_sse_widget
-
+def test_worker_uses_actual_event_score_contract_without_writes(tmp_path, monkeypatch):
     path = _database(tmp_path, monkeypatch, event_version=HISTORICAL)
     before = hashlib.sha256(path.read_bytes()).hexdigest()
-    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "0")
     monkeypatch.setattr(sse_engine, "load_config", _cfg)
     import db.database as database
 
     monkeypatch.setattr(database, "get_direct_equity_mentions_batch", lambda titles: [
         {"raw_title": title, "status": "ok", "mentions": []} for title in titles
     ])
-    app = Flask(__name__)
-    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
-    response = app.test_client().get("/glance-sse?min_score=7")
-
-    assert response.status_code == 200
-    html = response.get_data(as_text=True)
-    assert "阅读优先级 9.0/10" in html
-    assert HISTORICAL_LABEL in html and "评分来源：当前评分契约" not in html
+    [item] = project_news(sse_engine.build_news_source(min_score=7))["items"]
+    assert item["importance_score"] == 9.0
+    assert item["uncertainty"] == f"评分来源：{HISTORICAL_LABEL}"
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
-@pytest.mark.parametrize("reading", [False, True])
-def test_cached_current_flag_alone_cannot_establish_current_score(reading):
+def test_cached_current_flag_alone_cannot_establish_current_score():
     entry = _source_entry(score=8.0, direction="中性", version=CURRENT, timestamp=1)
     entry.pop("_score_sources")
     entry.update({"_score_contract_state": "current", "_score_contract_current_version": CURRENT})
-    assert UNKNOWN_LABEL in sse_engine._render_cards([entry], reading=reading)
+    assert UNKNOWN_LABEL in project_item(entry)["uncertainty"]

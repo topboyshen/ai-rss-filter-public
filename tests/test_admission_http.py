@@ -326,7 +326,7 @@ def test_get_stats_flushing_routes_do_not_write_while_frozen(fence, application,
 
 
 @pytest.mark.parametrize("path", ["/status", "/readiness", "/metrics", "/logs", "/health/feeds",
-                                  "/", "/glance", "/glance-sse", "/briefing", "/briefing-card",
+                                  "/", "/briefing", "/briefing-card",
                                   "/event-radar-card", "/ops-summary", "/ops-feeds", "/score-backtest",
                                   "/feed/json", "/events/rss", "/cached_feed",
                                   "/dashboard/stocks/SSE/600000", "/integration/v1/signals",
