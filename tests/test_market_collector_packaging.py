@@ -139,7 +139,7 @@ def test_market_close_runner_is_packaged_and_executable():
 def test_redis_client_version_matches_verified_production_version():
     production = (ROOT / "requirements-prod.txt").read_text(encoding="utf-8").splitlines()
     development = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
-    assert "redis==8.0.1" in production
+    assert "redis==8.2.1" in production
     assert "redis==5.2.1" not in production
     assert "-r requirements-prod.txt" in development
     assert not any(line.startswith("redis==") for line in development)
