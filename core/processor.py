@@ -1,6 +1,7 @@
 import logging
 import math
 import re
+import sqlite3
 import time
 import calendar
 import threading
@@ -28,6 +29,10 @@ from utils.helpers import (
     clean_title_for_compare, max_entries_for_feed_url,
     normalize_direction, direction_emoji, plain_text_from_markup,
 )
+from core.article_identity import (
+    MAX_ARTICLE_LINK_CHARS, MAX_READER_URL_CHARS,
+    bound_identity_url, canonical_article_url,
+)
 from core.relevance import is_explicitly_irrelevant
 from core.scorer import (
     ScoreFlightRetryable,
@@ -54,6 +59,7 @@ from services.score_fidelity import (
 )
 from scoring_provenance import (
     ALLOWED_SEMANTIC_RESOLUTIONS,
+    FORMAL_SIGNAL_SCORE_PATHS,
     MARKET_FLASH_VALUES,
     NON_SUBSTANTIVE_SCORE_PATHS,
     RECOGNIZED_SCORE_PATHS,
@@ -895,9 +901,11 @@ def _map_publisher_title_assets(article: dict) -> dict:
     return map_article_to_assets({**article, "tag": "", "logic": "", "summary": ""})
 
 
-def _signal_selected(score, aggregation_threshold, non_substantive, content_capped) -> bool:
-    """Capped and non-substantive results stay readable but are never highlighted."""
+def _signal_selected(score, aggregation_threshold, non_substantive, content_capped, score_path="") -> bool:
+    """Capped, non-substantive and non-formal rule results are never highlighted."""
     if non_substantive or content_capped:
+        return False
+    if normalize_score_path(score_path) not in FORMAL_SIGNAL_SCORE_PATHS:
         return False
     return float(score) >= float(aggregation_threshold)
 
@@ -1041,7 +1049,12 @@ def _build_backtest_signal_snapshot(
         "selected": _signal_selected(
             score, aggregation_threshold, non_substantive,
             content_capped or is_explicitly_irrelevant(tag, logic),
+            score_path,
         ),
+        "content_capped": bool(content_capped),
+        "irrelevance_veto": is_explicitly_irrelevant(tag, logic),
+        "veto_tag": str(tag or "") if is_explicitly_irrelevant(tag, logic) else "",
+        "veto_logic": str(logic or "") if is_explicitly_irrelevant(tag, logic) else "",
         "is_similarity_copy": bool(is_similarity_copy),
     }
     if auto_revision:
@@ -1092,17 +1105,52 @@ _LOW_VALUE_COMPANY = re.compile(
     r"[\u4e00-\u9fffA-Za-z0-9]{2,}(?:公司|集团|银行|证券|基金|科技|医药|半导体|"
     r"能源|汽车|电子|控股|股份)"
 )
-# A meeting/forum title can still carry a checkable fact in its summary.  Only
-# a quantified action lifts the cap; a plain meeting note, a stance or a date
-# does not.  Entity recognition stays title-only.
-_LOW_VALUE_SUBSTANTIVE_SUMMARY = re.compile(
+# A meeting/forum title can still carry a checkable fact in its title or
+# summary.  Only a confirmed quantified action lifts the cap; denial,
+# expectation, discussion, ordinary agenda counts and cross-clause/sentence
+# stitching do not.  The same detector is used for both fields.
+_LOW_VALUE_SENTENCE_SPLIT = re.compile(r"[。；;！!？?\n]+")
+# Keep a list together for qualification. The action matcher itself still
+# forbids joining an action and a quantity across the enumeration mark (、).
+_LOW_VALUE_CLAUSE_SPLIT = re.compile(r"[，,：:]+")
+_LOW_VALUE_DENIAL_END = re.compile(r"[，,：:](?:央行|官方|有关方面)?(?:明确|予以)?(?:否认|辟谣|不实|不属实|失实)$")
+_LOW_VALUE_UNCONFIRMED = re.compile(
+    r"否认|辟谣|澄清|反驳|拒绝|驳回|网传|不实|不属实|失实|"
+    r"预期|预计|有望|可能|或将|拟|拟议|计划|考虑|酝酿|传闻|据传|据悉|消息称|"
+    r"讨论|探讨|商议|研究(?!决定)|建议|呼吁|提议|"
+    r"尚未|并未|没有|不会|不可能|不能|不得|不予|暂不|暂无|维持不变|保持不变|"
+    r"若|如果|倘若|一旦|"
+    r"强调|表示|认为|指出|声称|看好|关注|"
+    r"(?:不|未|没(?:有)?)(?!断|仅|但|过|久|少|只|来)[^。；;！!？?\n，,、：:]{0,4}"
     r"(?:降准|降息|加息|上调|下调|印发|出台|投放|发行|回购|增持|减持|中标|签约|订单|"
     r"投资|融资|补贴|减税|降费|涨价|降价|扩产|投产|开工|交付|获批|批准|收购|并购|重组)"
-    r"[^。；，、：:\n]{0,16}\d+(?:\.\d+)?"
-    r"(?:%|％|个百分点|亿元|万元|亿|万|吨|台|辆|架|座|项(?!议程|议题))"
+)
+_LOW_VALUE_SUBSTANTIVE_ACTION = re.compile(
+    r"(?:降准|降息|加息|上调|下调|印发|出台|投放|发行|回购|增持|减持|中标|签约|订单|"
+    r"投资|融资|补贴|减税|降费|涨价|降价|扩产|投产|开工|交付|获批|批准|收购|并购|重组)"
+    r"[^。；;，,、：:！!？?\n]{0,16}\d+(?:\.\d+)?"
+    r"(?:%|％|个百分点|亿元|万元|亿|万|吨|台|辆|架|座|项(?!议程|议题|日程|安排))"
 )
 _LOW_VALUE_TAGS = {"艺术", "拍卖"}
 _LOW_VALUE_CAP = 5.0
+
+
+def _has_confirmed_action(text: str, *, allow_concrete: bool = False) -> bool:
+    """Keep each action local to its clause and a denial local to its sentence."""
+    for sentence in _LOW_VALUE_SENTENCE_SPLIT.split(str(text or "")):
+        sentence = re.sub(r"\s+", "", sentence)
+        if _LOW_VALUE_DENIAL_END.search(sentence):
+            continue
+        for clause in _LOW_VALUE_CLAUSE_SPLIT.split(sentence):
+            # The same expectation can govern every action in an enumeration,
+            # including concrete title actions such as “否认，投资50亿元”.
+            if _LOW_VALUE_UNCONFIRMED.search(clause):
+                break
+            if _LOW_VALUE_SUBSTANTIVE_ACTION.search(clause):
+                return True
+            if allow_concrete and _LOW_VALUE_CONCRETE_ACTION.search(clause):
+                return True
+    return False
 
 
 def _cap_low_value_announcement(score: float, tag: str, logic: str, raw_title: str, raw_summary: str = "") -> Tuple[float, str, str]:
@@ -1110,9 +1158,10 @@ def _cap_low_value_announcement(score: float, tag: str, logic: str, raw_title: s
 
     The contract puts these in 3-4, but the model sometimes scores them 6.0 and
     the aggregation threshold then selects them.  The cap only applies when the
-    title names no company and states no concrete action, so a conference with
-    an order, launch or filing keeps its score.  A summary carrying a quantified
-    action also keeps it; a plain meeting note or stance does not.
+    title names no company and states no confirmed concrete action, so a
+    conference with an order, launch or filing keeps its score.  A confirmed
+    quantified action in either the title or the summary also keeps it; a plain
+    meeting note, denial, expectation, discussion or stance does not.
     """
     if score <= _LOW_VALUE_CAP:
         return score, tag, logic
@@ -1125,10 +1174,9 @@ def _cap_low_value_announcement(score: float, tag: str, logic: str, raw_title: s
     )
     if not low_value:
         return score, tag, logic
-    if _LOW_VALUE_CONCRETE_ACTION.search(title) or _LOW_VALUE_COMPANY.search(title):
+    if _LOW_VALUE_COMPANY.search(title):
         return score, tag, logic
-    summary = re.sub(r"\s+", "", raw_summary or "")
-    if _LOW_VALUE_SUBSTANTIVE_SUMMARY.search(summary):
+    if _has_confirmed_action(raw_title, allow_concrete=True) or _has_confirmed_action(raw_summary):
         return score, tag, logic
     return _LOW_VALUE_CAP, tag, logic
 
@@ -1171,6 +1219,7 @@ def _refresh_cached_entry_origin(
     score,
     score_path: str,
     strategy_version: str,
+    reader_url: str = "",
 ) -> None:
     """Repair cache provenance, requiring actionable selection to commit."""
     # Scoring can be reused, but publication metadata must follow the
@@ -1198,6 +1247,7 @@ def _refresh_cached_entry_origin(
                 created_at=published_at,
                 feed_url=feed_url,
                 backtest_selection=selection_upgrade,
+                **({"reader_url": reader_url} if reader_url else {}),
             )
         except Exception:
             logger.warning(
@@ -1238,6 +1288,7 @@ class _EntryContext:
     quality_repair: bool = False
     quality_repair_summary: str = ""
     similarity_identity: Any = None
+    reader_url: str = ""
 
 
 class _SimilarityIdentitySnapshot:
@@ -1417,12 +1468,23 @@ def _prepare_entry_quality_repair(ctx, raw_title_cached, summary, meta):
     return None
 
 
+def _ledger_verdict_is_explicit_veto(verdict: dict) -> bool:
+    """Only persisted per-decision evidence, never score/selection, proves a veto."""
+    if not isinstance(verdict, dict):
+        return False
+    return bool(verdict.get("irrelevance_veto")) or is_explicitly_irrelevant(
+        verdict.get("veto_tag"), verdict.get("veto_logic"),
+    )
+
+
 def _ledger_filter_reason(link, strategy, pass_threshold):
-    verdict = DB.get_latest_signal_score(link, strategy)
+    verdict = DB.get_latest_signal_verdict(link, strategy)
     if verdict:
-        score, path = verdict
+        score, path = verdict.get("score"), normalize_score_path(verdict.get("score_path"))
         if path == "similarity":
             return "similarity"
+        if _ledger_verdict_is_explicit_veto(verdict):
+            return "filtered"
         if path in NON_SUBSTANTIVE_SCORE_PATHS or (
             path in RECOGNIZED_SCORE_PATHS and type(score) in (int, float)
             and 0 <= score < pass_threshold
@@ -1462,19 +1524,23 @@ def _ledger_verdict_outcome(ctx, verdict):
     if path not in RECOGNIZED_SCORE_PATHS:
         return None, "missing_cached_verdict"
     raw_title = plain_text_from_markup(verdict.get("raw_title") or "")
-    if "title_status" in verdict:
-        title_status = str(verdict.get("title_status") or "")
-        if title_status != "unique" or not raw_title:
+    title_bound = bool(raw_title) and verdict.get("title_status", "unique") in {"unique", "bound"}
+    # A Scrapling handoff requires proof of the original title even for a
+    # rejection. Ordinary feeds can reuse a non-displaying outcome without it.
+    if not title_bound:
+        from utils.scrapling_profiles import is_scrapling_url
+
+        if is_scrapling_url(getattr(ctx, "cfg", None), getattr(ctx, "feed_url", "")):
             return None, "missing_cached_verdict"
-    # Only a real ledger read supplies title_status. Minimal mocked/legacy
-    # verdict mappings predating the title-binding fields keep their previous
-    # path-only handling; passing reuse still requires a non-empty raw_title.
     if path == "similarity" or bool(verdict.get("is_similarity_copy")):
         _record_reused_observation(ctx)
         return None, "similarity"
     if path in NON_SUBSTANTIVE_SCORE_PATHS or path in {
         "parse_error", "quality_quarantine",
     }:
+        _record_reused_observation(ctx)
+        return None, "filtered"
+    if _ledger_verdict_is_explicit_veto(verdict):
         _record_reused_observation(ctx)
         return None, "filtered"
     if type(score) not in (int, float) or not 0 <= score <= 10:
@@ -1484,7 +1550,7 @@ def _ledger_verdict_outcome(ctx, verdict):
     if score < ctx.pass_threshold:
         _record_reused_observation(ctx)
         return None, "filtered"
-    if not raw_title:
+    if not title_bound:
         return None, "missing_cached_verdict"
     direction = normalize_direction(verdict.get("direction"), text=raw_title)
     event_id = str(verdict.get("event_id") or "").strip()
@@ -1514,6 +1580,17 @@ def _ledger_verdict_outcome(ctx, verdict):
 def _reuse_cached_entry(ctx, cached, meta):
     title, raw_title_cached, score, tag, logic, _created_at, summary = cached[:7]
     path = meta["score_path"]
+    if ctx.strategy_version:
+        try:
+            latest_veto = DB.get_latest_signal_veto(ctx.entry.link, ctx.strategy_version)
+        except Exception:
+            logger.warning("Failed to read frozen signal veto for cache reuse")
+            latest_veto = None
+        if latest_veto and _ledger_verdict_is_explicit_veto(latest_veto):
+            # A frozen same-strategy veto survives cache reason loss and later
+            # writes; a cache hit cannot promote the link into a selection.
+            _record_reused_observation(ctx)
+            return None, "filtered"
     if path not in RECOGNIZED_SCORE_PATHS or (
         path != "similarity" and path not in NON_SUBSTANTIVE_SCORE_PATHS
         and (type(score) not in (int, float) or not 0 <= score <= 10)
@@ -1530,6 +1607,7 @@ def _reuse_cached_entry(ctx, cached, meta):
         score=None if irrelevant else score,
         score_path=path,
         strategy_version=meta["strategy_version"],
+        reader_url=getattr(ctx, "reader_url", ""),
     )
     # An exact-link hit on a similarity copy remains a duplicate, not a new
     # independent article or a fresh backtest sample.
@@ -1666,6 +1744,7 @@ def _persist_similar_entry(ctx, similar_info, notify_threshold):
         first_seen_at=_entry_first_seen(entry),
         backtest_signal=signal_snapshot,
         publication_metadata=_publication_metadata_for_entry(entry, cfg),
+        reader_url=getattr(ctx, "reader_url", ""),
     )
     event_id, event_version = _persisted_event_identity(entry, write_result)
     if event_id:
@@ -2143,6 +2222,7 @@ def _commit_filtered_entry(ctx, result, meta, scored_at, snapshot):
             first_seen_at=_entry_first_seen(ctx.entry),
             backtest_signal=snapshot,
             publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
+            reader_url=getattr(ctx, "reader_url", ""),
             **_cache_write_meta(meta),
         )
     else:
@@ -2217,6 +2297,7 @@ def _commit_scored_entry(ctx, result, meta, scored_at, snapshot, summary, notify
         ),
         backtest_signal=snapshot,
         publication_metadata=_publication_metadata_for_entry(ctx.entry, ctx.cfg),
+        reader_url=getattr(ctx, "reader_url", ""),
         **_cache_write_meta(meta),
     )
     _bind_entry_persisted_identity(ctx.entry, write_result, meta, snapshot)
@@ -2413,6 +2494,51 @@ def _observe_entry_outcome(cfg, entry, feed_url, outcome):
         logger.warning("[OverflowReconciliation] entry outcome not tracked")
 
 
+def _entry_reader_url(entry) -> str:
+    for attr in ("_reader_url", "reader_url"):
+        value = getattr(entry, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    if isinstance(entry, dict):
+        for key in ("_reader_url", "reader_url"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _entry_reader_identity(entry) -> tuple[str, str, bool]:
+    """Return (processing_link, reader_link, mutated_processing_link).
+
+    Durable webhook tasks carry the bounded internal link plus a separate
+    reader_url. Direct callers may hand a complete canonical URL longer than
+    the internal bound; it is mapped to the same bounded identity for storage
+    while the original target stays available to the returned reading entry.
+    """
+    link = str(getattr(entry, "link", "") or "").strip()
+    explicit = _entry_reader_url(entry)
+    if explicit:
+        return link, explicit, False
+    if MAX_ARTICLE_LINK_CHARS < len(link) <= MAX_READER_URL_CHARS:
+        try:
+            if canonical_article_url(link) == link:
+                internal = bound_identity_url(link, MAX_ARTICLE_LINK_CHARS)
+                if internal and internal != link:
+                    return internal, link, True
+        except Exception:
+            pass
+    return link, "", False
+
+
+def _restore_reader_outcome(outcome, reader_link: str):
+    if reader_link and isinstance(outcome, tuple) and outcome and outcome[0] is not None:
+        try:
+            outcome[0].link = reader_link
+        except Exception:
+            pass
+    return outcome
+
+
 def process_entry(
     entry,
     recent_entries: list,
@@ -2431,6 +2557,15 @@ def process_entry(
     """Process one RSS item through ordered phases, preserving each early exit."""
     few_shot_context = _validate_entry_feedback_context(cfg, few_shot_context)
     coordination_deadline = bounded_coordination_deadline(coordination_deadline)
+    original_link = str(getattr(entry, "link", "") or "")
+    internal_link, reader_link, mutated_link = _entry_reader_identity(entry)
+    if mutated_link:
+        entry.link = internal_link
+    if reader_link:
+        try:
+            entry._reader_url = reader_link
+        except Exception:
+            pass
 
     def run(original, prompt, source, context):
         threshold = notify_threshold
@@ -2452,7 +2587,7 @@ def process_entry(
                 few_shot_context, run, capture=persist_deferred,
             )
             _observe_entry_outcome(cfg, entry, feed_url, outcome)
-            return outcome
+            return _restore_reader_outcome(outcome, reader_link)
     except ScoringTransportRetryable as exc:
         # Only the link-lock acquisition reaches this boundary. Scoring and
         # flight retryables are converted by _traced_process_entry above.
@@ -2471,7 +2606,13 @@ def process_entry(
             few_shot_context, defer_without_scoring, capture=True,
         )
         _observe_entry_outcome(cfg, entry, feed_url, outcome)
-        return outcome
+        return _restore_reader_outcome(outcome, reader_link)
+    finally:
+        if mutated_link:
+            try:
+                entry.link = original_link
+            except Exception:
+                pass
 
 
 def _record_terminal_outcome(strategy, link, cause):
@@ -2555,6 +2696,7 @@ def _process_entry_phases(
         # Persisted prompt_key names the text this call hands to the model.
         prompt_name=prompt_name_for_body(prompt_text, feed_url, cfg),
         similarity_identity=similarity_identity,
+        reader_url=_entry_reader_url(entry),
     )
     cached_result = _process_entry_cache(ctx, link_cache)
     if cached_result is not None:
@@ -2728,7 +2870,9 @@ def _new_feed_stats() -> dict:
         "duration_ms": 0, "score_deferred": 0, "score_terminal_unscored": 0,
         "missing_cached_verdict": 0, "head_entries": 0,
         "rss_overflow_unique_entries": 0, "rss_overflow_duplicate_entries": 0,
-        "rss_overflow_admitted_pending": 0,
+        "rss_overflow_admitted_pending": 0, "rss_overflow_staged": 0,
+        "rss_overflow_errors": 0,
+        "rss_overflow_unadmitted_reasons": {},
         "source_unrecognized": 0, "source_invalid": 0,
         "source_entries": 0, "usable_entries": 0, "link_outcomes": {},
     }
@@ -2835,7 +2979,30 @@ def _admit_feed_overflow(cfg, submissions):
         return states, details
 
 
-def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
+def _sqlite_retryable_busy(exc) -> bool:
+    """Only SQLite busy/locked is a transient local write/read deferral."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if type(code) is int and (code & 0xFF) in (5, 6):
+        return True
+    text = str(exc or "").lower()
+    return "database is locked" in text or "database is busy" in text or "sqlite_busy" in text
+
+
+def _stage_failed_overflow(item, prompt, cfg, source, capture, detail):
+    if not capture:
+        return detail
+    staged = natural_scoring.stage_overflow_input(
+        cfg, item, prompt, source, str(cfg.get("_few_shot_context") or ""),
+        detail=detail,
+    )
+    if staged in {"stored", "duplicate"}:
+        return detail
+    return f"staging_{staged}"
+
+
+def _resolve_feed_overflow(tail, prompt, cfg, source, capture, *, reason_details=None):
     """Keep database reads outside the journal's batched admission lock."""
     outcomes, submissions, unresolved, details = {}, {}, [], {}
     for item in tail:
@@ -2850,10 +3017,20 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
                 capture=capture, source_rejection=rejected, submissions=submissions,
                 details=details,
             )
+            if not capture and state == "pending":
+                state = "source_limit"
+                details[item["link"]] = "source_limit"
             unresolved.append((item, state, rejected))
-        except Exception:
-            logger.exception("Overflow entry read failed")
-            outcomes[item["link"]] = (None, "missing_cached_verdict")
+        except Exception as exc:
+            if _sqlite_retryable_busy(exc):
+                logger.warning("[Overflow] entry read busy (%s); deferred", type(exc).__name__)
+                details[item["link"]] = _stage_failed_overflow(
+                    item, prompt, cfg, source, capture, "storage_busy",
+                )
+                outcomes[item["link"]] = (None, "unadmitted")
+            else:
+                logger.exception("Overflow entry read failed")
+                outcomes[item["link"]] = (None, "overflow_error")
 
     admitted, admission_details = (
         _admit_feed_overflow(cfg, submissions) if submissions else ({}, {})
@@ -2866,20 +3043,35 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
                 reason = admitted.get(item["link"], state)
                 if reason == "completed":
                     reason = rejected or "missing_cached_verdict"
+                elif reason == "source_limit":
+                    reason = "unadmitted"
             outcomes[item["link"]] = (result, reason)
-        except Exception:
-            logger.exception("Overflow verdict recheck failed")
-            outcomes[item["link"]] = (None, "missing_cached_verdict")
+        except Exception as exc:
+            if _sqlite_retryable_busy(exc):
+                logger.warning("[Overflow] verdict recheck busy (%s); deferred", type(exc).__name__)
+                details[item["link"]] = _stage_failed_overflow(
+                    item, prompt, cfg, source, capture, "storage_busy",
+                )
+                outcomes[item["link"]] = (None, "unadmitted")
+            else:
+                logger.exception("Overflow verdict recheck failed")
+                outcomes[item["link"]] = (None, "overflow_error")
     strategy = str(cfg.get("scoring_strategy_version") or "")
     for item in tail:
         result, reason = outcomes[item["link"]]
         if reason == "unadmitted":
             detail = details.get(item["link"]) or admission_details.get(item["link"]) or "unknown"
-            overflow_reconciliation.record_unadmitted(
-                strategy, item["link"], source,
-                overflow_reconciliation.reason_code("overflow", detail),
-            )
+            code = overflow_reconciliation.reason_code("overflow", detail)
+            if reason_details is not None:
+                reason_details[item["link"]] = code
+            overflow_reconciliation.record_unadmitted(strategy, item["link"], source, code)
+        elif reason == "overflow_error":
+            continue
         else:
+            if reason == "missing_cached_verdict" and capture:
+                natural_scoring.isolate_tail_missing_verdict(
+                    cfg, item["link"], "unverifiable_verdict",
+                )
             overflow_reconciliation.observe_outcome(strategy, item["link"], reason, feed_url=source)
     if capture:
         for link, (_, reason) in outcomes.items():
@@ -2890,21 +3082,35 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture):
 
 def _record_feed_overflow(tail, prompt, cfg, target_url, stats, passed_entries, scores, *, capture):
     """Resolve every tail item after the capped batch, without model calls."""
-    stats.update(rss_overflow_pending=0, rss_overflow_unadmitted=0)
+    stats.update(rss_overflow_pending=0, rss_overflow_unadmitted=0, rss_overflow_errors=0)
     if not tail:
         return
     source = DB.canonical_feed_url(cfg, target_url)
-    outcomes = _resolve_feed_overflow(tail, prompt, cfg, source, capture)
+    reason_details = {}
+    outcomes = _resolve_feed_overflow(
+        tail, prompt, cfg, source, capture, reason_details=reason_details,
+    )
+    unadmitted_reasons = stats.setdefault("rss_overflow_unadmitted_reasons", {})
     for item in tail:
         result, reason = outcomes[item["link"]]
         stats["link_outcomes"][str(item.get("link") or "")] = reason
         if reason in natural_scoring.store.ACTIVE_STATES or reason == "unadmitted":
             stats["rss_overflow_pending"] += 1
+            if reason == "unadmitted":
+                code = reason_details.get(item["link"]) or overflow_reconciliation.reason_code(
+                    "overflow", "unknown",
+                )
+                unadmitted_reasons[code] = unadmitted_reasons.get(code, 0) + 1
             stats["rss_overflow_unadmitted"] += int(reason == "unadmitted")
             stats["rss_overflow_admitted_pending"] += int(reason != "unadmitted")
+            if natural_scoring.staged_state(cfg, item["link"]) == "staged":
+                stats["rss_overflow_staged"] += 1
             continue
         stats["total"] += 1
-        if reason in natural_scoring.store.TERMINAL_STATES:
+        if reason == "overflow_error":
+            stats["entry_errors"] += 1
+            stats["rss_overflow_errors"] += 1
+        elif reason in natural_scoring.store.TERMINAL_STATES:
             stats["score_terminal_unscored"] += 1
         else:
             _feed_result_stats(reason, result, stats, passed_entries, scores)
@@ -2927,6 +3133,7 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
             raw_title=raw_title, source_summary=summary,
             pass_threshold=_pass_threshold_for_feed(cfg, feed_url),
             strategy_version=strategy, prompt_name="",
+            reader_url=_entry_reader_url(entry),
         )
         outcome = _ledger_verdict_outcome(ctx, verdict)
         if outcome[1] == SCORE_MISSING_VERDICT_REASON:
@@ -2942,6 +3149,7 @@ def _reuse_feed_tail_entry(entry, cfg, feed_url):
         entry=entry, cfg=cfg, feed_url=DB.canonical_feed_url(cfg, feed_url),
         raw_title=raw_title, source_summary=summary, pass_threshold=_pass_threshold_for_feed(cfg, feed_url),
         strategy_version=strategy, prompt_name="",
+        reader_url=_entry_reader_url(entry),
     )
     return _reuse_cached_entry(ctx, cached, meta)
 

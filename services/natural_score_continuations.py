@@ -22,6 +22,8 @@ import weakref
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
+from core.article_identity import bound_identity_url, reader_article_url
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = 1
@@ -42,7 +44,7 @@ MISSING_VERDICT_DETAILS = frozenset({
 _PAYLOAD_KEYS = frozenset({
     "title", "link", "summary", "prompt", "feed_url", "few_shot_context", "published",
     "published_parsed", "updated_parsed", "source_date", "published_precision",
-    "published_at", "first_seen_at",
+    "published_at", "first_seen_at", "reader_url",
 })
 _FORBIDDEN_KEYS = frozenset({"cfg", "config", "api_key", "authorization", "headers", "messages"})
 _LOCKS_GUARD = threading.Lock()
@@ -315,6 +317,11 @@ def _payload(value) -> None:
         raise ContinuationInvalid("invalid few-shot context")
     if "link" in value and not isinstance(value["link"], str):
         raise ContinuationInvalid("invalid payload link")
+    if "reader_url" in value:
+        target = value["reader_url"]
+        if (not isinstance(target, str) or not target or reader_article_url(target) != target
+                or bound_identity_url(target) != value.get("link")):
+            raise ContinuationInvalid("reader URL does not match journal identity")
     for name in ("published_parsed", "updated_parsed"):
         if name not in value or value[name] is None:
             continue
@@ -672,6 +679,67 @@ def enqueue(strategy: str, link: str, payload: dict, initial_attempts=1, *, retr
     if return_details:
         return {"outcome": outcome, "reason": reason}
     return outcome
+
+
+def _merge_pending_result(data: dict, *, isolated: bool) -> str:
+    """A duplicate identity alone is not proof that the paid result survived."""
+    with locked_record(data["strategy_version"], data["link"], isolated=isolated) as record:
+        if record is None:
+            return "unadmitted"
+        existing = record.data
+        if existing.get("payload") != data["payload"]:
+            return "conflict"
+        if existing["state"] == "commit_pending" and existing.get("frozen_result") == data["frozen_result"]:
+            record.confirm()
+            return "duplicate"
+        if existing["state"] not in {"pending", "running"} or "frozen_result" in existing:
+            return "conflict"
+        existing.update(
+            state="commit_pending", frozen_result=data["frozen_result"],
+            updated_at=max(existing["updated_at"], data["updated_at"]),
+            next_attempt_at=max(existing["created_at"], data["next_attempt_at"]),
+            attempts=max(existing["attempts"], data["attempts"]),
+        )
+        existing.pop("budget_retry_at", None)
+        record.save(existing)
+        return "stored"
+
+
+def enqueue_pending_result(strategy: str, link: str, payload: dict, frozen_result,
+                           initial_attempts=0, *, retry_at=None, isolated=False) -> str:
+    """Persist an already-paid frozen decision awaiting only its DB write."""
+    try:
+        strategy, link, key = identity(strategy, link)
+        _payload(payload)
+        if payload.get("link", link) != link:
+            raise ContinuationInvalid("payload link does not match journal identity")
+        if type(initial_attempts) is not int or not 0 <= initial_attempts <= MAX_ATTEMPTS:
+            raise ContinuationInvalid("invalid initial attempt counter")
+        _safe_value(frozen_result)
+        now = _now()
+        data = _pending_record(strategy, link, payload, initial_attempts, retry_at=retry_at)
+        data["state"] = "commit_pending"
+        data["frozen_result"] = copy.deepcopy(frozen_result)
+        data["updated_at"] = max(now, data["updated_at"])
+        data["next_attempt_at"] = (
+            data["created_at"] if retry_at is None
+            else max(data["created_at"], _now(retry_at))
+        )
+        data = _validate(data, key=key)
+    except ContinuationInvalid:
+        return "invalid"
+    try:
+        with _admissions(isolated=isolated) as batch:
+            outcome, _reason = batch.insert_detail(data)
+            if outcome == "duplicate":
+                return _merge_pending_result(data, isolated=isolated)
+            return outcome
+    except ContinuationBusy:
+        return "unadmitted"
+    except ContinuationInvalid:
+        return "invalid"
+    except OSError:
+        return "unadmitted"
 
 
 def record_exhaustion(strategy: str, link: str) -> str:
@@ -1046,4 +1114,9 @@ def overview(strategy, *, now=None) -> dict:
                     result["due"] += 1
         result["quarantined"] += len(_paths(directory / ".quarantine"))
     result["total"] += result["quarantined"]
+    try:
+        from services import natural_overflow_staging as staging
+        result["staging"] = staging.overview(strategy, now=now)
+    except (OSError, ValueError, TypeError):
+        result["staging"] = {"unreadable": 1}
     return result

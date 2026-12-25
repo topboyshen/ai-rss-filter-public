@@ -103,13 +103,20 @@ def _metadata_sources(cfg, target_url: str) -> list[str]:
     return list(dict.fromkeys(str(url) for url in urls if url))
 
 
+def _internal_row_link(row) -> str:
+    internal = getattr(row, "internal_link", None)
+    if internal:
+        return str(internal)
+    return str(row[0] or "") if row else ""
+
+
 def _publication_metadata_map(rows_or_links, feed_urls=None) -> dict | None:
     links = []
     for item in rows_or_links or []:
         if isinstance(item, str):
             links.append(item)
         elif item:
-            links.append(str(item[0] or ""))
+            links.append(_internal_row_link(item))
     try:
         return DB.get_publication_metadata_by_links(
             links, feed_urls=feed_urls,
@@ -126,7 +133,7 @@ def _row_publication_meta(row, metadata_map, cfg, target_url="") -> dict | None:
         # Preserve the existing ordinary-source fallback when metadata is
         # unavailable; Scrapling/source-specific paths must never invent dates.
         return None
-    link = str(row[0] or "")
+    link = _internal_row_link(row)
     meta = metadata_map.get(link)
     if isinstance(meta, dict):
         return meta

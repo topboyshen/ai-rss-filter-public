@@ -28,8 +28,8 @@ def accepted(store, n=1, body=None):
                         revision="revision", accepted_at=1)[0]
 
 
-def completed(store, n=1):
-    primary = accepted(store, n)
+def completed(store, n=1, *, body=None):
+    primary = accepted(store, n, body)
     return store.update_status(primary["delivery_id"], status="completed", completion={
         "finished_at": 3.0, "task_digest": primary["task_digest"], "entry_count": 1,
         "next_entry_index": 1, "terminal_count": 0,
@@ -80,18 +80,20 @@ def test_queue_archived_original_and_new_alias_never_enqueue(isolated_spool, mon
     webhook = isolated_spool
     monkeypatch.setenv("WEBHOOK_RECEIPT_ARCHIVE", "1")
     monkeypatch.setattr(archive, "HOT_RECORDS", 1)
+    payload = {"feed": {"feed_url": _task()["feed_url"]}, "entries": _task()["entries"]}
+    original, alias = json.dumps(payload).encode(), json.dumps(payload, indent=2).encode()
     with webhook._locked_spool() as directory:
         store = webhook._receipt_store(directory)
-        primary = completed(store)
+        primary = completed(store, body=original)
     assert webhook.archive_completed_receipts()["archived"] == 1
-    for raw in (b"1", b"alias", b"alias"):
+    for raw in (original, alias, alias):
         status, result = webhook.submit_webhook_delivery(_task(), raw)
         assert status == "duplicate"
         assert result["state"] == "completed" and result["completion"] == primary["completion"]
         assert result["delivery_id"] == hashlib.sha256(raw).hexdigest()
         assert result["primary_delivery_id"] == primary["delivery_id"]
         assert webhook.lookup_delivery_receipt(raw) == result
-    assert webhook.submit_webhook_delivery(_task(2), b"1") == ("full", None)
+    assert webhook.submit_webhook_delivery(_task(2), original) == ("full", None)
     assert not list(directory.glob("*.json"))
     assert webhook._claim_next_spooled_task() is None
 

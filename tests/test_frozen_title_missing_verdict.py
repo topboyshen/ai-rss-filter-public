@@ -1,4 +1,6 @@
-"""A frozen decision without one historical title is isolated, never rescored."""
+"""A missing historical title blocks display without authorizing a second score."""
+
+import pytest
 
 from core import processor
 from db import database
@@ -35,6 +37,26 @@ def _add_snapshot(base, title, *, observed_at):
         conn.commit()
 
 
+def _drop_binding(base):
+    """Simulate one legacy decision row created before title bindings existed."""
+    with database.get_connection() as conn:
+        conn.execute(
+            "DELETE FROM backtest_signal_title_bindings WHERE ledger_signal_id = ?",
+            (base["id"],),
+        )
+        conn.commit()
+
+
+def _binding_rows():
+    with database.get_connection() as conn:
+        return [
+            tuple(row) for row in conn.execute(
+                "SELECT ledger_signal_id, claim_key, snapshot_hash, binding_source "
+                "FROM backtest_signal_title_bindings ORDER BY ledger_signal_id"
+            )
+        ]
+
+
 def _state_counts():
     with database.get_connection() as conn:
         return {
@@ -56,6 +78,7 @@ def test_ambiguous_title_returns_missing_verdict_without_mutation(monkeypatch, p
     p = pipeline
     notices = _notices(monkeypatch)
     base = _seed_scored_without_journal(p)
+    _drop_binding(base)
     _add_snapshot(base, "second historical publisher headline", observed_at=base["available_at"])
     notices.clear()
     paid, rows, counts = len(p.calls), _rows(), _state_counts()
@@ -68,12 +91,99 @@ def test_ambiguous_title_returns_missing_verdict_without_mutation(monkeypatch, p
     assert _record(p.cfg) is None
 
 
+def test_bound_decision_reuses_exact_title_despite_extra_snapshots_and_restart(monkeypatch, pipeline):  # noqa: F811
+    p = pipeline
+    notices = _notices(monkeypatch)
+    base = _seed_scored_without_journal(p)
+    bindings = _binding_rows()
+    assert len(bindings) == 1 and bindings[0][0] == base["id"]
+    assert bindings[0][1].endswith(bindings[0][2])
+    assert bindings[0][3] == "decision"
+    _add_snapshot(base, "second historical publisher headline", observed_at=base["available_at"])
+    _add_snapshot(base, "later future publisher headline", observed_at=base["available_at"] + 50)
+    notices.clear()
+    paid, rows, counts = len(p.calls), _rows(), _state_counts()
+    processor._transport_retry_counts.clear()
+    processor._transport_pending_writes.clear()
+    p.scorer.clear_runtime_cache()
+
+    for _ in range(2):
+        result, reason = p.run(persist=False)
+        assert reason == "cache" and result is not None
+        assert result._raw_title == TITLE and TITLE in result.title
+        assert "second historical" not in result.title
+        assert "later future" not in result.title
+    assert len(p.calls) == paid and _rows() == rows and _state_counts() == counts
+    assert _binding_rows() == bindings and notices == []
+    assert _record(p.cfg) is None
+
+
+def test_bound_pending_continuation_reuses_without_tombstone(monkeypatch, pipeline):  # noqa: F811
+    p = pipeline
+    notices = _notices(monkeypatch)
+    base = _seed_scored_without_journal(p)
+    _add_snapshot(base, "second historical publisher headline", observed_at=base["available_at"])
+    strategy = p.cfg["scoring_strategy_version"]
+    assert store.enqueue(strategy, LINK, PAYLOAD, initial_attempts=0) == "stored"
+    _make_due(p.cfg)
+    notices.clear()
+    paid, rows = len(p.calls), _rows()
+
+    completed = p.resume()
+
+    assert completed["attempted"] == completed["completed"] == 1
+    assert completed["missing_verdict"] == completed["terminal_unscored"] == completed["errors"] == 0
+    saved = _record(p.cfg)
+    assert saved["state"] == "completed" and "stop_reason" not in saved
+    assert saved["attempts"] == 0 and "payload" not in saved
+    assert len(p.calls) == paid and _rows() == rows and notices == []
+    repeated, reason = p.run(persist=False)
+    assert reason == "cache" and repeated._raw_title == TITLE
+    assert len(p.calls) == paid and _rows() == rows and notices == []
+
+
+@pytest.mark.parametrize("path,score,expected", [
+    ("llm_safe_neutral_grounding", 8.0, "filtered"),
+    ("similarity", 8.0, "similarity"),
+    ("llm", 4.0, "filtered"),
+])
+def test_ambiguous_rejection_needs_no_title_for_ordinary_feeds(
+    pipeline, path, score, expected,  # noqa: F811
+):
+    from utils.scrapling_profiles import FIXED_SOURCES
+
+    p = pipeline
+    base = _seed_scored_without_journal(p)
+    _drop_binding(base)
+    _add_snapshot(base, "another historical title", observed_at=base["available_at"])
+    with database.get_connection() as conn:
+        conn.execute(
+            "UPDATE backtest_signals SET score_path=?, score=?, selected=0 WHERE link=?",
+            (path, score, LINK),
+        )
+        conn.commit()
+    verdict = database.get_latest_signal_verdict(LINK, p.cfg["scoring_strategy_version"])
+    assert verdict["title_status"] == "ambiguous_title"
+    paid, rows = len(p.calls), _rows()
+
+    assert p.run(persist=False) == (None, expected)
+    assert processor._reuse_feed_tail_entry(_entry(), p.cfg, FEED) == (None, expected)
+    # A worker must still leave the batch unconfirmed on ambiguous evidence.
+    worker = FIXED_SOURCES["safe-data"]["listing_url"]
+    assert processor._reuse_feed_tail_entry(_entry(), p.cfg, worker) == (
+        None, "missing_cached_verdict",
+    )
+    assert len(p.calls) == paid and _rows() == rows
+    assert _record(p.cfg) is None
+
+
 def test_ambiguous_title_pending_continuation_is_tombstoned_and_restart_safe(
     monkeypatch, pipeline, caplog,  # noqa: F811
 ):
     p = pipeline
     notices = _notices(monkeypatch)
     base = _seed_scored_without_journal(p)
+    _drop_binding(base)
     _add_snapshot(base, "second historical publisher headline", observed_at=base["available_at"])
     strategy = p.cfg["scoring_strategy_version"]
     assert store.enqueue(strategy, LINK, PAYLOAD, initial_attempts=0) == "stored"
@@ -147,6 +257,7 @@ def test_missing_verdict_first_entry_does_not_block_later_entry_or_repeat_effect
     p = pipeline
     notices = _notices(monkeypatch)
     base = _seed_scored_without_journal(p)
+    _drop_binding(base)
     _add_snapshot(base, "second historical publisher headline", observed_at=base["available_at"])
     p.control["mode"] = "recovered"
     stats, _, _, items, _ = _real_refresh(monkeypatch, p)

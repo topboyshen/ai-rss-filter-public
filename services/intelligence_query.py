@@ -11,6 +11,7 @@ from db.database import DB
 from db.query_support import article_source_clause, locked_read_connection, relevant_article_clause
 from db.event_core import canonical_event_id
 from scoring_provenance import (
+    FORMAL_SIGNAL_SCORE_PATHS,
     PUBLIC_SCORE_PATHS,
 )
 from utils.helpers import normalize_direction
@@ -43,9 +44,15 @@ class IntelligenceItem:
     event_id: str = ""
     event_version: int = 0
     first_seen_at: int = 0
+    reader_url: str = ""
+
+    def _display_row(self, values: tuple) -> tuple:
+        if not self.reader_url:
+            return values
+        return _PublicLinkRow((self.reader_url, *values[1:]), internal_link=self.link)
 
     def as_briefing_tuple(self) -> tuple:
-        return (
+        return self._display_row((
             self.link,
             self.title,
             self.raw_title,
@@ -59,7 +66,7 @@ class IntelligenceItem:
             self.event_id,
             self.event_version,
             self.first_seen_at,
-        )
+        ))
 
     def as_feed_tuple(self, *, include_event_identity: bool = False) -> tuple:
         legacy = (
@@ -73,12 +80,12 @@ class IntelligenceItem:
             self.created_at,
         )
         if not include_event_identity:
-            return legacy
-        return (*legacy, self.event_id, self.event_version)
+            return self._display_row(legacy)
+        return self._display_row((*legacy, self.event_id, self.event_version))
 
     def as_article_dict(self) -> dict:
         return {
-            "link": self.link,
+            "link": self.reader_url or self.link,
             "title": self.title,
             "raw_title": self.raw_title,
             "score": self.score,
@@ -92,6 +99,15 @@ class IntelligenceItem:
             "event_version": self.event_version,
             "first_seen_at": self.first_seen_at,
         }
+
+
+class _PublicLinkRow(tuple):
+    """Keep the legacy tuple shape while binding public to internal links."""
+
+    def __new__(cls, values: tuple, *, internal_link: str):
+        row = super().__new__(cls, values)
+        row.internal_link = internal_link
+        return row
 
 
 def _unique_urls(urls: Iterable[str]) -> list[str]:
@@ -262,6 +278,9 @@ def _rows_to_items(rows, conn=None) -> list[IntelligenceItem]:
                 first_seen_at=(
                     int(r[12] or 0) if len(r) > 12 and r[12] is not None else 0
                 ),
+                reader_url=(
+                    str(r[13] or "").strip() if len(r) > 13 and r[13] is not None else ""
+                ),
             )
         )
     return items
@@ -330,7 +349,8 @@ def _source_blacklist_clause(
 
 def _read_candidates(
     cfg: dict, where: list[str], params: list, order: str, sql_limit: int,
-    *, source_urls: list[str] | None = None,
+    *, source_urls: list[str] | None = None, formal_only: bool = False,
+    exclude_capped: bool = False,
 ) -> list[IntelligenceItem]:
     """Read items and resolve any merged event identities on the same connection."""
     strategy_params: list = []
@@ -352,25 +372,39 @@ def _read_candidates(
         public_where = list(where)
         public_params = list(params)
         if "score_path" in columns:
-            placeholders = ",".join(
-                "?" for _ in _PUBLIC_INTELLIGENCE_SCORE_PATHS
+            allowed_paths = (
+                tuple(sorted(FORMAL_SIGNAL_SCORE_PATHS))
+                if formal_only else _PUBLIC_INTELLIGENCE_SCORE_PATHS
             )
+            placeholders = ",".join("?" for _ in allowed_paths)
             public_where.append(
                 "LOWER(TRIM(COALESCE(score_path, ''))) "
                 f"IN ({placeholders})"
             )
-            public_params.extend(_PUBLIC_INTELLIGENCE_SCORE_PATHS)
+            public_params.extend(allowed_paths)
         public_where.append(relevant_article_clause(conn))
         blacklist_clause = _source_blacklist_clause(
             conn, cfg, source_urls or [], public_params,
         )
         if blacklist_clause:
             public_where.append(blacklist_clause)
+        if exclude_capped and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'article_content_caps'"
+        ).fetchone() is not None:
+            public_where.append(
+                "NOT EXISTS (SELECT 1 FROM article_content_caps AS cap "
+                "WHERE cap.link = news_cache.link "
+                "AND cap.strategy_version = news_cache.strategy_version "
+                "AND cap.capped = 1)"
+            )
         public_params.extend(strategy_params)
         public_params.append(sql_limit)
+        reader_projection = "reader_url" if "reader_url" in columns else "NULL"
         sql = (
             "SELECT link, title, raw_title, score, tag, logic, summary, "
-            f"created_at, feed_url, direction, {event_projection}, {_first_seen_projection(conn)} "
+            f"created_at, feed_url, direction, {event_projection}, {_first_seen_projection(conn)}, "
+            f"{reader_projection} "
             f"FROM news_cache WHERE {' AND '.join(public_where)} {strategy_clause}"
             f"ORDER BY {order_clause} LIMIT ?"
         )
@@ -474,7 +508,7 @@ def query_intelligence_items(
     )
     items = _read_candidates(
         cfg, where, params, order, sql_limit, source_urls=source_urls,
-    )
+        formal_only=view != "feed_preview", exclude_capped=view != "feed_preview")
     if view == "feed_preview":
         return items[:limit]
 

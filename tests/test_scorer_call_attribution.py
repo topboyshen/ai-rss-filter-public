@@ -64,7 +64,7 @@ def test_known_usage_survives_response_content_failure(broken):
 
 @pytest.mark.parametrize("usage,status,total", [
     (None, "unavailable", 0),
-    (SimpleNamespace(prompt_tokens=123), "partial", 0),
+    (SimpleNamespace(prompt_tokens=123), "partial", 123),
     (SimpleNamespace(prompt_tokens=123, completion_tokens=45), "complete", 168),
     (SimpleNamespace(prompt_tokens=0, completion_tokens=0), "complete", 0),
     (SimpleNamespace(prompt_tokens=123, completion_tokens=45, total_tokens=200), "complete", 200),

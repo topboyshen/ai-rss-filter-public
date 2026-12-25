@@ -163,8 +163,9 @@ python -m ops.audit_pre_model_recall report \
 }
 ```
 
-`blacklist_protect` 命中时跳过黑名单。`local_reject_protect` 加入本地规则的
-保护关键词。两者都是正则，按归一化标题匹配。
+`blacklist_protect` 命中时跳过黑名单。`local_reject_protect` 作为正则保护
+本地拒绝规则。两者都是正则，按归一化标题匹配；运行时配置中的
+`protect_keywords` 仍是字面子串。
 
 提议只用于评估“窄修规则”的代价。它不改变运行时配置，也不部署规则。
 生产修改仍须人工审查、留出验证和影子验证。

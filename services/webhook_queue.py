@@ -172,6 +172,7 @@ def _new_spool_envelope(
         "owner": "",
         "lease_until": 0.0,
         "progress": {"passed": 0, "filtered": 0},
+        "accounting_version": 2,
         "task": task,
     }
 
@@ -543,8 +544,7 @@ def _partial_queue_record(directory: Path, path: Path, delivery_id: str) -> dict
     payload = json.loads(raw)
     if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
         raise ReceiptError("partial receipt original body mismatch")
-    expected = webhook_tasks.normalized_delivery_task(payload)
-    if task != expected:
+    if not webhook_tasks.delivery_task_matches(payload, task):
         raise ReceiptError("partial receipt body and normalized task disagree")
     record = receipt_storage.accepted_record(
         raw, task, strategy=context.get("strategy"), revision=context.get("revision"),
@@ -664,6 +664,121 @@ def _legacy_published_at_projection(old_task: dict, new_task: dict) -> bool:
     return True
 
 
+def _decode_receipt_body(raw_body_b64: Any) -> bytes:
+    if not isinstance(raw_body_b64, str):
+        raise ValueError("legacy task has no verifiable delivery receipt")
+    try:
+        return base64.b64decode(raw_body_b64, validate=True)
+    except Exception as exc:
+        raise ValueError("legacy task has no verifiable delivery receipt") from exc
+
+
+class _DeliveryIdentityConflict(ReceiptConflict):
+    """A truncated legacy key is already occupied by a different delivery."""
+
+
+def _historical_body_matches_task(
+    stored_body: bytes, incoming_body: bytes, incoming_task: dict,
+) -> bool:
+    """Confirm the original body, not just its truncated legacy task, matches."""
+    if not isinstance(stored_body, bytes) or not stored_body:
+        raise ValueError("legacy task has no verifiable delivery receipt")
+    if stored_body == incoming_body:
+        return True
+    try:
+        stored_payload = json.loads(stored_body)
+    except Exception as exc:
+        raise ValueError("legacy delivery body is not verifiable") from exc
+    if not isinstance(stored_payload, dict) or not isinstance(stored_payload.get("entries"), list):
+        raise ValueError("legacy delivery body is not verifiable")
+    try:
+        stored_current = webhook_tasks.normalized_delivery_task(stored_payload)
+    except Exception as exc:
+        raise ValueError("legacy delivery identity is not verifiable") from exc
+    return stored_current == incoming_task
+
+
+def _queue_envelope_body(envelope: dict) -> bytes:
+    context = envelope.get("receipt_context")
+    if not isinstance(context, dict):
+        raise ValueError("legacy task has no verifiable delivery receipt")
+    return _decode_receipt_body(context.get("raw_body_b64"))
+
+
+def _candidate_delivery_paths(directory: Path, digest: str) -> list[Path]:
+    paths = [
+        directory / f"{digest}.json",
+        directory / _SPOOL_INFLIGHT_DIR / f"{digest}.json",
+    ]
+    paths.extend((directory / _SPOOL_DLQ_DIR).glob(f"{digest}.*.json"))
+    return paths
+
+
+def _find_historical_delivery_receipt(
+    directory: Path, store: ReceiptStore, payload: dict, body: bytes,
+    task: dict, current_digest: str,
+) -> dict | None:
+    """Resolve a durable delivery accepted under a documented old task rule.
+
+    A legacy task lost trailing bytes by design.  Matching only that bounded
+    task could merge two different long URLs, hashes or ids, so the stored
+    original body must independently normalize to the incoming task before a
+    duplicate receipt is issued.
+    """
+    variants = webhook_tasks.delivery_task_variants(payload)
+    if task not in variants:
+        raise ReceiptConflict("delivery does not match original body")
+    digests = []
+    for variant in variants:
+        digest = _task_digest(variant)
+        if digest != current_digest and digest not in digests:
+            digests.append(digest)
+    found_paths = []
+    for digest in digests:
+        for path in _candidate_delivery_paths(directory, digest):
+            if (path.exists() or path.is_symlink()) and path not in found_paths:
+                found_paths.append(path)
+    matches = []
+    for path in found_paths:
+        envelope = _load_spooled_task(path)
+        if envelope is None:
+            continue
+        if not webhook_tasks.delivery_task_matches(payload, envelope.get("task")):
+            continue
+        if not _historical_body_matches_task(
+            _queue_envelope_body(envelope), body, task,
+        ):
+            continue
+        matches.append((path, envelope))
+    if len(matches) > 1:
+        raise ValueError("delivery has ambiguous queue state")
+    if matches:
+        path, envelope = matches[0]
+        _confirm_spool_file(path)
+        primary = _delivery_receipt(directory, envelope)
+        receipt, _ = store.accept(
+            body, envelope["task"], strategy=primary["accepted_strategy"],
+            revision=primary["accepted_revision"],
+        )
+        return receipt
+    for digest in digests:
+        existing, _usage = store.find_task_with_usage(digest)
+        if existing is None:
+            continue
+        if not webhook_tasks.delivery_task_matches(payload, existing.get("task"), current_task=task):
+            raise ReceiptConflict("duplicate delivery identity mismatch")
+        if not _historical_body_matches_task(
+            _decode_receipt_body(existing.get("raw_body_b64")), body, task,
+        ):
+            continue
+        receipt, _ = store.accept(
+            body, existing["task"], strategy=existing["accepted_strategy"],
+            revision=existing["accepted_revision"],
+        )
+        return receipt
+    return None
+
+
 @guarded("persist_delivery_locked", kind="inherit")
 def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[str, dict]:
     """Shared durable path; caller holds the real admission AND spool locks."""
@@ -671,10 +786,12 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
     digest = _task_digest(task)
     existing, usage = store.find_task_with_usage(digest)
     if existing:
+        # A direct hit can be the prefix of a longer, legacy-truncated URL or item ID.
+        if not _historical_body_matches_task(_decode_receipt_body(existing.get("raw_body_b64")), body, task):
+            raise _DeliveryIdentityConflict("delivery key belongs to another original")
         receipt, _ = store.accept(body, task, strategy=existing["accepted_strategy"], revision=existing["accepted_revision"])
         return "duplicate", _public_delivery(directory, receipt)
-    paths = [directory / f"{digest}.json", directory / _SPOOL_INFLIGHT_DIR / f"{digest}.json"]
-    paths.extend((directory / _SPOOL_DLQ_DIR).glob(f"{digest}.*.json"))
+    paths = _candidate_delivery_paths(directory, digest)
     present = [path for path in paths if path.exists()]
     if len(present) > 1:
         raise ValueError("delivery has ambiguous queue state")
@@ -682,10 +799,22 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
         envelope = _load_spooled_task(present[0])
         if envelope is None or "receipt_context" not in envelope:
             raise ValueError("legacy task has no verifiable delivery receipt")
+        if not _historical_body_matches_task(_queue_envelope_body(envelope), body, task):
+            raise _DeliveryIdentityConflict("queued key belongs to another original")
         _confirm_spool_file(present[0])
         primary = _delivery_receipt(directory, envelope)
         receipt, _ = store.accept(body, task, strategy=primary["accepted_strategy"], revision=primary["accepted_revision"])
         return "duplicate", _public_delivery(directory, receipt)
+    try:
+        payload = json.loads(body)
+    except Exception:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("entries"), list):
+        historical = _find_historical_delivery_receipt(
+            directory, store, payload, body, task, digest,
+        )
+        if historical is not None:
+            return "duplicate", _public_delivery(directory, historical)
     if digest in _load_receipts_unlocked(directory):
         raise ValueError("legacy completion cannot prove durable delivery")
     # Exact original-body replay of a historical receipt must return its
@@ -698,12 +827,15 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
         if previous["raw_body_b64"] != expected_body:
             raise ReceiptConflict("duplicate delivery raw body mismatch")
         if _task_digest(task) != previous["task_digest"]:
-            try:
-                normalized = webhook_tasks.normalize_webhook_delivery(body)
-            except Exception as exc:
-                raise ReceiptConflict("duplicate delivery identity mismatch") from exc
-            if normalized != task or not _legacy_published_at_projection(previous["task"], task):
+            if not isinstance(payload, dict) or not webhook_tasks.delivery_task_matches(
+                payload, previous["task"], current_task=task,
+            ):
                 raise ReceiptConflict("duplicate delivery identity mismatch")
+            receipt, _ = store.accept(
+                body, previous["task"], strategy=previous["accepted_strategy"],
+                revision=previous["accepted_revision"],
+            )
+            return "duplicate", _public_delivery(directory, receipt)
         return "duplicate", _public_delivery(directory, previous)
     if _active_task_count_unlocked(directory) >= _webhook_spool_max_tasks:
         raise OSError("delivery queue is full")
@@ -728,9 +860,20 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
 def submit_webhook_delivery(task: dict, body: bytes) -> tuple[str, dict | None]:
     try:
         return _persist_webhook_delivery(task, body)
+    except _DeliveryIdentityConflict:
+        logger.warning("[Webhook] legacy delivery key conflict; sender must retain message")
+        return "conflict", None
     except Exception:
         logger.exception("[Webhook] durable delivery not confirmed; sender must retain message")
         return "full", None
+
+
+def _mark_delivery_accounting_terminal(digest: str) -> None:
+    """Only a durably terminal receipt may let its accounting row expire."""
+    try:
+        webhook_tasks.DB.mark_webhook_delivery_accounting_terminal(digest)
+    except Exception as exc:
+        raise OSError("failed to mark delivery accounting terminal") from exc
 
 
 def _delivery_completed_unlocked(directory: Path, path: Path, envelope: dict) -> bool:
@@ -745,6 +888,7 @@ def _delivery_completed_unlocked(directory: Path, path: Path, envelope: dict) ->
         return False
     if envelope.get("terminal_unscored") or "archive_pending" in envelope:
         raise ValueError("completion conflicts with terminal evidence")
+    _mark_delivery_accounting_terminal(str(envelope.get("digest") or path.stem))
     path.unlink()
     _fsync_directory(path.parent)
     return True
@@ -937,6 +1081,7 @@ def _archive_terminal_unlocked(directory: Path, path: Path, envelope: dict, erro
         os.fsync(archived_file.fileno())
     _fsync_directory(target.parent, strict=True)
     _record_delivery_outcome(directory, envelope, "terminal")
+    _mark_delivery_accounting_terminal(str(envelope["digest"]))
     try:
         source.unlink()
     except FileNotFoundError:
@@ -986,6 +1131,7 @@ def _dead_letter_unlocked(
         }
         _atomic_write(directory, path, _canonical_json(envelope))
         _record_delivery_outcome(directory, envelope, "terminal")
+        _mark_delivery_accounting_terminal(digest)
     target = (
         directory
         / _SPOOL_DLQ_DIR
@@ -1145,6 +1291,7 @@ def _complete_spooled_task(
                 receipts.pop(digest, None)
                 receipts[digest] = time.time()
                 _write_receipts_unlocked(directory, receipts)
+            _mark_delivery_accounting_terminal(digest)
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -1579,6 +1726,10 @@ def _persist_claim_progress(
             }
             if terminal_rows:
                 envelope["progress"]["terminal_unscored"] = len(terminal_rows)
+            # A legacy envelope once touched by this accounting-aware worker
+            # must never look like an untracked historical cursor-at-end task
+            # on a later retry. Persist the settlement version with the cursor.
+            envelope["accounting_version"] = 2
             _atomic_write(directory, path, _canonical_json(envelope))
             if terminal_rows:
                 # A negative outcome must be durable before a later entry runs.
@@ -1587,6 +1738,22 @@ def _persist_claim_progress(
         return True
     except Exception:
         logger.exception("[Webhook] failed to persist entry cursor for %s", digest)
+        return False
+
+
+def _mark_finish_recorded(path: Path, digest: str, owner: str) -> bool:
+    """Remember that batch-level side effects ran so recovery does not repeat them."""
+    try:
+        with _locked_spool() as directory:
+            envelope = _load_spooled_task(path)
+            if envelope is None or envelope.get("owner") != owner:
+                return False
+            envelope["finish_recorded"] = True
+            envelope["accounting_version"] = 2
+            _atomic_write(directory, path, _canonical_json(envelope))
+        return True
+    except Exception:
+        logger.exception("[Webhook] failed to persist finish marker for %s", digest)
         return False
 
 
@@ -1623,6 +1790,18 @@ def _execute_claimed_spooled_task(path: Path, envelope: dict) -> bool | str | _S
             raise RuntimeError("could not persist webhook entry progress")
 
     terminal_count = len(_terminal_outcomes(envelope))
+    entries = task.get("entries") or []
+    if start_index >= len(entries) and (
+        envelope.get("finish_recorded")
+        or envelope.get("accounting_version") != 2
+    ):
+        # Pre-accounting envelopes with the cursor at the end may already
+        # have updated feed_health before the old completion marker existed.
+        # Never re-count them: preserve existing totals and finish once.
+        if not envelope.get("finish_recorded"):
+            if not _mark_finish_recorded(path, digest, owner):
+                return False
+        return webhook_tasks._WEBHOOK_PARTIAL if terminal_count else True
     if terminal_count:
         # A previous attempt may have renamed but failed directory sync.
         _fsync_directory(path.parent, strict=True)
@@ -1634,8 +1813,13 @@ def _execute_claimed_spooled_task(path: Path, envelope: dict) -> bool | str | _S
         checkpoint=persist,
         received_at=int(envelope.get("created_at") or time.time()),
         receipt_contract=(envelope.get("receipt_context") or {}).get("strategy"),
+        delivery_digest=digest,
     )
-    return _execute_spooled_task(task, progress=batch)
+    result = _execute_spooled_task(task, progress=batch)
+    if result is True or result == webhook_tasks._WEBHOOK_PARTIAL:
+        if not _mark_finish_recorded(path, digest, owner):
+            return False
+    return result
 
 
 def _submit_claimed_task(

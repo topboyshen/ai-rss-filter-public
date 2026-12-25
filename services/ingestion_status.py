@@ -45,6 +45,7 @@ _PUBLIC_ATTEMPT_INTS = (
     "score_deferred_entries",
     "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
     "rss_overflow_pending", "rss_overflow_unadmitted",
+    "rss_overflow_staged", "rss_overflow_errors",
 )
 _PUBLIC_CONTINUATION_INTS = (
     "attempted", "completed", "deferred", "terminal_unscored", "errors",
@@ -52,6 +53,12 @@ _PUBLIC_CONTINUATION_INTS = (
 )
 _PUBLIC_REMAINING_INTS = ("total", "active", "due", "terminal")
 _PUBLIC_FAILURE_NAMES = 50
+_PUBLIC_OVERFLOW_REASONS = frozenset({
+    "overflow_journal_full", "overflow_invalid_payload", "overflow_journal_invalid",
+    "overflow_journal_quarantined", "overflow_storage_busy",
+    "overflow_storage_unavailable", "overflow_duplicate_read_failed",
+    "overflow_unknown", "overflow_source_limit",
+})
 
 
 def public_refresh_attempt(attempt: object) -> dict | None:
@@ -77,6 +84,15 @@ def public_refresh_attempt(attempt: object) -> dict | None:
         value = attempt.get(field)
         if type(value) is int:
             public[field] = value
+    raw_reasons = attempt.get("rss_overflow_unadmitted_reasons")
+    if isinstance(raw_reasons, dict):
+        reasons = {
+            key: value for key, value in raw_reasons.items()
+            if isinstance(key, str) and key in _PUBLIC_OVERFLOW_REASONS
+            and type(value) is int and value >= 0
+        }
+        if len(reasons) == len(raw_reasons):
+            public["rss_overflow_unadmitted_reasons"] = dict(sorted(reasons.items()))
     failures = attempt.get("failures")
     if isinstance(failures, list):
         names: list[str] = []
@@ -181,11 +197,13 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         "score_deferred_entries",
         "score_terminal_unscored_entries", "entry_errors", "score_deferred_unadmitted",
         "rss_overflow_pending", "rss_overflow_unadmitted",
+        "rss_overflow_staged", "rss_overflow_errors",
     ))
     if any(type(value) is not int or value < 0 for value in extra):
         return "unknown", _UNKNOWN
     (partial, unrecognized, invalid, deferred, terminal, errors,
-     deferred_unadmitted, overflow, overflow_unadmitted) = extra
+     deferred_unadmitted, overflow, overflow_unadmitted,
+     overflow_staged, overflow_errors) = extra
     continuation = _continuation_gaps(attempt)
     if continuation is None:
         return "unknown", _UNKNOWN
@@ -199,6 +217,7 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         or type(attempt.get("version")) is not int or attempt["version"] != 1
         or not isinstance(status, str) or status not in {"success", "partial", "failed", "noop"}
         or deferred_unadmitted > deferred or overflow_unadmitted > overflow
+        or overflow_staged > overflow or overflow_errors > overflow
         or (status == "success" and (total == 0 or failed + sum(extra) + continuation_gap != 0))
         or (status == "partial" and (succeeded + partial == 0 or failed + partial + continuation_gap == 0))
         or (status == "failed" and (succeeded + partial != 0 or failed == 0))
@@ -240,6 +259,10 @@ def describe_refresh_coverage(attempt: object, *, now: float | None = None) -> t
         text += f"；尚未确认入队 {deferred_unadmitted + overflow_unadmitted} 条"
     if errors:
         text += f"；条目处理异常 {errors} 条"
+    if overflow_staged:
+        text += f"；其中 {overflow_staged} 条已暂存待续作"
+    if overflow_errors:
+        text += f"；尾部条目异常 {overflow_errors} 条"
     if continuation_gap:
         text += (f"；续作批次（上轮结束时）：待续作 {active} 条，本批递延 {continued_deferred} 条"
                  f"、终止未评分 {continued_terminal} 条、执行异常 {continued_errors} 条")

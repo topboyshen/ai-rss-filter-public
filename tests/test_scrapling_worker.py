@@ -136,6 +136,8 @@ def harness(monkeypatch, isolate_ai_filter_db, tmp_path):
     }
     clock = {"now": datetime.fromisoformat("2026-12-22T01:30:00+00:00")}
     monkeypatch.setattr(refresh, "_scrapling_now", lambda: clock["now"])
+    from db import article_queries
+    monkeypatch.setattr(article_queries, "time", SimpleNamespace(time=lambda: clock["now"].timestamp()))
     monkeypatch.setattr(intelligence_query, "time", SimpleNamespace(time=lambda: clock["now"].timestamp()))
     pages = {
         "safe-data": _safe_page([(f"base{i:02d}", "2026-12-22", f"外汇局基线{i:02d}") for i in range(3)]),
@@ -296,8 +298,9 @@ def test_fingerprint_protects_legacy_sources_across_additions(harness):
     base = config_module.load_config()
     assert base.get("feeds"), "public config expected"
     assert base["scoring_contract_version"] == "2026-05-19-v2"
-    assert base["scoring_strategy_fingerprint"] == "82e420c84b15"
-    assert base["scoring_strategy_version"] == "2026-05-19-v2:82e420c84b15"
+    # Integrated policy rules change scoring semantics; verify the real merged identity.
+    assert base["scoring_strategy_fingerprint"] == "c266af07f28a"
+    assert base["scoring_strategy_version"] == "2026-05-19-v2:c266af07f28a"
     additions = _scrapling_feeds()
     original = config_module._strategy_fingerprint(base)
     variants = []
@@ -1558,7 +1561,7 @@ def test_r1_ledger_only_cross_origin_reuse_retains_source_observation(harness):
     verdict = database.get_latest_signal_verdict(
         link, h.cfg["scoring_strategy_version"],
     )
-    assert verdict and verdict["title_status"] == "unique"
+    assert verdict and verdict["title_status"] == "bound"
     assert _run_worker(h)[1:] == (None, None)
     h.pages["safe-data"] = _safe_page([("cross-reuse", "2026-12-22", title)])
     stats, error, incomplete = refresh._refresh_one_feed(

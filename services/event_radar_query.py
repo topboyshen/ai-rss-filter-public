@@ -18,11 +18,12 @@ import time
 from time import perf_counter
 import uuid
 from datetime import datetime, time as datetime_time
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from core.config import config as runtime_config
+from core.article_identity import MAX_ARTICLE_LINK_CHARS, MAX_READER_URL_CHARS, bound_identity_url
 from core.asset_mapping import get_mapping_version
 from core.source_contract import (
     ARTICLE_CLAIM_PREFIX,
@@ -440,7 +441,7 @@ def _safe_external_url(value: object) -> str:
     raw = "" if value is None else str(value).strip()
     if (
         not raw
-        or len(raw) > 2048
+        or len(raw) > MAX_READER_URL_CHARS
         or "\\" in raw
         or any(ord(character) < 0x20 or ord(character) == 0x7F for character in raw)
     ):
@@ -875,6 +876,30 @@ def _load_event_page(
     return items, next_cursor, has_more
 
 
+def _restore_reader_urls(conn: sqlite3.Connection, sources: Iterable[dict]) -> None:
+    """Resolve only visible long-link keys after evidence grouping and paging."""
+    by_key: dict[str, list[dict]] = {}
+    for source in sources:
+        key = source.get("url", "")
+        if len(key) == MAX_ARTICLE_LINK_CHARS and re.search(r"[?&]ai_filter_long_url=[0-9a-f]{32}$", key):
+            by_key.setdefault(key, []).append(source)
+            source["url"] = ""  # An evicted or unverifiable target is not a usable link.
+    if not by_key:
+        return
+    # The public read-only authorizer permits SELECT but not PRAGMA table_info.
+    if not any(col[0] == "reader_url" for col in conn.execute("SELECT * FROM news_cache LIMIT 0").description):
+        return
+    placeholders = ",".join("?" for _ in by_key)
+    rows = conn.execute(
+        f"SELECT link, reader_url FROM news_cache WHERE link IN ({placeholders})", tuple(by_key),
+    )
+    for key, raw in rows:
+        target = _safe_external_url(raw)
+        if len(target) > MAX_ARTICLE_LINK_CHARS and bound_identity_url(target) == key:
+            for source in by_key[key]:
+                source["url"] = target
+
+
 def _source_dict(row: sqlite3.Row) -> dict[str, Any]:
     source_confidence = _finite_float(row["reliability"])
     source_current = is_current_source_claim(row["claim_key"] if "claim_key" in row.keys() else "")
@@ -973,6 +998,7 @@ def _load_sources(
         source["has_stance_conflict"] = bool(row["has_supports"] and row["has_contradicts"])
         source["observations"] = observations.get(str(row["source_uri"]), [])
         source["observations_truncated"] = source["observation_count"] > MAX_SOURCE_OBSERVATIONS
+    _restore_reader_urls(conn, (item for source in sources for item in (source, *source["observations"])))
     summary = ""
     for source in sources:
         # Publisher title is the original claim. Do not prefer excerpt: historical
@@ -1332,6 +1358,7 @@ def _load_stock_mapping_evidence(
                 _source_dict(evidence)
             )
 
+    _restore_reader_urls(conn, (item for group in evidence_by_mapping.values() for item in group))
     return evidence_by_mapping
 
 

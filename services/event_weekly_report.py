@@ -432,6 +432,7 @@ def _materialize_blocks(
             item["unique_change_count"] = len(state["fresh"])
             views.append(item)
         block["entries"] = views
+    daily._restore_report_links(conn, blocks)
 
 
 def _page_blocks(blocks: list[dict[str, Any]], week: str, selected: str | None) -> list[dict[str, Any]]:
@@ -482,6 +483,8 @@ def _build_weekly_report(
     summary = daily._workbench_summary(
         groups, candidates, members, lookback, _classify_week, overview_url, shown=shown, page=page,
     ) if workbench else None
+    if summary:
+        daily._restore_report_links(conn, [summary])
     if shown is not None:
         return {
             **_header(week_start, window, now), "workbench": summary, "overview_url": overview_url,

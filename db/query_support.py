@@ -30,7 +30,22 @@ def database_file_missing(exc: sqlite3.OperationalError) -> bool:
 def relevant_article_clause(conn: sqlite3.Connection) -> str:
     """Apply the shared exclusion before ranking and limiting candidate rows."""
     conn.create_function("is_explicitly_irrelevant", 2, is_explicitly_irrelevant, deterministic=True)
-    return "NOT is_explicitly_irrelevant(tag, logic)"
+    relevant = "NOT is_explicitly_irrelevant(tag, logic)"
+    # A rolling-upgrade replica may predate the immutable veto fields.
+    ledger = {row[1] for row in conn.execute("PRAGMA table_info(backtest_signals)")}
+    if not {"irrelevance_veto", "veto_tag", "veto_logic"} <= ledger:
+        return relevant
+    if not any(row[1] == "strategy_version" for row in conn.execute("PRAGMA table_info(news_cache)")):
+        return relevant
+    # Match get_latest_signal_veto exactly, including revisions. Use the
+    # cache row's strategy even when the public view reads a strategy family.
+    return relevant + (
+        " AND NOT COALESCE(("
+        "SELECT s.irrelevance_veto OR is_explicitly_irrelevant(s.veto_tag, s.veto_logic) "
+        "FROM backtest_signals AS s "
+        "WHERE s.strategy_version = news_cache.strategy_version AND s.link = news_cache.link "
+        "ORDER BY s.available_at DESC, s.id DESC LIMIT 1), 0)"
+    )
 
 
 def article_source_clause(feed_urls: list[str], params: list) -> str:

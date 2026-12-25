@@ -7,6 +7,7 @@
 import time
 import logging
 import fcntl
+import threading
 import os
 import uuid
 from contextlib import contextmanager
@@ -53,6 +54,9 @@ logger = logging.getLogger(__name__)
 REFRESH_BUSY = "refresh_busy"
 
 
+_refresh_execution_lock_state = threading.local()
+
+
 @contextmanager
 def refresh_execution_lock():
     """Try to hold the cross-process refresh writer lock without waiting.
@@ -60,8 +64,14 @@ def refresh_execution_lock():
     The host enrichment job and the worker see the same bind-mounted inode.
     Callers that only persist replaceable snapshots can therefore defer their
     SQLite write while a long event-core transaction owns the writer lane.
+    The lock is re-entrant within one thread so a refresh can call the
+    continuation batch without opening a second descriptor to the same file.
     """
+    if getattr(_refresh_execution_lock_state, "held", False):
+        yield True
+        return
     execution_lock = None
+    acquired = False
     try:
         lock_path = os.environ.get(
             "AI_FILTER_REFRESH_LOCK", _runtime_lock_path(".refresh-execution.lock")
@@ -75,8 +85,12 @@ def refresh_execution_lock():
         except BlockingIOError:
             yield False
             return
+        acquired = True
+        _refresh_execution_lock_state.held = True
         yield True
     finally:
+        if acquired:
+            _refresh_execution_lock_state.held = False
         if execution_lock is not None:
             try:
                 execution_lock.close()
@@ -127,24 +141,50 @@ def publish_live_queue(cfg) -> bool:
 def run_continuations_batch(cfg, *, refresh_id=None):
     """Run one bounded continuation batch and account for its LLM calls.
 
-    Refresh uses this before fetching sources.  The worker timer uses the same
-    entry point so a deferral created near the end of a round does not have to
-    wait for the next full refresh.
+    Refresh uses this before fetching sources while already holding the shared
+    refresh/enrichment writer lane.  The worker timer uses the same entry point
+    and acquires that same cross-process lock before touching SQLite, so a
+    continuation tick cannot race an enrichment transaction or a refresh that
+    started after its pre-check.
     """
-    tracker = overflow_reconciliation.current()
-    owns_tracker = tracker is None
-    if owns_tracker:
-        tracker = overflow_reconciliation.safe_start(str(cfg.get("scoring_strategy_version") or ""))
-    try:
-        batch_id = refresh_id or uuid.uuid4().hex
-        with capture_llm_calls() as continuation_calls:
-            with processing_origin("natural_continuation", batch_id):
-                continuations = resume_continuations(cfg, run_entry=process_entry)
-        continuations["api_calls"] = continuation_calls.total
-        return continuations
-    finally:
+    with refresh_execution_lock() as acquired:
+        if not acquired:
+            logger.info("[Refresh] continuation batch skipped: refresh execution lock busy")
+            return {
+                "attempted": 0, "completed": 0, "deferred": 0,
+                "terminal_unscored": 0, "missing_verdict": 0, "errors": 0,
+                "remaining": None,
+                "skipped": "refresh_execution_lock_busy",
+                "retry_after_seconds": min(60, score_continuation_retry_seconds()),
+            }
+        try:
+            from services import llm_call_accounting
+            llm_call_accounting.recover_with_database()
+        except Exception:
+            logger.warning("[Refresh] pending LLM call accounting recovery unavailable")
+        tracker = overflow_reconciliation.current()
+        owns_tracker = tracker is None
         if owns_tracker:
-            overflow_reconciliation.safe_close(tracker)
+            tracker = overflow_reconciliation.safe_start(str(cfg.get("scoring_strategy_version") or ""))
+        try:
+            batch_id = refresh_id or uuid.uuid4().hex
+            with capture_llm_calls() as continuation_calls:
+                with processing_origin("natural_continuation", batch_id):
+                    continuations = resume_continuations(cfg, run_entry=process_entry)
+            continuations["api_calls"] = continuation_calls.total
+            return continuations
+        finally:
+            if owns_tracker:
+                overflow_reconciliation.safe_close(tracker)
+
+
+def score_continuation_retry_seconds() -> int:
+    """Bounded retry hint for a continuation tick skipped by the writer lane."""
+    try:
+        value = int(os.environ.get("AI_FILTER_SCORE_CONTINUATION_INTERVAL_SECONDS", "600"))
+    except (TypeError, ValueError):
+        value = 600
+    return max(60, min(3600, value))
 
 
 def _scrapling_now():
@@ -619,6 +659,12 @@ def _refresh_status(enabled, succeeded, partial, continuations):
     return "success"
 
 
+def _merge_unadmitted_reasons(target, stats):
+    for reason, count in (stats.get("rss_overflow_unadmitted_reasons") or {}).items():
+        if isinstance(reason, str) and type(count) is int and count >= 0:
+            target[reason] = target.get(reason, 0) + count
+
+
 def _collection_complete(status, result, cfg):
     """A full source round, including bounded sampling, advances freshness."""
     if (result.get("scrapling_skipped_sources", 0)
@@ -632,6 +678,48 @@ def _collection_complete(status, result, cfg):
         )
     )
 
+
+_REFRESH_TOTAL_FIELDS = (
+    "entry_errors", "score_deferred_unadmitted", "rss_overflow_seen",
+    "rss_overflow_unique_entries", "rss_overflow_duplicate_entries",
+    "rss_overflow_admitted_pending", "rss_overflow_staged", "rss_overflow_errors",
+    "missing_cached_verdict", "head_entries", "rss_overflow_pending",
+    "rss_overflow_unadmitted",
+    "scrapling_collection_performed", "scrapling_delivery_only",
+    "scrapling_unconfirmed",
+)
+_SOURCE_RESULT_FIELDS = (
+    "source_entries", "usable_entries", "head_entries",
+    "rss_overflow_seen", "rss_overflow_unique_entries",
+    "rss_overflow_duplicate_entries", "rss_overflow_pending",
+    "rss_overflow_unadmitted", "rss_overflow_admitted_pending",
+    "rss_overflow_staged", "rss_overflow_errors", "score_deferred",
+    "score_deferred_unadmitted", "score_terminal_unscored", "entry_errors",
+    "missing_cached_verdict", "passed", "blacklist_hits",
+    "cache_hits", "similarity_hits",
+)
+
+
+def _source_error_kind(error, incomplete):
+    if error:
+        text = str(error)
+        if text.startswith("RSS获取失败"):
+            return "fetch"
+        if text.startswith("RSS解析失败"):
+            return "parse"
+        if text.startswith("条目处理全部失败"):
+            return "processing"
+        return "unknown"
+    return "partial" if incomplete else "complete" if incomplete is False else ""
+
+
+def _source_result_record(name, stats, error, incomplete):
+    return {
+        "source": str(name)[:200],
+        "status": "failed" if error else ("partial" if incomplete else "complete"),
+        "error_kind": _source_error_kind(error, incomplete),
+        **{field: int(stats.get(field, 0) or 0) for field in _SOURCE_RESULT_FIELDS},
+    }
 
 def _validated_refresh_config():
     raw_cfg = _cfg()
@@ -648,17 +736,22 @@ def _flush_refresh_stats():
     except Exception:
         logger.exception("[Refresh] Stats flush failed")
 
+def _cleanup_after_refresh(cfg):
+    """Prune old low-score entries after a successful collection."""
+    try:
+        with db_lock:
+            with get_connection() as conn:
+                cleanup_old_entries(conn, cfg)
+    except Exception:
+        logger.exception("[Refresh] Cleanup failed")
+
 
 @guarded("execute_feed_refresh", kind="inherit")
 def _execute_feed_refresh():
     """处理全部启用源并返回可持久化的刷新结果。
 
-    完整抓取并完成评分、但没有文章通过筛选的源仍算成功。未识别来源行或
-    待评分条目归入 ``partial_sources``，保留可用内容但不写完整结果缓存。
-    ``succeeded_sources``、``partial_sources``、``failed_sources`` 分别计完整、
-    部分完成、失败的源，三者之和为启用源总数；未识别行与待评分条目另行汇总。
-    全部源采集完成后允许推进采集时间，已持久入队的待评分条目仍记为部分完成。
-    存在可用内容时返回 ``partial``，全部拉取/解析失败才返回 ``failed``。
+    三源状态之和等于启用总数；未识别/待评分/终止条目另行汇总，全部源采集完成
+    后允许推进采集时间。``partial`` 保留可用内容但不写完整结果缓存。
     """
     cfg = _validated_refresh_config()
     feeds = cfg.get("feeds", [])
@@ -669,14 +762,13 @@ def _execute_feed_refresh():
     succeeded_sources = partial_sources = source_unrecognized = source_invalid = scrapling_skipped_sources = 0
     source_entries = usable_entries = score_deferred = score_terminal_unscored = 0
     totals = dict.fromkeys((
-        "entry_errors", "score_deferred_unadmitted", "rss_overflow_seen",
-        "rss_overflow_unique_entries", "rss_overflow_duplicate_entries",
-        "rss_overflow_admitted_pending", "missing_cached_verdict",
-        "head_entries", "rss_overflow_pending", "rss_overflow_unadmitted",
+        *_REFRESH_TOTAL_FIELDS,
         "scrapling_collection_performed", "scrapling_delivery_only",
         "scrapling_unconfirmed",
     ), 0)
+    overflow_reasons = {}
     failures: list[dict[str, str]] = []
+    source_results: list[dict] = []
     logger.info("[Refresh] 后台刷新开始，共 %d 个启用 feeds", len(enabled_feeds))
     logger.info("[Refresh] refresh_id=%s", refresh_id)
     try:
@@ -695,12 +787,14 @@ def _execute_feed_refresh():
                 scrapling_skipped_sources += int(stats.get("scrapling_skipped", 0) or 0)
                 for key in totals:
                     totals[key] += int(stats.get(key, 0))
+                _merge_unadmitted_reasons(overflow_reasons, stats)
                 if incomplete and not error:
                     partial_sources += 1
                 if error or incomplete:
                     failures.append({"source": str(name)[:200], "error": str(error or incomplete)[:500]})
                 else:
                     succeeded_sources += 1
+                source_results.append(_source_result_record(name, stats, error, incomplete))
             except Exception as exc:
                 failures.append(
                     {
@@ -708,6 +802,10 @@ def _execute_feed_refresh():
                         "error": f"{type(exc).__name__}: {exc}"[:500],
                     }
                 )
+                source_results.append({
+                    "source": str(name)[:200], "status": "failed",
+                    "exception_type": type(exc).__name__,
+                })
                 logger.exception("[Refresh] %s failed", name)
 
         _record_remaining(cfg, continuations)
@@ -733,9 +831,11 @@ def _execute_feed_refresh():
             "score_deferred_entries": score_deferred,
             "score_terminal_unscored_entries": score_terminal_unscored,
             "failures": failures,
+            "source_results": source_results,
             "scrapling_skipped_sources": scrapling_skipped_sources,
             "score_continuations": continuations,
             "overflow_reconciliation": overflow_reconciliation.safe_flush(tracker),
+            "rss_overflow_unadmitted_reasons": dict(sorted(overflow_reasons.items())),
             **totals,
         }
         # The source pull can be complete while scoring is still queued.  Keep
@@ -749,13 +849,7 @@ def _execute_feed_refresh():
         )
 
         if succeeded_sources > 0:
-            # 压缩历史低分噪音，防止 SQLite 表膨胀
-            try:
-                with db_lock:
-                    with get_connection() as conn:
-                        cleanup_old_entries(conn, cfg)
-            except Exception:
-                logger.exception("[Refresh] Cleanup failed")
+            _cleanup_after_refresh(cfg)
 
         if status == "partial":
             logger.warning(

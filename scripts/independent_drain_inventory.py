@@ -20,6 +20,7 @@ import re
 import resource
 import sqlite3
 import stat
+import sys
 import time
 import zlib
 
@@ -54,7 +55,13 @@ def _load(name, path):
 
 
 capacity = _load("independent_capacity", ROOT / "scripts/observe_handoff_capacity.py")
-continuations = _load("independent_continuations", ROOT / "services/natural_score_continuations.py")
+# The standalone verifier loads this file by path under python -I. Resolve
+# the journal's URL validators from the same checkout, never from the cwd.
+sys.path.insert(0, str(ROOT))
+try:
+    continuations = _load("independent_continuations", ROOT / "services/natural_score_continuations.py")
+finally:
+    sys.path.remove(str(ROOT))
 receipt_format = capacity.receipt
 
 
@@ -699,6 +706,38 @@ def _journal(reader, path):
     return states, locks
 
 
+def _staging(reader, path):
+    """Read-only staging inventory; old releases ignore this sibling, so it must drain."""
+    counts = {"staged": 0, "expired": 0, "contract_changed": 0, "invalid": 0,
+              "quarantined": 0, "unreadable": 0, "manual_review": 0}
+    if not os.path.lexists(path):
+        return counts
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+            and info.st_uid == os.getuid(), "unsafe staging directory")
+    for item in reader.entries(path):
+        if item.name == ".lock":
+            require(reader.read(item) == b"", "nonempty staging lock")
+            continue
+        if item.name == ".quarantine":
+            qinfo = item.lstat()
+            require(stat.S_ISDIR(qinfo.st_mode) and stat.S_IMODE(qinfo.st_mode) == 0o700
+                    and qinfo.st_uid == os.getuid(), "unsafe staging quarantine")
+            for quarantined in reader.entries(item):
+                require(quarantined.suffix == ".json" and HEX.fullmatch(quarantined.stem),
+                        "unknown staging quarantine artifact")
+                reader.read(quarantined)
+                counts["quarantined"] += 1
+            continue
+        require(item.suffix == ".json" and HEX.fullmatch(item.stem), "unknown staging artifact")
+        value = reader.json(item, 256 * 1024)
+        state = value.get("state") if isinstance(value, dict) else None
+        require(state in {"staged", "expired", "contract_changed", "invalid", "manual_review"},
+                "invalid staging state")
+        counts[state] += 1
+    return counts
+
+
 def _frozen_storage(path, expected):
     info = Path(path).lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
@@ -787,6 +826,11 @@ def locked_inventory(spec, *, postgres=None, seconds=5, archive_watermark=None):
         locks = retain_journal_locks(reader, journal, retain)
         states, again = _journal(reader, journal)
         require(sorted(again) == sorted(locks), "journal lock inventory changed")
+        staging_path = journal.parent / "overflow_staging"
+        if os.path.lexists(staging_path):
+            directory_identity(staging_path)
+            retain(staging_path / ".lock")
+        staging = _staging(reader, staging_path)
         counts = _queue(reader, spool, watermark=archive_watermark)
         receiver = capacity._receiver_locked(spool, identities["spool"], reader.deadline, [0], [0], audit=reader)
         archive_ids = getattr(reader, "archive_ids", None)
@@ -801,6 +845,10 @@ def locked_inventory(spec, *, postgres=None, seconds=5, archive_watermark=None):
         publication = _publication(reader, database, identities["database"])
         blockers = [key for key, count in counts.items() if count and key != "retained_dead_letters"]
         blockers += ["journal_" + key for key in continuations.ACTIVE_STATES if states[key]]
+        if staging["staged"]:
+            blockers.append("staging_staged")
+        if staging["manual_review"] or staging["quarantined"] or staging["invalid"]:
+            blockers.append("staging_review_required")
         accepted_primaries = getattr(reader, "receiver_accepted_primary_ids", None)
         unfinished_receipts = (len(accepted_primaries) if accepted_primaries is not None
                                else receiver["states"]["accepted"])
@@ -818,7 +866,8 @@ def locked_inventory(spec, *, postgres=None, seconds=5, archive_watermark=None):
         archive = dict(getattr(reader, "archive", {}))
         if archive:
             archive["source_binding"] = source_binding_value
-        result = {"schema": 1, "counts": counts, "journal": states, "receiver": receiver,
+        result = {"schema": 1, "counts": counts, "journal": states, "staging": staging,
+                  "receiver": receiver,
                   "archive": archive, "source_binding": source_binding_value,
                   "publication": publication, "sender": sender, "blockers": sorted(blockers),
                   "storage_drained": not blockers, "locks_held": True, "switch_authorized": False,

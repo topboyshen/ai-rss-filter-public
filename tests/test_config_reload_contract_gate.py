@@ -42,9 +42,9 @@ def _write_config(path, *, threshold_pass=7, cache_ttl=600):
     )
 
 
-def _task(number=1):
+def _delivery_payload(number=1):
     return {
-        "feed_url": FEED,
+        "feed": {"feed_url": FEED},
         "entries": [
             {
                 "title": f"entry-{number}",
@@ -79,8 +79,11 @@ def reload_gate(tmp_path, monkeypatch, isolated_spool):
         _write_config(config_path, **kwargs)
 
     def enqueue(number=1):
-        task = _task(number)
-        body = json.dumps({"entries": task["entries"]}).encode()
+        from services.webhook_tasks import normalized_delivery_task
+
+        payload = _delivery_payload(number)
+        task = normalized_delivery_task(payload)
+        body = json.dumps(payload).encode()
         result, record = webhook._persist_webhook_delivery(task, body)
         assert result == "stored"
         return record

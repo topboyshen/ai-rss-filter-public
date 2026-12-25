@@ -846,6 +846,10 @@ def test_ambiguous_title_is_checkpointed_terminal_and_later_entry_scores(termina
         base = dict(connection.execute(
             "SELECT * FROM backtest_signals WHERE link=? ORDER BY id DESC LIMIT 1", (LINK,),
         ).fetchone())
+        connection.execute(
+            "DELETE FROM backtest_signal_title_bindings WHERE ledger_signal_id=?",
+            (base["id"],),
+        )
         database._record_article_evidence(
             connection, event_id=base["event_id"], link=LINK,
             raw_title="second historical publisher headline", feed_url=FEED,

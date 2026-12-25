@@ -66,6 +66,11 @@ def live_summary(strategy, *, now=None) -> dict:
     result["total"] += result["quarantined"]
     result["max_active"] = store.MAX_ACTIVE_RECORDS
     result["max_records"] = store.MAX_RECORDS
+    try:
+        from services import natural_overflow_staging as staging
+        result["staging"] = staging.overview(strategy, now=now)
+    except (OSError, ValueError, TypeError):
+        result["staging"] = {"unreadable": 1}
     return result
 
 

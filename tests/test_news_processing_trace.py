@@ -324,6 +324,7 @@ def test_missing_call_log_keeps_exact_attempt_and_business_outcome(pipeline, mon
         raise OSError("private-diagnostic-storage-path")
 
     monkeypatch.setattr(database.DB, "log_llm_call", unavailable)
+    monkeypatch.setattr(database, "log_llm_call", unavailable)
     state = pipeline
     def respond(name, _kwargs):
         if name == "primary":
@@ -487,7 +488,7 @@ def test_pending_transport_decision_write_retry_has_no_new_model_calls(pipeline,
 
 @pytest.mark.parametrize("usage,status,reported_prompt,reported_total", [
     (None, "unavailable", 0, 0),
-    (SimpleNamespace(prompt_tokens=123), "partial", 123, 0),
+    (SimpleNamespace(prompt_tokens=123), "partial", 123, 123),
     (SimpleNamespace(prompt_tokens=123, completion_tokens=45), "complete", 123, 168),
     (SimpleNamespace(prompt_tokens=0, completion_tokens=0), "complete", 0, 0),
 ])

@@ -383,6 +383,17 @@ def _strategy_code_fingerprint() -> str:
         "3f53da69cbff33ddb81acee7291df507021460d748eb7bc054c2df8ab6a8e466",
     }:
         return "23367c0cabf5"
+    # Ingestion/SQLite recovery hardening preserves the exact scoring contract:
+    # same prompts, routing, normalization, thresholds, scores and verdict reuse.
+    # Match only the complete audited digest; any source edit falls through.
+    if digest == "791acb752f4a8bb3bfe0fd7e606043024c26e118355f69d96926de319158d0ee":
+        return "23367c0cabf5"
+    # Decision-time title-evidence binding, legacy recovery and strict
+    # overflow reason bookkeeping leave model inputs, routing, normalization,
+    # thresholds, scores and selection unchanged. Match all 256 bits; any
+    # other source edit falls through to its own prefix.
+    if digest == "b8abbf77946a450d74d6c3377a404c6d2a79de9a53f3b29004334a32c0722667":
+        return "23367c0cabf5"
     # Rejected-score extraction and the display of an already frozen verdict
     # leave model inputs and scoring unchanged. Match all 256 bits.
     if digest == "186b75606b5fc2deff542bc07dbde2055a218f02c60cb6004ccf5a2260f00904":

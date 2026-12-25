@@ -45,6 +45,12 @@ _ARTICLE_IDENTITY_DOMAIN = b"ai-filter-article-observation-v1\0"
 DEFAULT_SHARED_SECTION_URLS = ("https://www.cls.cn/telegraph",)
 SYNTHETIC_ITEM_PARAM = "ai_filter_item"
 _ITEM_KEY_CHARS = 128
+_ITEM_KEY_DIGEST_CHARS = 32
+MAX_ARTICLE_LINK_CHARS = 2048
+# Reader-facing original links get bounded headroom over the internal
+# identity/evidence key.  Links beyond this are unsupported for reading and
+# must degrade explicitly instead of exposing a truncated identity URL.
+MAX_READER_URL_CHARS = 4096
 
 
 class ArticleIdentity(NamedTuple):
@@ -186,6 +192,30 @@ def is_safe_article_url(link: object) -> bool:
     )
 
 
+def reader_article_url(link: object) -> str:
+    """Return a reader-clickable canonical HTTP(S) target, or "" if unsupported.
+
+    The internal event/evidence key remains bounded separately.  A reader
+    target is only produced when the complete canonical URL fits the explicit
+    reader limit; callers must degrade when this returns empty rather than
+    exposing the internal bounded identity as an original address.
+    """
+    raw = str(link or "").strip()
+    if not raw:
+        return ""
+    try:
+        canonical = canonical_article_url(raw)
+    except (ValueError, UnicodeError):
+        return ""
+    if (
+        not canonical
+        or len(canonical) > MAX_READER_URL_CHARS
+        or not is_safe_article_url(canonical)
+    ):
+        return ""
+    return canonical
+
+
 def section_url_key(url: object) -> str | None:
     """``host[:port]/path`` for a bare section URL, else ``None``.
 
@@ -227,8 +257,56 @@ def upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
     """Stable per-item key: Miniflux entry hash, else entry id, else title digest.
 
     The title fallback hashes the NFC form, so the same headline delivered in
-    a different Unicode normalisation form keeps the same identity.
+    a different Unicode normalisation form keeps the same identity.  Upstream
+    hash/id values longer than the legacy bound are hashed with a distinct
+    prefix instead of being truncated, so two long values cannot collide.
     """
+    for field in ("hash", "id"):
+        value = entry.get(field)
+        if isinstance(value, bool) or value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            if len(text) <= _ITEM_KEY_CHARS:
+                return f"{field[0]}-{text}"
+            digest = hashlib.sha256(
+                text.encode("utf-8", errors="replace")
+            ).hexdigest()[:_ITEM_KEY_DIGEST_CHARS]
+            return f"{field[0]}~{digest}"
+    digest = hashlib.sha256(normalize_identity_text(title).encode("utf-8")).hexdigest()
+    return f"t-{digest[:32]}"
+
+
+def bound_identity_url(link: str, max_chars: int = MAX_ARTICLE_LINK_CHARS) -> str:
+    """Bound an overlong URL while preserving canonical article identity.
+
+    Short URLs are returned unchanged.  For an overlong URL, tracking query
+    parameters and fragments are removed first using the same canonical rule
+    as :func:`canonical_article_url`; if the semantic URL still exceeds the
+    bound, a query parameter with a digest of that canonical URL distinguishes
+    genuinely different long articles without letting transport noise create
+    duplicate identities.  This helper is deliberately not part of the score
+    fingerprint.
+    """
+    raw = str(link or "").strip()
+    if len(raw) <= max_chars:
+        return raw
+    canonical = canonical_article_url(raw)
+    if len(canonical) <= max_chars:
+        return canonical
+    digest = hashlib.sha256(canonical.encode("utf-8", errors="replace")).hexdigest()[:32]
+    base = canonical.split("#", 1)[0]
+    param = f"ai_filter_long_url={digest}"
+    separator = "&" if "?" in base else "?"
+    suffix = f"{separator}{param}"
+    keep = max_chars - len(suffix)
+    if keep <= 0:
+        return f"https://invalid.invalid/?{param}"[:max_chars]
+    return f"{base[:keep]}{suffix}"
+
+
+def legacy_upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
+    """Reconstruct the pre-D item key exactly for read-only history checks."""
     for field in ("hash", "id"):
         value = entry.get(field)
         if isinstance(value, bool) or value is None:
@@ -240,20 +318,35 @@ def upstream_item_key(entry: Mapping[str, Any], title: object) -> str:
     return f"t-{digest[:32]}"
 
 
-def per_item_link(
+def legacy_per_item_link(
     entry: Mapping[str, Any], url: str, title: object, shared: Mapping[str, str]
+) -> str:
+    """Reconstruct the pre-D shared-section rewrite without new bounds."""
+    key = section_url_key(url)
+    if not key or key not in shared:
+        return url
+    item = legacy_upstream_item_key(entry, title)
+    return f"{shared[key]}?{urlencode({SYNTHETIC_ITEM_PARAM: item})}"
+
+
+def per_item_link(
+    entry: Mapping[str, Any], url: str, title: object, shared: Mapping[str, str],
+    *, bounded: bool = True,
 ) -> str:
     """Return ``url`` or, for a shared section page, a stable per-item link.
 
     A query parameter is used rather than a ``#fragment`` because
     :func:`canonical_article_url` drops fragments, which would collapse
-    distinct items into one event again.
+    distinct items into one event again.  Overlong results retain identity
+    through :func:`bound_identity_url` rather than silent truncation.
+    Pass bounded=False to capture a reader target before deriving that key.
     """
     key = section_url_key(url)
     if not key or key not in shared:
         return url
     item = upstream_item_key(entry, title)
-    return f"{shared[key]}?{urlencode({SYNTHETIC_ITEM_PARAM: item})}"
+    link = f"{shared[key]}?{urlencode({SYNTHETIC_ITEM_PARAM: item})}"
+    return bound_identity_url(link) if bounded else link
 
 
 def article_identity(

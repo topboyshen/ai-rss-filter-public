@@ -807,64 +807,346 @@ check_reading_surface() {
         curl --silent --show-error --noproxy '*' --max-redirs 0 --connect-timeout 2 --max-time 6 \
         --output "$api_file" --write-out '%{http_code}' "$api_url" 2>/dev/null) || api_code="000"
     api_state=$(python3 - "$api_code" "$api_file" <<'PY2'
-import json, sys
+import datetime, json, math, re, sys, unicodedata
+from urllib.parse import unquote, urlsplit
 code, path = sys.argv[1], sys.argv[2]
 
 def result(kind, detail=""):
     print(kind + ((" " + detail) if detail else ""))
     raise SystemExit(0)
 
-if code not in {"200", "503"}:
+def invalid():
     result("invalid")
+
+if code not in {"200", "503"}:
+    invalid()
 try:
     with open(path, encoding="utf-8") as stream:
         raw = stream.read(262145)
 except (OSError, UnicodeError):
-    result("invalid")
+    invalid()
 if len(raw) > 262144 or not raw.strip() or raw.lstrip().startswith("<"):
-    result("invalid")
+    invalid()
 try:
     data = json.loads(raw)
 except (json.JSONDecodeError, ValueError):
-    result("invalid")
-if (
-    not isinstance(data, dict)
-    or set(data) != {"schema_version", "as_of", "modules"}
-    or type(data.get("schema_version")) is not int
-    or data["schema_version"] != 1
-    or (data.get("as_of") is not None and not isinstance(data.get("as_of"), str))
-):
-    result("invalid")
-modules = data.get("modules")
+    invalid()
+
+TIMESTAMP = re.compile(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})$")
+DATE_ONLY = re.compile(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})$")
+UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+STATES = {"ready", "stale", "unavailable"}
+INGESTION = {"complete", "incomplete", "noop", "unknown", None}
+SENSITIVE = ("apikey", "accesskey", "token", "authorization", "password", "passwd", "secret", "signature", "credential", "session", "jwt", "bearer")
+PRIVATE_SOURCE = re.compile(r"(?:\b[a-z][a-z0-9+.-]*\s*:\s*[/\\]{2}|^\s*[/\\]{2}|^\s*[a-z][a-z0-9+.-]*:\S|\b(?:api[-_ ]?key|access[-_ ]?token|authorization|password|secret|token|key|bearer|cookie|session(?:id)?|jwt)\s*[=:]|(?:密钥|密码|令牌)\s*[=:：]|\bbearer\s+\S+)", re.I)
+PRIVATE_HOST = re.compile(r"^(?:localhost|rsshub|ai-filter-web|127\.0\.0\.1|::1)(?::\d+)?$", re.I)
+
+def is_obj(value):
+    return isinstance(value, dict)
+
+def exact(value, required, optional=()):
+    if not is_obj(value):
+        return False
+    keys = set(value)
+    return all(key in value for key in required) and keys <= set(required) | set(optional)
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+def nonneg_int(value):
+    return type(value) is int and value >= 0
+
+def score(value):
+    return type(value) in (int, float) and math.isfinite(float(value)) and 0 <= float(value) <= 10
+
+def timestamp(value):
+    if not isinstance(value, str):
+        return None
+    match = TIMESTAMP.fullmatch(value)
+    if not match:
+        return None
+    year, month, day, hour, minute, second = map(int, match.group(1, 2, 3, 4, 5, 6))
+    zone = match.group(8)
+    try:
+        base = datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    if zone != "Z":
+        off_h, off_m = int(zone[1:3]), int(zone[4:6])
+        if off_h > 14 or off_m > 59:
+            return None
+        offset = datetime.timedelta(hours=off_h, minutes=off_m)
+        base = base - offset if zone[0] == "+" else base + offset
+    fraction = match.group(7) or ""
+    micro = int((fraction + "000000")[:6]) if fraction else 0
+    return int(base.timestamp() * 1000) + micro // 1000
+
+def date_only(value):
+    if not isinstance(value, str):
+        return False
+    match = DATE_ONLY.fullmatch(value)
+    if not match:
+        return False
+    try:
+        datetime.date(*map(int, match.groups()))
+    except ValueError:
+        return False
+    return True
+
+def valid_uuid(value):
+    return value is None or (isinstance(value, str) and UUID.fullmatch(value) is not None)
+
+SENSITIVE_QUERY_WORDS = (
+    "apikey", "accesskey", "token", "authorization", "password", "passwd",
+    "secret", "signature", "credential", "session", "jwt", "bearer",
+)
+
+def sensitive_query_key(key):
+    decoded = key
+    for _ in range(3):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if "%" in decoded:
+        return True
+    normalized = re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", decoded).lower())
+    return normalized in {"key", "sig", "auth"} or any(
+        word in normalized for word in SENSITIVE_QUERY_WORDS
+    )
+
+def private_hostname(hostname):
+    host = (hostname or "").lower().rstrip(".")
+    if not host or "%" in host:
+        return True
+    if host == "localhost" or any(
+        host.endswith(suffix)
+        for suffix in (".localhost", ".local", ".internal", ".lan", ".home", ".localdomain")
+    ):
+        return True
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*", bare, re.I):
+        try:
+            parts = [
+                int(part, 16) if part.lower().startswith("0x") else int(part, 10)
+                for part in bare.split(".")
+            ]
+        except ValueError:
+            return True
+        if len(parts) != 4 or any(part < 0 or part > 255 for part in parts):
+            return True
+        first, second, third = parts[:3]
+        if first in (0, 10, 127) or first >= 224:
+            return True
+        if first == 100 and 64 <= second <= 127: return True
+        if first == 169 and second == 254: return True
+        if first == 172 and 16 <= second <= 31: return True
+        if first == 192 and second == 168: return True
+        if first == 192 and second == 0 and third == 0: return True
+        if first == 198 and second in (18, 19): return True
+        return False
+    if ":" in bare:
+        if bare in {"::", "::1"}:
+            return True
+        lower = bare.lower()
+        if lower.startswith(("fc", "fd", "fe80", "ff")):
+            return True
+        return re.fullmatch(r"[0-9a-f:]+", lower) is None
+    return "." not in host
+
+def public_url(value):
+    if not isinstance(value, str) or not value or re.search(r"\s", value):
+        return False
+    if not re.match(r"^https?://", value, re.I):
+        return False
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if parts.scheme.lower() not in {"http", "https"} or not host:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if private_hostname(host):
+        return False
+    for component in (parts.query, parts.fragment):
+        if not component:
+            continue
+        for parameter in component.replace(";", "&").split("&"):
+            if parameter and sensitive_query_key(parameter.split("=", 1)[0]):
+                return False
+    return True
+
+def public_source(value):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    decoded = value
+    for _ in range(2):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        return False
+    if PRIVATE_SOURCE.search(decoded) or PRIVATE_HOST.fullmatch(decoded.strip()):
+        return False
+    return True
+
+def article_ref(value):
+    if not exact(value, ("title", "url", "source", "first_seen_at")):
+        return False
+    return nonempty(value["title"]) and public_url(value["url"]) and public_source(value["source"]) and timestamp(value["first_seen_at"]) is not None
+
+def news_data(value):
+    if not exact(value, ("fresh_count", "fallback_count", "items")):
+        return False
+    if not nonneg_int(value["fresh_count"]) or not nonneg_int(value["fallback_count"]):
+        return False
+    items = value["items"]
+    if not isinstance(items, list) or len(items) > 15:
+        return False
+    for item in items:
+        if not exact(item, ("event_id", "title", "url", "source", "first_seen_at", "importance_score", "direction", "section"), ("event_version", "reason", "uncertainty")):
+            return False
+        if not valid_uuid(item["event_id"]) or not nonempty(item["title"]) or not public_url(item["url"]) or not public_source(item["source"]):
+            return False
+        if timestamp(item["first_seen_at"]) is None or not score(item["importance_score"]) or not nonempty(item["direction"]) or not nonempty(item["section"]):
+            return False
+        if "event_version" in item and item["event_version"] is not None and not nonneg_int(item["event_version"]):
+            return False
+        if "reason" in item and item["reason"] is not None and not isinstance(item["reason"], str):
+            return False
+        if "uncertainty" in item and item["uncertainty"] is not None and not isinstance(item["uncertainty"], str):
+            return False
+    return True
+
+def briefing_data(value):
+    if not exact(value, ("period_hours", "themes"), ("market_background",)):
+        return False
+    hours = value["period_hours"]
+    if type(hours) not in (int, float) or not math.isfinite(float(hours)) or not 0 < float(hours) <= 720:
+        return False
+    themes = value["themes"]
+    if not isinstance(themes, list):
+        return False
+    for theme in themes:
+        if not exact(theme, ("theme_display_name", "importance", "direction", "source_confirmation", "articles")):
+            return False
+        if not nonempty(theme["theme_display_name"]) or not score(theme["importance"]) or not nonempty(theme["direction"]) or not isinstance(theme["source_confirmation"], str):
+            return False
+        articles = theme["articles"]
+        if not isinstance(articles, list) or not articles or not all(article_ref(item) for item in articles):
+            return False
+    if "market_background" in value:
+        background = value["market_background"]
+        if not isinstance(background, list):
+            return False
+        for item in background:
+            if not exact(item, ("label",), ("value", "change_pct", "direction", "note")):
+                return False
+            if not nonempty(item["label"]):
+                return False
+            if "value" in item and item["value"] is not None and not isinstance(item["value"], str): return False
+            if "change_pct" in item and item["change_pct"] is not None and (type(item["change_pct"]) not in (int, float) or not math.isfinite(float(item["change_pct"]))): return False
+            if "direction" in item and item["direction"] not in (None, "up", "down", "flat"): return False
+            if "note" in item and item["note"] is not None and not isinstance(item["note"], str): return False
+    return True
+
+def event_change_item(value):
+    if not exact(value, ("event_id", "title", "block", "correction_kind", "change", "priority", "latest_at", "companies", "sources"), ("block_label", "background_note")):
+        return False
+    if not valid_uuid(value["event_id"]) or not nonempty(value["title"]) or not nonempty(value["block"]) or not isinstance(value["correction_kind"], str) or not nonempty(value["change"]):
+        return False
+    if "block_label" in value and not nonempty(value["block_label"]): return False
+    if "background_note" in value and not isinstance(value["background_note"], str): return False
+    if not score(value["priority"]) or timestamp(value["latest_at"]) is None: return False
+    if not isinstance(value["companies"], list) or not all(nonempty(x) for x in value["companies"]): return False
+    sources = value["sources"]
+    if not isinstance(sources, list) or not sources: return False
+    for source in sources:
+        if not exact(source, ("url", "publisher"), ("observed_at",)): return False
+        if not public_url(source["url"]) or not public_source(source["publisher"]): return False
+        if "observed_at" in source and timestamp(source["observed_at"]) is None: return False
+    return True
+
+def event_changes_data(value):
+    if not exact(value, ("report_date", "week", "cutoff", "data_state", "highlights", "corrections"), ("data_state_label", "stale")):
+        return False
+    if not date_only(value["report_date"]) or not date_only(value["week"]) or timestamp(value["cutoff"]) is None or not nonempty(value["data_state"]):
+        return False
+    if "data_state_label" in value and not isinstance(value["data_state_label"], str): return False
+    if "stale" in value and not isinstance(value["stale"], bool): return False
+    highlights, corrections = value["highlights"], value["corrections"]
+    if not isinstance(highlights, list) or len(highlights) > 3 or not all(event_change_item(item) for item in highlights): return False
+    if not isinstance(corrections, list) or len(corrections) > 2 or not all(event_change_item(item) for item in corrections): return False
+    return True
+
+VALIDATORS = {"news": news_data, "briefing": briefing_data, "event_changes": event_changes_data}
+
+def validate_module(key, value):
+    if not exact(value, ("state", "generated_at", "ingestion_state", "data")):
+        return None, False
+    state = value["state"]
+    if not isinstance(state, str) or state not in STATES:
+        return None, False
+    ingestion = value["ingestion_state"]
+    if ingestion is not None and (
+        not isinstance(ingestion, str) or ingestion not in INGESTION
+    ):
+        return None, False
+    generated = value["generated_at"]
+    if generated is not None and timestamp(generated) is None:
+        return None, False
+    if state == "unavailable":
+        if value["data"] is not None:
+            return None, False
+        return state, False
+    if timestamp(generated) is None:
+        return None, False
+    if value["data"] is None or not VALIDATORS[key](value["data"]):
+        return None, False
+    return state, True
+
+if not exact(data, ("schema_version", "as_of", "modules")):
+    invalid()
+if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+    invalid()
+as_of = data["as_of"]
+as_of_epoch = timestamp(as_of) if as_of is not None else None
+if as_of is not None and as_of_epoch is None:
+    invalid()
+modules = data["modules"]
 expected = ("news", "briefing", "event_changes")
-if not isinstance(modules, dict) or set(modules) != set(expected):
-    result("invalid")
+if not exact(modules, expected):
+    invalid()
 states = {}
+usable_generated = []
 for key in expected:
-    item = modules[key]
-    if not isinstance(item, dict):
-        result("invalid")
-    state = item.get("state")
-    ingestion = item.get("ingestion_state")
-    if state not in {"ready", "stale", "unavailable"}:
-        result("invalid")
-    if ingestion is not None and not isinstance(ingestion, str):
-        result("invalid")
-    generated = item.get("generated_at")
-    if generated is not None and not isinstance(generated, str):
-        result("invalid")
-    if "data" not in item or not (item.get("data") is None or isinstance(item.get("data"), dict)):
-        result("invalid")
-    states[key] = "%s/%s" % (state, ingestion or "-")
+    state, usable = validate_module(key, modules[key])
+    if state is None:
+        invalid()
+    states[key] = "%s/%s" % (state, modules[key]["ingestion_state"] or "-")
+    if usable:
+        usable_generated.append(timestamp(modules[key]["generated_at"]))
+if not usable_generated:
+    if as_of is not None:
+        invalid()
+else:
+    if as_of is None or as_of_epoch is None or as_of_epoch != max(usable_generated):
+        invalid()
 detail = ",".join("%s=%s" % (key, states[key]) for key in expected)
 readable = [key for key in expected if modules[key]["state"] != "unavailable"]
 stale = [key for key in expected if modules[key]["state"] == "stale"]
 if code == "503":
     if readable:
-        result("invalid")
+        invalid()
     result("unavailable")
 if not readable:
-    result("invalid")
+    invalid()
 if len(readable) < len(expected):
     result("partial", detail)
 if stale:

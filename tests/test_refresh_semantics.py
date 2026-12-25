@@ -1,6 +1,8 @@
 import json
 import fcntl
 
+import pytest
+
 
 def _configure_refresh(monkeypatch, outcomes):
     import services.refresh as refresh
@@ -319,6 +321,7 @@ def test_bounded_rss_overflow_advances_clock_when_configured(monkeypatch):
     stats = {
         "total": 2, "passed": 1, "api_calls": 0,
         "rss_overflow_pending": 5, "rss_overflow_unadmitted": 5,
+        "rss_overflow_unadmitted_reasons": {"overflow_source_limit": 5},
     }
     refresh, recorded = _configure_refresh(monkeypatch, [([], stats, None, "source")])
     refresh._cfg()["readiness"] = {"accept_rss_overflow": True}
@@ -327,6 +330,7 @@ def test_bounded_rss_overflow_advances_clock_when_configured(monkeypatch):
 
     assert result["status"] == "partial"
     assert result["rss_overflow_unadmitted"] == 5
+    assert result["rss_overflow_unadmitted_reasons"] == {"overflow_source_limit": 5}
     assert result["collection_complete"] is True
     assert recorded == [(result, result["finished_at"])]
 
@@ -335,6 +339,7 @@ def test_bounded_rss_overflow_default_does_not_advance_clock(monkeypatch):
     stats = {
         "total": 2, "passed": 1, "api_calls": 0,
         "rss_overflow_pending": 5, "rss_overflow_unadmitted": 5,
+        "rss_overflow_unadmitted_reasons": {"overflow_source_limit": 5},
     }
     refresh, recorded = _configure_refresh(monkeypatch, [([], stats, None, "source")])
 
@@ -343,6 +348,33 @@ def test_bounded_rss_overflow_default_does_not_advance_clock(monkeypatch):
     assert result["status"] == "partial"
     assert result["collection_complete"] is False
     assert recorded == [(result, None)]
+
+
+@pytest.mark.parametrize("reasons,accepted", [
+    ({"overflow_storage_unavailable": 5}, False),
+    ({"overflow_journal_full": 5}, False),
+    ({"overflow_storage_busy": 5}, False),
+    ({"overflow_journal_invalid": 5}, False),
+    ({"overflow_unknown": 5}, False),
+    ({"overflow_source_limit": 4, "overflow_storage_unavailable": 1}, False),
+    (None, False),
+])
+def test_real_tail_failures_never_advance_clock_with_sampling_enabled(
+    monkeypatch, reasons, accepted,
+):
+    stats = {
+        "total": 2, "passed": 1, "api_calls": 0,
+        "rss_overflow_pending": 5, "rss_overflow_unadmitted": 5,
+    }
+    if reasons is not None:
+        stats["rss_overflow_unadmitted_reasons"] = reasons
+    refresh, recorded = _configure_refresh(monkeypatch, [([], stats, None, "source")])
+    refresh._cfg()["readiness"] = {"accept_rss_overflow": True}
+
+    result = refresh._execute_feed_refresh()
+
+    assert result["collection_complete"] is accepted
+    assert recorded == [(result, result["finished_at"] if accepted else None)]
 
 
 def test_record_refresh_attempt_requires_collection_complete(isolate_ai_filter_db):

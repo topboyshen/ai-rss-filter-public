@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +24,16 @@ spec.loader.exec_module(drain)
 
 
 class IndependentInventoryTests(unittest.TestCase):
+    def test_isolated_legacy_verifier_can_load_journal_url_validation(self):
+        verifier = ROOT / "ops/miniflux/held-access/verify_legacy.py"
+        with tempfile.TemporaryDirectory() as cwd:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(verifier), "--help"],
+                cwd=cwd, capture_output=True, text=True, timeout=15,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--container", result.stdout)
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="actual-drain-", dir=os.environ.get("AI_FILTER_CUTOVER_EVIDENCE_DIR")))
         self.spool, self.journal, self.db = (self.root / n for n in ("spool", "journal", "cache.db"))
@@ -232,6 +244,24 @@ class IndependentInventoryTests(unittest.TestCase):
                         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(value["sender"]["states"]["held"], 0)
         self.assertEqual(before, {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_staging_review_retains_lock_and_blocks_drain(self):
+        from services import natural_overflow_staging as staging
+
+        link = "https://article.invalid/staged"
+        with mock.patch.dict(os.environ, AI_FILTER_DB_PATH=str(self.db)):
+            self.assertEqual(staging.stage("old", link, {
+                "title": "t", "link": link, "summary": "", "prompt": "p",
+                "feed_url": "https://feed.invalid/f", "few_shot_context": "",
+            }, frozen_result={"kind": "scored"}), "stored")
+            self.assertEqual(staging.promote("next")["manual_review"], 1)
+            with self.sample() as value:
+                self.assertFalse(value["storage_drained"])
+                self.assertIn("staging_review_required", value["blockers"])
+                self.assertEqual(value["staging"]["manual_review"], 1)
+                with (staging.staging_directory() / ".lock").open("rb") as stream:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_absent_postgres_is_not_synthetic_zero(self):
         with self.sample(postgres=None) as value:

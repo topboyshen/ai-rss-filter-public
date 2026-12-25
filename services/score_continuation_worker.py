@@ -86,26 +86,40 @@ def _publish_live_queue(cfg) -> None:
     publish_live_queue(cfg)
 
 
+def _refresh_execution_lock():
+    from services.refresh import refresh_execution_lock
+
+    return refresh_execution_lock()
+
+
 @guarded("score_continuations_timer", kind="intake")
 def run_once(*, cfg=None):
-    """Run one bounded batch unless a full refresh currently owns the lane."""
-    if _refresh_running():
-        return {"skipped": "refresh_running"}
-    if cfg is None:
-        cfg = _resolve_cfg()
-    result = _run_batch(cfg)
-    _publish_live_queue(cfg)
-    logger.info(
-        "[ScoreContinuation] attempted=%d completed=%d deferred=%d "
-        "terminal_unscored=%d errors=%d remaining=%s",
-        result.get("attempted", 0),
-        result.get("completed", 0),
-        result.get("deferred", 0),
-        result.get("terminal_unscored", 0),
-        result.get("errors", 0),
-        result.get("remaining"),
-    )
-    return result
+    """Run one bounded batch only while owning the shared writer lane."""
+    with _refresh_execution_lock() as acquired:
+        if not acquired:
+            retry = min(60, interval_seconds())
+            logger.info("[ScoreContinuation] skipped: refresh execution lock busy")
+            return {"skipped": "refresh_execution_lock_busy", "retry_after_seconds": retry}
+        if _refresh_running():
+            return {"skipped": "refresh_running"}
+        if cfg is None:
+            cfg = _resolve_cfg()
+        result = _run_batch(cfg)
+        if isinstance(result, dict) and result.get("skipped"):
+            logger.info("[ScoreContinuation] skipped: %s", result.get("skipped"))
+            return result
+        _publish_live_queue(cfg)
+        logger.info(
+            "[ScoreContinuation] attempted=%d completed=%d deferred=%d "
+            "terminal_unscored=%d errors=%d remaining=%s",
+            result.get("attempted", 0),
+            result.get("completed", 0),
+            result.get("deferred", 0),
+            result.get("terminal_unscored", 0),
+            result.get("errors", 0),
+            result.get("remaining"),
+        )
+        return result
 
 
 @guarded("telegram_article_timer", kind="drain")
@@ -129,8 +143,13 @@ def _loop(stop: threading.Event, *, run_once_fn=None) -> None:
     if delay and stop.wait(delay):
         return
     while not stop.is_set():
+        delay = interval_seconds()
         try:
-            run()
+            outcome = run()
+            if isinstance(outcome, dict) and outcome.get("skipped") == "refresh_execution_lock_busy":
+                retry = outcome.get("retry_after_seconds")
+                if type(retry) in (int, float) and retry > 0:
+                    delay = min(delay, max(1, int(retry)))
         except AdmissionClosed:
             logger.info("[ScoreContinuation] held by admission fence")
         except Exception:
@@ -143,7 +162,7 @@ def _loop(stop: threading.Event, *, run_once_fn=None) -> None:
             pass
         except Exception:
             logger.exception("Telegram outbox recovery tick failed")
-        if stop.wait(interval_seconds()):
+        if stop.wait(delay):
             break
 
 
