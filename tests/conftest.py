@@ -101,8 +101,16 @@ def pytest_unconfigure(config):
     shutil.rmtree(_TEST_SESSION_DB_DIR, ignore_errors=True)
 
 
+@pytest.fixture(scope="module")
+def controller_sandboxes():
+    # Some tests replace os.scandir. Clean up after function-scoped patches
+    # have been undone, without retaining an entire session's directories.
+    with tempfile.TemporaryDirectory(prefix="ai-filter-isolated-paths-") as parent:
+        yield parent
+
+
 @pytest.fixture(autouse=True)
-def isolate_restore_and_capacity_paths(monkeypatch, request):
+def isolate_restore_and_capacity_paths(monkeypatch, controller_sandboxes):
     """Never let controller or capacity unit tests use host production paths or Docker."""
     try:
         from ops import staged_restore as restore
@@ -112,11 +120,7 @@ def isolate_restore_and_capacity_paths(monkeypatch, request):
         from ops import handoff_capacity as capacity
     except Exception:
         capacity = None
-    # Keep the short, private path separate from the test's own tmp_path.
-    # Register before setup so failures before yield also release the tree.
-    directory = tempfile.TemporaryDirectory(prefix="ai-filter-isolated-paths-")
-    request.addfinalizer(directory.cleanup)
-    root = Path(directory.name)
+    root = Path(tempfile.mkdtemp(dir=controller_sandboxes))
     undeclared_host_calls = []
     if restore is not None and hasattr(restore, "run_system"):
         real_subprocess_run = restore.subprocess.run
