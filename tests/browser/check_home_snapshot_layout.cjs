@@ -15,11 +15,12 @@ with tempfile.TemporaryDirectory(prefix="home-snapshot-layout-") as directory:
     os.environ["AI_FILTER_DB_PATH"] = directory + "/unused.db"
     from test_snapshot_time_layout import _reading_shell
     from test_home_news_reading import _entry
-    from test_glance_institutional_site import _installed_home
-    from scripts.glance_institutional_site import site_layout
+    from legacy_glance.test_glance_institutional_site import _installed_home
+    from scripts.legacy_glance.glance_institutional_site import site_layout
     from routes.dashboard_routes import (
-        _prepend_realtime_snapshot_time, _prepend_stale_banner, _prepend_realtime_ingestion_coverage,
+        _prepend_realtime_snapshot_time, _prepend_stale_banner,
     )
+    from sse_engine import prepend_realtime_ingestion_coverage
     from services.ingestion_status import describe_refresh_coverage
     from test_home_ingestion_coverage import _attempt
     config = site_layout(_installed_home())
@@ -39,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="home-snapshot-layout-") as directory:
                 ("unknown", describe_refresh_coverage(None)),
             ):
                 with patch("services.ingestion_status.read_refresh_coverage", return_value=coverage):
-                    covered["coverage_" + status] = _prepend_realtime_ingestion_coverage(fresh)[0]
+                    covered["coverage_" + status] = prepend_realtime_ingestion_coverage(fresh)[0]
             cases.append({"count": count, "grouped": grouped, "states": {
                 "fresh": fresh,
                 "expired": _prepend_stale_banner(fresh, "2026-09-01T10:00:00Z", 86400),

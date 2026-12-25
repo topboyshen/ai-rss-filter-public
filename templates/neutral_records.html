@@ -25,7 +25,7 @@
         <p class="muted">缓存条目时间优先使用来源发布时间，其次使用更新时间。缺少可用来源时间时使用写入时的本机时间。</p>
         <p class="muted">此页只读取现存新闻缓存。历史账本和统计分母采用各自的口径。</p>
         <p class="muted">说明来自评分时已记录的原因；未记录则显示未知，不事后推测。未通过校验不等于新闻虚假或没有价值；“初次中性”也不等于校验失败。</p>
-        <p class="muted">来源为当前配置中该记录的主订阅源，不代表独立发布方确认。Glance 实时流的筛选不变。</p>
+        <p class="muted">来源为当前配置中该记录的主订阅源，不代表独立发布方确认。</p>
         {% if snapshot.strategy_version %}<p class="muted">当前契约：<code>{{ snapshot.strategy_version }}</code></p>{% endif %}
     </section>
     {% if not snapshot.available %}

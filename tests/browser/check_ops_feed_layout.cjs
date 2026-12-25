@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix="ops-feed-layout-") as directory:
     print(json.dumps({"html": render_ops_feed_fixture(), "style": OPS_FEED_LAYOUT_STYLE}))
 `], { cwd: root, encoding: 'utf8' });
 const { html, style } = JSON.parse(fixture.trim().split('\n').at(-1));
-const css = fs.readFileSync(path.join(root, 'scripts/glance_institutional_site.css'), 'utf8');
+const css = fs.readFileSync(path.join(root, 'scripts/legacy_glance/glance_institutional_site.css'), 'utf8');
 const documentFor = (feed, forcedWidth) => `<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><style>
 * { box-sizing: border-box; } body { margin: 0; } .content-bounds { margin-inline: auto; }

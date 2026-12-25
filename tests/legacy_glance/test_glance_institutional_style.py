@@ -1,12 +1,12 @@
 """The institutional visual layer is inert outside its explicit homepage marker."""
 
-from pathlib import Path
 import re
 
-from test_glance_reading_skin import _selector_branches
+from . import GLANCE
+from .test_glance_reading_skin import _selector_branches
 
 
-CSS = Path(__file__).resolve().parents[1] / "scripts" / "glance_institutional.css"
+CSS = GLANCE / "glance_institutional.css"
 
 
 def test_institutional_css_is_marker_scoped_and_has_no_network_or_scripts():

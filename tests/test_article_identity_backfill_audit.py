@@ -8,7 +8,11 @@ no-source, and never mutate a row.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import runpy
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -145,6 +149,38 @@ def test_json_report_is_machine_readable(database, capsys):
         "conflict",
         "no_source",
     }
+
+
+def test_direct_cli_from_outside_checkout_is_read_only(database):
+    script = Path(audit.__file__).resolve()
+    before = database.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-S", str(script), "--db", database.name, "--json"],
+        cwd=database.parent,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+
+    assert database.read_bytes() == before
+    assert json.loads(result.stdout) == _scan(database)
+
+
+def test_script_entry_rejects_missing_database_without_creating_it(tmp_path, monkeypatch, capsys):
+    script = Path(audit.__file__).resolve()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(script), "--db", "absent.db", "--json"])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+    with pytest.raises(SystemExit) as excinfo:
+        runpy.run_path(str(script), run_name="__main__")
+
+    assert excinfo.value.code == 1
+    output = capsys.readouterr()
+    assert "cannot open database read-only" in output.err
+    assert not output.out
+    assert not (tmp_path / "absent.db").exists()
 
 
 def test_legacy_formula_is_frozen():

@@ -71,3 +71,14 @@ Both paths still consume some runner time. These changes cannot restore
 already-used minutes or bypass an exhausted account quota. They do not change
 the paid budget, runner size, release policy, or separate performance-validation
 workflows. No automatic merge or deployment is introduced.
+
+## Manual RSSHub image publication
+
+The [RSSHub compatibility workflow](../.github/workflows/rsshub-compat-publish.yml)
+runs only on manual dispatch from `master`. A pull request or merge does not
+publish an image. The job builds the [reviewed compatibility layer](../deploy/rsshub-compat/README.md)
+for Linux amd64 and pushes a `sha-<commit>` tag to GitHub Container Registry.
+
+The workflow summary records the build context digest and the published image
+digest. Use the image digest when pinning a deployment. Publication leaves the
+running services and their Compose configuration unchanged.

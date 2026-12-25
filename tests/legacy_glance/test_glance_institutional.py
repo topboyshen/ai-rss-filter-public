@@ -2,20 +2,21 @@
 
 from copy import deepcopy
 from html.parser import HTMLParser
-from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 import yaml
 
-from scripts.glance_institutional import MASTHEAD_CLASS, STYLE_ID
-from scripts.prepare_glance_reading import main, reading_layout
-from test_glance_reading_skin import _conflicting_config as _conflicting_skin, _skin_style_block
-from test_home_glance_layout import _config, _custom_config, _mobile_style_block
+from scripts.legacy_glance.glance_institutional import MASTHEAD_CLASS, STYLE_ID
+from scripts.legacy_glance.prepare_glance_reading import main, reading_layout
+
+from . import GLANCE
+from .test_glance_reading_skin import _conflicting_config as _conflicting_skin, _skin_style_block
+from .test_home_glance_layout import _config, _custom_config, _mobile_style_block
 
 
-CSS_PATH = Path(__file__).resolve().parents[1] / "scripts" / "glance_institutional.css"
+CSS_PATH = GLANCE / "glance_institutional.css"
 
 
 def _style_block():
@@ -295,7 +296,7 @@ def test_institutional_cli_creates_private_candidate_exclusively_and_flags_are_e
     config = _custom_config()
     source.write_text(yaml.safe_dump(config), encoding="utf-8")
     saved = source.read_bytes()
-    script = Path(__file__).resolve().parents[1] / "scripts" / "prepare_glance_reading.py"
+    script = GLANCE / "prepare_glance_reading.py"
 
     result = subprocess.run([sys.executable, str(script), str(source), str(output),
                              "--institutional-style"], capture_output=True, text=True, check=True)

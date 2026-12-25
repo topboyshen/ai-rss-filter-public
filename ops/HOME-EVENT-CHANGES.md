@@ -54,22 +54,16 @@ Python 阶段之间共用五秒预算。Python 阶段不是可强制抢占的硬
 认证、表结构和历史行。新增公开来源是白名单字段投影，不输出模型理由、内部契约、
 审计字段或后验结果。
 
-## 安装分两部分，不自动操作生产
+## 阅读站首页如何接入
 
-应用镜像更新只更新卡片实现，**不会自动更新宿主的 Glance 配置**。已有阅读首页只有
-新闻、简报、市场背景时，需另审一个配置候选：
+1. 检查 Worker 的 `AI_FILTER_HOME_PROJECTION` 开关。启用后，Worker 在 HTML 卡片发布成功后
+   写入 `home_event_changes.v1.json`。发布条件与过期规则见[首页投影](../docs/home-api.md)。
+2. 查看同源 `GET /api/v1/home` 返回的 `modules.event_changes`。检查模块状态、采集状态和数据。
+   即使此模块不可用，其他模块也可能使接口返回 HTTP 200。
+3. [阅读端首页](../frontend/src/pages/TodayPage.vue)用该模块渲染事件变化。
+   若接口已有数据但页面仍缺失，请核对[前端构建和网关](../deploy/frontend/README.md)。
 
-```bash
-python scripts/prepare_glance_event_changes.py existing.yml candidate.yml
-```
-
-此命令只创建本地新文件（0600，禁止覆盖），不安装、不重启。它要求已存在阅读布局，
-复制原事件页的 `?limit=30` extension 设置，在首页侧栏简报后插入 `?limit=8` 卡片；
-认证头等连接设置保持，事件页与其他页面不变。未知 URL 查询参数、冲突卡片或布局
-拒绝自动处理。相同配置幂等；阅读布局生成器再次运行会保留这张显式安装的卡片。
-
-未来批准发布时应先审应用完整差异及候选 YAML，再按现有发布流程部署应用、核验
-快照，最后批准安装 Glance 候选并验收；两者分别留回退点。仅构建镜像不能算首页上线。
+Glance 已退役，原有布局和配置仅供[历史回溯](GLANCE-READING.md)。
 
 ## 验收清单
 

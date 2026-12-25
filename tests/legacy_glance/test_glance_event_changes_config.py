@@ -1,16 +1,17 @@
 """Local-only opt-in configuration for the homepage event-changes card."""
 
 from copy import deepcopy
-from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 import yaml
 
-from scripts.prepare_glance_event_changes import EVENT_CHANGES_CLASS, event_changes_layout, main
-from scripts.prepare_glance_reading import reading_layout
-from test_home_glance_layout import _custom_config
+from scripts.legacy_glance.prepare_glance_event_changes import EVENT_CHANGES_CLASS, event_changes_layout, main
+from scripts.legacy_glance.prepare_glance_reading import reading_layout
+
+from . import GLANCE
+from .test_home_glance_layout import _custom_config
 
 
 def _reading():
@@ -191,7 +192,7 @@ def test_cli_failure_leaves_no_candidate_and_does_not_disclose_configuration(tmp
 def test_script_entry_point_works_without_installing_project_package(tmp_path):
     source, output = tmp_path / "source.yml", tmp_path / "candidate.yml"
     source.write_text(yaml.safe_dump(_reading(), allow_unicode=True), encoding="utf-8")
-    script = Path(__file__).resolve().parents[1] / "scripts" / "prepare_glance_event_changes.py"
+    script = GLANCE / "prepare_glance_event_changes.py"
     result = subprocess.run([sys.executable, str(script), str(source), str(output)], cwd=tmp_path,
                             text=True, capture_output=True, timeout=10, check=False)
     assert result.returncode == 0, result.stderr
