@@ -1293,6 +1293,10 @@ def _contract_repair_result_is_safe(
     return parsed == SAFE_NEUTRAL_CONTRACT_VALUES
 
 
+_LOCAL_BUSY_RETRY_SECONDS = 2.0
+_LOCAL_BUSY_INITIAL_DELAY = 0.05
+
+
 class RateLimitTimeoutException(Exception):
     """Local rate-limit queue exceeded its bounded wait budget; do not count as backend failure."""
 
@@ -1300,6 +1304,14 @@ class RateLimitTimeoutException(Exception):
 class DailyBudgetBlocked(RateLimitTimeoutException):
     def __init__(self, retry_at):
         super().__init__("daily model budget unavailable")
+        self.retry_at = retry_at
+
+
+class LocalBusyDeferred(DailyBudgetBlocked):
+    """A recoverable local SQLite busy deferral before any SDK dispatch."""
+
+    def __init__(self, retry_at):
+        RateLimitTimeoutException.__init__(self, "local model accounting busy")
         self.retry_at = retry_at
 
 
@@ -1423,20 +1435,55 @@ def _llm_call_scope(**metadata):
         _active_llm_call_metadata.reset(token)
 
 
+def _reported_total_tokens(response) -> Optional[int]:
+    """Raw provider total as evidence; None means missing, 0 is a real zero."""
+    source = getattr(response, "usage", None)
+    value = getattr(source, "total_tokens", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 def _response_token_usage(response) -> Tuple[Dict[str, int], str]:
-    """Keep reported counts; missing counts are unknown, not proven zero cost."""
+    """Keep component counts; never trust a total below known components.
+
+    A missing component keeps the ``partial`` status, but the known components
+    are still a lower bound for budget settlement.  A provider total below
+    that bound is contradictory and must not refund known usage.
+    """
     source = getattr(response, "usage", None)
     known = {}
-    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    for name in ("prompt_tokens", "completion_tokens"):
         value = getattr(source, name, None)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             known[name] = value
-    if (
-        getattr(source, "total_tokens", None) is None
-        and "prompt_tokens" in known and "completion_tokens" in known
-    ):
-        known["total_tokens"] = known["prompt_tokens"] + known["completion_tokens"]
-    status = "complete" if len(known) == 3 else "partial" if known else "unavailable"
+    reported_total = _reported_total_tokens(response)
+    known_sum = sum(known.values()) if known else 0
+    components = (
+        known_sum
+        if "prompt_tokens" in known and "completion_tokens" in known else None
+    )
+    status = "partial" if known else "unavailable"
+    if reported_total is not None:
+        if components is not None:
+            if reported_total < components:
+                known["total_tokens"] = components
+                status = "conflict"
+            else:
+                known["total_tokens"] = reported_total
+                status = "complete"
+        else:
+            # Missing one component: preserve partial status while retaining
+            # the credible known-component sum as the lower bound.
+            known["total_tokens"] = max(reported_total, known_sum)
+            status = "partial"
+    elif components is not None:
+        known["total_tokens"] = components
+        status = "complete"
+    elif known:
+        known["total_tokens"] = known_sum
+    if known.get("total_tokens", 0) < known_sum:
+        known["total_tokens"] = known_sum
     return {
         name: known.get(name, 0)
         for name in ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -1530,6 +1577,7 @@ class LLMCallResult:
     usage_status: str = "unavailable"
     call_metadata: Dict[str, Any] = field(default_factory=dict)
     cost_known: bool = False
+    reported_total_tokens: Optional[int] = None
 
     @property
     def incomplete(self) -> bool:
@@ -2309,7 +2357,13 @@ class Scorer:
         success: bool = True,
         error_type: str = "",
         cfg: Optional[dict] = None,
+        call_uid: str = "",
     ) -> int | None:
+        from services import llm_call_accounting
+
+        metadata = result.call_metadata if result else _active_llm_call_metadata.get()
+        call_uid = str(call_uid or (metadata or {}).get("call_uid") or "")
+        payload = None
         try:
             from db.database import DB
 
@@ -2321,7 +2375,6 @@ class Scorer:
                 except Exception:
                     cfg = {}
             usage = result.usage if result else {}
-            metadata = result.call_metadata if result else _active_llm_call_metadata.get()
             try:
                 news_metadata = get_news_processing_call_metadata()
                 processing_id = str(news_metadata.get("processing_id") or "")
@@ -2330,30 +2383,46 @@ class Scorer:
                 processing_id, article_key = "", ""
             if success and result and result.incomplete:
                 error_type = f"finish_{result.finish_reason}"
-            return DB.log_llm_call(
-                purpose=purpose,
-                backend_name=backend.name,
-                model_name=(result.model if result else backend.model),
-                prompt_tokens=usage.get("prompt_tokens", 0),
-                completion_tokens=usage.get("completion_tokens", 0),
-                total_tokens=usage.get("total_tokens", 0),
-                estimated_cost=(result.estimated_cost if result else 0.0),
-                cost_known=result.cost_known if result else False,
-                latency_ms=(result.latency_ms if result else latency_ms),
-                success=success,
-                error_type=error_type,
-                strategy_version=str((cfg or {}).get("scoring_strategy_version") or ""),
-                request_id=str(metadata.get("request_id") or ""),
-                attempt_kind=str(metadata.get("attempt_kind") or "direct"),
-                response_mode=str(metadata.get("response_mode") or "prompt_only"),
-                format_retry=bool(metadata.get("format_retry", False)),
-                usage_status=result.usage_status if result else "unavailable",
-                processing_id=processing_id,
-                article_key=article_key,
-                **({"budget_reservation": metadata["budget_reservation"]}
-                   if metadata.get("budget_reservation") else {}),
+            payload = {
+                "purpose": purpose,
+                "backend_name": backend.name,
+                "model_name": (result.model if result else backend.model),
+                "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+                "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+                "total_tokens": int(usage.get("total_tokens", 0) or 0),
+                "estimated_cost": (result.estimated_cost if result else 0.0),
+                "cost_known": result.cost_known if result else False,
+                "latency_ms": (result.latency_ms if result else latency_ms),
+                "success": success,
+                "error_type": error_type,
+                "strategy_version": str((cfg or {}).get("scoring_strategy_version") or ""),
+                "request_id": str(metadata.get("request_id") or ""),
+                "attempt_kind": str(metadata.get("attempt_kind") or "direct"),
+                "response_mode": str(metadata.get("response_mode") or "prompt_only"),
+                "format_retry": bool(metadata.get("format_retry", False)),
+                "usage_status": result.usage_status if result else "unavailable",
+                "reported_total_tokens": result.reported_total_tokens if result else None,
+                "processing_id": processing_id,
+                "article_key": article_key,
+            }
+            if call_uid:
+                llm_call_accounting.mark_result(call_uid, payload)
+            reservation = metadata.get("budget_reservation")
+            row_id = DB.log_llm_call(
+                call_uid=call_uid,
+                budget_reservation=reservation,
+                **payload,
             )
+            if call_uid:
+                llm_call_accounting.remove(call_uid)
+            return row_id
         except Exception as exc:
+            if call_uid and isinstance(payload, dict):
+                try:
+                    from services import llm_call_accounting as _accounting
+                    _accounting.mark_result(call_uid, payload)
+                except Exception:
+                    pass
             # Diagnosable and safe: stage token, class name, SQLite codes.
             # The exception text, SQL and parameters stay out of the log.
             stage = getattr(exc, "llm_call_log_stage", None)
@@ -2377,25 +2446,130 @@ class Scorer:
             return None
 
     def _reserve_budget(self, cfg, request):
-        from services.natural_scoring import reserve_admitted_round
+        """Reserve the daily budget; a local busy waits a bounded total time."""
+        import sqlite3
 
+        deadline = time.monotonic() + _LOCAL_BUSY_RETRY_SECONDS
+        delay = _LOCAL_BUSY_INITIAL_DELAY
         reservation = None
+        while True:
+            try:
+                cap = request.get("max_completion_tokens", request.get("max_tokens"))
+                _, _, cost_limit = llm_budget.limits(cfg)
+                if cost_limit and not self._model_rates(request["model"], cfg)[2]:
+                    raise llm_budget.BudgetUnavailable("incomplete model price")
+                reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost)
+                return reservation
+            except llm_budget.BudgetUnavailable as exc:
+                if reservation is not None:
+                    try:
+                        llm_budget.cancel_undispatched(reservation)
+                    except Exception:
+                        logger.warning("[LLM] failed to release unused daily budget reservation")
+                logger.warning("[LLM] local daily budget blocked dispatch (%s)", type(exc).__name__)
+                raise DailyBudgetBlocked(getattr(exc, "retry_at", None) or time.time() + 60) from exc
+            except Exception as exc:
+                if reservation is not None:
+                    try:
+                        llm_budget.cancel_undispatched(reservation)
+                    except Exception:
+                        logger.warning("[LLM] failed to release unused daily budget reservation")
+                    reservation = None
+                code = getattr(exc, "sqlite_errorcode", None)
+                busy = isinstance(exc, sqlite3.OperationalError) and (
+                    (type(code) is int and (code & 0xFF) in (5, 6))
+                    or any(word in str(exc).lower() for word in ("locked", "busy"))
+                )
+                if busy and time.monotonic() < deadline:
+                    logger.warning("[LLM] local daily budget busy; retrying (%s)", type(exc).__name__)
+                    time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+                    delay = min(delay * 2, 0.5)
+                    continue
+                if busy:
+                    retry_at = time.time() + min(60, max(5, _LOCAL_BUSY_RETRY_SECONDS * 2))
+                    logger.warning("[LLM] local daily budget busy; dispatch deferred")
+                    raise LocalBusyDeferred(retry_at) from exc
+                logger.warning("[LLM] local daily budget blocked dispatch (local_error=%s)", type(exc).__name__)
+                raise DailyBudgetBlocked(getattr(exc, "retry_at", None) or time.time() + 60) from exc
+
+    def _prepare_request_kwargs(
+        self, backend: LLMBackend, messages: list, max_tokens: int,
+        timeout: Optional[int], response_format: Optional[Dict[str, Any]],
+    ):
+        request_kwargs = {
+            "model": backend.model,
+            "messages": messages,
+            "timeout": timeout or backend.timeout,
+        }
+        if backend.supports_temperature:
+            request_kwargs["temperature"] = backend.call_temperature()
+        if backend.supports_max_tokens:
+            request_kwargs[backend.max_tokens_parameter] = (
+                backend.effective_max_tokens(max_tokens)
+            )
+        if response_format is not None:
+            request_kwargs["response_format"] = response_format
+        extra_body = backend.request_extra_body()
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
+        client = backend.client
+        if client is None:
+            raise RuntimeError(f"LLM backend {backend.name} has no client")
+        create = client.chat.completions.create
+        if not callable(create):
+            raise RuntimeError("LLM client has no callable completion endpoint")
+        return request_kwargs, create
+
+    def _begin_accounted_dispatch(
+        self, cfg, request_kwargs, metadata, purpose, backend,
+    ):
+        from services import llm_call_accounting
+
         try:
-            cap = request.get("max_completion_tokens", request.get("max_tokens"))
-            _, _, cost_limit = llm_budget.limits(cfg)
-            if cost_limit and not self._model_rates(request["model"], cfg)[2]:
-                raise llm_budget.BudgetUnavailable("incomplete model price")
-            reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost)
-            reserve_admitted_round()
-            return reservation
+            llm_call_accounting.recover_with_database()
+        except Exception:
+            logger.warning("[LLM] pending call accounting recovery unavailable")
+        reservation = self._reserve_budget(cfg, request_kwargs)
+        metadata["budget_reservation"] = reservation
+        try:
+            call_meta = dict(metadata)
+            try:
+                news_meta = get_news_processing_call_metadata()
+                call_meta["processing_id"] = str(news_meta.get("processing_id") or "")
+                call_meta["article_key"] = str(news_meta.get("article_key") or "")
+            except Exception:
+                pass
+            call_meta.update({
+                "purpose": purpose, "backend_name": backend.name,
+                "model_name": backend.model,
+                "strategy_version": str((cfg or {}).get("scoring_strategy_version") or ""),
+            })
+            call_uid = llm_call_accounting.begin_call(call_meta, reservation)
         except Exception as exc:
             if reservation is not None:
                 try:
                     llm_budget.cancel_undispatched(reservation)
                 except Exception:
                     logger.warning("[LLM] failed to release unused daily budget reservation")
+            logger.warning("[LLM] call accounting blocked dispatch (%s)", type(exc).__name__)
+            raise DailyBudgetBlocked(time.time() + 60) from exc
+        metadata["call_uid"] = call_uid
+        try:
+            from services.natural_scoring import reserve_admitted_round
+            reserve_admitted_round()
+        except Exception as exc:
+            if reservation is not None:
+                try:
+                    llm_budget.cancel_undispatched(reservation)
+                except Exception:
+                    logger.warning("[LLM] failed to release unused daily budget reservation")
+            try:
+                llm_call_accounting.remove(call_uid)
+            except Exception:
+                pass
             logger.warning("[LLM] local daily budget blocked dispatch (%s)", type(exc).__name__)
-            raise DailyBudgetBlocked(getattr(exc, "retry_at", None) or time.time() + 60) from exc
+            raise DailyBudgetBlocked(time.time() + 60) from exc
+        return reservation, call_uid
 
     def _call_llm_result(
         self,
@@ -2423,28 +2597,9 @@ class Scorer:
             backend_name=backend.name, call_metadata=metadata,
         )
         try:
-            request_kwargs = {
-                "model": backend.model,
-                "messages": messages,
-                "timeout": timeout or backend.timeout,
-            }
-            if backend.supports_temperature:
-                request_kwargs["temperature"] = backend.call_temperature()
-            if backend.supports_max_tokens:
-                request_kwargs[backend.max_tokens_parameter] = (
-                    backend.effective_max_tokens(max_tokens)
-                )
-            if response_format is not None:
-                request_kwargs["response_format"] = response_format
-            extra_body = backend.request_extra_body()
-            if extra_body:
-                request_kwargs["extra_body"] = extra_body
-            client = backend.client
-            if client is None:
-                raise RuntimeError(f"LLM backend {backend.name} has no client")
-            create = client.chat.completions.create
-            if not callable(create):
-                raise RuntimeError("LLM client has no callable completion endpoint")
+            request_kwargs, create = self._prepare_request_kwargs(
+                backend, messages, max_tokens, timeout, response_format,
+            )
             wait_budget = float(backend.max_wait_seconds or 0.0)
             if not math.isfinite(wait_budget):
                 wait_budget = 8.0
@@ -2452,7 +2607,9 @@ class Scorer:
                 backend, max(0.0, wait_budget - (time.monotonic() - wait_started))
             )
             # Count SDK attempts only after local request preparation succeeds.
-            metadata["budget_reservation"] = self._reserve_budget(cfg, request_kwargs)
+            _reservation, call_uid = self._begin_accounted_dispatch(
+                cfg, request_kwargs, metadata, purpose, backend,
+            )
             dispatched = True
             _record_llm_attempt(purpose)
             if score_attempt is not None:
@@ -2464,8 +2621,8 @@ class Scorer:
             usage, usage_status = _response_token_usage(resp)
             model_name = getattr(resp, "model", None) or backend.model
             # Capture billing metadata before accessing possibly malformed content.
-            result.usage = usage
-            result.usage_status = usage_status
+            result.usage, result.usage_status = usage, usage_status
+            result.reported_total_tokens = _reported_total_tokens(resp)
             result.model = model_name
             result.latency_ms = latency_ms
             self._record_cost(result, cfg)
@@ -2488,6 +2645,7 @@ class Scorer:
                     success=False,
                     error_type=type(exc).__name__,
                     cfg=cfg,
+                    call_uid=call_uid,
                 )
                 if dispatch_identity:
                     dispatch_identity["call_log_id"] = call_log_id
@@ -2505,7 +2663,9 @@ class Scorer:
             input_tokens=usage.get("prompt_tokens", 0),
             output_tokens=usage.get("completion_tokens", 0),
         )
-        call_log_id = self._log_llm_call(purpose, backend, result=result, success=True, cfg=cfg)
+        call_log_id = self._log_llm_call(
+            purpose, backend, result=result, success=True, cfg=cfg, call_uid=call_uid,
+        )
         _bind_score_call_identity(
             score_attempt, dispatch_identity, call_log_id, metadata.get("format_retry"),
         )

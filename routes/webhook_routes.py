@@ -25,9 +25,10 @@ def webhook_receiver():
     except webhook_tasks.WebhookPayloadError as error:
         return _delivery_response(error.payload, error.status)
     submission, receipt = webhook_queue.submit_webhook_delivery(task, body)
-    if not submission or submission == "full":
+    if not submission or submission in {"full", "conflict"}:
+        error = "delivery_identity_conflict" if submission == "conflict" else "durable_handoff_unconfirmed"
         response = Response(
-            json.dumps({"error": "durable_handoff_unconfirmed", "retry_after": 30}),
+            json.dumps({"error": error, "retry_after": 30}),
             status=503,
             mimetype="application/json",
         )

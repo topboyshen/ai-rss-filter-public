@@ -46,6 +46,7 @@ def test_ops_page_denies_public_before_auth_and_renders_for_authenticated_allowe
         "host": {"checked_at": "-", "cpu": "未知", "memory": "未知", "disk": "未知", "users": "未知"},
         "services": [], "news": {"status": "ok", "label": "正常", "detail": "d", "last_full": "-", "attempt_time": "-", "attempt_result": "-"},
         "queue": {"status": "ok", "label": "正常", "detail": "d"},
+        "market": [{"title": "收盘采集", "status": "ok", "label": "正常", "trade_date": "2026-12-23", "completed_at": "-", "origin": "collector_last.json", "detail": "收据"}],
         "host_service": {"status": "ok", "label": "ok", "detail": "d", "checked_at": "-", "checks": []},
         "attention": [], "feeds": [],
         "source_observations": [{"label": "财联社电报", "degraded": False, "note": "", "items": [{"title": "运维观察样例", "url": "", "score": "8.0", "observed": False}]}],
@@ -73,6 +74,9 @@ def test_ops_page_denies_public_before_auth_and_renders_for_authenticated_allowe
         body = rendered.get_data(as_text=True)
         assert "私有运维面板" in body and "主机资源" in body and "分源观察" in body
         assert "运维观察样例" in body and "评分 8.0" in body
+        assert 'id="news-status"' in body and 'id="source-health"' in body
+        assert 'id="market-close-details"' in body and "收盘收据详情" in body
+        assert "collector_last.json" in body
         assert rendered.headers["Cache-Control"].startswith("no-store")
 
 
@@ -132,6 +136,7 @@ def test_build_ops_page_data_reads_snapshot_metrics_and_six_observations(tmp_pat
                 "event_enrichment", "db_maintenance", "market_timer",
                 "market_history", "trading_calendar", "root_disk",
                 "backup", "restore_drill", "offsite_upload", "web_ingress",
+                "handoff_capacity", "restore_gate",
             )
         ],
         "metrics": {"host": {

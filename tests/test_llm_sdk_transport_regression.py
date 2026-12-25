@@ -208,7 +208,7 @@ def scorer_env(monkeypatch, mock_llm):
     logged = []
     backoffs = []
 
-    def log_call(purpose, backend, result=None, latency_ms=0, success=True, error_type="", cfg=None):
+    def log_call(purpose, backend, result=None, latency_ms=0, success=True, error_type="", cfg=None, call_uid=""):
         logged.append((backend.name, success, error_type))
 
     monkeypatch.setattr(scorer, "_log_llm_call", log_call)

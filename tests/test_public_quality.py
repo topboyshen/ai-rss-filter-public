@@ -670,14 +670,14 @@ def test_score_backtest_json_returns_masked_copy_and_preserves_cached_result(mon
     assert result["theme_win_rates"]["储能"]["win_rate"] == 99.9
 
 
-def test_batch_b_r1_digest_mapping_is_exact_and_scoring_neutral(monkeypatch):
+def test_integrated_selection_digest_and_threshold_are_versioned(monkeypatch):
     import importlib
 
     config = importlib.import_module("core.config")
     actual = config._strategy_code_digest()
-    assert actual == "3f53da69cbff33ddb81acee7291df507021460d748eb7bc054c2df8ab6a8e466"
-    assert config._strategy_code_fingerprint() == "23367c0cabf5"
-    assert config._strategy_fingerprint({"threshold": {"pass": 7}}) == "10f5f0054842"
+    assert actual == "8e8e9c9c6e867f9d1df56a7957b1649f3b588474dbc8a9ec60baa84b2b19c369"
+    assert config._strategy_code_fingerprint() == "8e8e9c9c6e86"
+    assert config._strategy_fingerprint({"threshold": {"pass": 7}}) == "390c67b6ef0f"
     near = actual[:-1] + ("0" if actual[-1] != "0" else "1")
     monkeypatch.setattr(config, "_strategy_code_digest", lambda: near)
     assert config._strategy_code_fingerprint() == near[:12]

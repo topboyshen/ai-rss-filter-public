@@ -29,6 +29,8 @@ CHECK_NAMES = (
     "restore_drill",
     "offsite_upload",
     "web_ingress",
+    "handoff_capacity",
+    "restore_gate",
 )
 
 
@@ -313,6 +315,30 @@ def test_non_container_warnings_enter_attention_without_changing_service(
     assert all(item["timing"] == "持续时间未记录" for item in result["attention"])
 
 
+def test_capacity_and_restore_warnings_enter_attention(tmp_path, monkeypatch):
+    payload = _change_check(_payload(), "handoff_capacity", "FAIL")
+    _change_check(payload, "restore_gate", "WARN")
+
+    result = _build(tmp_path, monkeypatch, payload)
+
+    assert _check(result["service"], "handoff_capacity") == {
+        "name": "handoff_capacity",
+        "title": "容量交接闸门",
+        "status": "warn",
+        "label": "检查失败",
+    }
+    assert _check(result["service"], "restore_gate") == {
+        "name": "restore_gate",
+        "title": "恢复闸门",
+        "status": "warn",
+        "label": "检查有警告",
+    }
+    titles = [item["title"] for item in result["attention"]]
+    assert "宿主巡检 · 容量交接闸门：检查失败" in titles
+    assert "宿主巡检 · 恢复闸门：检查有警告" in titles
+    assert all(item["href"] == "#host-checks" for item in result["attention"])
+
+
 def test_expired_warning_does_not_become_a_current_fault(tmp_path, monkeypatch):
     payload = _change_check(_payload(started_at=int(NOW - 90000)), "metrics", "FAIL")
 
@@ -384,10 +410,13 @@ def test_every_host_check_reaches_the_dashboard_and_the_consumer():
         monitor._DASHBOARD_CHECK_ALIASES.get(check.__name__, check.__name__)
         for check in monitor.CHECKS
     }
+    # Capacity and restore gates are appended only when their host markers
+    # exist; both are still part of the allowlisted dashboard contract.
+    produced |= {"handoff_capacity", "restore_gate"}
     # An unexported check is silently dropped by the producer, and a name the
     # consumer does not know turns its whole card into "unknown". Both sides
     # must therefore change together; this pins them to the check list.
-    assert len(produced) == len(monitor.CHECKS)
+    assert len(produced) == len(monitor.CHECKS) + 2
     assert produced == set(monitor._DASHBOARD_CHECK_NAMES)
     assert produced == set(ops._HOST_CHECKS)
     # The consumer rejects SKIPPED_BY_POLICY outside this allowlist, again

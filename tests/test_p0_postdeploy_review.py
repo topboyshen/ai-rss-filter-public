@@ -14,7 +14,8 @@ from services import natural_score_continuations as store
 from services import overflow_reconciliation as rec
 from services import refresh
 from tests.test_frozen_title_missing_verdict import (
-    _add_snapshot, _expire_cache_row, _record, _rows, LINK, FEED, PAYLOAD, pipeline,  # noqa: F401
+    _add_snapshot, _drop_binding, _expire_cache_row, _record, _rows, LINK, FEED, PAYLOAD,
+    pipeline,  # noqa: F401
 )
 from tests.test_natural_continuation_terminal_outcomes import _real_refresh
 from tests.test_overflow_reconciliation import _capped
@@ -168,6 +169,7 @@ def test_completed_record_repeats_missing_verdict_without_duplicate_error(monkey
     p = pipeline
     _score_through_continuation(p)
     base = _rows()[1][0]
+    _drop_binding(base)
     _expire_cache_row()
     _add_snapshot(base, "other historical title", observed_at=base["available_at"])
     before = _record(p.cfg)
@@ -204,6 +206,7 @@ def test_commit_pending_lost_ack_isolated_with_frozen_result(monkeypatch, pipeli
     before = _record(p.cfg)
     assert before["state"] == "commit_pending" and before["frozen_result"]
     base = rows()[1][0]
+    _drop_binding(base)
     expire()
     _add_snapshot(base, "other historical title", observed_at=base["available_at"])
     processor._transport_retry_counts.clear()
@@ -248,6 +251,7 @@ def test_missing_verdict_persistence_failure_keeps_pending_and_reports_error(mon
 
     p = pipeline
     base = _seed_scored_without_journal(p)
+    _drop_binding(base)
     _add_snapshot(base, "second historical publisher headline", observed_at=base["available_at"])
     strategy = p.cfg["scoring_strategy_version"]
     assert store.enqueue(strategy, LINK, PAYLOAD, initial_attempts=0) == "stored"
@@ -393,6 +397,7 @@ def test_manual_review_batch_continues_later_entry(monkeypatch, terminal_batch, 
     before = _record(p.cfg)
     assert before["state"] == "commit_pending" and before["frozen_result"]
     base = _rows()[1][0]
+    _drop_binding(base)
     _expire_cache_row()
     _add_snapshot(base, "Other historical title", observed_at=base["available_at"])
     processor._transport_retry_counts.clear()

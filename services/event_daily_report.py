@@ -41,6 +41,7 @@ from services.event_radar_query import (
     EventRadarQueryError,
     EventRadarUnavailableError,
     _public_cache_evidence_predicate,
+    _restore_reader_urls,
     _safe_external_url,
 )
 from services.provenance_shadow import (
@@ -1660,6 +1661,14 @@ def _attach_visible_associations(conn, blocks, candidates, members, cutoff) -> f
     return known_names
 
 
+def _restore_report_links(conn: sqlite3.Connection, blocks: list[dict]) -> None:
+    _restore_reader_urls(conn, (
+        source for block in blocks for item in block["entries"]
+        for source in (*item["sources"], item.get("initial_source"), item.get("correction_source"))
+        if source
+    ))
+
+
 def _materialize_daily_blocks(
     conn: sqlite3.Connection,
     blocks: list[dict[str, Any]],
@@ -1681,6 +1690,7 @@ def _materialize_daily_blocks(
                 include_source_observed_at=include_source_observed_at,
             ))
         block["entries"] = views
+    _restore_report_links(conn, blocks)
 
 
 def _freshness(coverage: dict[str, int | None], window: dict[str, Any]) -> dict[str, Any]:
@@ -1787,6 +1797,7 @@ def prepare_daily_report(
         metadata["workbench"] = _workbench_summary(
             groups, candidates, members, lookback, _classify, metadata["overview_url"], shown=shown, page=page,
         )
+        _restore_report_links(conn, [metadata["workbench"]])
     return metadata, items, candidates, members
 
 

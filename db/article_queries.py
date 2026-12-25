@@ -5,7 +5,10 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.source_contract import ARTICLE_CLAIM_PREFIX
+from core.source_contract import (
+    ARTICLE_CLAIM_PREFIX,
+    valid_article_snapshot,
+)
 from db.event_core import normalize_evidence_text, snapshot_digest
 from db.feed_config import _exact_strategy_where_clause, equivalent_feed_urls
 from db.query_support import article_source_clause, locked_read_connection, relevant_article_clause
@@ -229,10 +232,60 @@ def get_article_sources(link: str) -> List[Dict[str, Any]]:
         return [dict(row) for row in rows]
 
 
+def _bound_frozen_signal_title(conn, link: str, strategy: str, event_id: str):
+    """Verify an explicit decision-time title binding, or return None if legacy."""
+    try:
+        rows = conn.execute(
+            "SELECT b.claim_key, b.snapshot_hash, base.available_at "
+            "FROM backtest_signals AS base JOIN backtest_signal_title_bindings AS b "
+            "ON b.ledger_signal_id = base.id "
+            "WHERE base.link = ? AND base.strategy_version = ? AND base.event_id = ? "
+            "AND base.revision_key = 'base' "
+            "ORDER BY base.available_at DESC, base.id DESC LIMIT 2",
+            (link, strategy, event_id),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return None
+        raise
+    if not rows:
+        return None
+    if len(rows) > 1:
+        return "", "ambiguous_title"
+    claim_key, snapshot_hash, available_at = tuple(rows[0])
+    try:
+        available_at = int(available_at)
+    except (TypeError, ValueError):
+        return "", "invalid_title_snapshot"
+    evidence = conn.execute(
+        "SELECT claim_key, claim_text, snapshot_text, snapshot_hash, source_type, "
+        "mapping_id, observed_at, created_at FROM event_evidence "
+        "WHERE event_id = ? AND source_uri = ? AND claim_key = ? LIMIT 1",
+        (event_id, link, claim_key),
+    ).fetchone()
+    if evidence is None:
+        return "", "missing_title"
+    key, claim, title, digest, source_type, mapping_id, observed, created = tuple(evidence)
+    if source_type != "article" or mapping_id is not None:
+        return "", "invalid_title_snapshot"
+    if key != claim_key or digest != snapshot_hash:
+        return "", "invalid_title_snapshot"
+    if not valid_article_snapshot(key, claim, title, digest):
+        return "", "invalid_title_snapshot"
+    if type(observed) is not int or type(created) is not int:
+        return "", "invalid_title_snapshot"
+    if observed > available_at or created > available_at:
+        return "", "future_title_only"
+    return title, "bound"
+
+
 def _frozen_signal_title(conn, link: str, strategy: str, event_id: str) -> tuple[str, str]:
     """Return one title frozen at decision time, or a bounded diagnostic code."""
     if not event_id:
         return "", "missing_event"
+    bound = _bound_frozen_signal_title(conn, link, strategy, event_id)
+    if bound is not None:
+        return bound
     prefix = ARTICLE_CLAIM_PREFIX + "*"
     rows = conn.execute(
         "SELECT e.claim_key, e.claim_text, e.snapshot_text, e.snapshot_hash "
@@ -283,7 +336,8 @@ def get_latest_signal_verdict(
         row = conn.execute(
             "SELECT score, score_path, score_confidence, direction, "
             "event_id, event_version, selected, is_similarity_copy, "
-            "available_at FROM backtest_signals "
+            "available_at, irrelevance_veto, veto_tag, veto_logic "
+            "FROM backtest_signals "
             "WHERE link = ? AND strategy_version = ? "
             "ORDER BY available_at DESC, id DESC LIMIT 1",
             (normalized, strategy),
@@ -296,6 +350,25 @@ def get_latest_signal_verdict(
         )
     verdict["score_path"] = normalize_score_path(verdict.get("score_path"))
     return verdict
+
+
+def get_latest_signal_veto(
+    link: str, strategy_version: str,
+) -> Optional[Dict[str, Any]]:
+    """Narrow frozen-veto lookup for cache reuse without full ledger replay."""
+    normalized = str(link or "").strip()
+    strategy = str(strategy_version or "").strip()
+    if not normalized or not strategy:
+        return None
+    with locked_read_connection() as conn:
+        row = conn.execute(
+            "SELECT irrelevance_veto, veto_tag, veto_logic "
+            "FROM backtest_signals "
+            "WHERE link = ? AND strategy_version = ? "
+            "ORDER BY available_at DESC, id DESC LIMIT 1",
+            (normalized, strategy),
+        ).fetchone()
+    return dict(row) if row is not None else None
 
 
 def get_latest_signal_score(link: str, strategy_version: str) -> Optional[Tuple[float, str]]:

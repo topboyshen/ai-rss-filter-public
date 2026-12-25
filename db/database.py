@@ -15,7 +15,9 @@ from core.relevance import is_explicitly_irrelevant
 from typing import Optional, Tuple, List, Dict, Any
 from urllib.parse import quote
 
-from core.article_identity import article_identity_key, is_safe_article_url
+from core.article_identity import (
+    MAX_READER_URL_CHARS, article_identity_key, is_safe_article_url,
+)
 from db.llm_budget import account as account_llm_budget
 from db.article_queries import (
     get_cached_entry,
@@ -24,6 +26,7 @@ from db.article_queries import (
     get_article_sources,
     get_latest_signal_score,
     get_latest_signal_verdict,
+    get_latest_signal_veto,
     get_latest_signal_score_path,
     get_direct_equity_mentions_batch as get_direct_equity_mentions_batch,
     get_similarity_identity_rows,
@@ -565,6 +568,7 @@ def init_db() -> None:
             _init_article_sources(cursor)
             _init_publication_metadata(cursor)
             _init_terminal_decisions(cursor)
+            _init_article_content_caps(cursor)
             _run_migrations(conn, cursor)
             init_event_core_schema(conn)
             init_event_report_indexes(conn)
@@ -583,6 +587,7 @@ def init_db() -> None:
             _init_market_prices(cursor)
             _init_future_prices(cursor)
             _init_backtest_signals(cursor)
+            _init_signal_title_bindings(cursor)
             init_score_explanation_storage(cursor)
             _init_backtest_signal_securities(cursor)
             _init_score_bridge(cursor)
@@ -813,7 +818,8 @@ def _init_news_cache(cursor) -> None:
         ("score_confidence", "REAL DEFAULT 0"), ("review_reason", "TEXT DEFAULT ''"),
         ("direction", "TEXT DEFAULT '中性'"),
         ("event_id", "TEXT"), ("event_version", "INTEGER NOT NULL DEFAULT 0"),
-        ("safe_neutral_reason", "TEXT DEFAULT ''")
+        ("safe_neutral_reason", "TEXT DEFAULT ''"),
+        ("reader_url", "TEXT")
     ]
     for col_name, col_type in columns:
         _add_column(cursor, "news_cache", col_name, col_type)
@@ -908,6 +914,25 @@ def _init_terminal_decisions(cursor) -> None:
         "CREATE INDEX IF NOT EXISTS idx_article_terminal_decisions_link "
         "ON article_terminal_decisions(link, strategy_version)"
     )
+
+
+def _init_article_content_caps(cursor) -> None:
+    """Per-strategy marker for capped low-value cache rows.
+
+    ``news_cache`` is a shared read model keyed by link; the cap is a scoring
+    decision scoped to one strategy.  Keeping the marker in its own additive
+    table avoids changing legacy positional ``news_cache`` insert tuples while
+    letting high-score readers exclude capped rows even at a 5.0 floor.
+    """
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS article_content_caps (
+            link TEXT NOT NULL,
+            strategy_version TEXT NOT NULL,
+            capped INTEGER NOT NULL DEFAULT 1 CHECK (capped IN (0,1)),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (link, strategy_version)
+        )
+    """)
 
 
 def _init_api_stats(cursor) -> None:
@@ -1428,12 +1453,7 @@ def _init_backtest_signals(cursor) -> None:
     # Forward-compatible for databases created by the first signal-ledger
     # release candidate.  These additive migrations preserve existing base
     # snapshots and allow immutable post-score revisions such as Radar.
-    _add_column(
-        cursor,
-        "backtest_signals",
-        "revision_key",
-        "TEXT NOT NULL DEFAULT 'base'",
-    )
+    _add_column(cursor, "backtest_signals", "revision_key", "TEXT NOT NULL DEFAULT 'base'")
     _add_column(
         cursor,
         "backtest_signals",
@@ -1484,6 +1504,9 @@ def _init_backtest_signals(cursor) -> None:
         "expected_gap",
         "REAL CHECK (expected_gap IS NULL OR (typeof(expected_gap) IN ('integer', 'real') AND expected_gap >= -100 AND expected_gap <= 100))",
     )
+    _add_column(cursor, "backtest_signals", "irrelevance_veto", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(cursor, "backtest_signals", "veto_tag", "TEXT NOT NULL DEFAULT ''")
+    _add_column(cursor, "backtest_signals", "veto_logic", "TEXT NOT NULL DEFAULT ''")
     cursor.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS ux_backtest_signals_signal_key "
         "ON backtest_signals(signal_key)"
@@ -1525,6 +1548,83 @@ def _init_backtest_signals(cursor) -> None:
         "('backtest_signals_started_at', ?)",
         (str(int(time.time())),),
     )
+
+
+def _init_signal_title_bindings(cursor) -> None:
+    """Bind each new base decision to the exact frozen publisher snapshot.
+
+    Absence is a legacy decision: readers keep the bounded uniqueness scan.
+    The binding is additive and records the existing evidence claim key; the
+    prior evidence row itself stays immutable and is verified again on read.
+    """
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS backtest_signal_title_bindings (
+            ledger_signal_id INTEGER PRIMARY KEY
+                REFERENCES backtest_signals(id) ON DELETE CASCADE,
+            strategy_version TEXT NOT NULL,
+            link TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            claim_key TEXT NOT NULL CHECK (length(claim_key) BETWEEN 1 AND 512),
+            snapshot_hash TEXT NOT NULL CHECK (
+                length(snapshot_hash) = 64 AND
+                snapshot_hash NOT GLOB '*[^0-9a-f]*'
+            ),
+            bound_at INTEGER NOT NULL
+                CHECK (typeof(bound_at) = 'integer' AND bound_at >= 0),
+            binding_source TEXT NOT NULL DEFAULT 'decision'
+                CHECK (binding_source IN ('decision', 'recovery'))
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_signal_title_bindings_lookup "
+        "ON backtest_signal_title_bindings(strategy_version, link, event_id)"
+    )
+
+
+def _bind_frozen_signal_title(
+    conn: sqlite3.Connection,
+    ledger_signal_id: int,
+    signal: Dict[str, Any],
+    event_id: str,
+    revision_key: str,
+) -> None:
+    """Persist the exact title evidence associated with one base decision."""
+    from core.source_contract import ARTICLE_CLAIM_PREFIX
+
+    if str(revision_key or "base") != "base" or signal.get("auto_revision"):
+        return
+    strategy = str(signal.get("strategy_version") or "").strip()
+    link = str(signal.get("link") or "").strip()
+    headline = normalize_evidence_text(str(signal.get("raw_title") or ""))[:4000].rstrip()
+    if not strategy or not link or not event_id or not headline:
+        return
+    snapshot_hash = snapshot_digest(headline)
+    claim_key = f"{ARTICLE_CLAIM_PREFIX}{snapshot_hash}"
+    row = conn.execute(
+        "SELECT claim_key, claim_text, snapshot_text, snapshot_hash "
+        "FROM event_evidence WHERE event_id = ? AND source_uri = ? "
+        "AND claim_key = ? AND source_type = 'article' AND mapping_id IS NULL LIMIT 1",
+        (event_id, link, claim_key),
+    ).fetchone()
+    if row is None or tuple(row) != (claim_key, headline, headline, snapshot_hash):
+        return
+    params = (
+        int(ledger_signal_id), strategy, link, event_id,
+        claim_key, snapshot_hash, int(time.time()),
+    )
+    sql = (
+        "INSERT OR IGNORE INTO backtest_signal_title_bindings ("
+        "ledger_signal_id, strategy_version, link, event_id, claim_key, "
+        "snapshot_hash, bound_at, binding_source"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, 'decision')"
+    )
+    try:
+        conn.execute(sql, params)
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        _init_signal_title_bindings(conn.cursor())
+        conn.execute(sql, params)
 
 
 def _init_backtest_signal_securities(cursor) -> None:
@@ -2316,6 +2416,24 @@ def _init_feed_health(cursor) -> None:
         "last_nonempty_at",
         "INTEGER NOT NULL DEFAULT 0",
     )
+    _add_column(
+        cursor,
+        "feed_health",
+        "last_webhook_delivery_digest",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS webhook_delivery_accounting (
+            delivery_digest TEXT PRIMARY KEY,
+            feed_url TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_delivery_accounting_applied "
+        "ON webhook_delivery_accounting(applied_at)"
+    )
+    _add_column(cursor, "webhook_delivery_accounting", "terminal_at", "INTEGER")
     # Legacy rows cannot reconstruct the exact historical non-empty check.
     # Seed it conservatively from last_check only when cumulative articles show
     # that the source has produced usable entries before.
@@ -2371,11 +2489,17 @@ def _init_llm_call_logs(cursor) -> None:
         ("cost_known", "INTEGER"),
         # Older writers can still append estimates without certifying both rates.
         ("cost_verified", "INTEGER"),
+        ("reported_total_tokens", "INTEGER"),
+        ("call_uid", "TEXT NOT NULL DEFAULT ''"),
     ):
         _add_column(cursor, "llm_call_logs", column, definition)
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_llm_call_logs_ts "
         "ON llm_call_logs(timestamp DESC)"
+    )
+    cursor.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_call_logs_call_uid "
+        "ON llm_call_logs(call_uid) WHERE call_uid <> ''"
     )
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_llm_call_logs_purpose "
@@ -4159,6 +4283,19 @@ def _signal_revision_state(signal: dict, state_payload: str) -> tuple[str, int]:
     return revision_state_key, revision_seq
 
 
+def _backtest_irrelevance_veto(signal: dict, logic: str) -> tuple[bool, str, str]:
+    veto_tag = str(signal.get("veto_tag") or "")
+    veto_logic = str(signal.get("veto_logic") or "")
+    veto = bool(signal.get("irrelevance_veto")) or is_explicitly_irrelevant(
+        veto_tag, veto_logic,
+    )
+    if not veto and signal.get("event_type") is not None:
+        tag = str(signal.get("event_type") or signal.get("tag") or "")
+        if is_explicitly_irrelevant(tag, logic):
+            return True, tag, logic
+    return (veto, veto_tag, veto_logic) if veto else (False, "", "")
+
+
 def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any]) -> bool:
     """Insert one immutable signal snapshot in the caller's transaction."""
     link, strategy_version, score, threshold = _normalized_signal_score(signal)
@@ -4175,9 +4312,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
     mapping_version = str(signal.get("mapping_version") or "").strip()
     mapped_theme = str(signal.get("mapped_theme") or "").strip()
     backtest_symbol = str(signal.get("backtest_symbol") or "").strip() or None
-    score_path, signal_stage, auto_revision = _signal_revision_policy(
-        signal, score=score, raw_direction=raw_direction,
-    )
+    score_path, signal_stage, auto_revision = _signal_revision_policy(signal, score=score, raw_direction=raw_direction)
     quality_repair = signal_stage == "quality_repair"
     provenance_preserving_revision = auto_revision and signal_stage in {
         "quality_quarantine", "quality_repair",
@@ -4217,13 +4352,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         event_id, event_version = _frozen_signal_identity(conn, inherited_signal, resolved_event_id)
     else:
         event_id, event_version = resolved_event_id, resolved_event_version
-    raw_title = str(
-        signal.get("raw_title")
-        or signal.get("event_title")
-        or mapped_theme
-        or event_key
-        or link
-    )
+    raw_title = str(signal.get("raw_title") or signal.get("event_title") or mapped_theme or event_key or link)
     summary = str(signal.get("summary") or "")
     logic = str(signal.get("logic") or "")
     if not provenance_preserving_revision:
@@ -4242,11 +4371,11 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
     independence_key = str(
         event_id or signal.get("independence_key") or event_key or link
     ).strip() or link
+    irrelevance_veto, veto_tag, veto_logic = _backtest_irrelevance_veto(signal, logic)
+    content_capped = bool(signal.get("content_capped", False))
     selected = bool(signal.get("selected", score >= threshold))
     is_similarity_copy = bool(signal.get("is_similarity_copy")) or score_path == "similarity"
-    score_confidence, mapping_confidence, mapping_relevance, expected_gap = (
-        _signal_confidence_fields(signal)
-    )
+    score_confidence, mapping_confidence, mapping_relevance, expected_gap = _signal_confidence_fields(signal)
     if quality_repair:
         _validate_quality_repair_predecessor(
             conn,
@@ -4268,10 +4397,18 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
         # frozen policy contract.  It cannot silently adopt a newer feed
         # threshold or alter duplicate/canonical semantics.
         threshold = float(inherited_signal["aggregation_threshold"])
-        selected = score >= threshold and not is_explicitly_irrelevant(
-            str(signal.get("event_type") or signal.get("tag") or ""), logic
+        selected = (
+            score >= threshold
+            and not is_explicitly_irrelevant(
+                str(signal.get("event_type") or signal.get("tag") or ""), logic
+            )
+            and not irrelevance_veto
+            and not content_capped
         )
         is_similarity_copy = bool(inherited_signal["is_similarity_copy"])
+    if (not is_exportable_score_path(score_path) or is_similarity_copy
+            or irrelevance_veto or content_capped):
+        selected = False
     if auto_revision:
         real_mapping_ids = _inherited_signal_mapping_ids(conn, inherited_signal)
     else:
@@ -4290,8 +4427,7 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             now=now,
         )
     if inherited_signal is not None:
-        market_reference_mapping_ids = []
-        event_mapping_id = inherited_signal["event_mapping_id"]
+        market_reference_mapping_ids, event_mapping_id = [], inherited_signal["event_mapping_id"]
     else:
         market_reference_mapping_ids = upsert_event_market_references(
             conn,
@@ -4370,8 +4506,8 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             mapping_confidence, mapping_relevance, expected_gap,
             score_path, revision_key, signal_stage, revision_seq,
             revision_state_key, independence_key, aggregation_threshold, selected,
-            is_similarity_copy
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_similarity_copy, irrelevance_veto, veto_tag, veto_logic
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(signal_key) DO NOTHING
         """,
         (
@@ -4405,12 +4541,16 @@ def _insert_backtest_signal_impl(conn: sqlite3.Connection, signal: Dict[str, Any
             threshold,
             1 if selected else 0,
             1 if is_similarity_copy else 0,
+            1 if irrelevance_veto else 0,
+            veto_tag,
+            veto_logic,
         ),
     )
     if cursor.rowcount <= 0:
         return False
     ledger_signal_id = int(cursor.lastrowid)
     write_ledger_score_explanation(conn, ledger_signal_id, signal)
+    _bind_frozen_signal_title(conn, ledger_signal_id, signal, event_id, revision_key)
     _freeze_backtest_signal_securities(
         conn,
         ledger_signal_id=ledger_signal_id,
@@ -4506,6 +4646,7 @@ def store_backtest_signal(signal: Dict[str, Any]) -> bool:
         with get_connection() as conn:
             cursor = conn.cursor()
             _init_backtest_signals(cursor)
+            _init_signal_title_bindings(cursor)
             init_score_explanation_storage(cursor)
             init_event_core_schema(conn)
             _init_backtest_signal_securities(cursor)
@@ -4981,6 +5122,51 @@ def _persist_cache_publication_metadata(
     )
 
 
+def _upsert_cache_with_cap(conn, values, stable_signal):
+    """Upsert the cache read model and its bounded content-cap marker."""
+    upsert_explained_cache_entry(conn, values)
+    link = str(values[0] or "").strip() if values else ""
+    strategy = str(values[15] or "").strip() if len(values) > 15 else ""
+    if not link:
+        return
+    _init_article_content_caps(conn.cursor())
+    if bool((stable_signal or {}).get("content_capped", False)):
+        conn.execute(
+            "INSERT INTO article_content_caps(link, strategy_version, capped, updated_at) "
+            "VALUES(?, ?, 1, ?) ON CONFLICT(link, strategy_version) DO UPDATE SET "
+            "capped = 1, updated_at = excluded.updated_at",
+            (link, strategy, int(time.time())),
+        )
+    else:
+        conn.execute(
+            "DELETE FROM article_content_caps WHERE link = ? AND strategy_version = ?",
+            (link, strategy),
+        )
+
+
+def _latest_signal_transition_row(
+    conn: sqlite3.Connection, link: str, strategy_version: str,
+):
+    return conn.execute(
+        "SELECT score_path, irrelevance_veto, veto_tag, veto_logic "
+        "FROM backtest_signals "
+        "WHERE link = ? AND strategy_version = ? "
+        "ORDER BY available_at DESC, id DESC LIMIT 1",
+        (link, str(strategy_version or "")),
+    ).fetchone()
+
+
+def _frozen_cache_labels(row, tag: str, logic: str) -> tuple[str, str]:
+    if row is None:
+        return tag, logic
+    frozen_veto, _, _ = _backtest_irrelevance_veto(
+        dict(row), str(row["veto_logic"] or "")
+    )
+    if frozen_veto and not is_explicitly_irrelevant(tag, logic):
+        return str(row["veto_tag"] or tag), str(row["veto_logic"] or logic)
+    return tag, logic
+
+
 def set_cached_entry(
     link: str, title: str, raw_title: str, score: float,
     tag: str, logic: str, summary: str = "", feed_url: str = "",
@@ -4995,6 +5181,7 @@ def set_cached_entry(
     backtest_signal: Optional[Dict[str, Any]] = None,
     score_explanation: Optional[Dict[str, Any]] = None,
     telegram_notice: Optional[tuple[str, str]] = None, publication_metadata: Optional[Dict[str, Any]] = None,
+    reader_url: str = "",
 ) -> Tuple[str, int]:
     score_path = normalize_score_path(score_path)
     if score_path and not is_recognized_score_path(score_path):
@@ -5086,18 +5273,16 @@ def set_cached_entry(
                     score_path,
                     source="news cache upsert",
                 )
-            latest_signal_path = conn.execute(
-                "SELECT score_path FROM backtest_signals "
-                "WHERE link = ? AND strategy_version = ? "
-                "ORDER BY available_at DESC, id DESC LIMIT 1",
-                (link, str(strategy_version or "")),
-            ).fetchone()
+            latest_signal_path = _latest_signal_transition_row(
+                conn, link, str(strategy_version or "")
+            )
             if latest_signal_path is not None:
                 _reject_non_substantive_path_transition(
                     latest_signal_path["score_path"],
                     score_path,
                     source="cache/ledger replay",
                 )
+                tag, logic = _frozen_cache_labels(latest_signal_path, tag, logic)
             quarantined_identity: Optional[Tuple[str, int]] = None
             if quality_repair:
                 quarantined = conn.execute(
@@ -5188,7 +5373,7 @@ def set_cached_entry(
             # resolved event's current version.  The immutable repair ledger
             # separately inherits its predecessor's frozen event/version.
             event_id, event_version = resolved_event_id, resolved_event_version
-            upsert_explained_cache_entry(
+            _upsert_cache_with_cap(
                 conn,
                 (
                     link, title, raw_title, score, tag, logic, cached_at, summary, feed_url,
@@ -5196,7 +5381,8 @@ def set_cached_entry(
                     strategy_version, stage1_score, stage1_model, stage2_score, stage2_model,
                     float(score_confidence or 0.0), review_reason, direction,
                     event_id, event_version, safe_neutral_reason,
-                )
+                    str(reader_url or "").strip()[:MAX_READER_URL_CHARS],
+                ), stable_signal,
             )
             if not quality_repair:
                 _upsert_article_source(conn, link, feed_url, min(int(first_seen_at), observed_at) if first_seen_at else None)
@@ -5267,12 +5453,29 @@ def _cached_origin_would_change(
     return _new_dashboard_article_source(conn, link, feed_url)
 
 
+def _is_content_capped(conn, link: str, strategy_version: str) -> bool:
+    """Whether a cached row is bounded by the low-value cap for this strategy."""
+    if not link or not strategy_version:
+        return False
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'article_content_caps'"
+    ).fetchone() is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM article_content_caps "
+        "WHERE link = ? AND strategy_version = ? AND capped = 1",
+        (link, strategy_version),
+    ).fetchone() is not None
+
+
 def update_cached_entry_origin(
     link: str,
     *,
     created_at: Optional[int] = None,
     feed_url: str = "",
     backtest_selection: Optional[Dict[str, Any]] = None,
+    reader_url: str = "",
 ) -> None:
     """Refresh trusted RSS metadata and atomically upgrade cached selection.
 
@@ -5296,6 +5499,9 @@ def update_cached_entry_origin(
             "THEN ? ELSE feed_url END"
         )
         params.append(str(feed_url))
+    if reader_url:
+        updates.append("reader_url = ?")
+        params.append(str(reader_url).strip()[:MAX_READER_URL_CHARS])
     if not updates and not backtest_selection:
         return
     if updates:
@@ -5319,11 +5525,23 @@ def update_cached_entry_origin(
                 )
                 if not 0.0 <= threshold <= 10.0:
                     raise ValueError("backtest_selection.aggregation_threshold must be in 0..10")
-                latest = conn.execute(
-                    "SELECT * FROM backtest_signals WHERE link = ? AND strategy_version = ? "
-                    "ORDER BY available_at DESC, id DESC LIMIT 1",
-                    (str(link), strategy_version),
-                ).fetchone()
+                latest = None
+                if not _is_content_capped(conn, str(link), strategy_version):
+                    latest = conn.execute(
+                        "SELECT * FROM backtest_signals WHERE link = ? AND strategy_version = ? "
+                        "ORDER BY available_at DESC, id DESC LIMIT 1",
+                        (str(link), strategy_version),
+                    ).fetchone()
+                    if latest is not None:
+                        latest_path = normalize_score_path(latest["score_path"])
+                        if not is_exportable_score_path(latest_path):
+                            latest = None
+                        else:
+                            frozen_veto, _, _ = _backtest_irrelevance_veto(
+                                dict(latest), str(latest["veto_logic"] or "")
+                            )
+                            if frozen_veto:
+                                latest = None
                 if (
                     latest
                     and not bool(latest["selected"])
@@ -5425,10 +5643,18 @@ def record_score(score: float) -> None:
 def update_feed_health(
     url: str, name: str, response_time_ms: int, success: bool,
     articles_total: int, articles_passed: int,
-    avg_score: Optional[float], error: Optional[str] = None
+    avg_score: Optional[float], error: Optional[str] = None,
+    delivery_digest: str = "",
 ) -> None:
     successful_nonempty = bool(success and articles_total > 0)
     initial_empty_checks = 1 if success and articles_total == 0 else 0
+    digest = (
+        delivery_digest.strip()
+        if isinstance(delivery_digest, str) and re.fullmatch(
+            r"[0-9a-f]{64}", delivery_digest.strip()
+        )
+        else ""
+    )
     with db_lock:
         with get_connection() as conn:
             # Acquire SQLite's cross-process writer lock before sampling time.
@@ -5436,11 +5662,40 @@ def update_feed_health(
             # when webhook and scheduled refresh touch the same source.
             conn.execute("BEGIN IMMEDIATE")
             checked_at = int(time.time())
+            if digest:
+                applied = conn.execute(
+                    "SELECT feed_url FROM webhook_delivery_accounting "
+                    "WHERE delivery_digest=?", (digest,),
+                ).fetchone()
+                if applied is not None:
+                    if str(applied["feed_url"]) != url:
+                        conn.rollback()
+                        raise ValueError(
+                            "webhook delivery digest belongs to another feed"
+                        )
+                    conn.rollback()
+                    return
+                retention_cutoff = checked_at - 30 * 24 * 60 * 60
+                # Only tasks whose delivery is durably terminal may expire.
+                # A retryable task (its finish marker or receipt is incomplete)
+                # keeps terminal_at NULL and its accounting row is retained so
+                # a later retry cannot re-count the same batch.
+                conn.execute(
+                    "DELETE FROM webhook_delivery_accounting "
+                    "WHERE terminal_at IS NOT NULL AND terminal_at < ?",
+                    (retention_cutoff,),
+                )
+                conn.execute(
+                    "INSERT INTO webhook_delivery_accounting "
+                    "(delivery_digest, feed_url, applied_at, terminal_at) "
+                    "VALUES (?, ?, ?, NULL)",
+                    (digest, url, checked_at),
+                )
             conn.execute(
                 "INSERT INTO feed_health (url, name, last_check, response_time_ms, "
                 "success, fail, articles_total, articles_passed, avg_score, last_error, "
-                "consecutive_empty_checks, last_nonempty_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "consecutive_empty_checks, last_nonempty_at, last_webhook_delivery_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(url) DO UPDATE SET "
                 "name=excluded.name, last_check=excluded.last_check, "
                 "response_time_ms=excluded.response_time_ms, "
@@ -5457,11 +5712,54 @@ def update_feed_health(
                 "last_nonempty_at=CASE "
                 "WHEN excluded.success=1 AND excluded.articles_total>0 "
                 "THEN excluded.last_check "
-                "ELSE COALESCE(feed_health.last_nonempty_at, 0) END",
+                "ELSE COALESCE(feed_health.last_nonempty_at, 0) END, "
+                "last_webhook_delivery_digest=CASE "
+                "WHEN excluded.last_webhook_delivery_digest='' "
+                "THEN feed_health.last_webhook_delivery_digest "
+                "ELSE excluded.last_webhook_delivery_digest END "
+                "WHERE excluded.last_webhook_delivery_digest='' "
+                "OR feed_health.last_webhook_delivery_digest != excluded.last_webhook_delivery_digest",
                 (url, name, checked_at, response_time_ms,
                  1 if success else 0, 0 if success else 1,
                  articles_total, articles_passed, avg_score, error,
-                 initial_empty_checks, checked_at if successful_nonempty else 0)
+                 initial_empty_checks, checked_at if successful_nonempty else 0,
+                 digest)
+            )
+            conn.commit()
+
+
+def mark_webhook_delivery_accounting_terminal(
+    delivery_digest: str, terminal_at: Optional[int] = None,
+) -> None:
+    """Mark one delivery's accounting row eligible for retention expiry.
+
+    Call only after the receipt/task is durably terminal and can never replay.
+    Unknown or pre-upgrade rows stay NULL and are retained conservatively.
+    """
+    digest = (
+        delivery_digest.strip()
+        if isinstance(delivery_digest, str) and re.fullmatch(
+            r"[0-9a-f]{64}", delivery_digest.strip()
+        )
+        else ""
+    )
+    if not digest:
+        return
+    stamp = int(time.time()) if terminal_at is None else int(terminal_at)
+    db_file = os.fspath(DB_PATH)
+    if db_file != ":memory:" and not os.path.exists(db_file):
+        return
+    with db_lock:
+        with get_connection() as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'webhook_delivery_accounting'"
+            ).fetchone() is None:
+                return
+            conn.execute(
+                "UPDATE webhook_delivery_accounting SET terminal_at = ? "
+                "WHERE delivery_digest = ? AND terminal_at IS NULL",
+                (stamp, digest),
             )
             conn.commit()
 
@@ -5774,6 +6072,8 @@ def _recorded_estimated_cost(
         return None, 0
     if not math.isfinite(cost) or cost < 0:
         return None, 0
+    if usage_status == "conflict":
+        return (cost if cost > 0 else None), 0
     if cost > 0:
         return cost, 1
     if usage_status == "partial":
@@ -5811,7 +6111,9 @@ def log_llm_call(
     cost_known: Optional[bool] = None,
     processing_id: str = "",
     article_key: str = "",
+    reported_total_tokens: Optional[int] = None,
     budget_reservation=None,
+    call_uid: str = "",
 ) -> int:
     """Record one physical call and return its committed log row ID."""
     bounded_attempt_kind = str(attempt_kind or "").strip().lower()
@@ -5821,8 +6123,16 @@ def log_llm_call(
     if bounded_response_mode not in {"json_schema", "json_object", "prompt_only"}:
         bounded_response_mode = ""
     bounded_usage_status = str(usage_status or "legacy").strip().lower()
-    if bounded_usage_status not in {"complete", "partial", "unavailable", "legacy"}:
+    if bounded_usage_status not in {"complete", "partial", "unavailable", "conflict", "legacy"}:
         bounded_usage_status = "legacy"
+    bounded_reported_total = (
+        reported_total_tokens
+        if type(reported_total_tokens) is int and reported_total_tokens >= 0
+        else None
+    )
+    bounded_call_uid = str(call_uid or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{32,64}", bounded_call_uid):
+        bounded_call_uid = ""
     timestamp = int(time.time())
     # Fixed stage tokens only. Callers log the token and the exception class,
     # never the exception text, so a trigger message cannot enter the warning.
@@ -5831,31 +6141,49 @@ def log_llm_call(
         try:
             with get_connection() as conn:
                 stage = "insert"
+                if bounded_call_uid:
+                    existing = conn.execute(
+                        "SELECT id FROM llm_call_logs WHERE call_uid = ?",
+                        (bounded_call_uid,),
+                    ).fetchone()
+                    if existing is not None:
+                        return int(existing["id"])
                 pricing_known = cost_known is True or _configured_pricing_known(model_name)
                 recorded_cost, recorded_cost_known = _recorded_estimated_cost(
                     estimated_cost, prompt_tokens, completion_tokens,
                     total_tokens, bounded_usage_status, success, pricing_known,
                 )
                 verified = cost_known is True and bounded_usage_status == "complete" and recorded_cost is not None
-                cursor = conn.execute(
-                    "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
-                    "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
-                    "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
-                    "format_retry, usage_status, processing_id, article_key, budget_day, cost_verified) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        timestamp, purpose, backend_name, model_name,
-                        int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
-                        recorded_cost, recorded_cost_known,
-                        int(latency_ms or 0), 1 if success else 0,
-                        error_type or "", strategy_version or "",
-                        str(request_id or "").strip()[:128], bounded_attempt_kind,
-                        bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
-                        str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
-                        budget_reservation.day if budget_reservation else None,
-                        int(verified),
-                    ),
-                )
+                try:
+                    cursor = conn.execute(
+                        "INSERT INTO llm_call_logs (timestamp, purpose, backend_name, model_name, "
+                        "prompt_tokens, completion_tokens, total_tokens, estimated_cost, cost_known, latency_ms, "
+                        "success, error_type, strategy_version, request_id, attempt_kind, response_mode, "
+                        "format_retry, usage_status, processing_id, article_key, budget_day, cost_verified, "
+                        "reported_total_tokens, call_uid) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            timestamp, purpose, backend_name, model_name,
+                            int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
+                            recorded_cost, recorded_cost_known,
+                            int(latency_ms or 0), 1 if success else 0,
+                            error_type or "", strategy_version or "",
+                            str(request_id or "").strip()[:128], bounded_attempt_kind,
+                            bounded_response_mode, 1 if format_retry else 0, bounded_usage_status,
+                            str(processing_id or "").strip()[:128], str(article_key or "").strip()[:128],
+                            budget_reservation.day if budget_reservation else None,
+                            int(verified), bounded_reported_total, bounded_call_uid,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    if bounded_call_uid:
+                        existing = conn.execute(
+                            "SELECT id FROM llm_call_logs WHERE call_uid = ?",
+                            (bounded_call_uid,),
+                        ).fetchone()
+                        if existing is not None:
+                            return int(existing["id"])
+                    raise
                 stage = "budget"
                 # Keep the Dashboard's cumulative counter aligned with the
                 # authoritative attempt log for every application path (polling,
@@ -6036,6 +6364,7 @@ class DB:
     get_latest_signal_score_path = staticmethod(get_latest_signal_score_path)
     get_latest_signal_score = staticmethod(get_latest_signal_score)
     get_latest_signal_verdict = staticmethod(get_latest_signal_verdict)
+    get_latest_signal_veto = staticmethod(get_latest_signal_veto)
     get_event_identity_for_link = staticmethod(get_event_identity_for_link)
     get_canonical_event = staticmethod(get_canonical_event)
     get_cached_entries_by_links = staticmethod(get_cached_entries_by_links)
@@ -6065,6 +6394,7 @@ class DB:
     log_request = staticmethod(log_request)
     get_request_logs = staticmethod(get_request_logs)
     update_feed_health = staticmethod(update_feed_health)
+    mark_webhook_delivery_accounting_terminal = staticmethod(mark_webhook_delivery_accounting_terminal)
     get_feed_health = staticmethod(get_feed_health)
     get_app_meta = staticmethod(get_app_meta)
     set_app_meta = staticmethod(set_app_meta)

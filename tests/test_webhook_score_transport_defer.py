@@ -161,6 +161,8 @@ def test_existing_deadline_is_narrowly_passed_without_breaking_legacy_double(
     monkeypatch.setattr(webhook_tasks, "resolve_scoring_contract", lambda cfg, **_k: cfg)
     monkeypatch.setattr(webhook_tasks, "resolve_prompt", lambda *_a: ("p", "prompt"))
     monkeypatch.setattr(webhook_tasks, "_queue_committed_dashboard_inputs", lambda: None)
+    monkeypatch.setattr(webhook_tasks.DB, "update_feed_health", lambda **_kw: None)
+    monkeypatch.setattr(webhook_tasks.DB, "set_app_meta", lambda *_a: None)
     task = {
         "feed_url": "https://example.com/feed",
         "entries": [{"title": "entry", "url": "https://example.com/1", "content": "c"}],

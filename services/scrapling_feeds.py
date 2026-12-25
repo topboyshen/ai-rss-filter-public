@@ -1686,7 +1686,7 @@ def _score_path_class(cfg, source, path, score, *, similarity_copy=False):
 def _verdict_class(cfg, source, verdict):
     if not isinstance(verdict, dict):
         return ""
-    if str(verdict.get("title_status") or "") != "unique":
+    if str(verdict.get("title_status") or "") not in {"unique", "bound"}:
         return ""
     if not str(verdict.get("raw_title") or "").strip():
         return ""

@@ -233,6 +233,24 @@ class IndependentInventoryTests(unittest.TestCase):
             self.assertEqual(value["sender"]["states"]["held"], 0)
         self.assertEqual(before, {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
 
+    def test_staging_review_retains_lock_and_blocks_drain(self):
+        from services import natural_overflow_staging as staging
+
+        link = "https://article.invalid/staged"
+        with mock.patch.dict(os.environ, AI_FILTER_DB_PATH=str(self.db)):
+            self.assertEqual(staging.stage("old", link, {
+                "title": "t", "link": link, "summary": "", "prompt": "p",
+                "feed_url": "https://feed.invalid/f", "few_shot_context": "",
+            }, frozen_result={"kind": "scored"}), "stored")
+            self.assertEqual(staging.promote("next")["manual_review"], 1)
+            with self.sample() as value:
+                self.assertFalse(value["storage_drained"])
+                self.assertIn("staging_review_required", value["blockers"])
+                self.assertEqual(value["staging"]["manual_review"], 1)
+                with (staging.staging_directory() / ".lock").open("rb") as stream:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_absent_postgres_is_not_synthetic_zero(self):
         with self.sample(postgres=None) as value:
             self.assertFalse(value["storage_drained"])

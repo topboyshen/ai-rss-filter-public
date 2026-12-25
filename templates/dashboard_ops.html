@@ -80,12 +80,21 @@
         </table></div>
     </section>
 
-    <section class="section" aria-labelledby="refresh-heading">
+    <section class="section" id="news-status" aria-labelledby="refresh-heading">
         <h2 id="refresh-heading">最近刷新与处理队列</h2>
         <div class="grid">
             <div class="card"><div class="card-label">新闻刷新</div><span class="status-label status-{{ data.news.status }}">{{ data.news.label }}</span><p class="card-sub">{{ data.news.detail }}</p><dl class="kv"><dt>上次完整刷新</dt><dd>{{ data.news.last_full }}</dd><dt>最近一次尝试</dt><dd>{{ data.news.attempt_time }}</dd><dt>最近一次结果（非累计）</dt><dd>{{ data.news.attempt_result }}</dd></dl></div>
             <div class="card"><div class="card-label">处理队列</div><span class="status-label status-{{ data.queue.status }}">{{ data.queue.label }}</span><p class="card-sub">{{ data.queue.detail }}</p></div>
         </div>
+    </section>
+
+    <section class="section" id="market-close-details" aria-labelledby="market-close-heading">
+        <h2 id="market-close-heading">收盘收据详情</h2>
+        <p class="intro">采集、补齐与历史处理收据分列；收据记录不等于本次自然收盘验收。</p>
+        {% if data.market %}<div class="table-wrap"><table>
+            <thead><tr><th>对象</th><th>状态</th><th>交易日期</th><th>完成时间</th><th>来源</th><th>说明</th></tr></thead>
+            <tbody>{% for receipt in data.market %}<tr><td>{{ receipt.title }}</td><td><span class="status-label status-{{ receipt.status }}">{{ receipt.label }}</span></td><td>{{ receipt.trade_date }}</td><td class="muted">{{ receipt.completed_at }}</td><td class="muted">{{ receipt.origin }}</td><td class="muted">{{ receipt.detail }}</td></tr>{% endfor %}</tbody>
+        </table></div>{% else %}<p class="muted">未提供收盘收据。</p>{% endif %}
     </section>
 
     <section class="section" id="host-checks" aria-labelledby="host-checks-heading">
@@ -95,7 +104,7 @@
         {% if data.host_service.checks %}<div class="checks">{% for check in data.host_service.checks %}<div class="check-row"><span>{{ check.title }}</span><span class="status-label status-{{ check.status }}">{{ check.label }}</span></div>{% endfor %}</div>{% else %}<p class="muted">宿主巡检检查项未知。</p>{% endif %}
     </section>
 
-    <section class="section" aria-labelledby="feeds-heading">
+    <section class="section" id="source-health" aria-labelledby="feeds-heading">
         <h2 id="feeds-heading">Feed 源健康明细</h2>
         <p class="intro">近 24 小时新闻统计；新增有效信号率＝正式达标 / 全部样本，不是抓取成功率。部分记录缺失时显示未知，不把零样本当成正常。</p>
         {% if data.feeds %}<div class="table-wrap"><table>

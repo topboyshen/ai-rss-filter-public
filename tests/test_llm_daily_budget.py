@@ -344,3 +344,60 @@ def test_invalid_warn_threshold_is_rejected():
     assert llm_budget.status(
         {"cost_control": {"daily_call_limit": 5, "warn_threshold": "0.8"}}
     ) == "invalid"
+
+
+@pytest.mark.parametrize("legacy_budget_day", [True, False])
+def test_contradictory_same_day_history_pauses_admission(dispatch, legacy_budget_day):
+    call, hits, backend, _ = dispatch
+    now = int(llm_budget.time.time())
+    day = now // 86400 * 86400
+    with database.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO llm_call_logs(timestamp,purpose,backend_name,model_name,"
+            "prompt_tokens,completion_tokens,total_tokens,budget_day,usage_status) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (now, "score", backend.name, backend.model, 100, 200, 0,
+             day if legacy_budget_day else None, "complete"),
+        )
+        conn.commit()
+    cfg = {"cost_control": {"daily_token_limit": 320, "daily_call_limit": 10}}
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert hits == []
+
+
+@pytest.mark.parametrize(("prompt", "completion", "total"), [(300, 0, 0), (0, 300, 42)])
+def test_legacy_partial_usage_above_settled_reservation_blocks_dispatch(
+    dispatch, prompt, completion, total, monkeypatch,
+):
+    call, hits, backend, _ = dispatch
+    day = 10 * 86400
+    monkeypatch.setattr(llm_budget.time, "time", lambda: day + 1)
+    cfg = {"cost_control": {"daily_token_limit": 320, "daily_call_limit": 10}}
+    with database.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO llm_daily_budget(day,calls,tokens,cost,limit_dimensions) VALUES(?,1,151,0,'calls,tokens')",
+            (day,),
+        )
+        conn.execute(
+            "INSERT INTO llm_call_logs(timestamp,purpose,backend_name,model_name,"
+            "prompt_tokens,completion_tokens,total_tokens,budget_day,usage_status,cost_verified) "
+            "VALUES(?,?,?,?,?,?,?,?,'partial',0)",
+            (day, "score", backend.name, backend.model, prompt, completion, total, day),
+        )
+        conn.commit()
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    assert not hits
+    day += 86400
+    call(cfg)
+    assert len(hits) == 1
+
+
+def test_current_partial_usage_with_covered_components_allows_funded_call(dispatch):
+    call, hits, _, response = dispatch
+    cfg = {"cost_control": {"daily_token_limit": 600, "daily_call_limit": 10}}
+    response.usage = SimpleNamespace(prompt_tokens=300, completion_tokens=None, total_tokens=None)
+    call(cfg)
+    call(cfg)
+    assert len(hits) == 2

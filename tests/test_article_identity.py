@@ -61,7 +61,7 @@ GOLDEN_LINKS = [(({'hash': 'abc123'}, 'https://www.cls.cn/telegraph', '标题一
             'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'},
    'https://www.cls.cn/telegraph/',
    '标题'),
-  'https://www.cls.cn/telegraph?ai_filter_item=h-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'),
+  'https://www.cls.cn/telegraph?ai_filter_item=h~aa20c23e3201834050679e1d88941b9a'),
  (({'id': 42}, 'HTTPS://WWW.CLS.CN/telegraph', 't'),
   'https://www.cls.cn/telegraph?ai_filter_item=i-42'),
  (({'hash': True, 'id': 7}, 'https://www.cls.cn/telegraph', 't'),
@@ -177,9 +177,9 @@ def test_webhook_normalisation_uses_the_shared_rule(monkeypatch):
     calls = []
     real = ai.per_item_link
 
-    def spy(entry, url, title, shared):
+    def spy(entry, url, title, shared, **kwargs):
         calls.append(url)
-        return real(entry, url, title, shared)
+        return real(entry, url, title, shared, **kwargs)
 
     monkeypatch.setattr(webhook_tasks, "per_item_link", spy)
     out = webhook_tasks._normalize_webhook_entries(
@@ -270,3 +270,53 @@ def test_webhook_receipt_clock_is_bound_outside_the_task_identity():
     )
     assert wrapper.published_at == 100
     assert wrapper.received_at == 1_700_000_100
+
+
+def test_overlong_upstream_item_keys_hash_without_prefix_collision():
+    shared = ai.shared_section_urls({})
+    first = ai.per_item_link(
+        {"hash": "a" * 200 + "one"}, "https://www.cls.cn/telegraph", "t", shared,
+    )
+    second = ai.per_item_link(
+        {"hash": "a" * 200 + "two"}, "https://www.cls.cn/telegraph", "t", shared,
+    )
+    assert first != second
+    assert "h~" in first and "h~" in second
+    assert ai.article_identity_key(first) != ai.article_identity_key(second)
+
+
+def test_overlong_links_and_section_urls_keep_distinct_bounded_identities():
+    from services import webhook_tasks
+
+    urls = [
+        "https://example.test/article?id=" + "a" * 2050,
+        "https://example.test/article?id=" + "a" * 2050 + "b",
+    ]
+    normalized = webhook_tasks._normalize_webhook_entries(
+        [{"title": "x", "url": url} for url in urls], {},
+    )
+    bounded = [entry["identity_url"] for entry in normalized]
+    assert [len(url) for url in bounded] == [2048, 2048]
+    assert bounded[0] != bounded[1]
+    assert "ai_filter_long_url=" in bounded[0]
+    assert ai.article_identity_key(bounded[0]) != ai.article_identity_key(bounded[1])
+    assert normalized[0]["url"] != normalized[1]["url"]
+    assert normalized[0]["url"] == urls[0] and normalized[1]["url"] == urls[1]
+    durable = webhook_tasks.normalized_delivery_task({
+        "feed": {"feed_url": "unknown"},
+        "entries": [{"title": "x", "url": url} for url in urls],
+    })
+    assert [len(entry["url"]) for entry in durable["entries"]] == [2048, 2048]
+    assert [entry["reader_url"] for entry in durable["entries"]] == urls
+
+    long_section = "https://www.cls.cn/" + "p" * 2050
+    shared = ai.shared_section_urls({"webhook_shared_section_urls": [long_section]})
+    first = ai.per_item_link({"hash": "h1"}, long_section, "t", shared)
+    second = ai.per_item_link({"hash": "h2"}, long_section, "t", shared)
+    assert len(first) == len(second) == 2048
+    assert first != second
+    assert ai.article_identity_key(first) != ai.article_identity_key(second)
+
+    long_feed = webhook_tasks._normalize_webhook_entries([], {})
+    assert long_feed == []
+    assert len(ai.bound_identity_url("https://feeds.example/" + "f" * 3000)) == 2048

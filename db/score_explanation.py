@@ -273,6 +273,7 @@ def upsert_explained_cache_entry(conn, values):
         "event_id",
         "event_version",
         "safe_neutral_reason",
+        "reader_url",
     )
     assignments = [
         "feed_url = CASE WHEN TRIM(COALESCE(news_cache.feed_url, '')) = '' "

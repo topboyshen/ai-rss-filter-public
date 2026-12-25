@@ -38,6 +38,8 @@ _HOST_CHECKS = {
     "restore_drill": "恢复演练",
     "offsite_upload": "异地上传",
     "web_ingress": "Web 入口绑定",
+    "handoff_capacity": "容量交接闸门",
+    "restore_gate": "恢复闸门",
 }
 _HOST_STATES = {
     "PASS": ("ok", "检查通过"),
