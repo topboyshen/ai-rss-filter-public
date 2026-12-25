@@ -1194,8 +1194,7 @@ def test_public_event_radar_card_is_summary_only_bounded_and_escaped(
     body = response.get_data(as_text=True)
 
     assert response.status_code == 200
-    assert response.headers["Widget-Title"] == "Event Radar"
-    assert response.headers["Widget-Content-Type"] == "html"
+    assert response.mimetype == "text/html"
     assert response.headers["Cache-Control"] == "public, max-age=10"
     assert "X-Event-Radar-State" not in response.headers
     assert XSS not in body

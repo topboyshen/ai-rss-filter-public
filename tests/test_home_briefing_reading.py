@@ -210,7 +210,7 @@ def test_web_homepage_serves_same_worker_snapshot_without_live_work(monkeypatch)
     response = app.test_client().get("/briefing-card?min_score=7&limit=12")
     assert response.status_code == 200
     assert response.headers["X-Card-Snapshot-State"] == "ready"
-    assert response.headers["Widget-Title"] == "Briefing"
+    assert response.mimetype == "text/html"
     assert html in response.get_data(as_text=True)
     assert reads == [("briefing", None)]
 

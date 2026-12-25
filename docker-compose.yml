@@ -7,7 +7,7 @@
 #
 # 架构：
 # - ai-filter-web：固定 digest 的轻量入口，仅按路径转发，不运行 Python
-# - ai-filter-api：Gunicorn 普通 HTTP API与只读 Glance HTML卡片
+# - ai-filter-api：Gunicorn HTTP API 与只读仪表盘
 # - ai-filter-worker：持久有界 webhook 队列调度、评分、行情与 Quant 轮询
 # - redis：带 TTL 的会话、限流和跨进程共享缓存
 # - RSSHub：镜像固定 digest，禁止 Watchtower 无验证滚动
@@ -382,7 +382,7 @@ services:
     mem_limit: 768m
     logging: *log-rotation
     pids_limit: 256
-    # Publish for Glance (host-gateway/172.17.0.1) and Miniflux (127.0.0.1).
+    # Publish for Miniflux and other local clients.
     # Internal stack clients still use http://rsshub:1200 on ai-net.
     ports:
       - "172.17.0.1:1200:1200"

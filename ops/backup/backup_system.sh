@@ -361,7 +361,7 @@ backup_npm() {
 
 backup_service_dirs() {
     local svc
-    for svc in miniflux dozzle glance rsshub; do
+    for svc in miniflux dozzle rsshub; do
         if [[ -d "/root/${svc}" ]]; then
             tar -C /root -czf "${SRC_DIR}/${svc}_backup.tar.gz" "$svc"
             tar -tzf "${SRC_DIR}/${svc}_backup.tar.gz" >/dev/null

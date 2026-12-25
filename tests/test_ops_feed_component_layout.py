@@ -43,7 +43,7 @@ def render_ops_feed_fixture(empty=False):
         return response.get_data(as_text=True)
 
 
-def test_feed_response_carries_its_component_layout_without_a_glance_upgrade():
+def test_feed_response_carries_its_component_layout_without_external_styles():
     body = render_ops_feed_fixture()
     elements = _Elements(body)
     assert body.count(OPS_FEED_LAYOUT_STYLE) == 1

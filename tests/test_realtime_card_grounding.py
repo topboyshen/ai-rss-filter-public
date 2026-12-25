@@ -1,24 +1,19 @@
 from copy import deepcopy
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from core.asset_mapping import map_article_to_assets
-from sse_engine import _UNMAPPED_TITLE_NOTE, _card_ingest_time_label, _render_cards
+from news_projection_support import project_item
+from services.home_projection import HomeProjectionError
+from sse_engine import _prepare_news_entries
 
 
 INNOVATIVE_DRUG_TITLE = "中报窗口期机构密集调研，创新药步入业绩与国际化兑现期"
 SOURCE_URL = "https://www.36kr.com/newsflashes/3934380360432776"
-RULE_BACKGROUND_NOTE = (
-    "仅按标题匹配主题；背景不是本条新闻的评分依据，"
-    "示例不代表本文提及或已确认受益。"
-)
 INNOVATIVE_DRUG_BACKGROUND = (
     "研发、临床和国际化兑现信号可能改善创新药产业链的业绩预期与风险偏好"
 )
-RULE_POOL_SUMMARY = "主题背景／规则池（非本文点名、不代表受益）"
-GENERIC_UNMAPPED_WATCH = "观察成交放大和价格趋势是否延续"
 AI_STOCK_EXAMPLES = "中际旭创、新易盛、工业富联、浪潮信息、寒武纪"
 
 
@@ -40,14 +35,6 @@ def _unmatched_entry() -> dict:
         "link": "https://news.example/routine-update",
     })
     return entry
-
-
-def _assert_no_empty_rule_pool_fold(html: str) -> None:
-    assert RULE_POOL_SUMMARY not in html
-    assert "规则池示例：" not in html
-    assert "等待更多来源证据" not in html
-    assert GENERIC_UNMAPPED_WATCH not in html
-    assert "暂无可信映射" not in html
 
 
 def _polluted_innovative_drug_entry() -> dict:
@@ -161,328 +148,83 @@ def test_explicit_class_one_new_drug_can_trigger_innovative_drug_mapping():
 
 
 
-def test_rule_pool_background_block_is_collapsed_by_default():
-    """Display-only: Glance 规则池块默认折叠，避免读者误判为本文点名受益。"""
-    html = _render_cards([_polluted_innovative_drug_entry()])
-
-    assert '<details style="margin-top:8px;">' in html
-    assert 'open' not in html.split('<details', 1)[1].split('>', 1)[0]
-    assert (
-        '<summary style="cursor:pointer;color:var(--color-text-subdue,inherit);'
-        'font-size:11px;font-weight:700;line-height:1.5;user-select:none;">'
-        '主题背景／规则池（非本文点名、不代表受益）</summary>'
-    ) in html
-    assert "非本文点名、不代表受益" in html
-    assert "规则池示例：未提供个股示例" in html
-    assert RULE_BACKGROUND_NOTE in html
-    assert f"主题背景（规则生成）：{INNOVATIVE_DRUG_BACKGROUND}" in html
-    assert "</details>" in html
-
-
-
-def test_stock_rule_pool_examples_live_inside_collapsed_details():
-    """Real stock examples stay inside <details>; title/score stay outside."""
+@pytest.mark.parametrize("tag", ["AI算力", "创新药"])
+def test_trusted_preparation_recomputes_theme_from_raw_title_without_reusing_model_logic(tag):
     entry = _polluted_innovative_drug_entry()
-    entry.update({
-        "title": "AI算力订单增长带动服务器和光模块需求",
-        "raw_title": "AI算力订单增长带动服务器和光模块需求",
-        "link": "https://news.example/ai-capacity-stocks",
-    })
-    stock_examples = "中际旭创、新易盛、工业富联、浪潮信息、寒武纪"
-    title = "AI算力订单增长带动服务器和光模块需求"
+    entry["tag"] = tag
+    [prepared] = _prepare_news_entries([entry])
+    assert prepared["mapped_theme"] == "创新药"
+    assert prepared["assets"] == "医药成长、创新药产业链、港股生物科技"
+    assert prepared["sectors"] == "创新药、生物制品、CXO、医疗研发服务"
+    assert "中际旭创" not in prepared["stocks"]
+    assert prepared["score_reason"] == INNOVATIVE_DRUG_BACKGROUND
+    assert prepared["watch"] == "观察中报业绩、临床进展、授权出海交易、海外审批和医保放量是否兑现"
 
-    html = _render_cards([entry])
-
-    before, _, rest = html.partition("<details")
-    details_open, _, after_open = rest.partition(">")
-    assert "open" not in details_open
-    details_body, _, after = after_open.partition("</details>")
-
-    assert f"规则池示例：{stock_examples}" in details_body
-    assert "主题背景／规则池（非本文点名、不代表受益）" in details_body
-    assert RULE_BACKGROUND_NOTE in details_body
-    assert stock_examples not in before
-    assert stock_examples not in after
-    assert title in before
-    assert "重要度 8.5/10" in after or "重要度 8.5/10" in before
-    assert "重要度 8.5/10" not in details_body
-    assert title not in details_body
+    item = project_item(prepared)
+    assert item["title"] == INNOVATIVE_DRUG_TITLE
+    assert item["url"] == SOURCE_URL
+    assert item["reason"] == "强信号 · 统一强信号 ≥8.5"
+    assert {"logic", "tag", "score_reason", "stocks", "assets", "sectors", "watch"}.isdisjoint(item)
+    for value in ("AI算力", "CPO", "中际旭创", entry["logic"], entry["score_reason"], entry["watch"]):
+        assert value not in str(item)
 
 
-def test_public_card_recomputes_mapping_from_trusted_title_for_reported_url():
-    html = _render_cards([_polluted_innovative_drug_entry()])
-
-    assert INNOVATIVE_DRUG_TITLE in html
-    assert SOURCE_URL in html
-    assert "主题资产参考：医药成长、创新药产业链、港股生物科技" in html
-    assert "相关板块：创新药、生物制品、CXO、医疗研发服务" in html
-    assert "规则池示例：未提供个股示例" in html
-    assert "待行情源补全" not in html
-    assert "AI算力" not in html
-    assert " · 创新药 · " not in html.split("<details", 1)[0]
-    assert "标题匹配主题：创新药（规则标签，不是本文点名）" in html
-    assert "统一强信号 ≥8.5" in html
-    assert "CPO" not in html
-    assert "中际旭创" not in html
-    assert "算力需求扩张利好产业链" not in html
-    assert f"主题背景（规则生成）：{INNOVATIVE_DRUG_BACKGROUND}" in html
-    assert html.count(INNOVATIVE_DRUG_BACKGROUND) == 1
-    assert RULE_BACKGROUND_NOTE in html
-    assert "评分理由：" not in html
-    assert "待核对事项：观察中报业绩、临床进展、授权出海交易、海外审批和医保放量是否兑现" in html
-    assert "产业趋势或订单变化可能提升成长股风险偏好" not in html
-    assert "观察订单兑现、业绩指引、海外龙头和成交额是否共振" not in html
+def test_trusted_ai_mapping_keeps_stock_examples_out_of_public_news():
+    [prepared] = _prepare_news_entries([_ai_capacity_entry()])
+    assert prepared["mapped_theme"] == "AI算力"
+    assert prepared["assets"] == "成长风格、纳指映射"
+    assert prepared["sectors"] == "CPO、服务器、光模块、AI应用、半导体"
+    assert prepared["stocks"] == AI_STOCK_EXAMPLES
+    item = project_item(prepared)
+    assert item["title"] == prepared["raw_title"]
+    assert "中际旭创" not in str(item)
 
 
-def test_public_card_never_reuses_cross_theme_logic_when_tag_is_correct():
-    entry = _polluted_innovative_drug_entry()
-    entry["tag"] = "创新药"
-
-    html = _render_cards([entry])
-
-    assert " · 创新药 · " not in html.split("<details", 1)[0]
-    assert "标题匹配主题：创新药（规则标签，不是本文点名）" in html
-    assert "算力需求扩张利好产业链" not in html
-    assert f"主题背景（规则生成）：{INNOVATIVE_DRUG_BACKGROUND}" in html
-    assert html.count(INNOVATIVE_DRUG_BACKGROUND) == 1
-
-
-def test_public_card_keeps_existing_ai_mapping_when_source_title_supports_it():
-    entry = _polluted_innovative_drug_entry()
-    entry.update({
-        "title": "AI算力订单增长带动服务器和光模块需求",
-        "raw_title": "AI算力订单增长带动服务器和光模块需求",
-        "link": "https://news.example/ai-capacity",
-    })
-
-    html = _render_cards([entry])
-    visible = html.split("<details", 1)[0]
-
-    assert " · AI算力 · " not in visible
-    assert "标题匹配主题：AI算力（规则标签，不是本文点名）" in html
-    assert "主题资产参考：成长风格、纳指映射" in html
-    assert "相关板块：CPO、服务器、光模块、AI应用、半导体" in html
-    assert "规则池示例：中际旭创、新易盛、工业富联、浪潮信息、寒武纪" in html
-    assert RULE_BACKGROUND_NOTE in html
-    assert "代表个股：" not in html
-    assert "评分理由：" not in html
-
-
-@pytest.mark.parametrize("reading", [False, True])
-def test_unmapped_title_skips_empty_rule_pool_fold_on_both_layouts(reading):
-    html = _render_cards([_unmatched_entry()], reading=reading)
-
-    assert _UNMAPPED_TITLE_NOTE in html
-    assert html.count(_UNMAPPED_TITLE_NOTE) == 1
-    _assert_no_empty_rule_pool_fold(html)
-    assert "AI算力" not in html
-    assert "算力需求扩张利好产业链" not in html
-    assert "CPO" not in html
-    assert "中际旭创" not in html
-    assert "未提供个股示例" not in html
-    assert RULE_BACKGROUND_NOTE not in html
-    if reading:
-        assert "方向与入选依据" in html
-        assert 'class="home-news-context"' in html
-
-
-@pytest.mark.parametrize("reading", [False, True])
-def test_theme_without_stock_examples_keeps_rule_pool_fold_on_both_layouts(reading):
-    html = _render_cards([_polluted_innovative_drug_entry()], reading=reading)
-    rule_pool = html.split(RULE_POOL_SUMMARY, 1)[1]
-
-    assert RULE_POOL_SUMMARY in html
-    assert "open" not in html.split(RULE_POOL_SUMMARY, 1)[0].rsplit("<details", 1)[1]
-    assert "规则池示例：未提供个股示例" in rule_pool
-    assert f"主题背景（规则生成）：{INNOVATIVE_DRUG_BACKGROUND}" in rule_pool
-    assert RULE_BACKGROUND_NOTE in rule_pool
-    assert _UNMAPPED_TITLE_NOTE not in html
-    if reading:
-        assert "方向与入选依据" in html
-
-
-@pytest.mark.parametrize("reading", [False, True])
-def test_complete_mapping_keeps_collapsed_rule_pool_disclaimer_on_both_layouts(reading):
-    html = _render_cards([_ai_capacity_entry()], reading=reading)
-    visible, _, rest = html.partition(RULE_POOL_SUMMARY)
-
-    assert RULE_POOL_SUMMARY in html
-    assert "非本文点名、不代表受益" in html
-    assert f"规则池示例：{AI_STOCK_EXAMPLES}" in rest
-    assert AI_STOCK_EXAMPLES not in visible
-    assert RULE_BACKGROUND_NOTE in rest
-    assert _UNMAPPED_TITLE_NOTE not in html
-    if reading:
-        assert "方向与入选依据" in visible
-
-
-def test_public_card_marks_unmatched_title_unavailable_instead_of_using_model_mapping():
-    html = _render_cards([_unmatched_entry()])
-
-    assert _UNMAPPED_TITLE_NOTE in html
-    _assert_no_empty_rule_pool_fold(html)
-    assert "AI算力" not in html
-    assert "算力需求扩张利好产业链" not in html
-    assert "CPO" not in html
-    assert "中际旭创" not in html
-    assert "未提供个股示例" not in html
-    assert RULE_BACKGROUND_NOTE not in html
-
-
-def test_public_card_does_not_treat_zero_confidence_region_fallback_as_mapping():
-    entry = _polluted_innovative_drug_entry()
-    entry.update({
-        "title": "美国财政部官员出席例行活动",
-        "raw_title": "美国财政部官员出席例行活动",
-        "link": "https://news.example/routine-overseas-event",
-    })
-
-    html = _render_cards([entry])
-
-    assert _UNMAPPED_TITLE_NOTE in html
-    _assert_no_empty_rule_pool_fold(html)
-    assert "海外宏观政策" not in html
-    assert "算力需求扩张利好产业链" not in html
+@pytest.mark.parametrize("title", ["普通公司发布例行公告", "美国财政部官员出席例行活动"])
+def test_zero_confidence_titles_do_not_reuse_model_mapping(title):
+    entry = _unmatched_entry()
+    entry.update(title=title, raw_title=title)
+    [prepared] = _prepare_news_entries([entry])
+    assert prepared["mapping_confidence"] == 0.0
+    assert "中际旭创" not in prepared["stocks"]
+    item = project_item(prepared)
+    assert item["title"] == title
+    assert "海外宏观政策" not in str(item)
+    assert "AI算力" not in str(item)
+    assert "算力需求扩张利好产业链" not in str(item)
 
 
 @pytest.mark.parametrize("direction", ["看多", "看空", "中性"])
-def test_rule_background_preserves_score_direction_selection_and_input(direction):
-    # Direction variants are synthetic boundary cases, not adjudicated news.
+def test_news_projection_preserves_score_direction_selection_and_input(direction):
     entry = _polluted_innovative_drug_entry()
     entry["direction"] = direction
     before = deepcopy(entry)
-    mapping_before = map_article_to_assets(entry, trusted_only=True)
-
-    html = _render_cards([entry])
-
+    [prepared] = _prepare_news_entries([entry])
+    item = project_item(prepared)
     assert entry == before
-    assert map_article_to_assets(entry, trusted_only=True) == mapping_before
-    assert INNOVATIVE_DRUG_TITLE in html
-    assert SOURCE_URL in html
-    assert "重要度 8.5/10" in html
-    assert f">{direction}</span>" in html
-    assert "近12小时 · 强信号" in html
-    assert "统一强信号 ≥8.5" in html
-    assert " · 创新药 · " not in html.split("<details", 1)[0]
-    assert "标题匹配主题：创新药（规则标签，不是本文点名）" in html
-    assert html.count(INNOVATIVE_DRUG_BACKGROUND) == 1
-    assert html.count(RULE_BACKGROUND_NOTE) == 1
-    assert "算力需求扩张利好产业链" not in html
+    assert item["importance_score"] == 8.5
+    assert item["direction"] == direction
+    assert item["section"] == "fresh_strong"
+    assert item["reason"] == "强信号 · 统一强信号 ≥8.5"
+    assert "保守处理说明" not in item["uncertainty"]
 
 
-def test_rule_background_and_reference_fields_are_html_escaped(monkeypatch):
-    # Check the rendering boundary without depending on today's literal rules.
+@pytest.mark.parametrize("stamp", [
+    "2026-09-18T00:00:00+08:00", "2026-09-17T23:59:00+08:00", "2026-09-16T15:35:00+08:00",
+])
+def test_first_seen_preserves_ingest_date_and_offset(stamp):
     entry = _polluted_innovative_drug_entry()
-    before = deepcopy(entry)
-    fields = {
-        "mapped_theme": "创新药",
-        "mapping_confidence": 0.8,
-        "assets": "<script>asset</script>",
-        "sectors": "<svg/onload=sector>",
-        "stocks": "<img src=x onerror=stock>",
-        "score_reason": "<script>background</script>",
-        "watch": "<svg/onload=watch>",
-    }
-    monkeypatch.setattr(
-        "sse_engine.enrich_article_analysis",
-        lambda article, *, trusted_only: {**article, **fields},
-    )
-
-    html = _render_cards([entry])
-
-    assert entry == before
-    assert "主题资产参考：&lt;script&gt;asset&lt;/script&gt;" in html
-    assert "相关板块：&lt;svg/onload=sector&gt;" in html
-    assert "规则池示例：&lt;img src=x onerror=stock&gt;" in html
-    assert "主题背景（规则生成）：&lt;script&gt;background&lt;/script&gt;" in html
-    assert "待核对事项：&lt;svg/onload=watch&gt;" in html
-    assert html.count("&lt;script&gt;background&lt;/script&gt;") == 1
-    assert RULE_BACKGROUND_NOTE in html
-    assert "<script>" not in html
-    assert "<svg" not in html
-    assert "<img" not in html
+    entry["time"] = int(datetime.fromisoformat(stamp).timestamp())
+    entry["created_at"] = entry["time"] - 3600
+    assert project_item(entry)["first_seen_at"] == stamp
 
 
-_SHANGHAI = ZoneInfo("Asia/Shanghai")
-_REVIEW_NOW = datetime(2026, 9, 18, 7, 10, tzinfo=_SHANGHAI)
-
-
-@pytest.mark.parametrize(
-    "when, expected",
-    [
-        (datetime(2026, 9, 18, 0, 0, tzinfo=_SHANGHAI), "收录 今天 00:00"),
-        (datetime(2026, 9, 18, 1, 56, tzinfo=_SHANGHAI), "收录 今天 01:56"),
-        (datetime(2026, 9, 17, 23, 59, tzinfo=_SHANGHAI), "收录 昨天 23:59"),
-        (datetime(2026, 9, 17, 23, 49, tzinfo=_SHANGHAI), "收录 昨天 23:49"),
-        (datetime(2026, 9, 16, 15, 35, tzinfo=_SHANGHAI), "收录 09-16 15:35"),
-        (datetime(2026, 9, 19, 8, 0, tzinfo=_SHANGHAI), "收录 09-19 08:00"),
-    ],
-)
-def test_card_ingest_time_label_is_ingest_clock_not_publisher_time(when, expected):
-    now = int(_REVIEW_NOW.timestamp())
-    assert _card_ingest_time_label(int(when.timestamp()), now_ts=now) == expected
-    assert not expected.startswith("发布")
-
-
-def test_card_ingest_time_label_hides_missing_or_invalid_stamps():
-    now = int(_REVIEW_NOW.timestamp())
-    assert _card_ingest_time_label(0, now_ts=now) == ""
-    assert _card_ingest_time_label(None, now_ts=now) == ""
-    assert _card_ingest_time_label("created", now_ts=now) == ""
-
-
-def test_realtime_card_visible_meta_shows_ingest_day_not_bare_clock(monkeypatch):
-    monkeypatch.setattr("sse_engine.time.time", lambda: _REVIEW_NOW.timestamp())
+@pytest.mark.parametrize("stamp", [0, None, "created", -1, float("inf")])
+def test_news_rejects_missing_or_invalid_ingest_time(stamp):
     entry = _polluted_innovative_drug_entry()
-    entry["time"] = int(datetime(2026, 9, 17, 23, 49, tzinfo=_SHANGHAI).timestamp())
-    html = _render_cards([entry])
-    visible = html.split("<details", 1)[0]
-    assert "收录 昨天 23:49" in visible
-    assert "发布 昨天 23:49" not in html
-    # Bare HH:MM remains only as part of the labeled ingest clock.
-    assert visible.count("23:49") == 1
-
-
-def test_safe_neutral_card_shows_record_backed_evidence_note():
-    entry = _polluted_innovative_drug_entry()
-    entry.update({
-        "score": 4.0,
-        "tag": "其他",
-        "logic": "来源未显示明确投资催化",
-        "score_path": "llm_safe_neutral_grounding",
-        "safe_neutral_reason": "facts",
-    })
-    html = _render_cards([entry])
-    assert "保守处理说明：事实表述未通过现有来源校验" in html
-    assert "保守处理说明：具体原因未完整记录" not in html
-
-    entry["safe_neutral_reason"] = "theme"
-    assert "保守处理说明：主题关联未通过现有来源校验" in _render_cards([entry])
-
-    entry["score_path"] = "llm_safe_neutral_contract"
-    entry["safe_neutral_reason"] = "contract"
-    assert "保守处理说明：输出格式或字段未通过校验" in _render_cards([entry])
-
-    entry["score_path"] = "llm_safe_neutral_initial"
-    entry["safe_neutral_reason"] = "initial"
-    assert "保守处理说明：初次输出为保守中性，具体原因未记录" in _render_cards([entry])
-
-
-def test_safe_neutral_card_without_record_says_reason_not_fully_recorded():
-    entry = _polluted_innovative_drug_entry()
-    entry.update({
-        "score": 4.0,
-        "logic": "来源未显示明确投资催化",
-        "score_path": "llm_safe_neutral_grounding",
-        "safe_neutral_reason": "",
-    })
-    html = _render_cards([entry])
-    assert "保守处理说明：具体原因未完整记录" in html
-
-
-def test_normal_formal_card_has_no_evidence_note():
-    html = _render_cards([_polluted_innovative_drug_entry()])
-    assert "保守处理说明：" not in html
+    entry["time"] = stamp
+    with pytest.raises(HomeProjectionError, match="news.first_seen_at"):
+        project_item(entry)
 
 
 def test_cache_card_entry_labels_first_sighting_not_publish_time():

@@ -1,12 +1,11 @@
 """Adjacent market qualifiers must not silently turn overseas news into A shares."""
 
-import re
 import sqlite3
 
 import pytest
 
 import db.database as database
-import sse_engine
+from news_projection_support import project_item
 from services.news_mentions import attach_title_mentions
 from test_home_news_reading import _entry
 
@@ -115,24 +114,14 @@ def test_conflict_only_rejects_the_qualified_company(market_master, title):
     assert [mention["ticker"] for mention in actual["mentions"]] == ["300308"]
 
 
-@pytest.mark.parametrize("reading", [False, True])
-def test_real_resolver_market_rejection_reaches_both_layouts(market_master, reading):
+def test_market_rejection_preserves_projected_title_and_direction(market_master):
     market_master("中际旭创", "300308", "SZSE")
     title = "中际旭创港股跌超3%"
-    prepared = attach_title_mentions([_entry(title)])
-    html = sse_engine._render_cards(prepared, reading=reading)
-
-    assert prepared[0]["_title_equity_mentions"]["mentions"] == []
-    assert title in html
-    assert "标题提及：证券身份有歧义，暂不关联" in html
-    assert "300308" not in html
-    assert "标题提及：中际旭创" not in html
-    assert sse_engine._UNMAPPED_TITLE_NOTE not in html
-    assert not re.search(r"<details[^>]*\bopen\b", html)
-    if reading:
-        assert '<details class="home-news-context"' in html
-        assert "方向与入选依据" in html
-        assert "看多" in html.split("<details", 1)[1]
-    else:
-        assert "方向与入选依据" not in html
-        assert "看多" in html
+    [prepared] = attach_title_mentions([_entry(title)])
+    result = prepared["_title_equity_mentions"]
+    assert result["reason"] == "ambiguous"
+    assert result["mentions"] == []
+    item = project_item(prepared)
+    assert item["title"] == title
+    assert item["direction"] == "看多"
+    assert "300308" not in str(item)

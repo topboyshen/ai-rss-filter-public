@@ -282,7 +282,7 @@ def _cached_feed_entry(row: tuple, *, observation: bool = False, metadata: dict 
     else:
         published_parsed = _published_parsed_from_ts(created_at)
     # Filtered safe-neutral rows persist the shared fidelity plain text into
-    # summary so RSS/Miniflux/Glance descriptions match body evidence notes.
+    # summary so RSS/Miniflux descriptions match body evidence notes.
     return FeedEntry(
         compact_title,
         link,
@@ -1105,8 +1105,7 @@ def filter_multi():
 
 @feed_bp.route("/cached_feed")
 def cached_feed():
-    """返\u56de\u9884\u7f13\u5b58\u7684\u8fc7\u6ee4RSS\uff0c\u6781\u901f（\u7528\u4e8eGlance\u7b49\u9762\u677f）
-    直接从本地数据库重建，不实时抓源或调用模型。Glance 自身负责 30 秒共享缓存；
+    """直接从本地数据库重建过滤后的 RSS，不实时抓源或调用模型。
     避免使用 Web 进程内缓存，否则独立 Worker 刷新后页面仍可能陈旧 30 分钟。
     """
     target_url = request.args.get("url")

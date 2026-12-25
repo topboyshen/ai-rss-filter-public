@@ -4,7 +4,6 @@ from collections import Counter
 
 from sse_engine import (
     _load_from_db,
-    _render_cards,
     _select_balanced_cards,
     _source_bucket,
 )
@@ -104,15 +103,6 @@ def test_source_bucket_does_not_let_article_link_override_feed_identity():
         "feed_url": "http://rss/gelonghui/home",
         "link": "https://wallstreetcn.com/articles/linked-from-story",
     }) == "格隆汇"
-
-
-def test_render_cards_shows_and_escapes_source():
-    entry = _entry("安全来源", "x", int(time.time()))
-    entry["source"] = "<script>alert(1)</script>"
-    html = _render_cards([entry])
-
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
-    assert "<script>alert(1)</script>" not in html
 
 
 def test_load_from_db_preserves_feed_url_and_configured_source(tmp_path, monkeypatch):

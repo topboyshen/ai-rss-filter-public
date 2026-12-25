@@ -1,6 +1,7 @@
 from collections import Counter
 
-from sse_engine import _render_cards, _select_balanced_cards, _source_bucket
+from news_projection_support import project_news
+from sse_engine import _select_balanced_cards, _source_bucket
 
 
 def _entry(source, title, score, ts):
@@ -114,9 +115,9 @@ def test_publisher_cap_is_shared_across_all_priority_groups():
     assert (fresh_count, fallback_count) == (2, 1)
 
 
-def test_rendered_priority_groups_explain_why_each_card_was_selected():
+def test_projected_priority_groups_explain_why_each_card_was_selected():
     now = 2_000_000_000
-    selected, _, _ = _select_balanced_cards(
+    selected, fresh, fallback = _select_balanced_cards(
         [
             _entry("来源甲", "政策强信号", 8.5, now - 60),
             _entry("来源乙", "行业观察项", 7.2, now - 30),
@@ -124,21 +125,9 @@ def test_rendered_priority_groups_explain_why_each_card_was_selected():
         now_ts=now,
     )
 
-    html = _render_cards(selected)
-
-    assert "近12小时 · 强信号" in html
-    assert "近12小时 · 重点观察" in html
-    assert "统一强信号 ≥8.5" in html
-    assert "源门槛 ≥6.2" in html
-
-
-def test_rendering_empty_cleaned_title_does_not_emit_a_group_header():
-    html = _render_cards(
-        [{
-            **_entry("来源甲", "占位", 8.5, 2_000_000_000),
-            "title": "&lt;span&gt;&lt;/span&gt;",
-            "_realtime_section": "fresh_strong",
-        }]
-    )
-
-    assert html == ""
+    news = project_news({"entries": selected, "fresh_count": fresh, "fallback_count": fallback})
+    strong, observe = news["items"]
+    assert strong["section"] == "fresh_strong"
+    assert strong["reason"] == "强信号 · 统一强信号 ≥8.5"
+    assert observe["section"] == "fresh_observe"
+    assert observe["reason"] == "观察 · 源门槛 ≥6.2"

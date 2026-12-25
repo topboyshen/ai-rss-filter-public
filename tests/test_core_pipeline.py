@@ -22,13 +22,14 @@ from core.processor import (
 )
 from utils.helpers import FeedEntry
 from core.digest_engine import aggregate_themes, _fallback_aggregation
+from news_projection_support import project_item
 from sse_engine import (
     _is_realtime_card_noise,
     _load_from_db,
     _preferred_card_title,
-    _render_cards,
     _sanitize_card_logic,
     _sanitize_card_title,
+    build_news_source,
 )
 
 
@@ -769,21 +770,20 @@ class TestRealtimeCards:
         )
 
         cleaned = _sanitize_card_title(dirty)
-        rendered = _render_cards([{
+        projected = project_item({
             "title": dirty,
+            "source": "测试源", "_realtime_section": "fresh_observe",
             "score": 6.5,
             "tag": "国家级AI政策",
             "logic": "政策利好算力基建",
             "link": "https://flash.jin10.com/detail/20260728115559661800",
             "time": int(time.time()),
-        }])
+        })
 
         assert cleaned == "1. 国资委推进央企AI+行动"
         assert "span" not in cleaned
         assert "onerror" not in cleaned
-        assert "section-news" not in rendered
-        assert "onerror" not in rendered
-        assert "国资委推进央企AI+行动" in rendered
+        assert projected["title"] == cleaned
 
     def test_sanitize_card_logic_clips_long_briefing_body(self):
         long_logic = "债市要闻 【李强主持召开国务院常务会议 讨论草案】" + "长正文" * 300
@@ -799,27 +799,25 @@ class TestRealtimeCards:
             "logic": "债市要闻 【新闻一】正文 【新闻二】正文 【新闻三】正文",
         })
 
-    def test_render_cards_does_not_emit_full_logic_body(self):
-        entries = [{
+    def test_news_projection_does_not_emit_full_logic_body(self):
+        item = project_item({
+            "source": "测试源", "_realtime_section": "fresh_strong",
             "title": "央行昨日净投放近千亿",
             "score": 8.8,
             "tag": "宏观政策",
             "logic": "债市要闻 【李强主持召开国务院常务会议】" + "长正文" * 300,
             "link": "http://example.com",
             "time": int(time.time()),
-        }]
-        html = _render_cards(entries)
-        assert len(html) < 3500
-        assert "长正文" * 20 not in html
+        })
+        assert "logic" not in item
+        assert "长正文" not in json.dumps(item, ensure_ascii=False)
 
-    def test_glance_sse_widget_passes_feed_url_to_db_loader(self, monkeypatch):
-        from app import app
-
+    def test_news_source_passes_feed_url_to_db_loader(self, monkeypatch):
         calls = []
 
-        def _fake_load(limit=30, min_score=None, hours=48, feed_url=None, cfg=None):
-            calls.append({"min_score": min_score, "feed_url": feed_url})
-            if feed_url == "http://feed.test/a":
+        def _fake_load(**kwargs):
+            calls.append(kwargs)
+            if kwargs["feed_url"] == "http://feed.test/a":
                 return [{
                     "title": "测试", "link": "http://x", "score": 9.0,
                     "tag": "", "logic": "", "time": int(time.time()),
@@ -833,20 +831,17 @@ class TestRealtimeCards:
         })
         monkeypatch.setattr("sse_engine._load_from_db", _fake_load)
 
-        with app.test_client() as client:
-            r = client.get("/glance-sse?feed_url=http://feed.test/a")
-            assert r.status_code == 200
-            assert "<article" in r.get_data(as_text=True)
+        source = build_news_source(feed_url="http://feed.test/a", strict=False)
+        assert [entry["title"] for entry in source["entries"]] == ["测试"]
+        assert calls[-1]["strict"] is False
         assert calls[-1]["feed_url"] == "http://feed.test/a"
         assert calls[-1]["min_score"] is None
 
-    def test_glance_sse_widget_default_path_uses_db_and_no_feed_filter(self, monkeypatch):
-        from app import app
-
+    def test_news_source_default_path_uses_db_and_no_feed_filter(self, monkeypatch):
         calls = []
 
-        def _fake_load(limit=30, min_score=None, hours=48, feed_url=None, cfg=None):
-            calls.append({"min_score": min_score, "feed_url": feed_url})
+        def _fake_load(**kwargs):
+            calls.append(kwargs)
             return [{
                 "title": "缓存条目", "link": "http://cache", "score": 8.0,
                 "tag": "", "logic": "", "time": int(time.time()),
@@ -862,24 +857,18 @@ class TestRealtimeCards:
         })
         monkeypatch.setattr("sse_engine._load_from_db", _fake_load)
 
-        with app.test_client() as client:
-            r = client.get("/glance-sse")
-            body = r.get_data(as_text=True)
-            assert r.status_code == 200
-            assert "<article" in body
-            assert "缓存条目" in body
-            assert "阅读优先级，不代表买入强度" in body
-            assert "实时高分情报" not in body
-            assert "源门槛 ≥7.0" in body
-            assert "1个订阅源" in body
-            assert " · 1源" not in body
+        source = build_news_source()
+        item, = source["entries"]
+        assert item["title"] == "缓存条目"
+        assert item["source"] == "缓存源"
+        assert item["_selection_threshold"] == 7.0
+        assert (source["fresh_count"], source["fallback_count"]) == (1, 0)
+        assert calls[0]["strict"] is True
         assert len(calls) == 1
         assert calls[0]["feed_url"] is None
         assert calls[0]["min_score"] is None
 
-    def test_glance_sse_widget_explicit_min_score_filters_db_results(self, monkeypatch):
-        from app import app
-
+    def test_news_source_explicit_min_score_filters_db_results(self, monkeypatch):
         monkeypatch.setattr("sse_engine.load_config", lambda: {
             "threshold": {"pass": 7},
             "feeds": [{"name": "缓存源", "url": "http://rsshub:1200/cache", "enabled": True}],
@@ -898,16 +887,11 @@ class TestRealtimeCards:
             }],
         )
 
-        with app.test_client() as client:
-            body = client.get("/glance-sse?min_score=9").get_data(as_text=True)
+        assert build_news_source(min_score=9.0) == {
+            "entries": [], "fresh_count": 0, "fallback_count": 0,
+        }
 
-        assert "低于指定门槛的缓存条目" not in body
-        assert "<article" not in body
-        assert "≥9.0分" in body
-
-    def test_glance_sse_widget_applies_public_contract_to_db_results(self, monkeypatch):
-        from app import app
-
+    def test_news_source_applies_public_contract_to_db_results(self, monkeypatch):
         feed_url = "http://feed.test/enabled"
         cfg = {
             "scoring_strategy_version": "current:runtime",
@@ -960,27 +944,17 @@ class TestRealtimeCards:
             ],
         )
 
-        with app.test_client() as client:
-            body = client.get("/glance-sse").get_data(as_text=True)
+        entry, = build_news_source()["entries"]
+        assert entry["title"] == "保留的当前策略情报"
+        assert entry["_title_equity_mentions"]["reason"] == "missing_title"
+        item = project_item(entry)
+        assert item["url"] == "https://example.com/current"
+        assert "logic" not in item
+        public = json.dumps(item, ensure_ascii=False)
+        assert "资金面改善" not in public
+        assert "FastPass候选" not in public
 
-        assert body.count("<article") == 1
-        assert "保留的当前策略情报" in body
-        # This legacy loader fixture has no publisher raw_title. Missing input
-        # is not evidence of a completed company lookup with no match.
-        assert "标题提及：原始标题未记录，暂无法识别公司" in body
-        assert "标题未匹配到现有主题规则，暂不展示资产关联" not in body
-        assert "方向与入选依据" in body
-        assert "主题背景／规则池" not in body
-        assert "等待更多来源证据" not in body
-        assert "资金面改善" not in body
-        assert "FastPass候选" not in body
-        assert "隔离情报" not in body
-        assert "无关情报" not in body
-        assert "旧策略情报" not in body
-
-    def test_glance_sse_widget_rebinds_threshold_after_cross_source_dedupe(self, monkeypatch):
-        from app import app
-
+    def test_news_source_rebinds_threshold_after_cross_source_dedupe(self, monkeypatch):
         now = int(time.time())
         cfg = {
             "threshold": {"pass": 7},
@@ -1022,17 +996,14 @@ class TestRealtimeCards:
             ],
         )
 
-        with app.test_client() as client:
-            body = client.get("/glance-sse").get_data(as_text=True)
+        entry, = build_news_source()["entries"]
+        assert entry["_selection_threshold"] == 7.0
+        item = project_item(entry)
+        assert item["source"] == "来源乙"
+        assert "源门槛 ≥7.0" in item["reason"]
+        assert "源门槛 ≥6.0" not in item["reason"]
 
-        assert body.count("<article") == 1
-        assert "来源乙" in body
-        assert "源门槛 ≥7.0" in body
-        assert "源门槛 ≥6.0" not in body
-
-    def test_glance_sse_widget_filters_empty_title_before_counts(self, monkeypatch):
-        from app import app
-
+    def test_news_source_filters_empty_title_before_counts(self, monkeypatch):
         monkeypatch.setattr("sse_engine.load_config", lambda: {
             "threshold": {"pass": 7},
             "feeds": [{"name": "缓存源", "url": "http://feed.test/a", "enabled": True}],
@@ -1049,28 +1020,14 @@ class TestRealtimeCards:
             }],
         )
 
-        with app.test_client() as client:
-            body = client.get("/glance-sse").get_data(as_text=True)
+        assert build_news_source() == {"entries": [], "fresh_count": 0, "fallback_count": 0}
 
-        assert "<article" not in body
-        assert "近12小时 · 强信号" not in body
-        assert "近48小时暂无达到当前来源门槛的重点情报" in body
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), -1, 10.1, "not-a-number"])
+    def test_news_source_rejects_invalid_min_score(self, value):
+        with pytest.raises(ValueError, match="min_score"):
+            build_news_source(min_score=value)
 
-    @pytest.mark.parametrize("value", ["nan", "inf", "-1", "10.1", "not-a-number"])
-    def test_glance_sse_widget_rejects_invalid_min_score(self, monkeypatch, value):
-        from app import app
-
-        monkeypatch.setattr("sse_engine.load_config", lambda: {})
-
-        with app.test_client() as client:
-            response = client.get(f"/glance-sse?min_score={value}")
-
-        assert response.status_code == 400
-        assert "min_score" in response.get_data(as_text=True)
-
-    def test_glance_sse_widget_rejects_unknown_cache_and_explicit_feed(self, monkeypatch):
-        from app import app
-
+    def test_news_source_rejects_unknown_cache_and_explicit_feed(self, monkeypatch):
         load_calls = []
         monkeypatch.setattr("sse_engine.load_config", lambda: {
             "threshold": {"pass": 7},
@@ -1085,12 +1042,8 @@ class TestRealtimeCards:
             }],
         )
 
-        with app.test_client() as client:
-            default_body = client.get("/glance-sse").get_data(as_text=True)
-            explicit_body = client.get("/glance-sse?feed_url=unknown").get_data(as_text=True)
-
-        assert "积压测试" not in default_body
-        assert "<article" not in explicit_body
+        assert build_news_source()["entries"] == []
+        assert build_news_source(feed_url="unknown")["entries"] == []
         assert len(load_calls) == 1
 
 

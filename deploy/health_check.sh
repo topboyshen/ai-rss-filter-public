@@ -778,7 +778,7 @@ check_service() {
 }
 
 check_reading_surface() {
-    # Read-only replacement for the retired Glance self-check. Data freshness
+    # Read-only verification of the reading site. Data freshness
     # is reported from the home contract; it never triggers recovery/restart.
     local page_url="${HEALTH_READING_PAGE_URL:-}" api_url="${HEALTH_READING_API_URL:-}"
     local page_file api_file page_code api_code api_state page_ok=0

@@ -39,7 +39,7 @@
 | 当前版本与发布记录 | [`python -I scripts/release_status.py --registry "$REGISTRY"`](../scripts/release_status.py) | 从已有文件读取版本和门禁证据 |
 | Scrapling 采集 | [本地 HTML 回放](../scripts/replay_scrapling_feeds.py) · [单个来源探测](../scripts/probe_scrapling_feed.py) | 用 `--help` 核对配置和输出路径。回放使用独立状态文件，`--live` 会访问网络 |
 
-本地测试见[测试入口](../README.md#测试)。旧 Glance 配置生成器只用于[历史复现](../ops/GLANCE-READING.md)。
+本地测试见[测试入口](../README.md#测试)。
 
 ## 新闻、评分与研究
 

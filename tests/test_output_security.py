@@ -1,6 +1,7 @@
 import time
 import xml.etree.ElementTree as ET
 
+import pytest
 from flask import Flask
 
 from core.digest_engine import render_themes_html, render_themes_rss
@@ -267,65 +268,40 @@ def test_backtest_compact_html_labels_legacy_and_empty_history():
     assert "尚无有效信号快照" in empty
 
 
-def test_sse_cards_escape_content_reject_script_links_and_add_rel():
-    from sse_engine import _render_cards
+def test_news_projection_excludes_private_model_fields_and_rejects_script_links():
+    from news_projection_support import project_item
+    from services.home_projection import HomeProjectionError
 
-    html = _render_cards([{
-        "title": XSS,
+    entry = {
+        "title": "央行公开市场操作<script>alert(1)</script>",
+        "source": "测试源",
         "score": 8.8,
         "tag": XSS,
-        "logic": XSS,
-        "link": "javascript:alert(1)",
+        "logic": "流动性边际改善；FastPass候选:宏观",
+        "link": "https://example.com/liquidity",
         "time": int(time.time()),
+        "_realtime_section": "fresh_strong",
         "assets": XSS,
         "sectors": XSS,
         "stocks": XSS,
         "score_reason": XSS,
         "watch": XSS,
-    }])
-
-    assert XSS not in html
-    assert "javascript:" not in html
-    assert 'href="#"' in html
-    assert 'rel="noopener noreferrer"' in html
-    assert "&lt;svg/onload=alert(1)&gt;" in html
-
-
-def test_sse_cards_replace_conflicting_model_logic_and_hide_fastpass_hint():
-    from sse_engine import _render_cards
-
-    html = _render_cards([{
-        "title": "央行公开市场操作",
-        "score": 8.8,
-        "tag": "宏观",
-        "logic": "流动性边际改善；FastPass候选:宏观",
-        "link": "https://example.com/liquidity",
-        "time": int(time.time()),
-    }])
-
-    assert "流动性边际改善" not in html
-    assert "政策或信用条件变化会影响估值修复和顺周期板块轮动" in html
-    assert "FastPass候选" not in html
+    }
+    item = project_item(entry)
+    assert item["title"] == "央行公开市场操作"
+    assert XSS not in str(item)
+    assert "流动性边际改善" not in str(item)
+    assert "FastPass候选" not in str(item)
+    with pytest.raises(HomeProjectionError, match="news.url"):
+        project_item({**entry, "link": "javascript:alert(1)"})
 
 
-def test_main_web_keeps_polling_widget_without_stream_route():
+def test_retired_widget_routes_are_unregistered_and_return_404():
     from app import app
 
     rules = {rule.rule for rule in app.url_map.iter_rules()}
     assert "/stream" not in rules
-    assert "/glance-sse" in rules
-
-
-def test_glance_widget_rejects_javascript_href(monkeypatch):
-    from app import app
-
-    monkeypatch.setattr(
-        "services.briefing.get_briefing_articles",
-        lambda **_kwargs: [(
-            "javascript:alert(1)", "safe", "safe", 8.0, "tag", "logic", "summary", int(time.time()), "feed"
-        )],
-    )
     with app.test_client() as client:
-        body = client.get("/glance").get_data(as_text=True)
-    assert "javascript:" not in body
-    assert 'href="#"' in body
+        for path in ("/glance", "/glance-sse"):
+            assert path not in rules
+            assert client.get(path).status_code == 404

@@ -16,7 +16,6 @@ def _snapshot_client(monkeypatch):
     import routes.dashboard_routes as dashboard_routes
     import routes.event_radar_routes as radar_routes
     import services.dashboard_snapshots as snapshots
-    import sse_engine
 
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
@@ -33,19 +32,13 @@ def _snapshot_client(monkeypatch):
     app.config["TESTING"] = True
     app.register_blueprint(dashboard_routes.dash_bp)
     app.register_blueprint(radar_routes.event_radar_bp)
-    app.add_url_rule(
-        "/glance-sse",
-        "snapshot_test_glance_sse",
-        dashboard_routes.glance_sse_widget,
-        methods=["GET"],
-    )
-    return app.test_client(), dashboard_routes, radar_routes, sse_engine
+    return app.test_client(), dashboard_routes, radar_routes
 
 
 def test_homepage_snapshot_routes_never_run_live_builders(monkeypatch):
     from services import model_quality_card
 
-    client, dashboard_routes, radar_routes, sse_engine = _snapshot_client(monkeypatch)
+    client, dashboard_routes, radar_routes = _snapshot_client(monkeypatch)
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("production Web homepage must not compute live")
@@ -55,11 +48,9 @@ def test_homepage_snapshot_routes_never_run_live_builders(monkeypatch):
     monkeypatch.setattr(model_quality_card, "run_score_backtest", forbidden)
     monkeypatch.setattr(model_quality_card, "run_mapping_validation", forbidden)
     monkeypatch.setattr(radar_routes, "load_event_stream", forbidden)
-    monkeypatch.setattr(sse_engine, "_load_from_db", forbidden)
 
     expected = {
         "/briefing-card?min_score=7&limit=12": "briefing",
-        "/glance-sse": "realtime",
         "/event-radar-card?limit=8": "event_radar",
         "/score-backtest?days=90&view=compact": "model_quality",
     }
@@ -71,7 +62,7 @@ def test_homepage_snapshot_routes_never_run_live_builders(monkeypatch):
 
 
 def test_missing_homepage_snapshot_is_fast_200_placeholder(monkeypatch):
-    client, _dashboard_routes, _radar_routes, _sse_engine = _snapshot_client(
+    client, _dashboard_routes, _radar_routes = _snapshot_client(
         monkeypatch
     )
     import services.dashboard_snapshots as snapshots
@@ -89,7 +80,7 @@ def test_missing_homepage_snapshot_is_fast_200_placeholder(monkeypatch):
 
 
 def test_non_homepage_briefing_profile_keeps_existing_behavior(monkeypatch):
-    client, dashboard_routes, _radar_routes, _sse_engine = _snapshot_client(
+    client, dashboard_routes, _radar_routes = _snapshot_client(
         monkeypatch
     )
     calls = []
@@ -105,7 +96,7 @@ def test_non_homepage_briefing_profile_keeps_existing_behavior(monkeypatch):
 
 
 def test_invalid_radar_query_is_rejected_before_snapshot(monkeypatch):
-    client, _dashboard_routes, _radar_routes, _sse_engine = _snapshot_client(
+    client, _dashboard_routes, _radar_routes = _snapshot_client(
         monkeypatch
     )
     response = client.get("/event-radar-card?limit=8&unexpected=1")
@@ -472,3 +463,12 @@ def test_non_default_request_still_bypasses_the_snapshot(monkeypatch):
     assert response.status_code == 200
     assert "live full" in response.get_data(as_text=True)
     assert calls["snapshot"] == 0
+
+
+def test_stale_warning_keeps_card_visible_with_invalid_time():
+    from routes.dashboard_routes import _prepend_stale_banner
+
+    html = "<section>统计卡</section>"
+    rendered = _prepend_stale_banner(html, "bad-time", 50_000)
+    assert rendered.endswith(html)
+    assert "数据已过期：快照生成于 时间未知" in rendered

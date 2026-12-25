@@ -11,7 +11,7 @@ from scoring_explanation import (
     empty_score_explanation,
 )
 from scoring_provenance import SAFE_NEUTRAL_CONTRACT_VALUES
-from services.news_reading import render_evidence_context
+from news_projection_support import project_item
 from services.score_fidelity import (
     format_score_fidelity_plain,
     score_fidelity_view,
@@ -170,14 +170,14 @@ def test_same_article_body_rss_webhook_share_fidelity_text():
         "direction": "中性",
     }
     body_note = _neutral_evidence_note(entry)
-    evidence = render_evidence_context(entry)
     assert body_note == fidelity
-    # Evidence panel keeps numeric fidelity only; reason stays on the card note.
-    assert "模型原始分 8.5" in evidence
-    assert "最终分 4.0" in evidence
-    assert "事实表述未通过现有来源校验" not in evidence
+    item = project_item({
+        **entry, "link": "https://example.test/fidelity", "source": "测试源",
+        "time": int(time.time()), "_realtime_section": "fresh_observe",
+    })
+    assert fidelity in item["uncertainty"]
 
-    # Persist-time summary is what RSS/Miniflux/Glance read as description.
+    # RSS readers use the summary stored at ingestion.
     row = (
         "https://example.test/fidelity",
         "[⭐4.0 ⚖️ 其他] 示例药企甲的授权协议生效",

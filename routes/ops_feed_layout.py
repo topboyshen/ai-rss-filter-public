@@ -1,4 +1,4 @@
-"""Component-width layout for Feed health, independent of installed Glance CSS."""
+"""Component-width layout for Feed health, independent of external styles."""
 
 OPS_FEED_LAYOUT_STYLE = """<style id="ops-feed-component-layout">
 .ops-feeds { container: ops-feeds / inline-size; min-width: 0; }

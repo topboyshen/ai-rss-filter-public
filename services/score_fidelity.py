@@ -113,7 +113,7 @@ def score_fidelity_view(
 
 
 def format_score_fidelity_plain(view: Mapping) -> str:
-    """Plain text shared by body notes, RSS/Glance descriptions, and webhook meta."""
+    """Plain text shared by body notes, RSS descriptions, and webhook meta."""
     if not view or not view.get("is_degraded"):
         return ""
     parts = []
@@ -137,7 +137,7 @@ def fidelity_summary_for_persist(
     raw_score,
     existing_summary: str = "",
 ) -> str:
-    """Write-time summary so RSS/Glance/body readers share one string."""
+    """Write-time summary so RSS/body readers share one string."""
     existing = str(existing_summary or "").strip()
     if existing:
         return existing

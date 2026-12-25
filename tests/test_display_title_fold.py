@@ -4,7 +4,6 @@ from __future__ import annotations
 
 
 from services.display_title_fold import (
-    fold_briefing_rows,
     fold_event_stream_items,
     fold_possible_same_report_entries,
     has_denial_marker,
@@ -66,22 +65,6 @@ def test_phase1_stream_fold_collapses_wind_and_fills_limit():
     # Limit is filled with unique normalized titles, not raw rows with twins.
     keys = [normalize_display_headline(t) for t in titles]
     assert len(keys) == len(set(keys))
-
-
-def test_phase1_glance_exact_duplicate_deepseek_folds():
-    rows = [
-        ("https://a", DEEPSEEK, DEEPSEEK, 8.5, "AI", "", "s1", 100),
-        ("https://b", DEEPSEEK, DEEPSEEK, 8.4, "AI", "", "s2", 90),
-        ("https://c", WIND_COMMA, WIND_COMMA, 8.0, "能源", "", "s3", 80),
-        ("https://d", WIND_SPACE, WIND_SPACE, 7.9, "能源", "", "s4", 70),
-        ("https://e", "其他独立情报", "其他独立情报", 7.0, "其他", "", "s5", 60),
-    ]
-    folded = fold_briefing_rows(rows, limit=3)
-    titles = [row[2] for row in folded]
-    assert titles.count(DEEPSEEK) == 1
-    assert WIND_SPACE not in titles
-    assert len(folded) == 3
-    assert "其他独立情报" in titles
 
 
 def test_phase2_guards_denial_vs_original():

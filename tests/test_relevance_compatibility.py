@@ -5,8 +5,8 @@ import time
 import pytest
 
 from core.relevance import is_explicitly_irrelevant
+from scoring_provenance import score_path_reading_label
 from services import intelligence_query
-from services.news_reading import render_evidence_context
 
 
 @pytest.mark.parametrize("tag,logic,expected", [
@@ -55,5 +55,4 @@ def test_relevance_applies_before_candidate_limit_on_current_and_legacy_storage(
     ("market_flash_rule", "行情规则（3分）"), ("stage2_market_flash_rule", "行情规则（3分）"),
 ])
 def test_historical_evidence_has_its_own_label(path, label):
-    html = render_evidence_context({"score_path": path})
-    assert f"缓存处理路径：{label}" in html
+    assert score_path_reading_label(path) == label

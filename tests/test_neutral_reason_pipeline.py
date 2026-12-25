@@ -56,7 +56,7 @@ def test_persisted_reason_is_readable_from_the_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(database_module, "DB_PATH", str(tmp_path / "pipeline.db"))
     database_module.init_db()
     import db.database as database
-    import sse_engine
+    from news_projection_support import project_item
 
     now = int(time.time())
     signal = {
@@ -110,8 +110,5 @@ def test_persisted_reason_is_readable_from_the_cache(tmp_path, monkeypatch):
         "safe_neutral_reason": stored, "time": now, "source": "测试源",
         "_selection_threshold": 6.0, "_realtime_section": "fresh_observe",
     }
-    monkeypatch.setattr(
-        "sse_engine.enrich_article_analysis", lambda article, *, trusted_only: article,
-    )
-    html = sse_engine._render_cards([entry])
-    assert "保守处理说明：事实表述未通过现有来源校验" in html
+    item = project_item(entry)
+    assert "保守处理说明：事实表述未通过现有来源校验" in item["uncertainty"]

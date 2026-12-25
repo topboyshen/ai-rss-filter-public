@@ -32,11 +32,11 @@ MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 MAX_HTML_BYTES = 1_900_000
 MODEL_QUALITY_REFRESH_SECONDS = 3600
 
-# Dict insertion order is intentional: cheap cards are built before the model
-# quality calculation so a slow/failing backtest cannot delay their freshness.
+# Keep the worker's existing acknowledgement order. News has no HTML route.
+REALTIME_BUILD_ORDER = ("briefing", "realtime", "event_radar")
+BUILD_ORDER = (*REALTIME_BUILD_ORDER, "model_quality")
 CARD_PATHS: dict[str, str] = {
     "briefing": "/briefing-card?min_score=7&limit=12",
-    "realtime": "/glance-sse",
     "event_radar": "/event-radar-card?limit=8",
     "model_quality": "/score-backtest?days=90&view=compact",
 }
@@ -94,7 +94,7 @@ class DashboardSnapshotBusyError(DashboardSnapshotError):
 
 @dataclass(frozen=True)
 class _RenderedCard:
-    html: str
+    html: str | None
     generated_at: str
     strategy_version: str | None = None
     mapping_version: str | None = None
@@ -940,14 +940,10 @@ def _render_card(card: str) -> _RenderedCard:
 
                 html = render_default_briefing_card()
         elif card == "realtime":
-            if projections:
-                from sse_engine import render_realtime_card_with_home
+            from sse_engine import build_news_source
 
-                html, home_source = render_realtime_card_with_home()
-            else:
-                from sse_engine import render_realtime_card
-
-                html = render_realtime_card(strict=True)
+            source = build_news_source()
+            return _RenderedCard(html=None, generated_at=_utc_now(), home_source=source)
         elif card == "event_radar":
             if projections:
                 from services.event_home_digest import render_home_event_card_with_home
@@ -979,9 +975,9 @@ def _home_projection_skew(module: str, envelope: dict[str, Any], snapshot_dir, d
     )
     if existing is None:
         return None
-    html_stamp = _parse_timestamp(envelope["generated_at"], "generated_at")
+    publication_stamp = _parse_timestamp(envelope["generated_at"], "generated_at")
     json_stamp = _parse_timestamp(existing["module_payload"]["generated_at"], "generated_at")
-    return max(0, int((html_stamp - json_stamp).total_seconds()))
+    return max(0, int((publication_stamp - json_stamp).total_seconds()))
 
 
 def _publish_home_projection(
@@ -1017,7 +1013,7 @@ def _publish_home_projection(
             generated_at=envelope["generated_at"],
             published_at=envelope["published_at"],
             release_version=envelope["release_version"],
-            snapshot_html_sha256=envelope["html_sha256"],
+            snapshot_html_sha256=envelope.get("html_sha256"),
             snapshot_dir=home_dir, db_path=db_path,
         )
     except Exception as exc:
@@ -1112,6 +1108,41 @@ def _pragma_data_version(connection: sqlite3.Connection) -> int:
     return int(row[0])
 
 
+def _build_reading_snapshot(card: str, *, snapshot_dir, db_path, projection_report) -> dict[str, Any]:
+    from services.home_snapshots import home_projections_enabled
+
+    if card == "realtime" and not home_projections_enabled():
+        # No news consumers are configured. Acknowledge the existing queue
+        # item without a SQLite read, an HTML fallback or a retry loop.
+        return {}
+    rendered = _render_card(card)
+    ingestion_state = None
+    if card == "realtime":
+        from services.ingestion_status import read_refresh_coverage
+
+        ingestion_state, _ = read_refresh_coverage()
+        envelope = {
+            "generated_at": rendered.generated_at,
+            "published_at": _utc_now(),
+            "release_version": _current_release_version(),
+        }
+    else:
+        envelope = write_dashboard_snapshot(
+            card, rendered.html, generated_at=rendered.generated_at,
+            snapshot_dir=snapshot_dir, db_path=db_path,
+        )
+    report = _publish_home_projection(
+        card, rendered, envelope, ingestion_state=ingestion_state,
+        snapshot_dir=snapshot_dir, db_path=db_path,
+    )
+    if projection_report is not None and report:
+        projection_report.update(report)
+    if card == "realtime" and report.get("status") != "ok":
+        # JSON is the sole news output. Never acknowledge a failed write.
+        raise DashboardSnapshotBuildError("news publication failed")
+    return envelope
+
+
 def _build_one_dashboard_snapshot(
     card: str,
     *,
@@ -1119,31 +1150,12 @@ def _build_one_dashboard_snapshot(
     db_path: str | os.PathLike[str] | None = None,
     projection_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if card not in CARD_NAMES:
+    if card not in BUILD_ORDER:
         raise DashboardSnapshotValidationError("unknown dashboard card")
     if card != "model_quality":
-        rendered = _render_card(card)
-        html = rendered.html
-        ingestion_state: str | None = None
-        if card == "realtime":
-            from sse_engine import prepend_realtime_ingestion_coverage
-
-            html, ingestion_state = prepend_realtime_ingestion_coverage(html)
-        envelope = write_dashboard_snapshot(
-            card,
-            html,
-            generated_at=rendered.generated_at,
-            snapshot_dir=snapshot_dir,
-            db_path=db_path,
+        return _build_reading_snapshot(
+            card, snapshot_dir=snapshot_dir, db_path=db_path, projection_report=projection_report,
         )
-        report = _publish_home_projection(
-            card, rendered, envelope,
-            ingestion_state=ingestion_state,
-            snapshot_dir=snapshot_dir, db_path=db_path,
-        )
-        if projection_report is not None and report:
-            projection_report.update(report)
-        return envelope
 
     snapshot_directory = _snapshot_directory(snapshot_dir, db_path=db_path)
     invalidation_before = _capture_model_quality_invalidation(snapshot_directory)
@@ -1228,7 +1240,7 @@ def build_all_dashboard_snapshots(
     """Refresh reading cards on every sweep and reuse current model quality when eligible."""
 
     return _build_dashboard_cards(
-        CARD_PATHS, snapshot_dir=snapshot_dir, db_path=db_path
+        BUILD_ORDER, snapshot_dir=snapshot_dir, db_path=db_path
     )
 
 
@@ -1239,7 +1251,7 @@ def build_realtime_dashboard_snapshots(
 ) -> dict[str, Any]:
     """Publish cheap homepage cards without recalculating model quality."""
     return _build_dashboard_cards(
-        (card for card in CARD_PATHS if card != "model_quality"),
+        REALTIME_BUILD_ORDER,
         snapshot_dir=snapshot_dir, db_path=db_path,
     )
 
@@ -1284,8 +1296,8 @@ def _build_dashboard_cards(
             result["errors"][card] = f"{type(exc).__name__}: {exc}"
         else:
             result["ok"].append(card)
-            if report.get("module"):
-                projection_reports[str(report["module"])] = report
+        if report.get("module"):
+            projection_reports[str(report["module"])] = report
     if projection_reports:
         result["home_projection"] = {
             "ok": sorted(m for m, r in projection_reports.items() if r.get("status") == "ok"),

@@ -60,7 +60,7 @@ def test_live_home_uses_existing_report_gates_and_bounded_public_fields(client, 
     response = client.get("/event-radar-card?limit=8")
     body = response.get_data(as_text=True)
     assert response.status_code == 200
-    assert response.headers["Widget-Title"] == "Event Changes"
+    assert response.mimetype == "text/html"
     assert body.count('<article class="event-radar-summary-item"') == 5
     assert "待验证" in body and "要求澄清／问询 · 非否认" in body
     assert "甲公司否认获得订单" in body  # low-score denial remains visible

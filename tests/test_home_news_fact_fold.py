@@ -1,11 +1,12 @@
 """Public-sample regression for identical report facts on the home news column.
 
 The two 2026-11-28 headlines below report one fact from two publishers and
-belong to two valid active root events.  The /glance-sse home column builds,
-publishes and reads back one card.  Stored articles and their event relations
-stay intact; the fold is display-only.
+belong to two valid active root events.  The worker publishes one news item,
+which the read-only homepage API returns.  Stored articles and their event relations
+stay intact. The fold affects presentation only.
 """
 
+from datetime import datetime, timezone
 import sqlite3
 import socket
 import uuid
@@ -51,6 +52,7 @@ def news_db(tmp_path, monkeypatch):
     path = tmp_path / "public-sample.sqlite"
     monkeypatch.setattr(database, "DB_PATH", str(path))
     with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE app_meta (k TEXT PRIMARY KEY, v TEXT)")
         conn.execute("CREATE TABLE news_cache (title TEXT, raw_title TEXT, link TEXT, score REAL, "
                      "tag TEXT, logic TEXT, summary TEXT, created_at INTEGER, feed_url TEXT, "
                      "direction TEXT, event_id TEXT, event_version INTEGER, score_path TEXT, "
@@ -93,31 +95,31 @@ def _add_evidence(path, event_id, link, claim_text, *, observed_at=NOW, claim_ke
         )
 
 
-def _app():
-    app = Flask(__name__)
-    app.config["TESTING"] = True
-    from routes.dashboard_routes import glance_sse_widget
-
-    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
-    return app
-
-
-def _build_publish_read(app, snapshot_dir, monkeypatch):
-    """Build the worker card, publish the snapshot, then read it as Web."""
-    from services import dashboard_snapshots as snapshots
+def _build_publish_read(snapshot_dir, monkeypatch):
+    """Check the worker's persisted news and the API against each other."""
+    from routes.home_routes import home_bp
+    from services import dashboard_snapshots as snapshots, home_snapshots
 
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(snapshot_dir))
     monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:test-9478")
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
-    built = snapshots._build_one_dashboard_snapshot("realtime", snapshot_dir=snapshot_dir)
-    assert built["card"] == "realtime"
+    stamp = datetime.fromtimestamp(NOW, timezone.utc).isoformat()
+    monkeypatch.setattr(snapshots, "_utc_now", lambda: stamp)
+    snapshots._build_one_dashboard_snapshot("realtime", snapshot_dir=snapshot_dir)
 
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
-    response = app.test_client().get("/glance-sse")
+    stored = home_snapshots.read_home_module_snapshot("news", snapshot_dir=snapshot_dir)
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    app.register_blueprint(home_bp)
+    response = app.test_client().get("/api/v1/home")
     assert response.status_code == 200
-    assert response.headers["X-Card-Snapshot-State"] in {"ready", "stale"}
-    return built["html"], response.get_data(as_text=True)
+    news = response.get_json()["modules"]["news"]
+    assert news["state"] == "ready"
+    assert news["data"] == stored["module_payload"]["data"]
+    return news["data"]["items"]
 
 
 def test_public_gaojiaohui_headlines_publish_one_home_card(news_db, tmp_path, monkeypatch):
@@ -125,26 +127,14 @@ def test_public_gaojiaohui_headlines_publish_one_home_card(news_db, tmp_path, mo
                   feed=FEED_A, age=300, score=8.9)
     ths = _seed(news_db, "ths-gaojiaohui", title=THS_TITLE, link=THS_LINK,
                 feed=FEED_B, age=120, score=8.7)
-    built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
     assert yicai != ths
-    assert built.count("<article") == 1
-    assert html.count("<article") == 1, html
-    shown = {
-        title: (link, source, score)
-        for title, link, source, score in (
-            (YICAI_TITLE, YICAI_LINK, "第一财经", 8.9),
-            (THS_TITLE, THS_LINK, "同花顺", 8.7),
-        )
-        if title in html
+    [item] = items
+    assert (item["title"], item["url"], item["source"], item["importance_score"]) in {
+        (YICAI_TITLE, YICAI_LINK, "第一财经", 8.9),
+        (THS_TITLE, THS_LINK, "同花顺", 8.7),
     }
-    assert len(shown) == 1, shown
-    title, (link, source, score) = next(iter(shown.items()))
-    assert f'href="{link}"' in html
-    assert source in html
-    assert f"阅读优先级 {score:.1f}/10" in html
-    other_link = THS_LINK if link == YICAI_LINK else YICAI_LINK
-    assert other_link not in html
 
     with sqlite3.connect(news_db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM news_cache").fetchone()[0] == 2
@@ -163,11 +153,11 @@ def test_folded_copy_releases_a_card_slot_for_the_next_event(news_db, tmp_path, 
           feed=FEED_B, age=120, score=8.7)
     _seed(news_db, "independent", title="央行开展中期借贷便利操作", feed=FEED_C,
           age=60, score=8.6)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert "央行开展中期借贷便利操作" in html
-    assert (YICAI_TITLE in html) != (THS_TITLE in html)
+    assert len(items) == 2
+    assert "央行开展中期借贷便利操作" in {item["title"] for item in items}
+    assert len({YICAI_TITLE, THS_TITLE} & {item["title"] for item in items}) == 1
 
 
 def test_many_punctuation_variants_do_not_starve_the_remaining_candidate(
@@ -182,10 +172,10 @@ def test_many_punctuation_variants_do_not_starve_the_remaining_candidate(
         )
     _seed(news_db, "backfill", title="央行开展中期借贷便利操作", feed=FEED_A,
           age=10, score=7.6)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert "央行开展中期借贷便利操作" in html
+    assert len(items) == 2
+    assert "央行开展中期借贷便利操作" in {item["title"] for item in items}
 
 
 def test_subject_separator_change_keeps_two_home_cards(news_db, tmp_path, monkeypatch):
@@ -194,12 +184,13 @@ def test_subject_separator_change_keeps_two_home_cards(news_db, tmp_path, monkey
     right = "甲公司、乙公司将收购丙公司全部股权"
     _seed(news_db, "colon-subject", title=left, feed=FEED_A, age=120, score=8.9)
     _seed(news_db, "enumeration-subject", title=right, feed=FEED_B, age=120, score=8.8)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert left in html and right in html
-    assert 'href="https://news.example/colon-subject"' in html
-    assert 'href="https://news.example/enumeration-subject"' in html
+    assert len(items) == 2
+    assert {item["title"] for item in items} == {left, right}
+    assert {item["url"] for item in items} == {
+        "https://news.example/colon-subject", "https://news.example/enumeration-subject",
+    }
 
 
 def test_same_title_with_conflicting_observed_bodies_keeps_two_cards(
@@ -212,12 +203,13 @@ def test_same_title_with_conflicting_observed_bodies_keeps_two_cards(
           summary="甲公司与乙公司签订储能项目合同，合同金额21.20亿元。")
     _seed(news_db, "contract-b", title=right, feed=FEED_B, age=300, score=8.8,
           summary="甲公司与丙公司签订储能项目合同，合同金额22.20亿元。")
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert left in html and right in html
-    assert 'href="https://news.example/contract-a"' in html
-    assert 'href="https://news.example/contract-b"' in html
+    assert len(items) == 2
+    assert {item["title"] for item in items} == {left, right}
+    assert {item["url"] for item in items} == {
+        "https://news.example/contract-a", "https://news.example/contract-b",
+    }
 
 
 def test_missing_body_is_not_evidence_of_the_same_fact(news_db, tmp_path, monkeypatch):
@@ -226,10 +218,10 @@ def test_missing_body_is_not_evidence_of_the_same_fact(news_db, tmp_path, monkey
     _seed(news_db, "observed-body", title=left, feed=FEED_A, age=600, score=8.9,
           summary="甲公司与乙公司签订储能项目合同，合同金额21.20亿元。")
     _seed(news_db, "missing-body", title=right, feed=FEED_B, age=300, score=8.8)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert left in html and right in html
+    assert len(items) == 2
+    assert {item["title"] for item in items} == {left, right}
 
 
 SHARED_TITLE = "甲公司发布公告 披露储能项目签约细节"
@@ -244,11 +236,12 @@ def test_identical_title_with_conflicting_bodies_and_active_roots_keeps_two_card
           summary=LEFT_BODY)
     _seed(news_db, "root-b", title=SHARED_TITLE, feed=FEED_B, age=300, score=8.8,
           summary=RIGHT_BODY)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert 'href="https://news.example/root-a"' in html
-    assert 'href="https://news.example/root-b"' in html
+    assert len(items) == 2
+    assert {item["url"] for item in items} == {
+        "https://news.example/root-a", "https://news.example/root-b",
+    }
 
 
 @pytest.mark.parametrize(("left_id", "right_id"), [("", ""), ("ghost-left", "ghost-right")])
@@ -260,16 +253,15 @@ def test_legacy_rows_keep_conflicting_bodies_without_resolvable_event_ids(
           summary=LEFT_BODY, event_id=left_id, event_row=False)
     _seed(news_db, "legacy-b", title=SHARED_TITLE, feed=FEED_B, age=300, score=8.8,
           summary=RIGHT_BODY, event_id=right_id, event_row=False)
-    built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert built.count("<article") == 2, built
-    assert html.count("<article") == 2, html
-    assert html.count(SHARED_TITLE) == 2
-    assert 'href="https://news.example/legacy-a"' in html
-    assert 'href="https://news.example/legacy-b"' in html
+    assert len(items) == 2
+    assert [item["title"] for item in items] == [SHARED_TITLE, SHARED_TITLE]
+    assert {item["url"] for item in items} == {
+        "https://news.example/legacy-a", "https://news.example/legacy-b",
+    }
     for private in ("乙公司", "丙公司", "21.20亿元", "22.20亿元"):
-        assert private not in built
-        assert private not in html
+        assert private not in str(items)
     with sqlite3.connect(news_db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM news_cache").fetchone()[0] == 2
 
@@ -291,14 +283,12 @@ def test_source_claim_conflict_overrides_inconclusive_summary(
                   "甲公司与乙公司签订储能项目合同，合同金额21.20亿元。")
     _add_evidence(news_db, right_id, "https://news.example/claim-b",
                   "甲公司与丙公司签订储能项目合同，合同金额22.20亿元。")
-    built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert built.count("<article") == 2, built
-    assert html.count("<article") == 2, html
-    assert left in html and right in html
+    assert len(items) == 2
+    assert {item["title"] for item in items} == {left, right}
     for private in ("乙公司", "丙公司", "21.20亿元", "22.20亿元"):
-        assert private not in built
-        assert private not in html
+        assert private not in str(items)
 
 
 def test_public_pair_folds_when_source_claims_are_equal(news_db, tmp_path, monkeypatch):
@@ -308,9 +298,9 @@ def test_public_pair_folds_when_source_claims_are_equal(news_db, tmp_path, monke
                      feed=FEED_B, age=120, score=8.7)
     _add_evidence(news_db, left_id, YICAI_LINK, YICAI_TITLE)
     _add_evidence(news_db, right_id, THS_LINK, THS_TITLE)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 1, html
+    assert len(items) == 1
 
 
 def test_repeated_source_claims_do_not_multiply_candidates(news_db, tmp_path, monkeypatch):
@@ -331,8 +321,8 @@ def test_repeated_source_claims_do_not_multiply_candidates(news_db, tmp_path, mo
                       observed_at=NOW - index, claim_key=f"b{index}")
     candidates = sse_engine._load_from_db(limit=30, cfg=CFG, strict=True)
     assert len(candidates) == 2
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
-    assert html.count("<article") == 2, html
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
+    assert len(items) == 2
 
 
 EN_ALL_SUBSIDIARIES = "The subsidiaries, which are insolvent, will be sold."
@@ -342,10 +332,10 @@ EN_INSOLVENT_ONLY = "The subsidiaries which are insolvent will be sold."
 def test_english_restrictive_clause_in_title_keeps_two_cards(news_db, tmp_path, monkeypatch):
     _seed(news_db, "title-all", title=EN_ALL_SUBSIDIARIES, feed=FEED_A, age=250, score=8.9)
     _seed(news_db, "title-subset", title=EN_INSOLVENT_ONLY, feed=FEED_B, age=100, score=8.8)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert EN_ALL_SUBSIDIARIES in html and EN_INSOLVENT_ONLY in html
+    assert len(items) == 2
+    assert {item["title"] for item in items} == {EN_ALL_SUBSIDIARIES, EN_INSOLVENT_ONLY}
 
 
 def test_english_restrictive_clause_in_summary_keeps_two_cards(news_db, tmp_path, monkeypatch):
@@ -354,10 +344,10 @@ def test_english_restrictive_clause_in_summary_keeps_two_cards(news_db, tmp_path
           summary=EN_ALL_SUBSIDIARIES)
     _seed(news_db, "summary-subset", title=title, feed=FEED_B, age=100, score=8.8,
           summary=EN_INSOLVENT_ONLY)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert EN_ALL_SUBSIDIARIES not in html and EN_INSOLVENT_ONLY not in html
+    assert len(items) == 2
+    assert EN_ALL_SUBSIDIARIES not in str(items) and EN_INSOLVENT_ONLY not in str(items)
 
 
 def test_english_restrictive_clause_in_source_claim_keeps_two_cards(
@@ -368,10 +358,10 @@ def test_english_restrictive_clause_in_source_claim_keeps_two_cards(
     right_id = _seed(news_db, "claim-subset", title=title, feed=FEED_B, age=100, score=8.8)
     _add_evidence(news_db, left_id, "https://news.example/claim-all", EN_ALL_SUBSIDIARIES)
     _add_evidence(news_db, right_id, "https://news.example/claim-subset", EN_INSOLVENT_ONLY)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert EN_ALL_SUBSIDIARIES not in html and EN_INSOLVENT_ONLY not in html
+    assert len(items) == 2
+    assert EN_ALL_SUBSIDIARIES not in str(items) and EN_INSOLVENT_ONLY not in str(items)
 
 
 @pytest.mark.parametrize(("left", "right"), [
@@ -384,10 +374,10 @@ def test_english_restrictive_clause_in_source_claim_keeps_two_cards(
 def test_distinct_facts_keep_separate_home_cards(news_db, tmp_path, monkeypatch, left, right):
     _seed(news_db, "left", title=left, feed=FEED_A, age=120, score=8.9)
     _seed(news_db, "right", title=right, feed=FEED_B, age=120, score=8.8)
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 2, html
-    assert left in html and right in html
+    assert len(items) == 2
+    assert {item["title"] for item in items} == {left, right}
 
 
 def test_optional_event_sidebar_keeps_the_measured_distinctions():
@@ -414,10 +404,9 @@ def test_same_event_latest_title_and_link_are_not_masked(news_db, tmp_path, monk
         link="https://news.example/completed", feed=FEED_B, age=60, score=8.7,
         event_id=event_id,
     )
-    _built, html = _build_publish_read(_app(), tmp_path / "snapshots", monkeypatch)
+    items = _build_publish_read(tmp_path / "snapshots", monkeypatch)
 
-    assert html.count("<article") == 1, html
-    assert "甲公司储能项目已签约，金额21.2亿元" in html
-    assert 'href="https://news.example/completed"' in html
-    assert "甲公司储能项目拟签约，金额21.2亿元" not in html
-    assert "https://news.example/planned" not in html
+    [item] = items
+    assert item["event_id"] == event_id
+    assert item["title"] == "甲公司储能项目已签约，金额21.2亿元"
+    assert item["url"] == "https://news.example/completed"

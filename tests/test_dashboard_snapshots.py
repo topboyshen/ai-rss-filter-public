@@ -340,7 +340,7 @@ def test_coherent_publisher_clears_the_generation_it_rebuilt(
 def test_failed_replace_preserves_last_good_snapshot(snapshot_env, monkeypatch):
     directory, database = snapshot_env
     snapshots.write_dashboard_snapshot(
-        "realtime",
+        "event_radar",
         "<div>last good</div>",
         generated_at="2000-01-01T01:00:00Z",
         snapshot_dir=directory,
@@ -353,7 +353,7 @@ def test_failed_replace_preserves_last_good_snapshot(snapshot_env, monkeypatch):
     monkeypatch.setattr(snapshots.os, "replace", fail_replace)
     with pytest.raises(OSError, match="injected replace failure"):
         snapshots.write_dashboard_snapshot(
-            "realtime",
+            "event_radar",
             "<div>not published</div>",
             generated_at="2000-01-01T01:01:00Z",
             snapshot_dir=directory,
@@ -361,7 +361,7 @@ def test_failed_replace_preserves_last_good_snapshot(snapshot_env, monkeypatch):
         )
 
     assert snapshots.read_dashboard_snapshot(
-        "realtime", snapshot_dir=directory, db_path=database
+        "event_radar", snapshot_dir=directory, db_path=database
     )["html"] == "<div>last good</div>"
     assert not list(directory.glob(".*.tmp"))
 
@@ -372,14 +372,10 @@ def test_realtime_sql_error_preserves_last_good_snapshot(
     import sqlite3 as sqlite_module
 
     directory, database = snapshot_env
-    monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
-    snapshots.write_dashboard_snapshot(
-        "realtime",
-        "<div>last good realtime</div>",
-        generated_at="2000-01-01T01:00:00Z",
-        snapshot_dir=directory,
-        db_path=database,
-    )
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
+    target = directory / "home_news.v1.json"
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    target.write_bytes(b"previous news")
 
     def fail_connect(*_args, **_kwargs):
         raise sqlite_module.OperationalError("injected read failure")
@@ -392,9 +388,8 @@ def test_realtime_sql_error_preserves_last_good_snapshot(
             db_path=database,
         )
 
-    assert snapshots.read_dashboard_snapshot(
-        "realtime", snapshot_dir=directory, db_path=database
-    )["html"] == "<div>last good realtime</div>"
+    assert target.read_bytes() == b"previous news"
+    assert not (directory / "realtime.json").exists()
 
 
 def test_model_quality_data_version_drift_preserves_last_good(
@@ -550,7 +545,6 @@ def test_build_all_is_independent_and_keeps_fixed_order(snapshot_env, monkeypatc
 
     assert [item[0] for item in rendered] == [
         "briefing",
-        "realtime",
         "event_radar",
         "model_quality",
     ]

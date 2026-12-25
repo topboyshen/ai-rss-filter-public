@@ -48,13 +48,17 @@ def _quality_snapshot_env(monkeypatch, tmp_path, contract):
 
 
 def test_hourly_quality_reuse_preserves_each_reading_refresh(monkeypatch, tmp_path):
-    from services import dashboard_snapshots as snapshots, webhook_queue
+    from home_contract_fixture import VALID_URL, projection_sources
+    from services import dashboard_snapshots as snapshots, home_snapshots, webhook_queue
 
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     monkeypatch.setenv("AI_FILTER_VERSION", "release-one")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_MAX_AGE_SECONDS", "14400")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(tmp_path / "cards"))
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
+    monkeypatch.setattr("services.ingestion_status.read_refresh_coverage", lambda: ("complete", ""))
+    sources = {card: source for card, source, _ in projection_sources(VALID_URL).values()}
     from db import database
 
     database.init_db()
@@ -65,7 +69,8 @@ def test_hourly_quality_reuse_preserves_each_reading_refresh(monkeypatch, tmp_pa
     def render(card):
         rendered.append(card)
         return snapshots._RenderedCard(
-            f"<p>{card}</p>", snapshots._utc_now(), *contract,
+            None if card == "realtime" else f"<p>{card}</p>", snapshots._utc_now(), *contract,
+            home_source=sources.get(card),
             public_quality=_public_quality_payload(contract) if card == "model_quality" else None,
         )
 
@@ -82,7 +87,10 @@ def test_hourly_quality_reuse_preserves_each_reading_refresh(monkeypatch, tmp_pa
         rendered.clear()
         assert webhook_queue._execute_spooled_task(task) is True
         assert rendered[:3] == ["briefing", "realtime", "event_radar"]
-        for card in rendered[:3]:
+        news = home_snapshots.read_home_module_snapshot("news")
+        assert news["module_payload"]["generated_at"] == now
+        assert not (path.parent / "realtime.json").exists()
+        for card in ("briefing", "event_radar"):
             assert snapshots.read_dashboard_snapshot(card)["generated_at"] == now
         if index in (0, 4):
             assert rendered[3:] == ["model_quality"]

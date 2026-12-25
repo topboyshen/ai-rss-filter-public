@@ -1,32 +1,26 @@
 """Fresh homepage snapshots must not hide a partial collection attempt."""
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 import json
+import time
 
 from flask import Flask
 import pytest
 
+import sse_engine
+from db import database
+from routes.home_routes import home_bp
+from services import dashboard_snapshots as snapshots, home_snapshots, ingestion_status
+from services.home_projection import home_payload_sha256
 from services.ingestion_status import describe_refresh_coverage, read_refresh_coverage
-from test_home_news_reading import _entry
-from test_snapshot_time_layout import _reading_shell, _root_signature
 
 
 def _attempt(status="partial", *, source="华尔街见闻全球"):
-    now = int(datetime.now(timezone.utc).timestamp())
+    now = int(time.time())
     failed = 0 if status == "success" else 1
     return {"version": 1, "status": status, "started_at": now - 300,
             "finished_at": now - 1, "enabled_sources": 20,
             "succeeded_sources": 20 - failed, "failed_sources": failed,
             "failures": [] if not failed else [{"source": source, "error": "private URL"}]}
-
-
-@pytest.fixture(autouse=True)
-def _reset_limiter():
-    from routes import security
-
-    security._rate_limit_store.clear()
-    yield
-    security._rate_limit_store.clear()
 
 
 @pytest.mark.parametrize("status,state,count", [
@@ -101,49 +95,55 @@ def test_invalid_partial_counters_are_unknown(changes):
     assert state == "unknown" and "状态未知" in text
 
 
-def _publish_coverage(tmp_path, monkeypatch, original, *, stale=False, legacy=False):
-    from services import dashboard_snapshots as snapshots
-    from sse_engine import prepend_realtime_ingestion_coverage
-
-    monkeypatch.setenv("AI_FILTER_ROLE", "worker")
-    html = original if legacy else prepend_realtime_ingestion_coverage(original)[0]
-    generated = (datetime.now(timezone.utc) - timedelta(hours=8 if stale else 0, minutes=1)).isoformat()
-    snapshots.write_dashboard_snapshot(
-        "realtime", html, generated_at=generated, strategy_version="score:test",
-        mapping_version="mapping:test", data_version="1", snapshot_dir=tmp_path / "snapshots",
-        db_path=tmp_path / "cache.db",
-    )
-    monkeypatch.setenv("AI_FILTER_ROLE", "web")
-    return (tmp_path / "snapshots" / "realtime.json").read_bytes()
-
-
-def _client_with_snapshot(tmp_path, monkeypatch, *, stale=False, cards=1, legacy=False):
-    from db import database
-    from routes.dashboard_routes import glance_sse_widget
-
+def _news_client(tmp_path, monkeypatch, *, cards=1):
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOTS", "1")
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
     monkeypatch.setenv("AI_FILTER_DASHBOARD_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
     monkeypatch.setenv("AI_FILTER_VERSION", "my-ai-filter:coverage-test")
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     database.init_db()
-    original = _reading_shell([
-        _entry(f"普通公司{i}发布例行公告", link=f"https://example.test/{i}")
-        for i in range(cards)
-    ])
-    stored = _publish_coverage(tmp_path, monkeypatch, original, stale=stale, legacy=legacy)
+    feeds = []
+    for index in range(cards):
+        feed = f"https://example.test/feed/{index}"
+        feeds.append({"name": f"发布方{index}", "url": feed})
+        title = f"普通公司{index}发布例行公告"
+        database.set_cached_entry(
+            f"https://example.test/{index}", title, title, 8, "银行", "报告发布",
+            feed_url=feed, score_path="llm", strategy_version="test-contract",
+        )
+    monkeypatch.setattr(sse_engine, "load_config", lambda: {
+        "scoring_strategy_version": "test-contract", "threshold": {"pass": 7}, "feeds": feeds,
+    })
     app = Flask(__name__)
-    app.add_url_rule("/glance-sse", view_func=glance_sse_widget)
-    return app.test_client(), original, stored
+    app.register_blueprint(home_bp)
+    return app.test_client()
+
+
+def _publish_coverage(tmp_path):
+    snapshots._build_one_dashboard_snapshot("realtime")
+    assert not (tmp_path / "snapshots" / "realtime.json").exists()
+    return tmp_path / "snapshots" / "home_news.v1.json"
+
+
+def _read_news(client, monkeypatch, *, status=200):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Web must serve only published files")
+
+    with monkeypatch.context() as patch:
+        patch.setenv("AI_FILTER_ROLE", "web")
+        patch.setattr(database, "get_read_only_connection", forbidden)
+        patch.setattr(database, "get_connection", forbidden)
+        patch.setattr(sse_engine, "_load_from_db", forbidden)
+        response = client.get("/api/v1/home")
+    assert response.status_code == status
+    return response.get_json()["modules"]["news"]
 
 
 @pytest.mark.parametrize("stale", [False, True])
 @pytest.mark.parametrize("cards", [0, 1, 3, 30])
 def test_fresh_or_stale_snapshot_displays_latest_partial_without_live_work(tmp_path, monkeypatch, stale, cards):
-    from db import database
-    import sse_engine
-
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch, stale=stale, cards=cards)
-    database.set_app_meta("last_full_refresh", str(int(datetime.now(timezone.utc).timestamp())))
+    client = _news_client(tmp_path, monkeypatch, cards=cards)
+    database.set_app_meta("last_full_refresh", str(int(time.time())))
     database.set_app_meta("last_refresh_result", json.dumps(_attempt()))
     calls = []
     original_connection = database.get_read_only_connection
@@ -155,125 +155,110 @@ def test_fresh_or_stale_snapshot_displays_latest_partial_without_live_work(tmp_p
             conn.set_trace_callback(calls.append)
             yield conn
 
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("homepage coverage must not load cards, trigger refresh, or write metadata")
+    def counted_coverage():
+        # The selector has its own event and issuer reads. Measure coverage alone.
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "get_read_only_connection", counted_read)
+            return read_refresh_coverage()
 
-    monkeypatch.setattr(database, "get_read_only_connection", counted_read)
-    stored = _publish_coverage(tmp_path, monkeypatch, original, stale=stale)
+    monkeypatch.setattr(ingestion_status, "read_refresh_coverage", counted_coverage)
+    path = _publish_coverage(tmp_path)
     assert calls.count("connect") == 1
     selects = [statement for statement in calls if statement.startswith("SELECT")]
     assert len(selects) == 1 and "last_refresh_result" in selects[0]
-    monkeypatch.setattr(database, "get_read_only_connection", forbidden)
-    monkeypatch.setattr(database, "get_connection", forbidden)
-    monkeypatch.setattr(sse_engine, "_load_from_db", forbidden)
-    response = client.get("/glance-sse")
-    body = response.get_data(as_text=True)
-    assert response.status_code == 200
-    assert response.headers["X-Card-Snapshot-State"] == ("stale" if stale else "ready")
-    assert response.headers["X-Card-Ingestion-State"] == "incomplete"
-    assert "最近采集：19/20" in body and "异常源：华尔街见闻全球" in body
-    assert "20/20" not in body  # Older full success must never replace latest partial.
-    assert body.count('class="dashboard-ingestion-coverage"') == 1
-    assert _root_signature(body) == _root_signature(original)
-    assert body.count('class="dashboard-snapshot-warning"') == int(stale)
-    assert original[original.index('<div id="sse-container"'):] in body
-    assert "随页面快照发布" in body
-    assert (tmp_path / "snapshots" / "realtime.json").read_bytes() == stored
+    stored = path.read_bytes()
+    if stale:
+        now = time.time() + snapshots.snapshot_max_age_seconds() + 1
+        monkeypatch.setattr(home_snapshots, "_clock", lambda: now)
+    news = _read_news(client, monkeypatch)
+    assert news["state"] == ("stale" if stale else "ready")
+    assert news["ingestion_state"] == "incomplete"
+    assert len(news["data"]["items"]) == min(cards, sse_engine.REALTIME_CARD_LIMIT)
+    assert news["data"] == json.loads(stored)["module_payload"]["data"]
+    assert path.read_bytes() == stored
 
 
 def test_new_partial_replaces_complete_when_next_still_fresh_snapshot_is_published(tmp_path, monkeypatch):
-    from db import database
-
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch)
+    client = _news_client(tmp_path, monkeypatch)
     database.set_app_meta("last_refresh_result", json.dumps(_attempt("success")))
-    complete = _publish_coverage(tmp_path, monkeypatch, original)
-    first = client.get("/glance-sse")
-    assert first.headers["X-Card-Ingestion-State"] == "complete"
-    assert "最近采集：20/20" in first.get_data(as_text=True)
+    _publish_coverage(tmp_path)
+    first = _read_news(client, monkeypatch)
+    assert first["ingestion_state"] == "complete"
     database.set_app_meta("last_refresh_result", json.dumps(_attempt()))
-    # File-only Web does not pretend to observe metadata not yet published.
-    assert client.get("/glance-sse").headers["X-Card-Ingestion-State"] == "complete"
-    partial = _publish_coverage(tmp_path, monkeypatch, original)
-    second = client.get("/glance-sse")
-    assert second.headers["X-Card-Snapshot-State"] == "ready"
-    assert second.headers["X-Card-Ingestion-State"] == "incomplete"
-    assert "最近采集：19/20" in second.get_data(as_text=True)
-    assert partial != complete
-    assert (tmp_path / "snapshots" / "realtime.json").read_bytes() == partial
+    # File-only Web cannot observe metadata until the worker publishes it.
+    assert _read_news(client, monkeypatch) == first
+    _publish_coverage(tmp_path)
+    second = _read_news(client, monkeypatch)
+    assert second["state"] == "ready"
+    assert second["ingestion_state"] == "incomplete"
+    assert second["data"] == first["data"]
 
 
 @pytest.mark.parametrize("raw", [None, "broken-json", "[]", "{}", "x" * 64_001])
 def test_missing_or_corrupt_attempt_keeps_news_with_unknown_coverage(tmp_path, monkeypatch, raw):
-    from db import database
-
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch)
+    client = _news_client(tmp_path, monkeypatch)
     if raw is not None:
         database.set_app_meta("last_refresh_result", raw)
-    _publish_coverage(tmp_path, monkeypatch, original)
-    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))
-    response = client.get("/glance-sse")
-    assert response.status_code == 200 and response.headers["X-Card-Snapshot-State"] == "ready"
-    assert response.headers["X-Card-Ingestion-State"] == "unknown"
-    body = response.get_data(as_text=True)
-    assert "最近采集：状态未知" in body and "普通公司0发布例行公告" in body
+    _publish_coverage(tmp_path)
+    news = _read_news(client, monkeypatch)
+    assert news["state"] == "ready"
+    assert news["ingestion_state"] == "unknown"
+    assert news["data"]["items"][0]["title"] == "普通公司0发布例行公告"
 
 
-def test_read_failure_keeps_news_and_source_names_are_escaped(tmp_path, monkeypatch):
-    from db import database
-
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch)
+def test_coverage_read_failure_keeps_news_and_source_markup_is_never_published(tmp_path, monkeypatch):
+    client = _news_client(tmp_path, monkeypatch)
     database.set_app_meta("last_refresh_result", json.dumps(_attempt(source='<img src=x onerror="alert(1)">')))
-    _publish_coverage(tmp_path, monkeypatch, original)
-    body = client.get("/glance-sse").get_data(as_text=True)
-    assert "&lt;img" in body and '<img src=x' not in body
+    path = _publish_coverage(tmp_path)
+    first = _read_news(client, monkeypatch)
+    assert first["ingestion_state"] == "incomplete"
+    assert "<img" not in path.read_text() and "onerror" not in json.dumps(first)
 
     def failed_read():
         raise OSError("database unavailable")
 
-    monkeypatch.setattr(database, "get_read_only_connection", failed_read)
-    _publish_coverage(tmp_path, monkeypatch, original)
-    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))
-    response = client.get("/glance-sse")
-    assert response.status_code == 200
-    assert response.headers["X-Card-Ingestion-State"] == "unknown"
-    assert "普通公司0发布例行公告" in response.get_data(as_text=True)
+    def unavailable_coverage():
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "get_read_only_connection", failed_read)
+            return read_refresh_coverage()
+
+    monkeypatch.setattr(ingestion_status, "read_refresh_coverage", unavailable_coverage)
+    _publish_coverage(tmp_path)
+    news = _read_news(client, monkeypatch)
+    assert news["ingestion_state"] == "unknown"
+    assert news["data"] == first["data"]
+    assert news["data"]["items"][0]["title"] == "普通公司0发布例行公告"
 
 
 def test_missing_database_is_not_created(tmp_path, monkeypatch):
-    from db import database
-
     path = tmp_path / "absent.db"
     monkeypatch.setattr(database, "DB_PATH", str(path))
     assert read_refresh_coverage()[0] == "unknown"
     assert not path.exists()
 
 
-@pytest.mark.parametrize("marker", [
-    "", '<span class="dashboard-ingestion-coverage" data-state="invalid">20/20</span>',
-    '<span class="dashboard-ingestion-coverage" data-state="invalid" data-state="complete">20/20</span>',
-    '<span class="dashboard-ingestion-coverage" data-state="complete" data-state="unknown">20/20</span>',
-    '<span class="dashboard-ingestion-coverage" data-state="complete">20/20</span>' * 2,
-])
-def test_legacy_or_invalid_published_marker_is_unknown_without_web_database(tmp_path, monkeypatch, marker):
-    from db import database
-
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch, legacy=True)
-    html = original
-    if marker:
-        from sse_engine import READING_WINDOW_START
-
-        end = READING_WINDOW_START.match(html).end()
-        html = html[:end] + marker + html[end:]
-    stored = _publish_coverage(tmp_path, monkeypatch, html, legacy=True)
-    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))
-    monkeypatch.setattr(database, "get_connection", lambda: pytest.fail("Web DB write"))
-    response = client.get("/glance-sse")
-    body = response.get_data(as_text=True)
-    assert response.headers["X-Card-Ingestion-State"] == "unknown"
-    assert "最近采集：状态未知" in body and "20/20" not in body
-    assert body.count('class="dashboard-ingestion-coverage"') == 1
-    assert _root_signature(body) == _root_signature(original)
-    assert (tmp_path / "snapshots" / "realtime.json").read_bytes() == stored
+@pytest.mark.parametrize("invalid", ["missing", "invalid", "duplicate"])
+def test_invalid_published_coverage_is_unavailable_without_web_database(tmp_path, monkeypatch, invalid):
+    client = _news_client(tmp_path, monkeypatch)
+    database.set_app_meta("last_refresh_result", json.dumps(_attempt("success")))
+    path = _publish_coverage(tmp_path)
+    artifact = json.loads(path.read_bytes())
+    payload = artifact["module_payload"]
+    if invalid == "missing":
+        del payload["ingestion_state"]
+    elif invalid == "invalid":
+        payload["ingestion_state"] = "invalid"
+    artifact["content_sha256"] = home_payload_sha256(payload)
+    raw = json.dumps(artifact)
+    if invalid == "duplicate":
+        raw = raw.replace(
+            '"ingestion_state": "complete"',
+            '"ingestion_state": "unknown", "ingestion_state": "complete"',
+        )
+    path.write_text(raw)
+    news = _read_news(client, monkeypatch, status=503)
+    assert news["state"] == "unavailable" and news["ingestion_state"] is None
+    assert path.read_text() == raw
 
 
 @pytest.mark.parametrize("source", [
@@ -291,40 +276,37 @@ def test_legacy_or_invalid_published_marker_is_unknown_without_web_database(tmp_
     "华尔街见闻全球 " + "名" * 210 + " api_key=synthetic-secret",
 ])
 def test_private_source_labels_never_reach_public_response(tmp_path, monkeypatch, source):
-    from db import database
-
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch)
+    client = _news_client(tmp_path, monkeypatch)
     database.set_app_meta("last_refresh_result", json.dumps(_attempt(source=source)))
-    _publish_coverage(tmp_path, monkeypatch, original)
-    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))
-    response = client.get("/glance-sse")
-    body = response.get_data(as_text=True)
-    assert response.status_code == 200
-    assert response.headers["X-Card-Ingestion-State"] == "incomplete"
-    assert "19/20" in body and "来源名不可公开，详情暂不可用" in body
-    assert "synthetic-secret" not in body and "internal.invalid" not in body
-    assert "普通公司0发布例行公告" in body
+    state, text = read_refresh_coverage()
+    assert state == "incomplete" and "19/20" in text and "来源名不可公开，详情暂不可用" in text
+    _assert_private_source_hidden(client, tmp_path, monkeypatch, text)
+
+
+def _assert_private_source_hidden(client, tmp_path, monkeypatch, text):
+    path = _publish_coverage(tmp_path)
+    news = _read_news(client, monkeypatch)
+    assert news["ingestion_state"] == "incomplete"
+    assert news["data"]["items"][0]["title"] == "普通公司0发布例行公告"
+    for body in (text, path.read_text(), json.dumps(news)):
+        assert "synthetic-secret" not in body and "internal.invalid" not in body
 
 
 def test_private_fallback_does_not_hide_safe_publisher_names(tmp_path, monkeypatch):
-    from db import database
-
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch)
+    client = _news_client(tmp_path, monkeypatch)
     attempt = {**_attempt(), "succeeded_sources": 18, "failed_sources": 2,
                "failures": [{"source": "华尔街见闻全球"},
                             {"source": "http://internal.invalid?api_key=synthetic-secret"}]}
     database.set_app_meta("last_refresh_result", json.dumps(attempt))
-    _publish_coverage(tmp_path, monkeypatch, original)
-    body = client.get("/glance-sse").get_data(as_text=True)
-    assert "18/20" in body and "华尔街见闻全球（另有来源名不可公开）" in body
-    assert "synthetic-secret" not in body and "internal.invalid" not in body
+    state, text = read_refresh_coverage()
+    assert state == "incomplete" and "18/20" in text and "华尔街见闻全球（另有来源名不可公开）" in text
+    _assert_private_source_hidden(client, tmp_path, monkeypatch, text)
 
 
 def test_real_refresh_writer_url_fallback_is_not_a_public_publisher_name(tmp_path, monkeypatch):
     from services import refresh
-    from db import database
 
-    client, original, _stored = _client_with_snapshot(tmp_path, monkeypatch)
+    client = _news_client(tmp_path, monkeypatch)
     private_url = "http://internal.invalid/feed?api_key=synthetic-secret"
     cfg = {"feeds": [{"url": private_url}, {"url": "https://example.test/news", "name": "正常发布方"}]}
     monkeypatch.setattr(refresh, "_cfg", lambda: cfg)
@@ -342,14 +324,9 @@ def test_real_refresh_writer_url_fallback_is_not_a_public_publisher_name(tmp_pat
     assert attempt["status"] == "partial"
     assert attempt["failures"][0]["source"] == private_url
     assert json.loads(database.get_app_meta("last_refresh_result"))["failures"][0]["source"] == private_url
-    _publish_coverage(tmp_path, monkeypatch, original)
-    monkeypatch.setattr(database, "get_read_only_connection", lambda: pytest.fail("Web DB read"))
-    response = client.get("/glance-sse")
-    assert response.headers["X-Card-Ingestion-State"] == "incomplete"
-    body = response.get_data(as_text=True)
-    assert "最近采集：1/2" in body and "来源名不可公开" in body
-    assert "synthetic-secret" not in body and "internal.invalid" not in body
-    assert "普通公司0发布例行公告" in body
+    state, text = read_refresh_coverage()
+    assert state == "incomplete" and "最近采集：1/2" in text and "来源名不可公开" in text
+    _assert_private_source_hidden(client, tmp_path, monkeypatch, text)
 
 
 def test_overflow_only_partial_is_described_as_collected_pending_not_fetch_failure():

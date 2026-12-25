@@ -913,14 +913,12 @@ def _home_event_changes_response() -> Response:
         logger.warning("Home event changes are unavailable", exc_info=True)
         response = Response(_event_radar_card_placeholder(), status=503, mimetype="text/html")
         response.headers.update({
-            "Widget-Title": "Event Changes", "Widget-Content-Type": "html",
             "Cache-Control": "no-store", "Retry-After": "30",
             "X-Event-Radar-State": "unavailable",
         })
         return response
     response = Response(rendered, mimetype="text/html")
     response.headers.update({
-        "Widget-Title": "Event Changes", "Widget-Content-Type": "html",
         "Cache-Control": "public, max-age=10",
         "X-Card-Ingestion-State": coverage_state,
     })
@@ -930,7 +928,7 @@ def _home_event_changes_response() -> Response:
 @event_radar_bp.route("/event-radar-card", methods=["GET"])
 @rate_limit(max_requests=120, window_seconds=60)
 def event_radar_card() -> Response:
-    """Public, summary-only Glance card backed by the stable event core."""
+    """Public, summary-only card backed by the stable event core."""
     try:
         limit = _card_limit()
     except EventRadarQueryError:
@@ -945,7 +943,6 @@ def event_radar_card() -> Response:
 
         snapshot_response = _dashboard_snapshot_response(
             "event_radar",
-            title="Event Changes",
             cache_seconds=60,
         )
         if snapshot_response is not None:
@@ -967,8 +964,6 @@ def event_radar_card() -> Response:
             status=503,
             mimetype="text/html",
         )
-        response.headers["Widget-Title"] = "Event Radar"
-        response.headers["Widget-Content-Type"] = "html"
         response.headers["Cache-Control"] = "no-store"
         response.headers["Retry-After"] = "30"
         response.headers["X-Event-Radar-State"] = "unavailable"
@@ -989,9 +984,7 @@ def event_radar_card() -> Response:
         dashboard_origin=dashboard_origin(),
     )
     response = Response(rendered, mimetype="text/html")
-    response.headers["Widget-Title"] = "Event Radar"
-    response.headers["Widget-Content-Type"] = "html"
-    # Homepage and Glance radar use different URLs/cache entries.  Keep the
+    # Homepage and event radar use different URLs/cache entries.  Keep the
     # stale window short so an event revision or canonical merge cannot leave
     # two visible importance scores out of sync for a full dashboard cycle.
     response.headers["Cache-Control"] = "public, max-age=10"

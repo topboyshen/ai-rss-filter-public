@@ -167,8 +167,7 @@ def test_ops_classes_keep_existing_status_precedence_colors_values_and_cache(
     assert response.status_code == 200 and not parsed.stack
     assert observed_calls == [("ops-summary", routes._OPS_SUMMARY_CACHE_TTL_SEC)]
     assert response.headers["Cache-Control"] == "public, max-age=30"
-    assert response.headers["Widget-Title"] == "Ops Summary"
-    assert response.headers["Widget-Content-Type"] == "html"
+    assert response.mimetype == "text/html"
     for css_class in ("ops-summary", "ops-summary-head", "ops-summary-title",
                       "ops-summary-subtitle", "ops-summary-status", "ops-summary-grid"):
         assert len(parsed.matching(css_class)) == 1

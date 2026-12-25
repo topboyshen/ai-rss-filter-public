@@ -98,7 +98,6 @@ docker build -f deploy/frontend/Dockerfile \
 - 事件接口支持 `scope=all`（默认）和 `scope=mapped`。读取服务会校验 `event_id`、`cursor`、`limit`、
   `tab` 和 `has_stocks`。重复或未知参数返回 400，事件不存在返回 404，超限返回 429，暂时不可用返回 503。
 - [运行时配置样例](config.example.js)只设置 `footerLinks`。请填写公开的项目主页或备案链接。
-- 如需保留旧 Glance 书签，请在外层网关单独配置跳转。灰度样例仅提供表中的站内入口。
 
 ## 灰度覆盖与开关（`docker-compose.gray.example.yml`）
 

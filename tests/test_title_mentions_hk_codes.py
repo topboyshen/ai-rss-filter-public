@@ -1,12 +1,12 @@
 """Explicit adjacent Hong Kong codes must not resolve to an A-share namesake."""
 
-import re
 import sqlite3
 
 import pytest
 
 import db.database as database
-import sse_engine
+from news_projection_support import project_item
+from test_home_news_reading import _entry
 from services.news_mentions import attach_title_mentions
 
 
@@ -192,26 +192,6 @@ def test_non_adjacent_h_share_word_does_not_veto_a_share_name(hk_code_master, ti
     }
 
 
-@pytest.mark.parametrize("reading", [False, True])
-def test_h_share_qualifier_reaches_both_card_layouts(hk_code_master, reading):
-    hk_code_master()
-    title = "工商银行（H股）跌超3%"
-    entry = {
-        "title": title, "raw_title": title, "score": 8.8,
-        "importance_score": 8.8, "direction": "看多",
-        "link": "https://news.example/h-share", "source": "测试来源",
-        "feed_url": "https://feed.example/a", "time": 2_000_000_000 - 60,
-        "_selection_threshold": 7.2, "_realtime_section": "fresh_strong",
-    }
-    prepared = attach_title_mentions([entry])
-    html = sse_engine._render_cards(prepared, reading=reading)
-
-    assert prepared[0]["_title_equity_mentions"]["reason"] == "ambiguous"
-    assert "601398" not in html
-    assert "标题提及：证券身份有歧义，暂不关联" in html
-    assert "标题提及：工商银行" not in html
-
-
 @pytest.mark.parametrize("qualifier", ["", "（01398.HK）"])
 def test_same_name_in_multiple_markets_remains_ambiguous(hk_code_master, qualifier):
     hk_code_master()
@@ -222,33 +202,15 @@ def test_same_name_in_multiple_markets_remains_ambiguous(hk_code_master, qualifi
     }
 
 
-@pytest.mark.parametrize("reading", [False, True])
-@pytest.mark.parametrize("code", ["01398.HK", "HK01398", "1398.HK", "HK:1398"])
-def test_hk_code_rejection_reaches_both_card_layouts(hk_code_master, reading, code):
+@pytest.mark.parametrize("qualifier", ["H股", "01398.HK", "HK01398", "1398.HK", "HK:1398"])
+def test_hk_rejection_preserves_projected_title_and_direction(hk_code_master, qualifier):
     hk_code_master()
-    title = f"工商银行（{code}）跌超3%"
-    entry = {
-        "title": title, "raw_title": title, "score": 8.8,
-        "importance_score": 8.8, "direction": "看多",
-        "link": "https://news.example/hk-code", "source": "测试来源",
-        "feed_url": "https://feed.example/a", "time": 2_000_000_000 - 60,
-        "_selection_threshold": 7.2, "_realtime_section": "fresh_strong",
-    }
-    prepared = attach_title_mentions([entry])
-    html = sse_engine._render_cards(prepared, reading=reading)
-
-    assert prepared[0]["_title_equity_mentions"]["reason"] == "ambiguous"
-    assert prepared[0]["_title_equity_mentions"]["mentions"] == []
-    assert title in html
-    assert "标题提及：证券身份有歧义，暂不关联" in html
-    assert "601398" not in html
-    assert "标题提及：工商银行" not in html
-    assert sse_engine._UNMAPPED_TITLE_NOTE not in html
-    assert not re.search(r"<details[^>]*\bopen\b", html)
-    if reading:
-        assert '<details class="home-news-context"' in html
-        assert "方向与入选依据" in html
-        assert "看多" in html.split("<details", 1)[1]
-    else:
-        assert "方向与入选依据" not in html
-        assert "看多" in html
+    title = f"工商银行（{qualifier}）跌超3%"
+    [prepared] = attach_title_mentions([_entry(title)])
+    result = prepared["_title_equity_mentions"]
+    assert result["reason"] == "ambiguous"
+    assert result["mentions"] == []
+    item = project_item(prepared)
+    assert item["title"] == title
+    assert item["direction"] == "看多"
+    assert "601398" not in str(item)

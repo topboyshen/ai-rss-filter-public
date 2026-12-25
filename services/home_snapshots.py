@@ -113,7 +113,12 @@ def _artifact_path(module: str, directory: Any) -> Any:
 def _validate_artifact(
     payload: object, expected_module: str, expected_release: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    if not isinstance(payload, dict) or frozenset(payload) != _ARTIFACT_FIELDS:
+    # News is published directly as JSON. Older news artifacts can still carry
+    # a validated companion HTML digest during a rolling upgrade.
+    fields = _ARTIFACT_FIELDS
+    if isinstance(payload, dict) and expected_module == "news" and "snapshot_html_sha256" not in payload:
+        fields = fields - {"snapshot_html_sha256"}
+    if not isinstance(payload, dict) or frozenset(payload) != fields:
         raise HomeSnapshotValidationError("home artifact fields are invalid")
     if type(payload.get("schema")) is not int or payload["schema"] != HOME_ARTIFACT_SCHEMA:
         raise HomeSnapshotValidationError("home artifact schema mismatch")
@@ -133,7 +138,7 @@ def _validate_artifact(
     published = snapshots_store._parse_timestamp(payload.get("published_at"), "published_at")
     if generated > published:
         raise HomeSnapshotValidationError("home artifact timestamps are inconsistent")
-    for field in ("snapshot_html_sha256", "content_sha256"):
+    for field in fields & {"snapshot_html_sha256", "content_sha256"}:
         value = payload.get(field)
         if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
             raise HomeSnapshotValidationError(f"home artifact {field} is invalid")
@@ -209,7 +214,7 @@ def write_home_module_snapshot(
     generated_at: str,
     published_at: str,
     release_version: str,
-    snapshot_html_sha256: str,
+    snapshot_html_sha256: str | None = None,
     snapshot_dir: str | os.PathLike[str] | None = None,
     db_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
@@ -222,8 +227,6 @@ def write_home_module_snapshot(
         raise HomeSnapshotValidationError("home module payload must be an object")
     if module_payload.get("generated_at") != generated_at:
         raise HomeSnapshotValidationError("home module generation does not match snapshot")
-    if not isinstance(snapshot_html_sha256, str) or not _HEX64_RE.fullmatch(snapshot_html_sha256):
-        raise HomeSnapshotValidationError("snapshot html digest is invalid")
     release = snapshots_store._validated_optional_version("release_version", release_version)
     envelope = {
         "schema": HOME_ARTIFACT_SCHEMA,
@@ -233,10 +236,11 @@ def write_home_module_snapshot(
         "release_version": release,
         "generated_at": generated_at,
         "published_at": published_at,
-        "snapshot_html_sha256": snapshot_html_sha256,
         "content_sha256": home_payload_sha256(module_payload),
         "module_payload": module_payload,
     }
+    if snapshot_html_sha256 is not None:
+        envelope["snapshot_html_sha256"] = snapshot_html_sha256
     _validate_artifact(envelope, module, release)
     encoded = canonical_home_json(envelope)
     if not encoded or len(encoded) > snapshots_store.MAX_SNAPSHOT_BYTES:

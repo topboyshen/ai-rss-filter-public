@@ -14,7 +14,6 @@ from utils.beijing_time import beijing_now, beijing_fromtimestamp
 from html import escape as html_escape
 from flask import Blueprint, Response, request, render_template_string, redirect
 
-import sse_engine
 from routes.security import rate_limit
 from routes.ops_feed_layout import OPS_FEED_LAYOUT_STYLE
 from routes.browser_auth import (
@@ -65,7 +64,7 @@ from core.digest_engine import (
     render_themes_html,
 )
 from core.briefing_copies import display_copy_key
-from services.display_title_fold import fold_briefing_rows, normalize_display_headline
+from services.display_title_fold import normalize_display_headline
 from core.config import load_config
 from core.user_feedback import resolve_scoring_contract
 from services.digest import _push_digest_to_telegram
@@ -125,7 +124,7 @@ def _prepend_stale_banner(
     *,
     reason: str = "expired",
 ) -> str:
-    """Keep stale content, without adding a positional homepage grid item."""
+    """Show a warning while preserving the last successful card."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -152,14 +151,7 @@ def _prepend_stale_banner(
         'color:var(--color-text-subdue,inherit);overflow-wrap:anywhere;">'
         f'{claim}当前数据状态未知，以下为最近一次成功快照，仅供参考。</div>'
     )
-    html = str(html or "")
-    window = sse_engine.READING_WINDOW_START.match(html)
-    if window is not None:
-        # The reading shell is flattened with display:contents in Glance.
-        # A new root sibling shifts the sidebar's row and separates feature
-        # cards. Nest the notice in the existing full-width edition header.
-        return html[:window.end()] + banner + html[window.end():]
-    return banner + html
+    return banner + str(html or "")
 
 
 def _event_digest_calendar_state(html: str) -> tuple[str, bool]:
@@ -187,37 +179,9 @@ def _event_digest_calendar_state(html: str) -> tuple[str, bool]:
     return warning + html, True
 
 
-def _prepend_realtime_snapshot_time(html: str, generated_at: str) -> str:
-    """Annotate the existing reading header, never add a top-level sibling.
-
-    Glance applies positional styles to the widget's root elements.  Unknown
-    or legacy markup is therefore left byte-for-byte unchanged; its timestamp
-    remains available in the response header.
-    """
-    from zoneinfo import ZoneInfo
-
-    window = sse_engine.READING_WINDOW_START.match(html)
-    if window is None:
-        return html
-    try:
-        stamp = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            raise ValueError("snapshot timestamp must have a timezone")
-        local = stamp.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
-    except (TypeError, ValueError, OSError):
-        local = "时间未知"
-    annotation = (
-        '<span class="dashboard-snapshot-time" style="display:block;font-size:11px;'
-        'line-height:1.7;color:var(--color-text-subdue,inherit);">'
-        f'页面数据快照：{escape_xml(local)}（北京时间；非新闻发布时间）</span>'
-    )
-    return html[:window.end()] + annotation + html[window.end():]
-
-
 def _dashboard_snapshot_response(
     card: str,
     *,
-    title: str,
     cache_seconds: int,
     expected_contract: tuple[str, str] | None = None,
     drop_card_entry_link: bool = False,
@@ -263,9 +227,6 @@ def _dashboard_snapshot_response(
         if drop_card_entry_link:
             html = _without_quality_card_entry(html)
         generated_at = str(snapshot.get("generated_at") or "")
-        if card == "realtime":
-            html = _prepend_realtime_snapshot_time(html, generated_at)
-            html, ingestion_state = sse_engine.published_realtime_ingestion_coverage(html)
         age_seconds = _snapshot_age_seconds(generated_at)
         if age_seconds is None:
             state = "ready"
@@ -290,68 +251,13 @@ def _dashboard_snapshot_response(
                 state = "stale"
 
     response = Response(html, mimetype="text/html")
-    response.headers["Widget-Title"] = title
-    response.headers["Widget-Content-Type"] = "html"
     response.headers["Cache-Control"] = (
         f"public, max-age={max(1, int(cache_seconds))}"
     )
     response.headers["X-Card-Snapshot-State"] = state
-    if card == "realtime" and snapshot is not None:
-        response.headers["X-Card-Ingestion-State"] = ingestion_state
     if generated_at:
         response.headers["X-Card-Snapshot-Generated-At"] = generated_at
     return response
-
-
-def _parse_realtime_min_score(raw_value: str | None) -> float | None:
-    """Parse the optional public score filter and reject non-finite values."""
-    if raw_value is None or not str(raw_value).strip():
-        return None
-    try:
-        value = float(raw_value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("min_score must be a number from 0 through 10") from exc
-    if not math.isfinite(value) or not 0.0 <= value <= 10.0:
-        raise ValueError("min_score must be a finite number from 0 through 10")
-    return value
-
-
-def glance_sse_widget() -> Response:
-    """Glance extension widget: DB 回退渲染的实时重点情报卡片。
-
-    Glance 通过 extension cache 定时刷新该 HTML。
-
-    查询参数:
-      feed_url — 仅展示指定 RSS 源的高分条目（与 config feeds.url 一致）
-    """
-    if not request.args:
-        snapshot_response = _dashboard_snapshot_response(
-            "realtime",
-            title="Priority Intelligence",
-            cache_seconds=30,
-        )
-        if snapshot_response is not None:
-            return snapshot_response
-    feed_url = (request.args.get("feed_url") or "").strip() or None
-    explicit_min_score = request.args.get("min_score")
-    try:
-        min_score = _parse_realtime_min_score(explicit_min_score)
-    except ValueError as exc:
-        return Response(str(exc), status=400, mimetype="text/plain")
-
-    try:
-        from services.dashboard_snapshots import snapshots_enabled
-        from services.shared_cache import process_role
-
-        strict_snapshot_build = snapshots_enabled() and process_role() == "worker"
-    except Exception:
-        strict_snapshot_build = False
-    html = sse_engine.render_realtime_card(
-        feed_url=feed_url, min_score=min_score, strict=strict_snapshot_build,
-    )
-    if not strict_snapshot_build:
-        html, _ = sse_engine.prepend_realtime_ingestion_coverage(html)
-    return Response(html, mimetype="text/html")
 
 
 def _auth_error():
@@ -799,8 +705,6 @@ def _quotes_response(html):
 
         html = fold_market_quotes(html)
     rsp = Response(html, mimetype="text/html")
-    rsp.headers["Widget-Title"] = "Market Quotes"
-    rsp.headers["Widget-Content-Type"] = "html"
     rsp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     rsp.headers["Pragma"] = "no-cache"
     rsp.headers["Expires"] = "0"
@@ -1014,7 +918,7 @@ def dashboard():
 
 @dash_bp.route("/ops-summary")
 def ops_summary_widget():
-    """Glance 运维面板摘要小组件。"""
+    """运维面板摘要小组件。"""
     def load_summary_state():
         cfg = _cfg()
         return (
@@ -1113,8 +1017,6 @@ def ops_summary_widget():
         '</div>'
     )
     rsp = Response(html, mimetype="text/html")
-    rsp.headers["Widget-Title"] = "Ops Summary"
-    rsp.headers["Widget-Content-Type"] = "html"
     rsp.headers["Cache-Control"] = (
         f"public, max-age={int(_OPS_SUMMARY_CACHE_TTL_SEC)}"
     )
@@ -1145,11 +1047,6 @@ def _feed_health_badge(last_error, age, data_health, total, success):
 
 
 def _dashboard_back_link_html() -> str:
-    """Return a back link only when a browser is reading the HTML page.
-
-    The same fragments are also served as Glance widgets, where a relative
-    ``/dashboard`` link would point at the widget host instead of the backend.
-    """
     if not request_prefers_html():
         return ""
     return (
@@ -1162,7 +1059,7 @@ def _dashboard_back_link_html() -> str:
 
 @dash_bp.route("/ops-feeds")
 def ops_feeds_widget():
-    """Glance 运维面板 Feed 源明细小组件。"""
+    """运维面板 Feed 源明细小组件。"""
     cfg = _cfg()
     pass_threshold = "按源配置"
     now_ts = int(time.time())
@@ -1259,8 +1156,6 @@ def ops_feeds_widget():
         '</div>'
     )
     rsp = Response(html, mimetype="text/html")
-    rsp.headers["Widget-Title"] = "Feed Health"
-    rsp.headers["Widget-Content-Type"] = "html"
     rsp.headers["Cache-Control"] = (
         f"public, max-age={int(_OPS_FEEDS_CACHE_TTL_SEC)}"
     )
@@ -1270,7 +1165,7 @@ def ops_feeds_widget():
 @dash_bp.route("/briefing-card")
 @rate_limit(max_requests=30, window_seconds=60)
 def briefing_card_widget():
-    """Glance 总控台专用 Briefing 卡片：默认本地聚合快速返回；llm=true 时显式调用 LLM 主题聚合。"""
+    """简报卡片：默认本地聚合快速返回；llm=true 时显式调用 LLM 主题聚合。"""
     use_llm = _bool_arg("llm")
     if use_llm and not check_api_key():
         return _auth_error()
@@ -1278,7 +1173,7 @@ def briefing_card_widget():
     limit = _bounded_int_arg("limit", 12, 1, 50)
     min_score = _bounded_float_arg("min_score", None, 0.0, 10.0)
     feed_url = request.args.get("feed_url", request.args.get("url", "")).strip()[:2048]
-    # The Glance homepage uses one fixed, public profile.  In production Web
+    # The default briefing card uses one fixed, public profile.  In production Web
     # role it is a constant-time read of the worker-published last-good card.
     if (
         set(request.args) == {"min_score", "limit"}
@@ -1291,7 +1186,6 @@ def briefing_card_widget():
     ):
         snapshot_response = _dashboard_snapshot_response(
             "briefing",
-            title="Briefing",
             cache_seconds=30,
         )
         if snapshot_response is not None:
@@ -1300,8 +1194,6 @@ def briefing_card_widget():
         hours=hours, min_score=min_score, limit=limit, feed_url=feed_url, use_llm=use_llm,
     )
     rsp = Response(html, mimetype="text/html")
-    rsp.headers["Widget-Title"] = "Briefing"
-    rsp.headers["Widget-Content-Type"] = "html"
     if use_llm:
         rsp.headers["X-Briefing-Refresh"] = refresh_state
     return rsp
@@ -1325,7 +1217,6 @@ def score_backtest_widget():
     if _default_quality_snapshot_request():
         snapshot_response = _dashboard_snapshot_response(
             "model_quality",
-            title="Score Backtest",
             cache_seconds=60,
             # The full page carries the inline 完整市场指标 entry; only the
             # lightweight card links out to /quality.
@@ -1357,10 +1248,6 @@ def score_backtest_widget():
     )
     html = model_quality_card.render_research(result, mapping_validation, compact=compact_view)
     rsp = Response(html, mimetype="text/html")
-    # Widget-Title 必须为 ASCII：gunicorn/Werkzeug 以 latin-1 编码响应头，中文会导致 400/502。
-    # 面板可见标题由 glance.yml 与 render_backtest_html 内的中文徽标提供。
-    rsp.headers["Widget-Title"] = "Score Backtest"
-    rsp.headers["Widget-Content-Type"] = "html"
     rsp.headers["Cache-Control"] = "public, max-age=60"
     return rsp
 
@@ -1504,86 +1391,6 @@ def briefing():
             )
 
     resp = Response(content, mimetype=mimetype)
-    if format_type == "html":
-        resp.headers["Widget-Content-Type"] = "html"
     if use_llm:
         resp.headers["X-Briefing-Refresh"] = refresh_state
     return resp
-
-
-@dash_bp.route("/glance")
-def glance_widget():
-    """A股情报卡片，专为 glance extension widget 设计"""
-    # Overfetch then fold punctuation/exact-normalized duplicates so a limit
-    # of 15 unique headlines is not eaten by comma/space twins.
-    rows = briefing_service.get_briefing_articles(limit=60, hours=48)
-    summary_articles = fold_briefing_rows(
-        [tuple(row[:8]) for row in rows], limit=15,
-    )
-
-    if not summary_articles:
-        rsp = Response(
-            '<div style="color:var(--color-text-subdue,inherit);text-align:center;padding:28px 16px;'
-            'font-family:-apple-system,BlinkMacSystemFont,sans-serif;line-height:1.6;">'
-            '<div style="font-size:28px;margin-bottom:8px;opacity:0.5">\u231b</div>'
-            '<div style="font-size:14px;color:var(--color-text-base,inherit);font-weight:500;">'
-            '\u6682\u65e0\u9ad8\u5206\u60c5\u62a5</div>'
-            '<div style="font-size:12px;margin-top:6px;">\u7b49\u5f85\u5b9a\u65f6 /refresh \u6216\u624b\u52a8\u9884\u70ed\u7f13\u5b58\u540e\u5237\u65b0\u672c\u9875</div></div>',
-            mimetype="text/html",
-        )
-        rsp.headers["Widget-Title"] = "AI Intelligence"
-        rsp.headers["Widget-Content-Type"] = "html"
-        return rsp
-
-    n = len(summary_articles)
-    cards = []
-    summary_clamp = (
-        "display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;"
-        "overflow:hidden;word-break:break-word;"
-    )
-    for r in summary_articles:
-        link, title, raw_title, score, tag, logic, summary, created_at = r
-        score_color = "#f87171" if score >= 8 else "#fbbf24" if score >= 7 else "#34d399"
-        tag_display = tag or "未分类"
-        ts = beijing_fromtimestamp(created_at).strftime("%m-%d %H:%M") if created_at else "N/A"
-        clean_title = format_article_display_title(title, raw_title)
-        safe_href = html_escape(safe_http_url(link), quote=True)
-        summary_html = escape_xml(summary or "暂\u65e0\u603b\u7ed3")
-
-        cards.append(
-            f'<div style="background:linear-gradient(180deg,hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 7%),0.70),hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 2%),0.45));'
-            f'border-radius:16px;padding:14px 14px;margin-bottom:11px;'
-            f'border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 22%),0.14);'
-            f'border-left:3px solid {score_color};font-family:-apple-system,BlinkMacSystemFont,sans-serif;'
-            f'box-shadow:0 12px 30px rgba(0,0,0,0.14);backdrop-filter:blur(10px);">'
-            f'<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;">'
-            f'<a href="{safe_href}" target="_blank" rel="noopener noreferrer" '
-            f'style="color:var(--color-text-base,inherit);text-decoration:none;font-size:14px;'
-            f'font-weight:720;flex:1;line-height:1.45;min-width:0;">'
-            f'{escape_xml(clean_title)}</a>'
-            f'<span style="background:rgba(248,113,113,0.13);color:{score_color};padding:3px 8px;'
-            f'border:1px solid rgba(248,113,113,0.24);border-radius:999px;'
-            f'font-size:11px;font-weight:800;white-space:nowrap;flex-shrink:0;">{score}</span></div>'
-            f'<div style="margin-bottom:8px;display:flex;flex-wrap:wrap;align-items:center;gap:6px;">'
-            f'<span style="background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 10%),0.38);'
-            f'color:var(--color-text-subdue,inherit);padding:2px 8px;border-radius:999px;font-size:11px;">'
-            f'{escape_xml(tag_display)}</span>'
-            f'<span style="color:var(--color-text-subdue,inherit);font-size:11px;">{ts}</span></div>'
-            f'<div style="color:var(--color-text-base,inherit);font-size:12px;line-height:1.6;'
-            f'background:hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 4%),0.30);'
-            f'border:1px solid hsla(var(--bgh),var(--bgs),calc(var(--bgl) + 18%),0.10);'
-            f'border-radius:10px;padding:10px 11px;{summary_clamp}">'
-            f"{summary_html}</div></div>"
-        )
-
-    html = (
-        '<div style="padding:4px 2px 8px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;">'
-        f'<div style="font-size:11px;color:var(--color-text-subdue,inherit);margin:0 2px 11px;'
-        f'letter-spacing:0.03em;text-transform:uppercase;">共 {n} 条 · 48h 内过阈情报</div>'
-        f"{''.join(cards)}"
-        '</div>'
-    )
-    rsp = Response(html, mimetype="text/html")
-    rsp.headers["Widget-Title"] = "AI Intelligence"
-    rsp.headers["Widget-Content-Type"] = "html"
-    return rsp

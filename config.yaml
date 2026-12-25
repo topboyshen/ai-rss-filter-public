@@ -144,8 +144,6 @@ security:
   allow_public_web_ingress: false
   api_key: ''
   cors_allowed_origins:
-  - http://127.0.0.1:9998
-  - http://localhost:9998
   - https://example.invalid
   - https://ai.example.invalid
 similarity_window_hours: 72

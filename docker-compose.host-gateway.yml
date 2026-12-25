@@ -1,4 +1,4 @@
-# Opt-in host-gateway publish for Glance / other docker0 clients.
+# Opt-in host-gateway publish for docker0 clients.
 #
 # This is public web ingress relative to loopback-only defaults. Using it
 # requires BOTH:

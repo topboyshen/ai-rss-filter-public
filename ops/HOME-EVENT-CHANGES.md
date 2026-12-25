@@ -63,8 +63,6 @@ Python 阶段之间共用五秒预算。Python 阶段不是可强制抢占的硬
 3. [阅读端首页](../frontend/src/pages/TodayPage.vue)用该模块渲染事件变化。
    若接口已有数据但页面仍缺失，请核对[前端构建和网关](../deploy/frontend/README.md)。
 
-Glance 已退役，原有布局和配置仅供[历史回溯](GLANCE-READING.md)。
-
 ## 验收清单
 
 1. 当前规则下普通新事件／待验证事件最多三条，更正最多两条，同一事件不重复占两块。

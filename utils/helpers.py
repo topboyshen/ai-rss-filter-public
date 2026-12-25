@@ -444,7 +444,7 @@ def _strip_source_prefixes(text: str) -> str:
 
 
 def format_article_display_title(title: str, raw_title: Optional[str] = None) -> str:
-    """展示用标题：去掉模型加的 [⭐…] 前缀与尾部 💡 点评，与 dashboard / digest / glance 一致。"""
+    """展示用标题：去掉模型加的 [⭐…] 前缀与尾部 💡 点评，与 dashboard / digest 一致。"""
     t = (raw_title if raw_title is not None else title) or ""
     t = t.strip()
     if not t:

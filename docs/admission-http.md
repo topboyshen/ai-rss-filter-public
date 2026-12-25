@@ -16,7 +16,7 @@
 
 准入在 handler 及原业务锁之前取得活动共享 lease；同线程的内层守卫复用，不重复计数。lease 贯穿同步 handler。正常响应发送前严格完成 lease；若最终持久同步失败，响应降为 503，不发送原来的成功 202。原 lease/失败证据不删，不补造成功完成。
 
-5xx、未处理异常以及未定义的 producer 流式响应留下 `uncertain` 完成，后续冻结不得把它当成功排空。producer 流式生成器不会被放到 lease 结束之后运行：启用时拒绝该模式并保留不确定证据。Glance endpoint 不在上述四项豁免内。
+5xx、未处理异常以及未定义的 producer 流式响应留下 `uncertain` 完成，后续冻结不得把它当成功排空。producer 流式生成器不会被放到 lease 结束之后运行：启用时拒绝该模式并保留不确定证据。
 
 `teardown_request` 仅作异常兜底，不能证明异步任务结束。HTTP 返回之后的执行器、队列 claim、progress、finish/archive、派生任务及可选异步写线程必须各自持有独立责任；本模块没有把 HTTP 202 等同于后台处理完成。重复 teardown 不重复完成或删除证据。
 
