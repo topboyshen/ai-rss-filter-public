@@ -1,0 +1,46 @@
+name: Publish RSSHub compatibility image
+
+permissions:
+  contents: read
+  packages: write
+
+on:
+  workflow_dispatch:
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    env:
+      COMPAT_IMAGE: ghcr.io/topboyshen/ai-rss-filter-rsshub-compat:sha-${{ github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - name: Build compatibility image
+        run: |
+          set -euo pipefail
+          context_sha="$(node deploy/rsshub-compat/patch.mjs --context-digest deploy/rsshub-compat)"
+          echo "context_sha256=${context_sha}" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker build --platform linux/amd64 \
+            --build-arg COMPAT_CONTEXT_SHA256="$context_sha" \
+            --tag "$COMPAT_IMAGE" \
+            deploy/rsshub-compat
+
+      - name: Push compatibility image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$COMPAT_IMAGE"
+          digest="$(docker image inspect "$COMPAT_IMAGE" \
+            --format '{{index .RepoDigests 0}}')"
+          echo "published=${digest}" | tee -a "$GITHUB_STEP_SUMMARY"
