@@ -6,11 +6,11 @@
 数字和计划。当前说明请以仓库根目录 `README.md`、`docs/` 下的专题文档以及
 代码与测试为准。
 
-已归档文件：
+| 历史主题 | 原始记录 |
+|---|---|
+| 阶段验收 | [最终状态](FINAL_STATUS.txt) · [完成摘要](COMPLETION_SUMMARY.txt) · [阶段报告](FINAL_REPORT.md) |
+| 优化与重构 | [优化摘要](OPTIMIZATION_SUMMARY.txt) · [改进记录](IMPROVEMENTS.md) · [重构计划](REFACTOR_PLAN.md) |
+| 旧部署与页面 | [早期部署记录](DEPLOYMENT.md) · [已退役的 Glance](../../ops/GLANCE-READING.md) · [历史巡检](../../ops/VPS巡检总结-20260823.md) |
+| 研究原型 | [历史实验索引](legacy-experiments/README.md) |
 
-- `FINAL_STATUS.txt`
-- `COMPLETION_SUMMARY.txt`
-- `FINAL_REPORT.md`
-- `OPTIMIZATION_SUMMARY.txt`
-- `IMPROVEMENTS.md`
-- `REFACTOR_PLAN.md`
+[返回当前文档索引](../index.md)

@@ -1,8 +1,13 @@
-# 新版公开阅读端灰度样例（Batch 03）
+# 公开阅读端灰度部署样例
 
-本目录是**隔离环境样例**，不是生产配置。它演示新版公开 SPA 的正式 API 构建、同源静态路由、
-独立 CSP、灰度来源与 `AI_FILTER_HOME_PROJECTION` 开关的显式模板映射。不得直接套用到生产；
-所有地址使用 `*.example.invalid` 占位。
+本目录供**隔离环境**验证[公开阅读端](../../frontend/README.md)的构建、Nginx 路由、首页快照和静态资源回退。
+样例镜像地址使用 `*.example.invalid` 占位。请使用合成数据和独立目录。
+
+**先确认上游能力。** 默认 [app.py](../../app.py) 注册首页接口，灰度 Compose 只增加前端和首页投影开关。
+要验证事件、研究和模型质量，还需为代理提供注册了
+[`public_reading_bp`](../../routes/public_reading_routes.py) 的独立读取服务。
+事件和日周报依赖 `AI_FILTER_PUBLIC_EVENTS_SOCKET` 指向的[事件读取服务](../../ops/public_events/README.md)。
+质量页读取 Worker 发布的[质量快照](../../services/public_quality.py)，可通过 `AI_FILTER_PUBLIC_QUALITY_DIR` 指定目录。
 
 ## 构建候选包
 
@@ -12,6 +17,7 @@ npm ci
 npm run build:api             # 正式候选 -> dist-api：无模拟数据、样稿栏、模拟场景与合成原文
 npm run verify:release-build  # 校验 dist-api 的 api 清单、关键文件与无合成/样稿标记
 npm run check:bundle          # dist-api 首屏 JS gzip 预算（含 /config.js 与 /theme-init.js）
+npx playwright install chromium firefox webkit   # 首次运行浏览器测试前安装
 npm run smoke:release         # 用合成同源 API 对 dist-api 做浏览器冒烟（有/无配置、200/503/恢复）
 # 原型/端到端回归使用模拟构建（独立输出目录，不覆盖 dist-api）：
 npm run build                 # -> dist-mock
@@ -41,13 +47,24 @@ docker build -f deploy/frontend/Dockerfile -t ai-filter-frontend:gray-example .
 校验清单文件与 `config.js` 为常规文件，但不把运行时 `config.js` 的替换判为制品损坏；运行时地址仍只接受公开
 `http(s)` 配置，不放入任何密钥。
 
-## 同源路由与 CSP（`nginx.server.conf`）
+## 同源路由与 CSP
 
-- 仅代理精确的 `GET/HEAD /api/v1/home` 到 `ai-filter-api:5000`；剥离 `Cookie`、`Authorization`、
-  `X-API-Key`、转发地址和请求体，隐藏 `Set-Cookie`，方法不符返回 `405`。
-- `/api/` 其余路径与 `/dashboard*` 返回真实 `404`，绝不回退 SPA。
-- 只有 `/`、`/news`、`/events`、`/research`（可选尾斜杠）回退 `/index.html`；未知路径与缺失资源
-  返回真实 `404`。
+[Nginx 样例](nginx.server.conf)将下列五个接口发往 `ai-filter-api:5000`。
+联调时分别验证静态入口和 JSON 响应。页面能加载时，依赖的接口仍可能返回错误。
+
+| 站内入口 | 允许代理的接口 | 读取超时 |
+|---|---|---|
+| `/`、`/news` | `/api/v1/home` | 5 秒 |
+| `/events` | `/api/v1/radar` | 20 秒 |
+| `/research` | `/api/v1/reports/daily`、`/api/v1/reports/weekly` | 20 秒 |
+| `/quality` | `/api/v1/quality` | 20 秒 |
+
+- 仅允许 `GET` 和 `HEAD`，其他方法返回 `405`。保留查询参数，剥离 `Cookie`、`Authorization`、
+  `X-API-Key`、转发地址和请求体，隐藏上游 `Set-Cookie`。
+- 首页接口采用精确匹配，另四个接口采用正则匹配。保留普通 `location /api/` 作为兜底。
+  加上 `^~` 会跳过正则匹配，使四个合法接口也返回 `404`。
+- 其他 `/api/` 路径和 `/dashboard*` 返回 `404`。只有表中五个站内入口回退到 `index.html`。
+  缺失资源和未知页面返回 `404`。
 - `/assets/` 内容哈希资源长缓存（`expires 365d`，不可变）；`/`, `index.html`, `/config.js`,
   `/theme-init.js` 使用 `expires -1` 每次重新验证。上一版发布保留在 `releases/` 中，发布脚本会把
   上一版 `assets/` 一并保留在当前发布目录，避免已打开标签页的旧哈希资源 404。
@@ -59,17 +76,12 @@ docker build -f deploy/frontend/Dockerfile -t ai-filter-frontend:gray-example .
   ETag/304 与短 `Cache-Control` 仅验证接口语义，不代表轮询复用共享缓存。后续若启用共享缓存，需另行实测
   同键并发回源次数、故障不缓存、模块过期与北京时间零点边界。
 
-## 旧入口与运行时配置
+## 事件参数与运行时配置
 
-- 正式 API 构建中导航「事件」「研究」「模型质量」均使用站内路由；事件页通过同源只读
-  `GET /api/v1/radar` 提供重点映射、全部事件、分页、详情、市场反应与历史相似；研究与模型质量分别使用
-  `/api/v1/reports/daily|weekly` 与 `/api/v1/quality`。首页仍使用 `GET /api/v1/home`。
-- 事件接口：`scope=all（默认）|mapped` 仅接受枚举值；`event_id`、`cursor`、`limit`、`tab`、`has_stocks`
-  经过严格校验；重复或未知参数返回真实 400，不存在的规范事件返回 404，超限返回 429，暂时不可用返回 503。
-  旧 `/dashboard/events`、`daily`、`weekly`、Today 与管理登录仍由原服务保留。
-- `/config.js` 只保留 `footerLinks`（项目主页、备案链接等公开 http(s) 目标），已删除不再使用的外跳配置；
-  禁止从 Host、内网地址、请求参数或前端密钥推导来源或写入路径到仅接受来源的变量。
-- 静态资源按内容哈希保留旧发布资源，切换与回退时旧标签页仍可加载；旧 Glance 页面路径由 NPM 精确跳转到新版。
+- 事件接口支持 `scope=all`（默认）和 `scope=mapped`。读取服务会校验 `event_id`、`cursor`、`limit`、
+  `tab` 和 `has_stocks`。重复或未知参数返回 400，事件不存在返回 404，超限返回 429，暂时不可用返回 503。
+- [运行时配置样例](config.example.js)只设置 `footerLinks`。请填写公开的项目主页或备案链接。
+- 如需保留旧 Glance 书签，请在外层网关单独配置跳转。灰度样例仅提供表中的站内入口。
 
 ## 灰度覆盖与开关（`docker-compose.gray.example.yml`）
 
@@ -119,7 +131,7 @@ docker build --build-arg AI_FILTER_BUILD_VERSION=isolated \
 `previous`；目标损坏或资源冲突时返回错误且 `current` 不变。清单文件、运行时 `config.js` 与 `assets/` 下受管旧资源
 采用不同的校验规则。部署时可使用固定镜像回退或该静态目录切换，二者均不涉及数据库回滚或旧快照清理。
 
-## 验证记录
+## 历史验证记录
 
 Batch 03 在隔离环境完成：API 构建（无模拟标记、首屏 gzip 55,692 B，上限 184,320 B）、
 构建目录分离与模拟包发布拒绝、运行时 `config.js` 与回退双向资源保留、同源代理与 CSP 行为、

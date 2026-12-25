@@ -43,7 +43,7 @@ CI 成功只证明该提交的检查通过。它不证明生产已切换。
 4. 运行 `scripts/release.sh deploy`。
 5. 运行 `scripts/release.sh verify`。
 
-门禁在干净提交上运行完整测试。覆盖率门槛是 75%。
+门禁在干净提交上运行完整测试。[正式门禁脚本](../scripts/run-release-gate.sh)要求覆盖率至少达到 80%。
 门禁收据只在本机有效。它不是对抗 root 的签名。
 `build` 拒绝脏工作树和已登记标签。
 `deploy` 成功不等于独立 `verify` 已完成。

@@ -160,6 +160,34 @@ def test_runtime_spool_paths_remain_ignored(clean_repo, relative):
     _assert_release_clean(repo, env)
 
 
+def test_worker_outputs_do_not_dirty_the_release_tree(clean_repo):
+    repo, env = clean_repo
+    for output in (
+        "webhook_spool/.receipt-archive-v1",
+        "scrapling_feeds.db.lock",
+        "overflow_staging/" + "b" * 64 + ".json",
+        "overflow_staging/.quarantine/synthetic.json",
+        "overflow_staging/.lock",
+        "overflow_reconciliation/state.json",
+        "overflow_reconciliation/.lock",
+        "llm_call_accounting/.accounting.lock",
+        "llm_call_accounting/" + "c" * 32 + ".json",
+        "home_projection/home_news.v1.json",
+        "home_projection-2026.01.02.03/home_event_changes.v1.json",
+        "public_quality/quality.v1.json",
+        "public_quality-2026.01.02.03/quality.v1.json",
+        "home_projection-2026.01.02.03/.home_briefing.v1.json.synthetic.tmp",
+        "public_quality/.quality.v1.synthetic.tmp",
+        *(f"{folder}/.tmp-synthetic" for folder in (
+            "overflow_staging", "overflow_reconciliation", "llm_call_accounting",
+        )),
+    ):
+        target = repo / "data" / output
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("synthetic runtime data\n", encoding="utf-8")
+    _assert_release_clean(repo, env)
+
+
 @pytest.mark.parametrize("relative", [
     ".tmp-synthetic",
     ".health-synthetic",
@@ -178,6 +206,12 @@ def test_runtime_spool_paths_remain_ignored(clean_repo, relative):
     "data/webhook_spool/.health_source",
     "data/webhook_spool/unexpected.txt",
     "data/webhook_spool/repair.py",
+    "data/llm_call_accounting/repair.py",
+    "data/overflow_staging/unexpected.txt",
+    "data/overflow_reconciliation/other.json",
+    "data/public_quality-2026.01.02.03/rebuild.py",
+    "data/home_projection-source/home_news.v1.json",
+    "nested/data/overflow_staging/test.json",
     "untracked_source.py",
     "core/untracked_source.py",
 ])
