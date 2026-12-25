@@ -561,11 +561,19 @@ def test_host_calendar_copy_matches_the_database_calendar():
     )
 
 
+@pytest.mark.parametrize(
+    "exit_timestamp",
+    ["Tue 2026-08-04 15:11:00 CST", "n/a", ""],
+    ids=["normal", "after-reboot", "empty-timestamp"],
+)
 def test_market_timer_checks_service_result_and_expected_database_date(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, exit_timestamp
 ):
     zone = ZoneInfo("Asia/Shanghai")
-    now = int(datetime(2026, 8, 4, 16, 30, tzinfo=zone).timestamp())
+    # After a reboot the previous close is still due until the next collection.
+    after_reboot = exit_timestamp in ("n/a", "")
+    observed = (2026, 8, 5, 9, 0) if after_reboot else (2026, 8, 4, 16, 30)
+    now = int(datetime(*observed, tzinfo=zone).timestamp())
     close_ts = int(datetime(2026, 8, 4, 15, 0, tzinfo=zone).timestamp())
     database_path = tmp_path / "cache.db"
     _market_database(database_path, "2026-08-04", close_ts)
@@ -581,7 +589,7 @@ def test_market_timer_checks_service_result_and_expected_database_date(
             command,
             0,
             "ActiveState=inactive\nResult=success\nExecMainStatus=0\n"
-            "ExecMainExitTimestamp=Tue 2026-08-04 15:11:00 CST\n",
+            f"ExecMainExitTimestamp={exit_timestamp}\n",
             "",
         )
 
@@ -595,11 +603,28 @@ def test_market_timer_checks_service_result_and_expected_database_date(
     assert skipped.ok is False
     assert "skipped maintenance" in skipped.detail
 
+    _write_market_result(tmp_path, "collector", trade_date="2026-08-03")
+    assert not monitor.check_market_timer(settings, now).ok
+    _write_market_result(tmp_path, "collector", detail="replay: test")
+    assert not monitor.check_market_timer(settings, now).ok
+
     _write_market_result(tmp_path, "collector", status="success")
     healthy = monitor.check_market_timer(settings, now)
     assert healthy.ok is True
+    assert healthy.warning is after_reboot
+    assert ("persisted result checked" in healthy.detail) is after_reboot
     assert "collector success" in healthy.detail
     assert "database_trade_date=2026-08-04" in healthy.detail
+
+    if after_reboot:
+        def failed_service(command, timeout):
+            result = systemctl(command, timeout)
+            result.stdout = result.stdout.replace("ActiveState=inactive", "ActiveState=failed")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(monitor, "_run", failed_service)
+            assert not monitor.check_market_timer(settings, now).ok
 
     _write_market_result(tmp_path, "collector", status="incomplete")
     incomplete = monitor.check_market_timer(settings, now)

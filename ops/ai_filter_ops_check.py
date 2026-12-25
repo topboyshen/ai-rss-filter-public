@@ -73,9 +73,8 @@ _DB_MAINTENANCE_MAX_AGE_SECONDS = 8 * 86400
 _DB_MAINTENANCE_RUNNING_GRACE_SECONDS = 70 * 60
 _DB_MAINTENANCE_LOG_TAIL_BYTES = 256 * 1024
 _MARKET_REQUIRED_SYMBOLS = {"sh000001", "sh000300", "sz399001", "sz399006"}
-# This host script is installed separately from the image and cannot import
-# db/database.py, so the holiday table is a hand-kept copy of that module's
-# CHINA_HOLIDAYS_BY_YEAR. Edit both, or tests/test_ops_monitor.py fails.
+# Keep the embedded fallback in sync with db/database.py. The standalone
+# checker also ships the same reviewed JSON calendar as the application.
 _CHINA_HOLIDAYS_BY_YEAR = {
     2026: {
         "2026-01-01", "2026-01-02", "2026-01-03",
@@ -1432,11 +1431,22 @@ def check_market_timer(settings: Settings, now: int) -> CheckResult:
                 return CheckResult(
                     "market_timer", False, "market service is still running after grace"
                 )
-        last_exit = properties.get("ExecMainExitTimestamp", "")
-        if not last_exit or last_exit == "n/a":
+        # A reboot can clear systemd's timestamp while the close receipt survives.
+        missing_exit = properties.get("ExecMainExitTimestamp", "") in ("", "n/a")
+        if missing_exit and (
+            properties.get("ActiveState") != "inactive"
+            or properties.get("Result") != "success"
+            or properties.get("ExecMainStatus") != "0"
+        ):
             return CheckResult("market_timer", False, "market service has no last completion")
         expected_date, row_count = _check_market_database(settings, now)
-        return _market_timer_from_results(settings, expected_date, row_count, now=now)
+        result = _market_timer_from_results(settings, expected_date, row_count, now=now)
+        if missing_exit and result.ok:
+            return dataclasses.replace(
+                result, warning=True,
+                detail="systemd completion unavailable; persisted result checked; " + result.detail,
+            )
+        return result
     except (
         OSError,
         sqlite3.Error,

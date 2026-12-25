@@ -9,6 +9,7 @@ import sys
 import time
 import json
 from pathlib import Path
+from xml.etree import ElementTree
 
 # conftest sets a unique process-local path before pytest imports this module.
 # Refuse to collect this suite without that isolation instead of falling back
@@ -123,6 +124,19 @@ class TestHealthAndReadiness:
 
         assert resp.status_code == 200
         assert resp.data.decode().strip() == "OK"
+
+    def test_web_health_and_public_rss_on_empty_database(self, client, database, monkeypatch):
+        """A first run can serve the documented feed before any selections exist."""
+        monkeypatch.setenv("AI_FILTER_ROLE", "web")
+        monkeypatch.setenv("AI_FILTER_SESSION_SECRET", "local-test-session-" * 3)
+        monkeypatch.delenv("AI_FILTER_SESSION_SECRET_FILE", raising=False)
+        client.environ_base.pop("HTTP_X_API_KEY")
+        assert client.get("/health").status_code == 200
+        response = client.get("/feed/rss?min_score=8&hours=48")
+        assert response.status_code == 200
+        channel = ElementTree.fromstring(response.data).find("./channel")
+        assert channel is not None
+        assert channel.findall("item") == []
 
     def test_readiness_without_strict(self, client):
         resp = client.get("/readiness")

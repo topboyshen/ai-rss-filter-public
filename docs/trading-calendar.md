@@ -65,7 +65,10 @@ unavailable.
 
    This copies `config/trading_calendar.json` to
    `/etc/ai-filter/trading_calendar.json` (mode 0600) and the updated ops
-   check to `/usr/local/sbin/ai-filter-ops-check`.
+   check to `/usr/local/sbin/ai-filter-ops-check`. The installer validates the
+   JSON before copying it. Run `bash ops/verify.sh` to compare the installed
+   calendar with the reviewed copy and verify its owner and file mode.
+   A symbolic link at the destination fails both installation and verification.
 6. Confirm the preflight:
 
    ```bash
