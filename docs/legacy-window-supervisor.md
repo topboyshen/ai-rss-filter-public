@@ -6,7 +6,16 @@ The [pre-route freeze owner](legacy-freeze-owner.md) supports a separately appro
 
 ## Before installation
 
-Use a clean, reviewed checkout and a root-owned Python 3.11 installation with the project's locked dependencies. The unit templates in `ops/systemd/legacy-window/` use a copied venv executable at `/opt/ai-rss-filter/venv/bin/python3.11` and source at `/opt/ai-rss-filter/source`. The reviewed executable and its parent paths must pass the legacy file-identity checks. The units are installed separately from the application and have no automatic boot target.
+Build from one clean, reviewed checkout. Stage the owner and source together as described in the freeze guide. The window and capture units use a separate CLI interpreter at `/opt/ai-rss-legacy-runtime/bin/python3.11`. On a clean Linux amd64 builder, use an absolute CPython 3.11 path and reviewed inputs from the same installation.
+
+```sh
+"$PYTHON" -IB ops/systemd/legacy-window/build-owner.py --window-runtime \
+  "$NEW_STAGE" "$PYTHON_PREFIX" "$REVIEWED_SITE_PACKAGES"
+```
+
+The command creates a new staging directory. It copies the interpreter, standard library, the two drivers pinned in `requirements-ops.txt`, and the two support packages pinned in `requirements-prod.txt`. Compare the printed tree digest with an independent build. Review native libraries, modes, parent paths and package provenance separately. In an isolated, read-only rehearsal, confirm that `-I -B` disables site loading via `python3.11._pth`, that the import path contains only the three staged directories before script startup, and that psycopg loads its binary driver. Verify both unit commands against the same reviewed source tree. Bind the installed executable identity to `capture.python` and verify the actual PID and shared listener.
+
+The owner seals `/opt/ai-rss-filter/source` in its executable. Never patch it in place or add a runtime to the sealed tree. A source change requires a matching rebuilt owner, approval of both trees, fresh enrollment, and new plans. The units have no automatic boot target. Building these files grants no installation or window authority.
 
 The release reviewer provisions the following private material locally.
 
@@ -23,6 +32,10 @@ Choose a dedicated loopback port and configure the capture environment file with
 ## Window commands
 
 The local client accepts one command and the original `--operation-id`. Each attempt acquires the release lock and then the old cron writer lock. Reconnecting clients use `query` to read what happened.
+
+Before pausing, both the approval and the earliest timer must allow more than 800 seconds. This reserves 310 seconds for the producer changes and 490 seconds for freeze and withdrawal. When settings have changed, starting producer restoration requires more than 310 seconds. A rejected preflight before the cron install intent can be cancelled if the original generation and all settings still match. An uncertain install blocks automatic recovery.
+
+After a confirmed pre-route freeze, `observe-frozen` requires more than 490 seconds remaining. It limits the whole observation to 45 seconds to preserve time for withdrawal. It checks the API and worker spool mounts, both signed copies and completed primary receipts before and after the independent source check. A timeout, a changed receipt or any ambiguous read blocks the observation. The result always leaves the old ingress unverified. A count of zero only describes the dedicated capture listener. This command never acknowledges a delivery, stages a route or orders a restart.
 
 1. Start the reviewed control socket. Submit `pause-producers` while the original sender is healthy. The service probes only its bound readiness endpoint. The cold root crontab must have no active jobs, including health recovery. Check the real cron reload, old children, timer state and all four restart policies before allowing the freeze owner to stop the sender.
 2. The independent owner establishes the application freeze. Submit `stage`. The service reconciles the fresh observer response, wire journal, original bytes and completed receiver receipts before changing ingress. It records the frozen scheduling epoch and inventory, blocks new TCP handshakes to the old sender, checks for existing manual connections, switches the global webhook and holds the feed table. Pending connections block further changes. Database transactions, registered cron and restart policies, and the kernel firewall hold across an operator disconnect.

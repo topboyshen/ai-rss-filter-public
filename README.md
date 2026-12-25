@@ -179,7 +179,7 @@ python3.11 -m venv .venv-release-gate
 
 两种入口都保留 `AI_FILTER_TEST_PYTHON=/绝对路径/bin/python` 显式覆盖，适用于 CI 或
 已准备好的独立环境。依赖按 `requirements.txt` 安装，其中 Redis 客户端固定为
-`redis==8.0.1`。直接执行 `pytest` 使用当前 shell 的解释器，不会自动切换虚拟环境；
+`redis==8.2.1`。直接执行 `pytest` 使用当前 shell 的解释器，不会自动切换虚拟环境；
 `run-release-tests.sh` 的成功结果不生成正式发布收据。
 
 准备好环境后，按[日常操作入口](ops/DAILY-OPS.md)依次执行发布门禁、`build`、`deploy`、

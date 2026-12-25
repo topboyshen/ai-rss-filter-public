@@ -22,6 +22,10 @@ legacy, gate = control.legacy, control.gate
 def open_window(legacy_case, monkeypatch, request):  # noqa: F811 (shared pytest fixture)
     p = legacy_case
     base = p.evidence.parent
+    # Give this two-phase operation the full reviewed window, including its writer inventory.
+    p.plan["expires_at"] = p.plan["not_before"] + 900
+    inventory = Path(p.plan["cron"]["writer_inventory"]["path"])
+    p.plan["cron"]["writer_inventory"] = save(inventory, {**gate._read(inventory), "expires_at": p.plan["expires_at"]})
     release_path = base / "release.lock"
     release_path.touch(mode=0o600)
     root = base / "producers"
@@ -44,6 +48,8 @@ def open_window(legacy_case, monkeypatch, request):  # noqa: F811 (shared pytest
     save(p.path, p.plan)
     p.state.cron = original
     p.state.timers = {"synthetic-clock.timer": {"enabled": True, "active": True}}
+    if getattr(request, "param", None) == "early-timer":
+        p.state.timers["earlier.timer"] = {"enabled": True, "active": True}
     p.state.ngeneration = 1
     p.state.actions = []
     p.state.reload_ok = True
@@ -103,6 +109,8 @@ def open_window(legacy_case, monkeypatch, request):  # noqa: F811 (shared pytest
                     "restart_policies": policies, "state_directory": control.file_identity(root, directory=True),
                     "timers": {name: {"timer_sha256": "a" * 64, "service_sha256": "b" * 64,
                              "next_us": p.state.due, "persistent": False, "stamp_mtime_ns": 0} for name in p.state.timers}}
+            if "earlier.timer" in p.state.timers:
+                plan["timers"]["earlier.timer"]["next_us"] = (cap.plan["expires_at"] - 30) * 1_000_000
             if reader_plan is not None:
                 plan["systemd_249"] = reader_plan
             yield control.ProducerControl(cap, release, plan, root), p
@@ -114,6 +122,110 @@ def open_window(legacy_case, monkeypatch, request):  # noqa: F811 (shared pytest
 def window(open_window):
     with open_window() as pair:
         yield pair
+
+
+@pytest.mark.parametrize("open_window", ["approval", "early-timer"], indirect=True)
+@pytest.mark.parametrize("remaining_us", [60_000_000, 799_999_999, 800_000_000, 800_000_001])
+def test_pause_reserves_full_window_before_any_write(window, monkeypatch, remaining_us):
+    guard, p = window
+    timer = guard.p["timers"].get("earlier.timer")
+    now_us = (timer["next_us"] if timer else p.plan["expires_at"] * 1_000_000) - remaining_us
+    monkeypatch.setattr(time, "time", lambda: now_us / 1_000_000)
+    monkeypatch.setattr(time, "time_ns", lambda: now_us * 1000)
+    if remaining_us > 800_000_000:
+        assert guard.hold() == "held"
+        assert guard.withdraw(lambda: None) == "withdrawn"
+    else:
+        with pytest.raises(gate.AdmissionError, match="insufficient time|timer could catch up"):
+            guard.hold()
+        assert not any(p.root.iterdir()) and not any(p.evidence.iterdir())
+        assert not p.state.calls and not p.state.actions and p.state.cron == guard.original
+
+
+@pytest.mark.parametrize("delay", ["snapshot", "before-install", "after-install"])
+def test_pause_rechecks_after_slow_reads_but_never_blocks_undo(window, monkeypatch, delay):
+    guard, p = window
+    generation = guard.cap.transport.cron_generation
+    now = p.plan["expires_at"] - 850
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "time_ns", lambda: now * 1_000_000_000)
+
+    def slow_generation(raw):
+        nonlocal now
+        if (delay == "snapshot" or (delay == "before-install" and guard._has("hold"))
+                or (delay == "after-install" and raw == guard.cap.after)):
+            now = p.plan["expires_at"] - 790
+        return generation(raw)
+
+    monkeypatch.setattr(guard.cap.transport, "cron_generation", slow_generation)
+    if delay == "after-install":
+        assert guard.hold() == "held"
+        assert guard.withdraw(lambda: None) == "withdrawn"
+        assert p.state.cron == guard.original
+    else:
+        with pytest.raises(gate.AdmissionError, match="insufficient time"):
+            guard.hold()
+        assert not p.state.calls and not p.state.actions and p.state.cron == guard.original
+        if delay == "snapshot":
+            assert not any(p.root.iterdir())
+        else:
+            assert guard.query() == "partial" and not guard._has("hold.cron")
+            monkeypatch.setattr(guard.cap.transport, "cron_generation", generation)
+            now = p.plan["expires_at"] - 200
+            assert guard.withdraw(lambda: None) == "withdrawn"
+            assert not p.state.calls and not p.state.actions and p.state.cron == guard.original
+
+
+def test_uncertain_install_with_original_table_keeps_blocking_withdrawal(window, monkeypatch):
+    guard, p = window
+    def uncertain(binary, path):
+        assert guard._has("hold.cron")
+        raise TimeoutError
+    monkeypatch.setattr(guard.cap.transport, "cron_install", uncertain)
+    with pytest.raises(TimeoutError):
+        guard.hold()
+    assert guard.query() == "partial" and p.state.cron == guard.original
+    with pytest.raises(gate.AdmissionError, match="outcome of cron install unknown"):
+        guard.withdraw(lambda: None)
+    assert not guard._has("withdraw") and not p.state.actions
+
+
+@pytest.mark.parametrize("open_window", ["approval", "early-timer"], indirect=True)
+@pytest.mark.parametrize("remaining_us", [309_999_999, 310_000_000, 310_000_001])
+def test_pause_only_withdrawal_reserves_restore_time_before_mutation(window, monkeypatch, remaining_us):
+    guard, p = window
+    assert guard.hold() == "held"
+    timer = guard.p["timers"].get("earlier.timer")
+    now_us = (timer["next_us"] if timer else p.plan["expires_at"] * 1_000_000) - remaining_us
+    monkeypatch.setattr(time, "time", lambda: now_us / 1_000_000)
+    monkeypatch.setattr(time, "time_ns", lambda: now_us * 1000)
+    if remaining_us > 310_000_000:
+        assert guard.withdraw(lambda: None) == "withdrawn"
+    else:
+        changes = len(p.state.actions), len(p.state.calls)
+        with pytest.raises(gate.AdmissionError, match="insufficient time to restore"):
+            guard.withdraw(lambda: None)
+        assert not guard._has("withdraw") and guard.query() == "held"
+        assert changes == (len(p.state.actions), len(p.state.calls))
+
+
+def test_slow_ingress_check_exhausts_restore_budget_before_either_intent(window, monkeypatch):
+    guard, p = window
+    assert guard.hold() == "held"
+    now = p.plan["expires_at"] - 311
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "time_ns", lambda: now * 1_000_000_000)
+    guard.withdrawal_preflight()
+    changes = len(p.state.actions), len(p.state.calls)
+
+    def slow_ingress():
+        nonlocal now
+        now += 1
+
+    with pytest.raises(gate.AdmissionError, match="insufficient time to restore"):
+        guard.withdraw(slow_ingress, before_withdraw=lambda: pytest.fail("premature finish intent"))
+    assert not guard._has("withdraw") and guard.query() == "held"
+    assert changes == (len(p.state.actions), len(p.state.calls))
 
 
 def test_restart_reacquires_both_locks_and_only_queries_original_operation(open_window):

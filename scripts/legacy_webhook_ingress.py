@@ -200,24 +200,43 @@ class Ingress:
         finally:
             connection.close()
 
-    def roster(self):
+    @contextmanager
+    def _confirmed_roster(self):
         """Independent inventory for a fresh observer challenge, never derived from archive names."""
-        with inventory.existing_lock(self.journal / ".lock"):
+        with inventory.existing_lock(self.journal / ".lock"), inventory.existing_lock(self.originals / ".lock"):
             state = self._load()
             gate._require(not state["reading"] and all(v == "acknowledged" for v in state["deliveries"].values()),
                           "legacy ingress has unconfirmed requests")
-            return self._witness_ids(state)
+            yield self._witness_ids(state)
+
+    def roster(self):
+        with self._confirmed_roster() as ids:
+            return ids
+
+    def verified_receipts(self, handover):
+        with self._confirmed_roster() as ids:
+            self._check_archive()
+            gate._require(Path(handover["archive"]) == self.archive and ids == custody._roster(handover),
+                          "capture and archive inventories differ")
+            result = custody.reconcile(self.archive, handover["spool"], self.operation, self.key, ids)
+            self._check_archive()
+            return ids, result["matched_sha256"]
+
+    def _verified_copies(self):
+        """Caller holds the journal and originals locks, in that order."""
+        copies, _ = custody._entries(self.originals)
+        for delivery, path in copies.items():
+            custody.verify_original(disk.read(path), self.operation, self.key, delivery)
+        return copies
 
     def _witness_ids(self, state):
         ids = sorted(state["deliveries"])
-        with inventory.existing_lock(self.originals / ".lock"):
-            gate._require(sorted(custody._entries(self.originals)[0]) == ids,
-                          "ingress witness inventory differs")
+        gate._require(sorted(self._verified_copies()) == ids, "ingress witness inventory differs")
         return ids
 
     def reconcile(self, spool):
         """Resolve an uncertain ACK only against the drained receiver's completed receipt."""
-        with inventory.existing_lock(self.journal / ".lock"):
+        with inventory.existing_lock(self.journal / ".lock"), inventory.existing_lock(self.originals / ".lock"):
             state = self._load()
             gate._require(not state["reading"], "legacy ingress has incomplete reads")
             ids = self._witness_ids(state)
