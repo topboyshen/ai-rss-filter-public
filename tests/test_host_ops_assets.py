@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -64,6 +65,36 @@ def _fake_crontab_env(tmp_path: Path, script: str) -> tuple[dict[str, str], Path
     fake_crontab.write_text(script, encoding="utf-8")
     fake_crontab.chmod(0o755)
     return env, fake_crontab
+
+
+def test_installed_checker_loads_reviewed_calendar_outside_checkout(tmp_path):
+    env, _ = _install_env(tmp_path)
+    installed = _run(INSTALL, "--apply", env=env)
+    assert installed.returncode == 0, installed.stderr
+    asset = Path(env["OPS_CONFIG_DIR"]) / "trading_calendar.json"
+    source = PROJECT_ROOT / "config" / "trading_calendar.json"
+    assert asset.read_bytes() == source.read_bytes()
+    assert asset.stat().st_mode & 0o777 == 0o600
+    probe = """
+import json, runpy
+checker = runpy.run_path("sbin/ai-filter-ops-check", run_name="isolated")
+print(json.dumps({k: sorted(v) for k, v in checker["_CHINA_HOLIDAYS_BY_YEAR"].items()}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-IB", "-c", probe], check=True, cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin", "AI_FILTER_TRADING_CALENDAR": str(asset)},
+        capture_output=True, text=True,
+    )
+    years = json.loads(source.read_bytes())["years"]
+    assert json.loads(result.stdout) == {year: sorted(days) for year, days in years.items()}
+    asset.write_text("{}")
+    drift = _run(VERIFY, env=env)
+    assert drift.returncode == 1
+    assert "DRIFT config:trading-calendar" in drift.stderr
+    asset.unlink()
+    asset.symlink_to(source)
+    assert _run(INSTALL, "--apply", env=env).returncode != 0
+    assert _run(VERIFY, env=env).returncode != 0
 
 
 def test_installed_ingress_check_runs_outside_checkout(tmp_path):

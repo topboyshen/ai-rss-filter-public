@@ -17,6 +17,12 @@
 | 事件回放观测实验 | `services/event_replay_observability.py` 提供只读快照，分别统计映射与相似关系的积压量、最早等待时间及账本覆盖情况。读取失败时标记不可用。历史实验的页面和告警未整体移入。 |
 | 已移除的工具 | 旧分类器样例、未注册的反馈路由、一次性 PostgreSQL 迁移脚本，以及 RSSHub 旧镜像复现、兼容 HTTP 和 Miniflux 身份迁移的离线诊断脚本（`repro_rsshub_36kr.py`、`check_rsshub_compat_http.py`、`check_miniflux_rsshub_identity.py`）均已从公开主线移除；诊断脚本最后版本为提交 `1740aeb0d8465c514bd3e1c8976ad39e508be8fb`。现行兼容性由 `deploy/rsshub-compat/`、`tests/test_rsshub_compat_build.py`、`tests/test_unification_yicai.py` 与 `tests/test_webhook_shared_section_links.py` 等验证。人工反馈逻辑见 `core/user_feedback.py`。 |
 
+## 宿主机与首次启动
+
+- 收盘检查遇到主机重启后消失的 systemd 完成时间时，先确认服务处于正常停止状态，再按原规则核对预期交易日、基准行情和采集收据。证据完整时给出警告。服务异常、收据过期、回放冒充自然采集或缺少基准行情时仍然报错。见 `tests/test_ops_monitor.py`。
+- 宿主机与应用共用[交易日历](trading-calendar.md)。安装前校验日历格式，安装后核对文件内容、属主和权限。`tests/test_host_ops_assets.py` 从检出目录外启动已安装的检查程序，并覆盖文件漂移和软链接替换。
+- 首次启动时，浏览器认证配置齐全且数据库已初始化，即使还没有入选文章，`/health` 和不带 API 密钥的 `/feed/rss?min_score=8&hours=48` 也应返回 200。后者应包含空 RSS 频道。见 `tests/test_integration.py`。
+
 ## 部署候选带入的检查
 
 - 冷启动时区分来源完整但为空、结果不完整和已有部分内容。区分明确零价与价格未知。用例见 `tests/test_cold_start_incomplete_and_unknown_cost.py`。

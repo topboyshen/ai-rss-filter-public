@@ -98,6 +98,20 @@ else
     fail "syntax:ops/ai_filter_ops_check.py"
 fi
 
+if python3 -IB - "$SOURCE_ROOT" <<'PYTHON'
+import runpy
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+load = runpy.run_path(str(root / "scripts" / "check_trading_calendar.py"))["load_calendar"]
+load(root / "config" / "trading_calendar.json")
+PYTHON
+then
+    ok "syntax:config/trading_calendar.json"
+else
+    fail "syntax:config/trading_calendar.json"
+fi
+
 restore_bundle_digest=$(python3 - \
     "$SOURCE_ROOT/ops/backup/restore_drill.py" \
     "$SOURCE_ROOT/db/event_core.py" <<'PY'
@@ -214,6 +228,13 @@ compare_asset "$SOURCE_ROOT/ops/ai_filter_ops_check.py" \
 compare_asset "$SOURCE_ROOT/services/web_ingress_policy.py" \
     "$LIBEXEC_DIR/web_ingress_policy.py" "libexec:web-ingress-policy"
 verify_mode_owner "$LIBEXEC_DIR/web_ingress_policy.py" 600 "mode:web-ingress-policy"
+calendar="${OPS_CONFIG_DIR:-/etc/ai-filter}/trading_calendar.json"
+if [[ -L "$calendar" ]]; then
+    fail "config:trading-calendar"
+else
+    compare_asset "$SOURCE_ROOT/config/trading_calendar.json" "$calendar" "config:trading-calendar"
+    verify_mode_owner "$calendar" 600 "mode:trading-calendar"
+fi
 compare_asset "$SOURCE_ROOT/ops/logrotate/ai-filter" \
     "$LOGROTATE_DIR/ai-filter" "logrotate:ai-filter"
 verify_mode_owner "$SYSTEMD_DIR/ai-filter-market-close.service" 644 "mode:systemd-service"
