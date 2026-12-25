@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +24,16 @@ spec.loader.exec_module(drain)
 
 
 class IndependentInventoryTests(unittest.TestCase):
+    def test_isolated_legacy_verifier_can_load_journal_url_validation(self):
+        verifier = ROOT / "ops/miniflux/held-access/verify_legacy.py"
+        with tempfile.TemporaryDirectory() as cwd:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(verifier), "--help"],
+                cwd=cwd, capture_output=True, text=True, timeout=15,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--container", result.stdout)
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="actual-drain-", dir=os.environ.get("AI_FILTER_CUTOVER_EVIDENCE_DIR")))
         self.spool, self.journal, self.db = (self.root / n for n in ("spool", "journal", "cache.db"))

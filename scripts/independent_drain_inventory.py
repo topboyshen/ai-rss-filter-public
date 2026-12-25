@@ -20,6 +20,7 @@ import re
 import resource
 import sqlite3
 import stat
+import sys
 import time
 import zlib
 
@@ -54,7 +55,13 @@ def _load(name, path):
 
 
 capacity = _load("independent_capacity", ROOT / "scripts/observe_handoff_capacity.py")
-continuations = _load("independent_continuations", ROOT / "services/natural_score_continuations.py")
+# The standalone verifier loads this file by path under python -I. Resolve
+# the journal's URL validators from the same checkout, never from the cwd.
+sys.path.insert(0, str(ROOT))
+try:
+    continuations = _load("independent_continuations", ROOT / "services/natural_score_continuations.py")
+finally:
+    sys.path.remove(str(ROOT))
 receipt_format = capacity.receipt
 
 
