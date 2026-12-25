@@ -16,6 +16,7 @@ from scripts import legacy_frozen_witness as witness
 from scripts import legacy_pid_watch as watch
 from scripts import legacy_window_supervisor as supervisor
 from scripts import production_legacy_takeover as legacy
+from scripts.legacy_producer_control import FREEZE_AND_WITHDRAW_SECONDS, PRODUCER_CHANGE_SECONDS
 from services import admission_fence as gate
 from services import receiver_drain_storage as disk
 
@@ -23,6 +24,7 @@ ENROLLMENT = Path("/run/ai-rss-legacy-enrollment2")
 RUNTIME = Path("/run/ai-rss-legacy-owner")
 REVIEW = Path("/etc/ai-rss-filter/legacy-freeze.json")
 SCOPE = "pre-route-freeze-and-withdraw-v1"
+THAW_AND_RESTORE_SECONDS = 380
 need = gate._require
 
 
@@ -66,7 +68,11 @@ def _threads(pid, *, stopped):
 
 
 def _budget(plan, producers, seconds):
-    until = min(row["next_us"] for row in producers.p["timers"].values()) / 1_000_000
+    _require_budget(plan, producers.p, seconds)
+
+
+def _require_budget(plan, producer_plan, seconds):
+    until = min(row["next_us"] for row in producer_plan["timers"].values()) / 1_000_000
     now = time.time()
     need(plan["not_before"] <= now and now + seconds < min(plan["expires_at"], until),
          "insufficient time for reviewed withdrawal")
@@ -171,7 +177,7 @@ class Owner:
 
     def _freeze(self, window, approval):
         need(self.state == "standby", "cannot repeat freeze")
-        _budget(window.cap.plan, window.producers, 490)
+        _budget(window.cap.plan, window.producers, FREEZE_AND_WITHDRAW_SECONDS)
         self._authorized(window, approval)
         window._healthy()
         need(window._db("query") == window._db("inspect", route=True) == "open", "original database not open")
@@ -239,7 +245,7 @@ class Owner:
         _unchanged(window, names, approval)
         need(disk.confirm(window.root / "freeze.complete") == self.freeze_record
              and disk.confirm(window.root / "freeze.intent") == self.intent, "withdrawal evidence changed")
-        _budget(window.cap.plan, window.producers, 380)
+        _budget(window.cap.plan, window.producers, THAW_AND_RESTORE_SECONDS)
         self._held()
         self._before_signal(window, approval, stopped=True)
         if self.unsent_thaw is None:
@@ -346,12 +352,15 @@ def finish_original(window):
         need(report == dict(request, owner=peer, switch_authorized=False, enrollment=approval["enrollment"],
                             approval=gate._hash(approval), **expected), "owner did not confirm withdrawal")
 
+    def record_finish():
+        _budget(window.cap.plan, window.producers, PRODUCER_CHANGE_SECONDS)
+        window._intent("finish")
+        names.add("finish.intent")
+
     restored()
     window.producers.withdrawal_preflight()
-    _budget(window.cap.plan, window.producers, 310)
-    window._intent("finish")
-    names.add("finish.intent")
-    need(window.producers.withdraw(restored) == "withdrawn", "producer restoration unconfirmed")
+    need(window.producers.withdraw(restored, before_withdraw=record_finish) == "withdrawn",
+         "producer restoration unconfirmed")
     restored()
     disk.once(root / "finish.complete", {"plan_sha256": window.digest})
     return {"producers": "withdrawn", "manual": "unattempted", "feeds": "open", "route": "open",

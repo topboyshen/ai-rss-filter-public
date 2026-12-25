@@ -12,8 +12,9 @@ from scripts import legacy_source_observer as source
 from scripts import legacy_window_supervisor as window
 from services import admission_fence as gate
 from services import receiver_drain_storage as disk
+from services import webhook_receipts as receipts
 from tests.test_legacy_sender_idle import APP, _inventory
-from tests.test_legacy_webhook_ingress import ID, KEY, OP, accept, configured, spool_at
+from tests.test_legacy_webhook_ingress import BODY, ID, KEY, OP, accept, configured, spool_at
 
 
 @pytest.fixture
@@ -101,6 +102,46 @@ def test_connection_and_read_intent_checked_independently(case, monkeypatch):
     monkeypatch.setattr(source.manual, "_sockets", lambda _: next(views))
     with pytest.raises(gate.AdmissionError, match="sockets changed"):
         case.sample()
+
+
+@pytest.mark.parametrize("fault", ["none", "epoch", "owner", "receipt", "new_body", "refusal", "changed_receipt"])
+def test_frozen_first_hop_proof_never_clears_old_ingress(case, monkeypatch, fault):
+    spec = case.plan["handover"]
+    store = receipts.ReceiptStore(spec["spool"])
+    if fault != "new_body":
+        accept(case.ingress)
+        store.accept(BODY, {"entries": []}, strategy="synthetic", revision="fixture", accepted_at=10.0)
+        if fault != "receipt":
+            store.update_status(ID, status="completed", completion={"filtered": True})
+    last = dict(case.frozen, scheduling_epoch_sha256=gate._hash(4)) if fault == "epoch" else case.frozen
+    epochs = iter([case.frozen, last])
+    calls = []
+
+    def authorize(plan, phase, frozen, process):
+        assert plan == case.plan and phase == "prepare" and frozen == case.frozen
+        calls.append(phase)
+        gate._require(fault != "owner" or len(calls) == 1, "owner changed")
+
+    def challenge(argv, *, input_bytes, **kwargs):
+        if fault == "new_body":
+            accept(case.ingress)
+        if fault == "changed_receipt":
+            path = Path(spec["spool"]) / "receipts" / (ID + ".json")
+            path.write_bytes(receipts._encode_record(dict(disk.read(path), completion={"filtered": False})))
+        report = source.sample(case.plan, gate._parsed(input_bytes), case.ingress, 2)
+        return gate._encoded(dict(report, idle=fault != "refusal"))
+
+    monkeypatch.setattr(source.witness, "kernel_observation", lambda *_: next(epochs))
+    monkeypatch.setattr(source.custody, "authorize_census", authorize)
+    monkeypatch.setattr(source.legacy.bounded, "_capture", challenge)
+    if fault == "none":
+        result = source.observe_receipts(case.plan, case.ingress)
+        assert result["completed"] == 1 and result["ids_sha256"] == gate._hash([ID])
+        assert result["switch_authorized"] is result["old_ingress_verified"] is False
+        assert calls == ["prepare", "prepare"]
+    else:
+        with pytest.raises(gate.AdmissionError, match="receipts or scheduling" if fault == "changed_receipt" else None):
+            source.observe_receipts(case.plan, case.ingress)
 
 
 def test_child_uses_sealed_inputs_and_checks_actual_listener_twice(case, monkeypatch):

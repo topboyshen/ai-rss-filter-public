@@ -22,6 +22,9 @@ from services.production_release_lock import RetainedReleaseLock
 
 need = gate._require
 NO_RESTART = {"Name": "no", "MaximumRetryCount": 0}
+# Pausing and restoring change the same cron table, timers and restart policies.
+PRODUCER_CHANGE_SECONDS = 310
+FREEZE_AND_WITHDRAW_SECONDS = 490  # Includes restoration of the producers.
 PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "Job",
               "Transient", "NeedDaemonReload", "FragmentPath", "DropInPaths")
 
@@ -280,14 +283,18 @@ class ProducerControl:
         need(not any("term." in path.name or path.name.startswith("stopped.") or path.name.endswith(".pending")
                      for path in gate._bounded_paths(self.cap.root, 256)), "legacy termination or incomplete takeover")
 
-    def _apply(self, name, read, expected, desired, write, guard):
+    def _apply(self, name, read, expected, desired, write, guard, *, before_intent=None):
         guard()
         need(read() == expected, "producer precondition changed")
         if expected == desired:
             return
-        self._mark(name)
+        if before_intent is None:
+            self._mark(name)
         guard()
         need(read() == expected, "producer changed before mutation")
+        if before_intent is not None:
+            before_intent()
+            self._mark(name)
         write()
         guard()
         need(read() == desired, "producer mutation result unknown")
@@ -306,7 +313,7 @@ class ProducerControl:
         self._apply(f"{phase}.{field}.{name}", lambda: self._timer(name)[field], current, desired,
                     lambda: self.cap.transport._run([self.p["systemctl"]["path"], action, name]), guard)
 
-    def _cron(self, name, expected, record, raw, guard, *, reload_guard=None):
+    def _cron(self, name, expected, record, raw, guard, *, before_install=None, reload_guard=None):
         cron = self.cap.plan["cron"]
         binary = cron["binary"]["path"]
         generation = boundary = None
@@ -314,10 +321,14 @@ class ProducerControl:
         def read():
             return self.cap.transport.cron_read(binary)
 
-        def install():
-            nonlocal generation, boundary
+        def verify_install():
             need(legacy._bound(record) == raw and self.cap.transport.cron_generation(expected) == old_generation,
                  "cron generation changed before install")
+            if before_install is not None:
+                before_install()
+
+        def install():
+            nonlocal generation, boundary
             self.cap.transport.cron_install(binary, Path(record["path"]))
             # Pin before a potentially slow ingress check can miss the reload.
             generation = self.cap.transport.cron_generation(raw)
@@ -333,7 +344,8 @@ class ProducerControl:
             need(read() == raw and self.cap.transport.cron_generation(raw) == generation, "cron changed during reload")
 
         old_generation = self.cap.transport.cron_generation(expected)
-        self._apply(name, read, expected, raw, install, check)
+        # A failed preflight must not look like a possibly delivered cron install.
+        self._apply(name, read, expected, raw, install, check, before_intent=verify_install)
         until = boundary[1] / 1_000_000 + legacy.CRON_RELOAD_SECONDS
         while time.monotonic() < until:
             check()
@@ -358,20 +370,41 @@ class ProducerControl:
         need(self.cap.transport.cron_generation(raw) == record["generation"] and record["reload"],
              "confirmed cron generation changed")
 
+    def _require_time(self, seconds, action):
+        self._check(active=True)
+        self._before_term()
+        end_us = min(self.cap.plan["expires_at"] * 1_000_000,
+                     min(row["next_us"] for row in self.p["timers"].values()))
+        now_us = time.time_ns() // 1000
+        need(self.cap.plan["not_before"] * 1_000_000 <= now_us
+             and now_us + seconds * 1_000_000 < end_us, f"insufficient time to {action}")
+
+    def require_pause_time(self):
+        """Reserve both phases before the first change, never during reload or undo."""
+        self._require_time(PRODUCER_CHANGE_SECONDS + FREEZE_AND_WITHDRAW_SECONDS, "pause, freeze and withdraw")
+
+    def require_restore_time(self):
+        self._require_time(PRODUCER_CHANGE_SECONDS, "restore producers")
+
+    def _original_settings(self, snapshot):
+        return (snapshot["cron"] == "original" and snapshot["policies"] == self.p["restart_policies"]
+                and all(timer == {"enabled": True, "active": True} for timer in snapshot["timers"].values()))
+
     def hold(self):
         def guard():
             self._check(active=True)
             self._before_term()
-        guard()
+        self.require_pause_time()
         need(not any(self.root.iterdir()) and not any(self.cap.root.iterdir()), "producer hold already attempted")
         snapshot = self._snapshot(running=True)
-        need(snapshot["cron"] == "original" and snapshot["policies"] == self.p["restart_policies"]
-             and all(timer == {"enabled": True, "active": True} for timer in snapshot["timers"].values()),
-             "legacy producers differ from original plan")
-        self._mark("hold", cron_generation=self.cap.transport.cron_generation(self.original))
+        need(self._original_settings(snapshot), "legacy producers differ from original plan")
+        generation = self.cap.transport.cron_generation(self.original)
+        self.require_pause_time()
+        self._mark("hold", cron_generation=generation)
         cold = self.root / "cron.cold"
         legacy._raw_once(cold, self.cap.after)
-        self._cron("hold.cron", self.original, legacy._record(cold)[0], self.cap.after, guard)
+        self._cron("hold.cron", self.original, legacy._record(cold)[0], self.cap.after, guard,
+                   before_install=self.require_pause_time)
         for name in self.p["timers"]:
             for field in ("enabled", "active"):
                 self._change_timer("hold", name, field, True, False, guard)
@@ -404,9 +437,7 @@ class ProducerControl:
         return "partial"
 
     def _restored(self, snapshot):
-        need(snapshot["cron"] == "original" and snapshot["policies"] == self.p["restart_policies"]
-             and all(value == {"active": True, "enabled": True} for value in snapshot["timers"].values()),
-             "restored producer settings differ")
+        need(self._original_settings(snapshot), "restored producer settings differ")
         if self._has("withdraw.cron"):
             self._confirmed("withdraw.cron", self.original)
         else:
@@ -417,8 +448,6 @@ class ProducerControl:
         self._check(active=True)
         self._before_term()
         need(self._has("hold") and not self._has("withdraw"), "withdrawal already attempted or unknown")
-        need(time.time() + legacy.CRON_RELOAD_SECONDS + 5 < self.cap.plan["expires_at"],
-             "insufficient reviewed time to confirm restored cron")
         current = self._snapshot(running=True)
         if current["cron"] == "original":
             need(not self._has("hold.cron"), "outcome of cron install unknown")
@@ -437,9 +466,11 @@ class ProducerControl:
         for name, timer in current["timers"].items():
             for field, value in timer.items():
                 need(value != self._has(f"hold.{field}.{name}"), "unowned or unresolved timer change")
+        if not self._original_settings(current):
+            self.require_restore_time()
         return current
 
-    def withdraw(self, check_ingress):
+    def withdraw(self, check_ingress, *, before_withdraw=None):
         """Caller proves original ingress restoration before every producer write."""
         def guard(*, reloading=False):
             self._check(active=True)
@@ -449,6 +480,8 @@ class ProducerControl:
             self._check(active=True)
         guard()
         current = self.withdrawal_preflight()
+        if before_withdraw is not None:
+            before_withdraw()
         self._mark("withdraw")
         for role, original in self.p["restart_policies"].items():
             self._change_policy("withdraw", role, current["policies"][role], original, guard)

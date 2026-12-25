@@ -6,7 +6,8 @@ After=rss-legacy-capture@%i.socket
 [Service]
 Type=simple
 EnvironmentFile=/etc/ai-rss-filter/legacy-capture.env
-ExecStart=/opt/ai-rss-filter/venv/bin/python3.11 -I -B /opt/ai-rss-filter/source/scripts/legacy_webhook_ingress.py --journal ${JOURNAL} --archive ${ARCHIVE} --operation-id ${OPERATION_ID} --key-file ${KEY_FILE} --receiver-port ${RECEIVER_PORT} serve --listen-port %i --systemd-socket
+ReadOnlyPaths=/opt/ai-rss-filter /opt/ai-rss-legacy-runtime
+ExecStart=/opt/ai-rss-legacy-runtime/bin/python3.11 -I -B /opt/ai-rss-filter/source/scripts/legacy_webhook_ingress.py --journal ${JOURNAL} --archive ${ARCHIVE} --operation-id ${OPERATION_ID} --key-file ${KEY_FILE} --receiver-port ${RECEIVER_PORT} serve --listen-port %i --systemd-socket
 UMask=0077
 Restart=on-failure
 RestartSec=1
