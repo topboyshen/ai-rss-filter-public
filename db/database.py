@@ -3145,26 +3145,16 @@ def _direct_equity_mentions(
         is_direct_security_mention,
         is_direct_security_ticker_mention,
     )
-    from db.title_mentions import _code_owner_names, _ticker_evidence
+    from db.title_mentions import _candidate_positions, _code_owner_names, _issuer_text, _ticker_evidence
 
     compact = re.sub(r"\s+", "", str(text or "")).casefold()
     if not compact:
         return []
-    ticker_tokens = set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", compact))
     index = _equity_mention_index(conn)
-    rows, name_positions, ticker_positions, name_lengths = index
-    candidate_positions: set[int] = set()
-    for ticker in ticker_tokens:
-        candidate_positions.update(ticker_positions.get(ticker, ()))
-    compact_length = len(compact)
-    for start in range(compact_length):
-        for name_length in name_lengths:
-            end = start + name_length
-            if end > compact_length:
-                break
-            candidate_positions.update(
-                name_positions.get(compact[start:end], ())
-            )
+    compact = _issuer_text(compact, index)
+    rows = index[0]
+    ticker_tokens = set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", compact))
+    candidate_positions = _candidate_positions(compact, index)
 
     matches: list[dict[str, Any]] = []
     for position in sorted(candidate_positions):
@@ -3175,10 +3165,10 @@ def _direct_equity_mentions(
             continue
         named_entity = (
             normalized_name in compact
-            and is_direct_security_mention(text, name, allow_qualified_ticker=True)
+            and is_direct_security_mention(compact, name, allow_qualified_ticker=True, ticker=ticker)
         )
         ticker_entity = ticker in ticker_tokens and is_direct_security_ticker_mention(
-            text, name, ticker, exchange=exchange
+            compact, name, ticker, exchange=exchange
         )
         if not named_entity and not ticker_entity:
             continue
@@ -3307,6 +3297,9 @@ def _resolved_real_event_mapping_candidates(
     source_text: Optional[str] = None,
 ) -> List[Tuple[Dict[str, Any], sqlite3.Row]]:
     """Resolve and rank candidates exactly as the persistent mapping writer."""
+    from core.asset_mapping import (
+        conflicting_issuer_phrase, is_direct_security_mention, is_direct_security_ticker_mention,
+    )
     from db.title_mentions import _ticker_evidence
 
     proposed: list[dict[str, Any]] = list(candidates or [])
@@ -3332,6 +3325,18 @@ def _resolved_real_event_mapping_candidates(
             compact = re.sub(r"\s+", "", str(source or "")).casefold()
             identity = (*tuple(row), re.sub(r"\s+", "", str(row[1])).casefold())
             if _ticker_evidence(compact, identity, False)[1]:
+                continue
+            # A theme or a caller-proposed "direct" candidate cannot restore a
+            # rejected substring. Keep independently supported occurrences.
+            if (
+                conflicting_issuer_phrase(compact, identity[-1])
+                and not is_direct_security_mention(
+                    compact, identity[-1], allow_qualified_ticker=True, ticker=str(row[2])
+                )
+                and not is_direct_security_ticker_mention(
+                    compact, identity[-1], str(row[2]), exchange=str(row[3])
+                )
+            ):
                 continue
         security_id = str(row[0])
         rank = relation_rank[relation]
