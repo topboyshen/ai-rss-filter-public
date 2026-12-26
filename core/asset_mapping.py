@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from core.issuer_names import DIRECTORY_DIGEST, LONGEST, legal_spans, nested_span, offshore_quote_only
+
 
 @dataclass(frozen=True)
 class SecurityExposure:
@@ -250,7 +252,11 @@ def get_mapping_version() -> str:
     if _MAPPING_VERSION is not None:
         return _MAPPING_VERSION
     try:
-        payload = Path(__file__).read_bytes()
+        payload = (
+            Path(__file__).read_bytes()
+            + Path(__file__).with_name("issuer_names.py").read_bytes()
+            + DIRECTORY_DIGEST
+        )
     except OSError:
         # Source files are present in production images, but keep a deterministic
         # fallback for bytecode-only packaging and tests.
@@ -294,7 +300,8 @@ def _has_usd_fx_context(text: str) -> bool:
     ))
 
 
-_LEXICALLY_AMBIGUOUS_SECURITY_NAMES = frozenset(
+_COMMON_MARKET_NAMES = frozenset({"太阳能", "新产业", "太平洋", "大西洋"})
+_LEXICALLY_AMBIGUOUS_SECURITY_NAMES = _COMMON_MARKET_NAMES | frozenset(
     {"动力源", "驱动力", "机器人", "农产品", "数字人"}
 )
 _INDUSTRY_NOUN_SECURITY_NAMES = frozenset({"机器人", "农产品", "数字人"})
@@ -310,6 +317,81 @@ _PREFIX_OVERLAP_SECURITY_RIGHT_CONTEXT = {
 # An immediately adjoining organization suffix extends the issuer short name
 # into another entity. This is local grammar, not a headline-wide exclusion.
 _ADJACENT_ORGANIZATION_SUFFIX_RE = re.compile(r"(?:行业|产业|工业|业)?(?:协会|联合会|商会)")
+
+# These are different actors, not generic suffix bans. E.g. 江淮汽车集团股份
+# 有限公司 and 中国船舶工业股份有限公司 still refer to the listed issuers.
+_OTHER_ENTITY_RE = re.compile(
+    r"九州通投(?:[（(]珠海横琴[）)](?:企业管理(?:有限公司)?)?"
+    r"|(?=$|[（(【\[，,。；;、：:）)”’》】\]!?！？\"']|拟|计划|增持|减持|持有|持股|成为|参与"
+    r"|出资|公告|与|及|和|于|的|为|系|首次|后续|已|将|受让|作为|完成|承诺|公司|一致行动人|再度|通过|被"
+    r"|日前|近日|昨日|今日|本次|首笔|实控人|累计|名下|方面|现身|旗下|签署|等一致行动人))"
+    r"|中国移动(?:链长基金|通信集团|集团|研究院)"
+    r"|中国船舶(?:工业贸易有限公司|(?:工业|重工)?集团)"
+    r"|中国(?:铝业|石油|石化|电信|能建|化学工程)集团"
+    r"|中国稀土集团(?!资源科技)|中国黄金集团(?!黄金珠宝)"
+    r"|中国人寿(?:保险[（(]集团[）)]公司|养老保险股份有限公司|资产管理有限公司)"
+    r"|(?:中国)?长安汽车集团|四川长虹集团|中国核电工程有限公司"
+    r"|中国石化炼油销售有限公司|招商证券国际有限公司"
+    r"|深圳市怡海能达有限公司|东莞市长益光电股份有限公司"
+    r"|中国航天科技集团|中国移动云公司|国新产业资本|三新产业发展基金"
+    r"|新世界发展(?=$|[：:，,、。()（）]|有限公司|集团|股价|供股|全年|上海|在香港|据悉|推动|拟|预计)"
+    r"|新世界折价[^，,。；;]{0,8}供股|黑芝麻智能(?!化)|地平线机器人"
+    r"|创新医疗器械|鄂尔多斯市(?!值|场|盈|净|销)|刷新世界纪录"
+    r"|(?:从)?华尔街到陆家嘴|小陆家嘴|陆家嘴(?:金融沙龙|金融城|论坛|街道)|金融街论坛"
+    r"|(?:运抵|抵达|装载于|靠泊|驶入|途经|运往)(?:山东)?(?:青岛港|天津港|日照港|宁波港)"
+    r"|太平洋(?:投资管理公司|岛国|地区|银行|海域|航空)|大西洋(?:航线|月刊|观察|航空|锂业)"
+    r"|(?:第一|阿特斯|屋顶|家用|太空|钙钛矿)太阳能|太阳能(?:电池|光伏|装机|补贴)"
+    r"|风电(?:和|及|、|与)太阳能发电|战新产业"
+    r"|人形机器人|机器人(?:概念|板块|业务|产品|腱绳|相关产品|行业|用铁芯|视觉方案|、物理ai概念)"
+)
+# This longer form also occurs with unlisted holding vehicles whose names
+# are absent from the security master. A bare 投资/投标/投建 remains a verb.
+_INVESTMENT_VEHICLE_RE = re.compile(
+    r"(?:链长|产业投资|股权投资)基金|投[（(][\u4e00-\u9fff]{2,12}[）)]"
+    r"(?:企业管理|资产管理|投资管理|股权投资|基金管理)"
+    r"(?:有限(?:责任)?公司|合伙企业(?:[（(]有限合伙[）)])?)"
+)
+
+
+def _covered_by_other_entity(
+    compact: str, name: str, start: int, end: int, ticker: str = "",
+) -> tuple[int, int] | None:
+    # Do not truncate at the name: a following verb may disprove a boundary.
+    left, right = max(0, start - LONGEST), end + LONGEST
+    for hit in legal_spans(compact, start, right):
+        if hit.start <= start and end <= hit.end:
+            # A literal old name can survive a rename or an XD/ST prefix
+            # when its master code is unchanged. This cannot invent an alias.
+            same = hit.ticker == ticker if ticker else hit.name == name
+            return None if same else (hit.start, hit.end)
+    nested = nested_span(compact, name, start)
+    if nested:
+        return nested
+    for match in _OTHER_ENTITY_RE.finditer(compact, left, right):
+        if match.start() > start:
+            break
+        if match.end() >= end and match.group() != name:
+            return match.span()
+    return None
+
+
+def conflicting_issuer_phrase(text: str, security_name: str) -> str:
+    """Give the local counter-evidence. Callers check independent mentions first."""
+    compact = re.sub(r"\s+", "", str(text or "")).casefold()
+    name = re.sub(r"\s+", "", str(security_name or "")).casefold()
+    if not name:
+        return ""
+    for occurrence in re.finditer(re.escape(name), compact):
+        start, end = occurrence.span()
+        covered = _covered_by_other_entity(compact, name, start, end)
+        if covered:
+            return compact[covered[0]:covered[1]]
+        vehicle = _INVESTMENT_VEHICLE_RE.match(compact, end)
+        if vehicle:
+            return compact[start:vehicle.end()]
+    return ""
+
+
 # Here 学 belongs to both 化学 and 学会. Do not generalize the single 会 suffix:
 # 中国化学会同… / 中国化学会计… still denote the issuer, not this organization.
 _CHEMICAL_SOCIETY_NAME_RE = re.compile(r"中国化学会(?!同|计)")
@@ -380,6 +462,7 @@ _INDUSTRY_NOUN_ENTITY_RIGHT_CONTEXT = (
     "公告",
     "披露",
     "发布公告",
+    "发布业绩公告",
     "拟",
     "回购",
     "分红",
@@ -438,6 +521,8 @@ _BROKER_CODE_QUALIFIER_RE = re.compile(
 )
 _BROKER_OWN_EVENT_PREFIXES = (
     "本公司",
+    "证监会复函同意公司",
+    "发布业绩公告",
     "公司",
     "公告",
     "披露",
@@ -480,6 +565,8 @@ _BROKER_PROFESSIONAL_ROLE_MARKERS = (
     "受托管理",
     "持续督导",
     "承销保荐",
+    "自查报告之专项核",
+    "发行过程和认购",
 )
 _BROKER_RESEARCH_CONTENT_MARKERS = (
     "投资策略",
@@ -857,6 +944,43 @@ def _is_broker_research_attribution(
     return False
 
 
+_PRICE_ACTION_RE = re.compile(
+    r"(?:涨跌停|涨停|跌停|涨超|跌超|冲高|拉升|涨幅|跌幅|跟涨|跟跌|封板|"
+    r"领涨|领跌|连板|走高|大涨|大跌|净买入|净卖出|龙虎榜|涨[0-9]|跌[0-9])"
+)
+
+
+def _common_stock_context(text: str, name: str, start: int, end: int) -> bool:
+    """Generic sectors and oceans need an issuer predicate or local market evidence."""
+    left, right = text[max(0, start - 12):start], text[end:end + 32]
+    if name == "太阳能" and left.endswith("中节能"):
+        return True
+    if name == "太平洋" and right.startswith("证券"):
+        return True
+    if left.endswith(("股票", "个股", "上市公司", "净买入", "净卖出")):
+        return True
+    if right.startswith(("公告", "披露", "股价", "控股股东", "实控人", "股东", "发布业绩")):
+        return True
+    if re.match(r"^拟(?:以[^，。]{0,10})?(?:回购|投资|分红|收购|发行|现金收购|增资|出售)", right):
+        return True
+    if right.startswith("关于") and "公告" in text[end:end + 100]:
+        return True
+    if right.startswith(("：", ":")):
+        if right[1:].startswith(_AMBIGUOUS_ENTITY_RIGHT_CONTEXT + (
+            "关于", "临时", "本公司", "全资", "子公司", "第", "202",
+        )):
+            return True
+        if "产能利用率" in right or "控股子公司" in right:
+            return True
+    if _PRICE_ACTION_RE.match(right):
+        return True
+    # Lists of gainers can put the movement before or after the target.
+    if left.endswith("、") or right.startswith(("、", "等")):
+        nearby = text[max(0, start - 56):end + 56]
+        return bool(_PRICE_ACTION_RE.search(nearby))
+    return False
+
+
 def _ambiguous_name_has_entity_context(
     compact_text: str,
     *,
@@ -867,8 +991,6 @@ def _ambiguous_name_has_entity_context(
 ) -> bool:
     left = compact_text[max(0, start - 8) : start]
     right = compact_text[end : end + 24]
-    if left.endswith(_AMBIGUOUS_ENTITY_LEFT_CONTEXT):
-        return True
     # Parenthesized six-digit codes are an explicit security-style spelling.
     # The database layer still validates the code against the same master row.
     if re.match(r"^[（(][0-9]{6}[）)]", right):
@@ -877,14 +999,18 @@ def _ambiguous_name_has_entity_context(
         r"^[（(](?:sh|sz|bj)?[0-9]{6}(?:\.(?:sh|sz|bj))?[）)]", right,
     ):
         return True
+    if name in _COMMON_MARKET_NAMES:
+        return _common_stock_context(compact_text, name, start, end)
+    if left.endswith("公司") and name in _INDUSTRY_NOUN_SECURITY_NAMES:
+        if not left.endswith("上市公司") and not right.startswith(("：", ":")):
+            return False
+    if left.endswith(_AMBIGUOUS_ENTITY_LEFT_CONTEXT):
+        return True
     if left.endswith(_AMBIGUOUS_COMMON_LEFT_CONTEXT):
         return False
     semantic_right = right.lstrip("：:，,；;。.!！？?【[（(")
     if name in _INDUSTRY_NOUN_SECURITY_NAMES:
-        separated = semantic_right != right
-        if separated and semantic_right.startswith(
-            ("公司",) + _INDUSTRY_NOUN_ENTITY_RIGHT_CONTEXT
-        ):
+        if right.startswith(("：", ":")) and semantic_right.startswith("公司"):
             return True
         return semantic_right.startswith(_INDUSTRY_NOUN_ENTITY_RIGHT_CONTEXT)
     if semantic_right.startswith(_AMBIGUOUS_ENTITY_RIGHT_CONTEXT):
@@ -893,10 +1019,14 @@ def _ambiguous_name_has_entity_context(
 
 
 def _security_name_organization_end(
-    compact_text: str, name: str, start: int, end: int,
+    compact_text: str, name: str, start: int, end: int, ticker: str,
 ) -> int:
     """End of an explicit organization covering this exact issuer-name span."""
-    suffix = _ADJACENT_ORGANIZATION_SUFFIX_RE.match(compact_text, end)
+    covered = _covered_by_other_entity(compact_text, name, start, end, ticker)
+    if covered:
+        return covered[1]
+    suffix = (_ADJACENT_ORGANIZATION_SUFFIX_RE.match(compact_text, end)
+              or _INVESTMENT_VEHICLE_RE.match(compact_text, end))
     if suffix:
         return suffix.end()
     society = _CHEMICAL_SOCIETY_NAME_RE.match(compact_text, start) if name == "中国化学" else None
@@ -904,19 +1034,19 @@ def _security_name_organization_end(
 
 
 def _security_name_has_prefix_overlap(
-    compact_text: str, name: str, start: int, end: int,
+    compact_text: str, name: str, start: int, end: int, ticker: str,
 ) -> bool:
     left_context = _PREFIX_OVERLAP_SECURITY_LEFT_CONTEXT.get(name, ())
     right_context = _PREFIX_OVERLAP_SECURITY_RIGHT_CONTEXT.get(name, ())
     return bool(
         (left_context and compact_text[:start].endswith(left_context))
         or (right_context and compact_text[end:].startswith(right_context))
-        or _security_name_organization_end(compact_text, name, start, end)
+        or _security_name_organization_end(compact_text, name, start, end, ticker)
     )
 
 
 def is_direct_security_mention(
-    text: str, security_name: str, *, allow_qualified_ticker: bool = False,
+    text: str, security_name: str, *, allow_qualified_ticker: bool = False, ticker: str = "",
 ) -> bool:
     """Return whether a name occurrence denotes the listed-company entity.
 
@@ -930,12 +1060,19 @@ def is_direct_security_mention(
     normalized_name = re.sub(r"\s+", "", str(security_name or "")).casefold()
     if not compact_text or not normalized_name:
         return False
+    if offshore_quote_only(compact_text, normalized_name, ticker):
+        return False
     for occurrence in re.finditer(re.escape(normalized_name), compact_text):
         start, end = occurrence.span()
-        if _security_name_has_prefix_overlap(compact_text, normalized_name, start, end):
+        if _security_name_has_prefix_overlap(compact_text, normalized_name, start, end, ticker):
             continue
         if (
             normalized_name in _LEXICALLY_AMBIGUOUS_SECURITY_NAMES
+            and not any(
+                hit.start <= start and end <= hit.end and hit.name == normalized_name
+                and (not ticker or hit.ticker == ticker)
+                for hit in legal_spans(compact_text, start, end + LONGEST)
+            )
             and not _ambiguous_name_has_entity_context(
                 compact_text,
                 name=normalized_name,
@@ -967,9 +1104,23 @@ def _ticker_qualifies_organization(compact: str, span: tuple) -> bool:
     """An organization's attached number/market label is not an issuer ID."""
     # Inspect the organization beside this code, not the candidate issuer's
     # name: a code belonging to a different master row cannot rescue it either.
-    for pattern in (_ADJACENT_ORGANIZATION_SUFFIX_RE, _CHEMICAL_SOCIETY_NAME_RE):
-        for organization in pattern.finditer(compact, 0, span[0]):
-            if _ORGANIZATION_CODE_PREFIX_RE.fullmatch(compact[organization.end():span[0]]):
+    for hit in legal_spans(compact, 0, span[0]):
+        if (
+            hit.ticker != compact[span[0]:span[1]]
+            and _ORGANIZATION_CODE_PREFIX_RE.fullmatch(compact[hit.end:span[0]])
+        ):
+            return True
+    for pattern in (
+        _ADJACENT_ORGANIZATION_SUFFIX_RE, _CHEMICAL_SOCIETY_NAME_RE,
+        _OTHER_ENTITY_RE, _INVESTMENT_VEHICLE_RE,
+    ):
+        for organization in pattern.finditer(compact):
+            if organization.end() > span[0]:
+                break
+            between = compact[organization.end():span[0]]
+            if pattern is _OTHER_ENTITY_RE:
+                between = re.sub(r"^有限(?:责任)?公司", "", between)
+            if _ORGANIZATION_CODE_PREFIX_RE.fullmatch(between):
                 return True
     return False
 
@@ -983,14 +1134,24 @@ def _ticker_span_has_identity_anchor(
     """
     if _ticker_qualifies_organization(compact, span):
         return False
-    left_start = max(0, span[0] - 16)
+    left_start = max(0, span[0] - 32)
     left = compact[left_start:span[0]]
     right = compact[span[1]:span[1] + 8]
     name_start = compact.rfind(name, left_start, span[0]) if name else -1
+    if name_start >= 0:
+        nested = nested_span(compact, name, name_start)
+        if nested and nested[1] <= span[0]:
+            gap = compact[nested[1]:span[0]]
+            if compact[nested[0]:nested[1]].endswith("集团"):
+                gap = re.sub(r"^(?:财务|矿业)?(?:股份)?有限(?:责任)?公司", "", gap)
+            if _ORGANIZATION_CODE_PREFIX_RE.fullmatch(gap):
+                return False
     # Validate the nearest occurrence, not another real issuer elsewhere in
     # the title rescuing a country/product phrase next to this number.
     if name_start >= 0 and (
-        not _security_name_has_prefix_overlap(compact, name, name_start, name_start + len(name))
+        not _security_name_has_prefix_overlap(
+            compact, name, name_start, name_start + len(name), compact[span[0]:span[1]]
+        )
         and (name not in _LEXICALLY_AMBIGUOUS_SECURITY_NAMES
              or is_direct_security_mention(compact, name))
     ):

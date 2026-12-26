@@ -30,6 +30,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from core.asset_mapping import is_direct_security_mention
+from core.issuer_names import canonical_issuer_text
 # Read-only publisher helpers shared with the digest; nothing here writes.
 from core.briefing_sources import _SOURCE_PROVIDERS
 from db.database import get_read_only_connection
@@ -1114,7 +1115,11 @@ class _AssociationTexts(list[str]):
         value = self.prepared[index]
         if value is None:
             text = self[index]
-            value = (text, _compact(text))
+            compact = _compact(text)
+            canonical = canonical_issuer_text(
+                compact, lambda name, _ticker: name in self.target_values,
+            )
+            value = (text if canonical == compact else canonical, canonical)
             self.prepared[index] = value
         return value
 

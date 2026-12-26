@@ -61,6 +61,22 @@ def _valid_a_share_row(row: tuple) -> bool:
     return expected is not None and exchange == expected
 
 
+def _issuer_text(compact: str, index: tuple) -> str:
+    """Use exact full-name aliases only for a unique validated master identity."""
+    from core.issuer_names import canonical_issuer_text
+
+    rows, names, tickers, _lengths = index
+
+    def accepts(name, ticker):
+        positions = names.get(name, ())
+        return (
+            len(positions) == 1 and positions == tickers.get(ticker)
+            and _valid_a_share_row(rows[positions[0]])
+        )
+
+    return canonical_issuer_text(compact, accepts)
+
+
 def _candidate_positions(compact: str, index: tuple) -> set[int]:
     _rows, names, tickers, lengths = index
     positions = set()
@@ -91,6 +107,8 @@ def _code_markets(compact: str, start: int, end: int) -> list[str]:
 
 
 def _name_identity_conflict(compact: str, row: tuple) -> bool:
+    from core.issuer_names import offshore_quote_only
+
     _security_id, _name, ticker, exchange, name = row
     market_words = {
         "沪股": "SSE", "深股": "SZSE", "京股": "BSE", "港股": "HKEX",
@@ -108,6 +126,8 @@ def _name_identity_conflict(compact: str, row: tuple) -> bool:
         suffix = re.match(rf"^(?:({market_word})|[（(]({market_word})[）)])", tail)
         if suffix and market_words[suffix.group(1) or suffix.group(2)] != exchange:
             return True
+        if exchange != "US" and re.match(r"^(?:adr(?![a-z])|[（(]adr[）)])", tail):
+            return True
         if exchange != "HKEX" and _NAME_HK_CODE_RE.match(tail):
             return True
         code = _NAME_CODE_RE.match(tail)
@@ -116,15 +136,19 @@ def _name_identity_conflict(compact: str, row: tuple) -> bool:
         market = re.match(rf"^[（(]({_MARKET_TOKEN})[）)]", tail)
         if market is not None and _MARKETS[market.group(1)] != exchange:
             return True
-    return False
+    return offshore_quote_only(compact, name, ticker)
 
 
 def _code_owner_names(compact: str, ticker: str, index: tuple) -> set[str]:
     """Find master names explicitly paired with a code, including code labels."""
+    from core.issuer_names import nested_span
+
     owners = set()
     for position in _candidate_positions(compact, index):
         other_name = index[0][position][4]
         for occurrence in re.finditer(re.escape(other_name), compact):
+            if nested_span(compact, other_name, occurrence.start()):
+                continue
             qualifier = _NAME_CODE_RE.match(compact[occurrence.end():])
             if qualifier is not None and qualifier.group("code") == ticker:
                 owners.add(other_name)
@@ -165,7 +189,7 @@ def _resolve_candidate(raw_title: str, compact: str, row: tuple, index: tuple):
     if _ticker_evidence(compact, row, False)[1]:
         return None, True
     named = normalized_name in compact and is_direct_security_mention(
-        attribution_text, name, allow_qualified_ticker=True,
+        attribution_text, name, allow_qualified_ticker=True, ticker=ticker,
     )
     anchored, conflict = _ticker_evidence(compact, row, named)
     coded = anchored and is_direct_security_ticker_mention(
@@ -199,6 +223,7 @@ def resolve_title_mentions(raw_title: str, index: tuple, *, limit: int = 5) -> d
     if not index[0]:
         return mention_result(raw_title, "unavailable", "master_empty")
     compact = re.sub(r"\s+", "", raw_title).casefold()
+    compact = _issuer_text(compact, index)
     mentions = []
     ambiguous = False
     for position in sorted(_candidate_positions(compact, index)):
