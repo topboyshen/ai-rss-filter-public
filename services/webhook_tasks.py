@@ -353,7 +353,9 @@ def _normalized_entry(entry: dict, *, link: str, source_title: str) -> dict:
     return normalized
 
 
-def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
+def _normalize_webhook_entries(
+    entries: list, cfg: Any, *, ignore_section_tracking: bool = True,
+) -> list:
     """Clip/clean Miniflux entries and separate reader targets from keys."""
     shared = shared_section_urls(cfg)
     normalized_entries = []
@@ -362,7 +364,10 @@ def _normalize_webhook_entries(entries: list, cfg: Any) -> list:
             continue
         source_title = plain_text_from_markup(entry.get("title", ""))
         raw_url = str(entry.get("url", "") or entry.get("link", "")).strip()
-        composed = per_item_link(entry, raw_url, source_title, shared, bounded=False)
+        composed = per_item_link(
+            entry, raw_url, source_title, shared, bounded=False,
+            ignore_tracking=ignore_section_tracking,
+        )
         if len(composed) <= _MAX_URL_CHARS:
             normalized_entries.append(
                 _normalized_entry(entry, link=composed, source_title=source_title)
@@ -454,14 +459,25 @@ def delivery_task_variants(
     add(current_task)
     if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
         return variants
+    current = legacy = None
     try:
-        add(normalized_delivery_task(payload, cfg=cfg))
+        current = normalized_delivery_task(payload, cfg=cfg)
+        add(current)
     except Exception:
         pass
     try:
-        add(_legacy_normalized_delivery_task(payload, cfg))
+        legacy = _legacy_normalized_delivery_task(payload, cfg)
+        add(legacy)
     except Exception:
         pass
+    # Between the long-link fix and tracking support, a batch could contain
+    # both a full reader URL and an unmodified tracked section. Reconstruct
+    # that whole version, never arbitrary mixtures of per-entry rules.
+    if current != legacy:
+        try:
+            add(normalized_delivery_task(payload, cfg=cfg, ignore_section_tracking=False))
+        except Exception:
+            pass
     return variants
 
 
@@ -518,13 +534,17 @@ def normalize_webhook_delivery(body: bytes) -> dict:
     return normalized_delivery_task(payload)
 
 
-def normalized_delivery_task(payload: dict, *, cfg: Any = None) -> dict:
+def normalized_delivery_task(
+    payload: dict, *, cfg: Any = None, ignore_section_tracking: bool = True,
+) -> dict:
     """Reconstruct the persisted task, including older deliveries accepted under a larger limit."""
     cfg = _cfg() if cfg is None else cfg
     feed_info = payload.get("feed", {})
     if not isinstance(feed_info, dict):
         feed_info = {}
-    normalized_entries = _normalize_webhook_entries(payload["entries"], cfg)
+    normalized_entries = _normalize_webhook_entries(
+        payload["entries"], cfg, ignore_section_tracking=ignore_section_tracking,
+    )
     raw_feed_url = str(feed_info.get("feed_url", "unknown") or "").strip()
     # Resolve configured aliases before bounding; alias matching must see the
     # original upstream URL, not an already truncated digest wrapper.

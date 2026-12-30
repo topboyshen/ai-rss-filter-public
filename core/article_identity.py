@@ -216,11 +216,11 @@ def reader_article_url(link: object) -> str:
     return canonical
 
 
-def section_url_key(url: object) -> str | None:
+def section_url_key(url: object, *, ignore_tracking: bool = False) -> str | None:
     """``host[:port]/path`` for a bare section URL, else ``None``.
 
-    URLs that already carry a query, fragment or credentials are never treated
-    as a section page, so an existing per-item link is not rewritten again.
+    Configuration and old receipts require a bare URL. New deliveries may
+    ignore only the tracking keys that the event identity would discard.
     """
     try:
         parts = urlsplit(str(url or "").strip())
@@ -231,7 +231,9 @@ def section_url_key(url: object) -> str | None:
     scheme = parts.scheme.lower()
     if scheme not in {"http", "https"} or not host:
         return None
-    if parts.query or parts.fragment or parts.username or parts.password:
+    if parts.fragment or parts.username or parts.password:
+        return None
+    if parts.query and (not ignore_tracking or _strip_tracking_query(parts.query)):
         return None
     if ":" in host:
         host = f"[{host}]"
@@ -331,7 +333,7 @@ def legacy_per_item_link(
 
 def per_item_link(
     entry: Mapping[str, Any], url: str, title: object, shared: Mapping[str, str],
-    *, bounded: bool = True,
+    *, bounded: bool = True, ignore_tracking: bool = True,
 ) -> str:
     """Return ``url`` or, for a shared section page, a stable per-item link.
 
@@ -341,7 +343,7 @@ def per_item_link(
     through :func:`bound_identity_url` rather than silent truncation.
     Pass bounded=False to capture a reader target before deriving that key.
     """
-    key = section_url_key(url)
+    key = section_url_key(url, ignore_tracking=ignore_tracking)
     if not key or key not in shared:
         return url
     item = upstream_item_key(entry, title)

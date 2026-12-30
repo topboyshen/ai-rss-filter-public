@@ -54,6 +54,38 @@ def test_legacy_completed_receipt_replay_and_pretty_alias_do_not_rescore(
     assert _counts()["backtest_signals"] == 1
 
 
+def test_tracked_section_mixed_batch_replays_exact_previous_receipt(
+    cfg, isolated_spool, monkeypatch,  # noqa: F811
+):
+    # The previous version left the tracked section raw but already preserved
+    # long reader URLs. The older, truncated task format cannot describe both.
+    calls = _model(monkeypatch)
+    tracked = SECTION + "?utm_source=a"
+    body = _payload([
+        {"title": TITLE, "url": tracked, "hash": "first"},
+        {"title": "合成乙公司公告资产交割", "url": LONG},
+    ])
+    old = wt.normalize_webhook_delivery(body)
+    assert old["entries"][1]["reader_url"] == LONG
+    old["entries"][0]["url"] = tracked
+    assert queue._persist_webhook_delivery(old, body)[0] == "stored"
+    _claim_execute_complete(queue)
+    for replay in (body, json.dumps(json.loads(body), indent=2).encode()):
+        response = _post_signed(replay)
+        assert response.status_code == 202 and response.get_json()["status"] == "duplicate"
+    assert queue._claim_next_spooled_task() is None
+    assert len(calls) == 2
+
+    # The old task lost the upstream hash. The original body must still
+    # distinguish an otherwise identical article with a new hash.
+    changed = json.loads(body)
+    changed["entries"][0]["hash"] = "second"
+    response = _post_signed(json.dumps(changed).encode())
+    assert response.status_code == 202 and response.get_json()["status"] == "received"
+    _claim_execute_complete(queue)
+    assert len(calls) == 3 and _counts()["events"] == 3
+
+
 def test_legacy_crash_before_receipt_reuses_one_pending_task(cfg, isolated_spool, monkeypatch):  # noqa: F811
     calls = _model(monkeypatch)
     body = _payload([{"title": TITLE, "url": LONG}])
