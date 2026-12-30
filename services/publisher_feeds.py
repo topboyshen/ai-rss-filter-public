@@ -329,7 +329,14 @@ def _wallstreet_resource(row):
     # served by the same lives/{id} endpoint, with a distinct public-page URI.
     if kind == "live" and resource.get("type") == "flash":
         paths.add(f"/charts/{identity}")
-    if (p.scheme != "https" or p.hostname != "wallstreetcn.com" or p.port not in {None, 443}
+    public_excerpt = None
+    premium_link = f"https://wallstreetcn.com/premium/articles/{identity}?layout=wscn-layout"
+    if kind == "article" and link == premium_link:
+        public_excerpt = resource.get("content_short")
+        if (resource.get("is_priced") is not True or resource.get("layout") != "wscn-layout"
+                or not isinstance(public_excerpt, str) or not public_excerpt.strip()):
+            raise ValueError("WallStreetCN premium preview invalid")
+    elif (p.scheme != "https" or p.hostname != "wallstreetcn.com" or p.port not in {None, 443}
             or p.username is not None or p.password is not None or p.query or p.fragment
             or p.path not in paths):
         raise ValueError("WallStreetCN resource URL identity invalid")
@@ -340,11 +347,11 @@ def _wallstreet_resource(row):
         published = datetime.fromtimestamp(stamp, timezone.utc)
     except (OverflowError, OSError, ValueError) as exc:
         raise ValueError("WallStreetCN publication timestamp invalid") from exc
-    return kind, identity, link, published
+    return kind, identity, link, published, public_excerpt
 
 
 def _wallstreet_article(resource, timeout, attempts):
-    kind, identity, link, published = resource
+    kind, identity, link, published, public_excerpt = resource
     path = f"articles/{identity}?extract=0" if kind == "article" else f"lives/{identity}"
     data = _wallstreet_data(WALLSTREET_API + path, timeout, attempts, allow_deleted=True)
     if data is None:
@@ -357,7 +364,14 @@ def _wallstreet_article(resource, timeout, attempts):
             and (data.get("type") != "flash" or data.get("uri") != link)):
         raise ValueError("WallStreetCN chart detail identity invalid")
     title = data.get("title") or (data.get("content_text") if kind == "live" else None)
-    content, more = data.get("content"), data.get("content_more")
+    if public_excerpt is not None:
+        # The public list and detail must attest to the same preview.
+        if (data.get("is_priced") is not True or data.get("layout") != "wscn-layout"
+                or data.get("content_short") != public_excerpt):
+            raise ValueError("WallStreetCN premium preview mismatch")
+        content, more = public_excerpt, None
+    else:
+        content, more = data.get("content"), data.get("content_more")
     if (not isinstance(title, str) or not title.strip() or not isinstance(content, str)
             or (more is not None and not isinstance(more, str))):
         raise ValueError("WallStreetCN title/body missing")
