@@ -88,6 +88,48 @@ def test_member_article_preserves_original_link_without_bypassing_access(monkeyp
     assert calls[-1][0] == feeds.WALLSTREET_API + "articles/123?extract=0"
 
 
+PREMIUM_URI = "https://wallstreetcn.com/premium/articles/123?layout=wscn-layout"
+PREVIEW = {"is_priced": True, "layout": "wscn-layout", "content_short": "公开摘要。"}
+
+
+def test_premium_article_only_uses_verified_public_preview(monkeypatch):
+    row = resource(uri=PREMIUM_URI, **PREVIEW)
+    calls = mock_fetch(monkeypatch, [row], {123: detail(**PREVIEW)})
+    parsed = feedparser.parse(feeds.load_publisher_feed(ROUTE, config(1), 20, 3))
+    entry, = parsed.entries
+    assert entry.link == entry.id == PREMIUM_URI
+    assert entry.title == "发布方原始标题"
+    assert entry.summary == "公开摘要。"
+    assert feeds.publisher_source_coverage(parsed)["source_unrecognized"] == 0
+    assert len(calls) == 2 and calls[-1][0] == feeds.WALLSTREET_API + "articles/123?extract=0"
+
+
+@pytest.mark.parametrize("changes", [
+    {"uri": PREMIUM_URI.split("?")[0]}, {"uri": PREMIUM_URI + "&redirect=x"},
+    {"uri": PREMIUM_URI + "#x"}, {"uri": PREMIUM_URI.replace("123", "124")},
+    {"uri": PREMIUM_URI.replace(".com", ".com.evil.test")}, {"kind": "live"},
+    {"layout": None}, {"is_priced": 1}, {"content_short": " "}, {"content_short": None},
+])
+def test_invalid_premium_row_preserves_coverage_gap(monkeypatch, changes):
+    row = resource(**{"uri": PREMIUM_URI, **PREVIEW, **changes})
+    calls = mock_fetch(monkeypatch, [row, resource(124)])
+    parsed = feedparser.parse(feeds.load_publisher_feed(ROUTE, config(), 20, 3))
+    assert [entry.link for entry in parsed.entries] == ["https://wallstreetcn.com/articles/124"]
+    assert feeds.publisher_source_coverage(parsed)["source_unrecognized"] == 1
+    assert len(calls) == 2 and calls[-1][0] == feeds.WALLSTREET_API + "articles/124?extract=0"
+
+
+@pytest.mark.parametrize("changes", [
+    {"id": 124}, {"layout": None}, {"is_priced": False},
+    {"content_short": None}, {"content_short": "不同的摘要。"},
+])
+def test_premium_detail_must_confirm_preview_even_when_body_exists(monkeypatch, changes):
+    row = resource(uri=PREMIUM_URI, **PREVIEW)
+    mock_fetch(monkeypatch, [row], {123: detail(**{**PREVIEW, **changes})})
+    with pytest.raises(ValueError, match="detail id mismatch|premium preview mismatch"):
+        feeds.load_publisher_feed(ROUTE, config(1), 20, 3)
+
+
 @pytest.mark.parametrize("identity", [41959998, 41959997, 41959996])
 def test_official_chart_flash_keeps_identity_and_uses_public_live_detail(monkeypatch, identity):
     # Observed in the publisher's global-channel list and lives/{id} detail.
