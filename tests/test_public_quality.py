@@ -675,9 +675,9 @@ def test_integrated_selection_digest_and_threshold_are_versioned(monkeypatch):
 
     config = importlib.import_module("core.config")
     actual = config._strategy_code_digest()
-    assert actual == "90ed01bef33a1de3a38a4ddc84a36e37f804af58c8b4125c27d655a26e669d9c"
-    assert config._strategy_code_fingerprint() == "90ed01bef33a"
-    assert config._strategy_fingerprint({"threshold": {"pass": 7}}) == "4aeff4096482"
+    assert actual == "a3e1c59c7a42502a6a293c51d023e3d7fcedd3c248c85d6d1eb7bb1c71293b72"
+    assert config._strategy_code_fingerprint() == "a3e1c59c7a42"
+    assert config._strategy_fingerprint({"threshold": {"pass": 7}}) == "f6dae055d561"
     near = actual[:-1] + ("0" if actual[-1] != "0" else "1")
     monkeypatch.setattr(config, "_strategy_code_digest", lambda: near)
     assert config._strategy_code_fingerprint() == near[:12]

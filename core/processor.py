@@ -1094,7 +1094,18 @@ _LOW_VALUE_SENTENCE_SPLIT = re.compile(r"[。；;！!？?\n]+")
 # Keep a list together for qualification. The action matcher itself still
 # forbids joining an action and a quantity across the enumeration mark (、).
 _LOW_VALUE_CLAUSE_SPLIT = re.compile(r"[，,：:]+")
-_LOW_VALUE_DENIAL_END = re.compile(r"[，,：:](?:央行|官方|有关方面)?(?:明确|予以)?(?:否认|辟谣|不实|不属实|失实)$")
+# Check a complete rebuttal clause before accepting an earlier action. A
+# different object ("同时否认降息传闻") must not retract a confirmed RRR cut.
+_LOW_VALUE_REFERENCE = r"(?:该|此|这一|上述|相关|有关)?(?:消息|说法|传闻|报道|信息)"
+_LOW_VALUE_DENIAL_REPLY = re.compile(
+    r'[，,：:](?:对此|随后|但)?'
+    r'(?:[^，,：:]{0,16}(?:回应称?|表示|澄清|称)|央行|官方|有关方面|相关部门)?'
+    rf'["“‘]?(?:对此|对?{_LOW_VALUE_REFERENCE})?'
+    r'(?:已?被(?:央行|官方|有关方面)?|已)?(?:明确|予以|并|均)?'
+    rf'(?:(?:否认|辟谣)(?:了?{_LOW_VALUE_REFERENCE})?|不实|不属实|失实|'
+    r'与事实不符|并非事实|纯属谣言|系谣言|没有此事|无此事)'
+    r'["”’]?(?=$|[，,：:])'
+)
 _LOW_VALUE_UNCONFIRMED = re.compile(
     r"否认|辟谣|澄清|反驳|拒绝|驳回|网传|不实|不属实|失实|"
     r"预期|预计|有望|可能|或将|拟|拟议|计划|考虑|酝酿|传闻|据传|据悉|消息称|"
@@ -1120,7 +1131,7 @@ def _has_confirmed_action(text: str, *, allow_concrete: bool = False) -> bool:
     """Keep each action local to its clause and a denial local to its sentence."""
     for sentence in _LOW_VALUE_SENTENCE_SPLIT.split(str(text or "")):
         sentence = re.sub(r"\s+", "", sentence)
-        if _LOW_VALUE_DENIAL_END.search(sentence):
+        if _LOW_VALUE_DENIAL_REPLY.search(sentence):
             continue
         for clause in _LOW_VALUE_CLAUSE_SPLIT.split(sentence):
             # The same expectation can govern every action in an enumeration,
