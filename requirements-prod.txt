@@ -22,7 +22,7 @@ jiter==0.19.0
 lxml==6.2.1
 MarkupSafe==3.0.4
 msgspec==0.23.0
-openai==3.74.1
+openai==3.76.1
 packaging==26.4
 pydantic==2.14.4
 PyYAML==6.0.5
