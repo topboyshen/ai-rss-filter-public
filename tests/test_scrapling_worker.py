@@ -299,8 +299,8 @@ def test_fingerprint_protects_legacy_sources_across_additions(harness):
     assert base.get("feeds"), "public config expected"
     assert base["scoring_contract_version"] == "2026-05-19-v2"
     # Integrated policy rules change scoring semantics; verify the real merged identity.
-    assert base["scoring_strategy_fingerprint"] == "f728b0d8c3e3"
-    assert base["scoring_strategy_version"] == "2026-05-19-v2:f728b0d8c3e3"
+    assert base["scoring_strategy_fingerprint"] == "4500e2ba9f09"
+    assert base["scoring_strategy_version"] == "2026-05-19-v2:4500e2ba9f09"
     additions = _scrapling_feeds()
     original = config_module._strategy_fingerprint(base)
     variants = []

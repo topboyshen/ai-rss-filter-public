@@ -120,7 +120,9 @@ from scoring_provenance import (
     SEMANTIC_RESOLUTION_INSUFFICIENT_INPUT,
     SEMANTIC_RESOLUTION_SAFE_NEUTRAL_INITIAL,
     is_insufficient_input_fields,
+    is_real_model_identity,
     is_recognized_score_path,
+    matches_scoring_model,
     normalize_score_path,
 )
 from db.event_core import (
@@ -2511,42 +2513,6 @@ def _init_llm_call_logs(cursor) -> None:
     )
 
 
-def _init_event_tables(cursor) -> None:
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS event_cache (
-            event_id TEXT PRIMARY KEY,
-            canonical_title TEXT DEFAULT '',
-            canonical_link TEXT DEFAULT '',
-            summary TEXT DEFAULT '',
-            score REAL DEFAULT 0,
-            tag TEXT DEFAULT '',
-            source_count INTEGER DEFAULT 0,
-            first_seen_at INTEGER DEFAULT 0,
-            last_seen_at INTEGER DEFAULT 0,
-            strategy_version TEXT DEFAULT ''
-        )
-    """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS event_articles (
-            event_id TEXT NOT NULL,
-            link TEXT NOT NULL,
-            feed_url TEXT DEFAULT '',
-            raw_title TEXT DEFAULT '',
-            score REAL DEFAULT 0,
-            created_at INTEGER DEFAULT 0,
-            PRIMARY KEY (event_id, link)
-        )
-    """)
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_event_cache_last_seen "
-        "ON event_cache(last_seen_at DESC)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_event_articles_link "
-        "ON event_articles(link)"
-    )
-
-
 def _sync_feed_health_from_config(cursor) -> None:
     """启动时同步：config 中启用的 feed 若在 feed_health 无记录，则插入占位行。
 
@@ -3610,17 +3576,6 @@ def _mapping_semantics_digest(values: set[tuple]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def _is_real_quality_repair_model(value: Any) -> bool:
-    normalized = str(value or "").strip()
-    return bool(normalized) and normalized.casefold() not in {
-        "fallback_local",
-        "local_safe_neutral",
-        "local",
-        "none",
-        "unknown",
-    }
-
-
 def _validate_quality_repair_cache_payload(
     *,
     link: str,
@@ -3703,18 +3658,8 @@ def _validate_quality_repair_cache_payload(
             raise EventCoreConflictError(
                 "quality repair similarity copy has direct/error metadata"
             )
-    elif (
-        path not in {"llm", "stage2"}
-        or error
-        or not _is_real_quality_repair_model(selected_model)
-        or (
-            path == "llm"
-            and str(stage1_model or "").strip() != selected_model
-        )
-        or (
-            path == "stage2"
-            and str(stage2_model or "").strip() != selected_model
-        )
+    elif error or not matches_scoring_model(
+        path, selected_model, stage1_model, stage2_model
     ):
         raise EventCoreConflictError(
             "quality repair direct result is not a successful model score"
@@ -3784,7 +3729,7 @@ def _validate_cache_signal_score_contract(
             raise ValueError("local safe-neutral identity cannot be an initial model result")
         if _resolution == SEMANTIC_RESOLUTION_INSUFFICIENT_INPUT:
             raise ValueError("local safe-neutral identity cannot be an insufficient-input result")
-    elif not _is_real_quality_repair_model(selected_model):
+    elif not is_real_model_identity(selected_model):
         raise ValueError("safe-neutral cache write requires a real or local neutral identity")
     if stage == "stage1":
         if (

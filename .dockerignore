@@ -1,13 +1,16 @@
 .venv
+.venv-*
 .pytest_cache
-__pycache__
+**/__pycache__
 .git
 data/
 .env
 secrets/
 .coverage
-*.pyc
-docker-compose*.bak
+**/*.pyc
+**/*.bak*
+**/*.backup*
+tests/
 htmlcov
 *.md
 

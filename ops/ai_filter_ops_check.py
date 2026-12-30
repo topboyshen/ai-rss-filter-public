@@ -2,7 +2,7 @@
 """Read-only production checks with bounded, secret-safe alerting.
 
 The checker never restarts, reloads, deploys, prunes, or repairs anything. It
-only performs loopback HTTP requests, reads backup/release/market-close result
+only performs loopback HTTP requests, reads release and market-close result
 state, and asks systemd/Docker for status. Normal runs persist alert state and
 a bounded, allowlisted dashboard snapshot; dry runs do not write either.
 """
@@ -24,7 +24,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.error
@@ -43,35 +42,8 @@ _SAFE_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _RELEASE_APP_SERVICES = frozenset(
     {"ai-filter-api", "ai-filter-worker", "ai-filter-sse"}
 )
-_TRUE_VALUES = {"1", "true", "yes", "on"}
-_FALSE_VALUES = {"0", "false", "no", "off"}
-_BACKUP_DB_MEMBER_RE = re.compile(
-    r"^[^/]+/ai-rss-filter/sqlite/data/cache\.db$"
-)
-_RESTORE_REQUIRED_TABLES = {
-    "event_mapping_replay_ledger",
-    "event_mapping_replay_dirty_roots",
-    "event_similarity_replay_dirty_roots",
-    "feedback_example_snapshots",
-    "scoring_contract_snapshots",
-}
-# JD operator decision (2026-09-10): retire scheduled backup and restore drill.
-# This is a versioned policy, not an environment toggle or evidence of recovery.
-# Re-enabling backups requires a separately reviewed policy/schedule change.
-_BACKUP_POLICY = "NO_BACKUP"
-_BACKUP_POLICY_EPOCH = "no_backup_20260910_v1"
-_POLICY_DISABLED_CHECKS = {
-    "check_backup": "backup",
-    "check_restore_drill": "restore_drill",
-    "check_offsite": "offsite_upload",
-}
+_ALERT_STATE_VERSION = 3
 _MARKET_TZ = ZoneInfo("Asia/Shanghai")
-_DB_MAINTENANCE_LOG_PATH = Path("/var/log/ai-filter-db-maintenance.log")
-_DB_MAINTENANCE_TASK = "db_maintenance"
-_DB_MAINTENANCE_PHASES = ("integrity_check", "vacuum", "close")
-_DB_MAINTENANCE_MAX_AGE_SECONDS = 8 * 86400
-_DB_MAINTENANCE_RUNNING_GRACE_SECONDS = 70 * 60
-_DB_MAINTENANCE_LOG_TAIL_BYTES = 256 * 1024
 _MARKET_REQUIRED_SYMBOLS = {"sh000001", "sh000300", "sz399001", "sz399006"}
 # Keep the embedded fallback in sync with db/database.py. The standalone
 # checker also ships the same reviewed JSON calendar as the application.
@@ -155,11 +127,16 @@ class CheckResult:
     ok: bool
     detail: str
     warning: bool = False
-    skipped: bool = False
     # Set by checks whose result proves a durable receipt exists. The run state
     # keeps the first such sighting so a later disappearance is a failure, not
     # "not yet reported".
     evidence_present: bool | None = None
+
+    @property
+    def disposition(self) -> str:
+        if not self.ok:
+            return "FAIL"
+        return "WARN" if self.warning else "PASS"
 
     def public(self) -> dict[str, object]:
         return {
@@ -167,15 +144,13 @@ class CheckResult:
             "ok": self.ok,
             "detail": self.detail,
             "warning": self.warning,
-            "disposition": "SKIPPED_BY_POLICY" if self.skipped else ("WARN" if self.warning and self.ok else "PASS" if self.ok else "FAIL"),
+            "disposition": self.disposition,
         }
 
 
 @dataclasses.dataclass(frozen=True)
 class Settings:
     root: Path
-    backup_dir: Path
-    backup_max_age_seconds: int
     state_file: Path
     cooldown_seconds: int
     metrics_url: str
@@ -185,22 +160,12 @@ class Settings:
     compose_project: str
     required_services: tuple[str, ...]
     app_services: tuple[str, ...]
-    offsite_hook: Path | None
-    offsite_state_file: Path
-    require_offsite: bool
     telegram_token: str
     telegram_chat_id: str
     command_timeout_seconds: int
-    backup_verification_state_file: Path | None = None
-    backup_reverify_seconds: int = 86400
     run_budget_seconds: int = 55
     run_deadline_monotonic: float | None = None
-    persist_verification_state: bool = False
-    restore_drill_state_file: Path | None = None
-    restore_drill_max_age_seconds: int = 691200
-    restore_drill_running_grace_seconds: int = 3000
     enrichment_state_file: Path | None = None
-    db_maintenance_log: Path = _DB_MAINTENANCE_LOG_PATH
     enrichment_max_age_seconds: int = 4500
     enrichment_running_grace_seconds: int = 900
     database_path: Path | None = None
@@ -210,15 +175,6 @@ class Settings:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
         return None
-
-
-def _parse_bool(value: str, name: str) -> bool:
-    normalized = str(value).strip().lower()
-    if normalized in _TRUE_VALUES:
-        return True
-    if normalized in _FALSE_VALUES:
-        return False
-    raise ValueError(f"{name} must be 0 or 1")
 
 
 def _positive_int(value: str, name: str, *, allow_zero: bool = False) -> int:
@@ -278,12 +234,11 @@ def _is_private_file(path: Path) -> bool:
         return False
 
 
-def _load_configuration_files(paths: Iterable[Path]) -> None:
-    for path in paths:
-        if path.exists() and not _is_private_file(path):
-            raise ValueError(f"configuration file ownership or mode is unsafe: {path}")
-        for key, value in _parse_env_file(path).items():
-            os.environ.setdefault(key, value)
+def _load_configuration_file(path: Path) -> None:
+    if path.exists() and not _is_private_file(path):
+        raise ValueError(f"configuration file ownership or mode is unsafe: {path}")
+    for key, value in _parse_env_file(path).items():
+        os.environ.setdefault(key, value)
 
 
 def _optional_path(value: str) -> Path | None:
@@ -313,18 +268,9 @@ def _load_telegram_credentials(root: Path) -> tuple[str, str]:
 
 def settings_from_env(args: argparse.Namespace) -> Settings:
     root = Path(args.root or os.environ.get("AI_FILTER_ROOT", "/root/ai-rss-filter"))
-    backup_dir = Path(args.backup_dir or os.environ.get("OPS_BACKUP_DIR", "/root/backups/system"))
     state_file = Path(
         args.state_file
         or os.environ.get("OPS_STATE_FILE", "/var/lib/ai-filter-ops-check/state.json")
-    )
-    backup_max_age = _positive_int(
-        str(
-            args.backup_max_age
-            if args.backup_max_age is not None
-            else os.environ.get("OPS_BACKUP_MAX_AGE_SECONDS", "108000")
-        ),
-        "OPS_BACKUP_MAX_AGE_SECONDS",
     )
     cooldown = _positive_int(
         str(
@@ -344,20 +290,6 @@ def settings_from_env(args: argparse.Namespace) -> Settings:
         "OPS_RUN_BUDGET_SECONDS",
         minimum=10,
         maximum=60,
-    )
-    backup_reverify = _positive_int(
-        os.environ.get("OPS_BACKUP_REVERIFY_SECONDS", "86400"),
-        "OPS_BACKUP_REVERIFY_SECONDS",
-    )
-    restore_drill_max_age = _positive_int(
-        os.environ.get("OPS_RESTORE_DRILL_MAX_AGE_SECONDS", "691200"),
-        "OPS_RESTORE_DRILL_MAX_AGE_SECONDS",
-    )
-    restore_drill_running_grace = _bounded_int(
-        os.environ.get("OPS_RESTORE_DRILL_RUNNING_GRACE_SECONDS", "3000"),
-        "OPS_RESTORE_DRILL_RUNNING_GRACE_SECONDS",
-        minimum=60,
-        maximum=3600,
     )
     enrichment_max_age = _positive_int(
         os.environ.get("OPS_ENRICHMENT_MAX_AGE_SECONDS", "4500"),
@@ -382,12 +314,9 @@ def settings_from_env(args: argparse.Namespace) -> Settings:
         ),
         "OPS_APP_SERVICES",
     )
-    hook = _optional_path(os.environ.get("SYSTEM_BACKUP_UPLOAD_HOOK", ""))
     telegram_token, telegram_chat_id = _load_telegram_credentials(root)
     return Settings(
         root=root,
-        backup_dir=backup_dir,
-        backup_max_age_seconds=backup_max_age,
         state_file=state_file,
         cooldown_seconds=cooldown,
         metrics_url=os.environ.get(
@@ -405,39 +334,10 @@ def settings_from_env(args: argparse.Namespace) -> Settings:
         compose_project=os.environ.get("OPS_COMPOSE_PROJECT", "ai-rss-filter").strip(),
         required_services=required_services,
         app_services=app_services,
-        offsite_hook=hook,
-        offsite_state_file=Path(
-            os.environ.get(
-                "SYSTEM_BACKUP_OFFSITE_STATE",
-                str(backup_dir / ".offsite-upload.state"),
-            )
-        ),
-        require_offsite=_parse_bool(
-            os.environ.get(
-                "OPS_REQUIRE_OFFSITE_UPLOAD",
-                os.environ.get("SYSTEM_BACKUP_UPLOAD_REQUIRED", "0"),
-            ),
-            "OPS_REQUIRE_OFFSITE_UPLOAD",
-        ),
         telegram_token=telegram_token,
         telegram_chat_id=telegram_chat_id,
         command_timeout_seconds=timeout,
-        backup_verification_state_file=Path(
-            os.environ.get(
-                "OPS_BACKUP_VERIFICATION_STATE",
-                str(state_file.parent / "backup-verification.json"),
-            )
-        ),
-        backup_reverify_seconds=backup_reverify,
         run_budget_seconds=run_budget,
-        restore_drill_state_file=Path(
-            os.environ.get(
-                "OPS_RESTORE_DRILL_STATE",
-                str(state_file.parent / "restore-drill.json"),
-            )
-        ),
-        restore_drill_max_age_seconds=restore_drill_max_age,
-        restore_drill_running_grace_seconds=restore_drill_running_grace,
         enrichment_state_file=Path(
             os.environ.get(
                 "OPS_ENRICHMENT_STATE",
@@ -748,42 +648,12 @@ def _service_container_id(settings: Settings, service: str) -> str:
     return ids[0] if len(ids) == 1 else ""
 
 
-def _hash_file(path: Path, *, deadline: float | None = None) -> str:
+def _hash_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while True:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("run budget exhausted during archive verification")
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
+        while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _read_backup_manifest(archive: Path) -> tuple[Path, str]:
-    manifest = Path(str(archive) + ".sha256")
-    if not manifest.is_file():
-        raise ValueError("SHA256 manifest missing")
-    manifest_text = manifest.read_text(encoding="ascii").strip()
-    parts = manifest_text.split()
-    if len(parts) != 2 or not _HASH_RE.fullmatch(parts[0]):
-        raise ValueError("SHA256 manifest malformed")
-    recorded_name = parts[1].lstrip("*")
-    if recorded_name != archive.name:
-        raise ValueError("SHA256 manifest filename mismatch")
-    return manifest, parts[0]
-
-
-def _verify_backup_contains_canonical_database(archive: Path) -> None:
-    with tarfile.open(archive, mode="r:gz") as bundle:
-        matches = [
-            member
-            for member in bundle.getmembers()
-            if _BACKUP_DB_MEMBER_RE.fullmatch(member.name)
-        ]
-    if len(matches) != 1 or not matches[0].isfile() or matches[0].size <= 0:
-        raise ValueError("canonical AI-Filter data/cache.db is missing from backup")
 
 
 def _read_private_state(path: Path) -> dict[str, object]:
@@ -795,190 +665,6 @@ def _read_private_state(path: Path) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise ValueError("verification state malformed")
     return payload
-
-
-def check_backup(settings: Settings, now: int) -> CheckResult:
-    try:
-        archives = [
-            path
-            for path in settings.backup_dir.glob("system_backup_*.tar.gz")
-            if path.is_file()
-        ]
-        if not archives:
-            return CheckResult("backup", False, "no system backup archive")
-        latest = max(archives, key=lambda path: path.stat().st_mtime)
-        age = now - int(latest.stat().st_mtime)
-        if age < -300:
-            return CheckResult("backup", False, "latest archive timestamp is in the future")
-        if age > settings.backup_max_age_seconds:
-            return CheckResult("backup", False, f"stale age_seconds={age}")
-        _manifest, expected_hash = _read_backup_manifest(latest)
-        stat_result = latest.stat()
-        verification_path = settings.backup_verification_state_file
-        cached: dict[str, object] = {}
-        if verification_path is not None:
-            cached = _read_private_state(verification_path)
-        cached_at = int(cached.get("verified_at") or 0)
-        cache_matches = (
-            cached.get("version") == 1
-            and cached.get("archive") == latest.name
-            and cached.get("sha256") == expected_hash
-            and cached.get("size") == stat_result.st_size
-            and cached.get("mtime_ns") == stat_result.st_mtime_ns
-            and cached.get("canonical_database") is True
-            and 0 <= now - cached_at < settings.backup_reverify_seconds
-        )
-        verification = "cached"
-        if not cache_matches:
-            actual_hash = _hash_file(
-                latest, deadline=settings.run_deadline_monotonic
-            )
-            if not hmac.compare_digest(expected_hash, actual_hash):
-                return CheckResult("backup", False, "SHA256 mismatch")
-            _verify_backup_contains_canonical_database(latest)
-            verification = "full"
-            if settings.persist_verification_state and verification_path is not None:
-                _write_state(
-                    verification_path,
-                    {
-                        "version": 1,
-                        "archive": latest.name,
-                        "sha256": actual_hash,
-                        "size": stat_result.st_size,
-                        "mtime_ns": stat_result.st_mtime_ns,
-                        "canonical_database": True,
-                        "verified_at": now,
-                    },
-                )
-        return CheckResult(
-            "backup",
-            True,
-            f"fresh age_seconds={max(0, age)} archive={latest.name} verification={verification}",
-        )
-    except (OSError, UnicodeError, ValueError, TypeError, tarfile.TarError) as exc:
-        detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-        return CheckResult("backup", False, _safe_detail(detail))
-
-
-def _parse_key_value_state(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        if not raw or "=" not in raw:
-            raise ValueError("malformed state")
-        key, value = raw.split("=", 1)
-        if key in values:
-            raise ValueError("duplicate state key")
-        values[key] = value
-    return values
-
-
-def check_restore_drill(settings: Settings, now: int) -> CheckResult:
-    state_path = settings.restore_drill_state_file
-    if state_path is None:
-        return CheckResult("restore_drill", False, "restore drill state is unconfigured")
-    try:
-        state = _read_private_state(state_path)
-        if state.get("version") != 1:
-            return CheckResult("restore_drill", False, "restore drill state missing or malformed")
-        status = state.get("status")
-        if status == "running":
-            started_at = int(state.get("started_at") or 0)
-            running_age = now - started_at
-            if running_age < -300:
-                return CheckResult(
-                    "restore_drill", False, "restore drill start timestamp is in the future"
-                )
-            if running_age <= settings.restore_drill_running_grace_seconds:
-                return CheckResult(
-                    "restore_drill",
-                    True,
-                    f"isolated restore drill running age_seconds={max(0, running_age)}",
-                    warning=True,
-                )
-            return CheckResult(
-                "restore_drill", False, f"restore drill running timeout age_seconds={running_age}"
-            )
-        if status != "ok":
-            error = str(state.get("error") or "unknown")
-            return CheckResult(
-                "restore_drill", False, f"latest restore drill failed error={_safe_detail(error, limit=64)}"
-            )
-        checked_at = int(state.get("checked_at") or 0)
-        age = now - checked_at
-        if age < -300:
-            return CheckResult("restore_drill", False, "restore drill timestamp is in the future")
-        if age > settings.restore_drill_max_age_seconds:
-            return CheckResult("restore_drill", False, f"stale age_seconds={age}")
-        archive = str(state.get("archive") or "")
-        digest = str(state.get("sha256") or "")
-        if not re.fullmatch(r"system_backup_[A-Za-z0-9T_.-]+\.tar\.gz", archive):
-            return CheckResult("restore_drill", False, "restore drill archive is malformed")
-        if not _HASH_RE.fullmatch(digest):
-            return CheckResult("restore_drill", False, "restore drill hash is malformed")
-        tables = state.get("required_tables")
-        if not isinstance(tables, list) or not tables:
-            return CheckResult("restore_drill", False, "restore drill table proof is missing")
-        if not _RESTORE_REQUIRED_TABLES.issubset(
-            {str(table) for table in tables}
-        ):
-            return CheckResult(
-                "restore_drill", False, "restore drill table proof is outdated"
-            )
-        return CheckResult(
-            "restore_drill",
-            True,
-            f"isolated SQLite restore verified age_seconds={max(0, age)} archive={archive}",
-        )
-    except (OSError, ValueError, TypeError, UnicodeError) as exc:
-        detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-        return CheckResult("restore_drill", False, _safe_detail(detail))
-
-
-def check_offsite(settings: Settings, now: int) -> CheckResult:
-    hook = settings.offsite_hook
-    if hook is None:
-        return CheckResult(
-            "offsite_upload",
-            not settings.require_offsite,
-            "unconfigured; backups are local-only",
-            warning=not settings.require_offsite,
-        )
-    try:
-        stat_result = hook.stat()
-        if not hook.is_absolute() or not hook.is_file() or not os.access(hook, os.X_OK):
-            return CheckResult("offsite_upload", False, "hook is not an absolute executable file")
-        if stat_result.st_uid != 0 or stat_result.st_mode & 0o022:
-            return CheckResult("offsite_upload", False, "hook ownership or mode is unsafe")
-        state = _parse_key_value_state(settings.offsite_state_file)
-        if state.get("version") != "1" or not state.get("uploaded_at", "").isdigit():
-            return CheckResult("offsite_upload", False, "upload state malformed")
-        uploaded_at = int(state["uploaded_at"])
-        age = now - uploaded_at
-        if age < -300 or age > settings.backup_max_age_seconds:
-            return CheckResult("offsite_upload", False, f"upload state stale age_seconds={age}")
-        if not _HASH_RE.fullmatch(state.get("sha256", "")):
-            return CheckResult("offsite_upload", False, "upload state hash malformed")
-        archive = state.get("archive", "")
-        if not re.fullmatch(r"system_backup_[A-Za-z0-9T_.-]+\.tar\.gz", archive):
-            return CheckResult("offsite_upload", False, "upload state archive malformed")
-        local_archive = settings.backup_dir / archive
-        if not local_archive.is_file():
-            return CheckResult("offsite_upload", False, "uploaded archive state mismatch")
-        _manifest, local_hash = _read_backup_manifest(local_archive)
-        if not hmac.compare_digest(state["sha256"], local_hash):
-            return CheckResult("offsite_upload", False, "uploaded archive state mismatch")
-        local_archives = [
-            path
-            for path in settings.backup_dir.glob("system_backup_*.tar.gz")
-            if path.is_file()
-        ]
-        if not local_archives or max(
-            local_archives, key=lambda path: path.stat().st_mtime
-        ).name != archive:
-            return CheckResult("offsite_upload", False, "latest local backup is not uploaded")
-        return CheckResult("offsite_upload", True, f"verified age_seconds={max(0, age)}")
-    except (OSError, ValueError, UnicodeError) as exc:
-        return CheckResult("offsite_upload", False, type(exc).__name__)
 
 
 def check_event_enrichment(settings: Settings, now: int) -> CheckResult:
@@ -1027,116 +713,6 @@ def check_event_enrichment(settings: Settings, now: int) -> CheckResult:
     except (OSError, ValueError, TypeError, UnicodeError) as exc:
         detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         return CheckResult("event_enrichment", False, _safe_detail(detail))
-
-
-def _db_maintenance_records(path: Path) -> list[dict[str, object]]:
-    try:
-        with path.open("rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, handle.tell() - _DB_MAINTENANCE_LOG_TAIL_BYTES))
-            payload = handle.read()
-    except OSError:
-        return []
-    records = []
-    for line in payload.decode("utf-8", errors="replace").splitlines():
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict) and record.get("task") == _DB_MAINTENANCE_TASK:
-            records.append(record)
-    return records
-
-
-def _db_maintenance_evidence(
-    path: Path,
-) -> tuple[dict[str, object], dict[str, object] | None] | None:
-    """Newest host start/finish, plus the first failure that run recorded."""
-    records = _db_maintenance_records(path)
-    for index in range(len(records) - 1, -1, -1):
-        record = records[index]
-        if record.get("scope") != "host":
-            continue
-        if record.get("event") not in {"start", "finish"}:
-            continue
-        failure = None
-        if record.get("event") == "finish":
-            for prior in reversed(records[:index]):
-                if prior.get("run_id") != record.get("run_id"):
-                    continue
-                if prior.get("scope") == "host" and prior.get("event") == "start":
-                    break
-                if prior.get("event") == "error" or (
-                    prior.get("event") == "phase_end"
-                    and prior.get("status") == "failed"
-                ):
-                    failure = prior
-                    break
-        return record, failure
-    return None
-
-
-def _db_maintenance_recorded_at(record: dict[str, object], now: int) -> int:
-    value = record.get("utc")
-    if not isinstance(value, str):
-        raise ValueError("maintenance timestamp is missing")
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError("maintenance timestamp is invalid") from exc
-    if parsed.tzinfo is None:
-        raise ValueError("maintenance timestamp has no timezone")
-    if int(parsed.timestamp()) > now + 300:
-        raise ValueError("maintenance timestamp is in the future")
-    return int(parsed.timestamp())
-
-
-def check_db_maintenance(settings: Settings, now: int) -> CheckResult:
-    """The weekly VACUUM only writes a host log; nothing else reads that log."""
-    evidence = _db_maintenance_evidence(settings.db_maintenance_log)
-    if evidence is None:
-        return CheckResult(
-            "db_maintenance", True, "no maintenance result recorded yet", warning=True
-        )
-    record, failure = evidence
-    try:
-        recorded_at = _db_maintenance_recorded_at(record, now)
-    except ValueError as exc:
-        return CheckResult("db_maintenance", False, str(exc))
-    age = now - recorded_at
-    if record.get("event") == "start":
-        if age <= _DB_MAINTENANCE_RUNNING_GRACE_SECONDS:
-            return CheckResult(
-                "db_maintenance",
-                True,
-                f"in progress age_seconds={max(0, age)}",
-                warning=True,
-            )
-        return CheckResult(
-            "db_maintenance", False, f"run did not finish age_seconds={age}"
-        )
-    rc = record.get("rc")
-    phases = {phase: record.get(phase) for phase in _DB_MAINTENANCE_PHASES}
-    if (
-        type(rc) is not int
-        or rc != 0
-        or record.get("outcome") != "success"
-        or set(phases.values()) != {"success"}
-    ):
-        detail = (
-            f"rc={rc} outcome={record.get('outcome') or 'unknown'} "
-            + " ".join(f"{phase}={status}" for phase, status in phases.items())
-        )
-        if failure is not None:
-            detail += f" phase={failure.get('phase') or 'unknown'}"
-            if failure.get("error"):
-                detail += f" error={failure['error']}"
-        return CheckResult("db_maintenance", False, _safe_detail(detail))
-    if age > _DB_MAINTENANCE_MAX_AGE_SECONDS:
-        return CheckResult("db_maintenance", False, f"stale age_seconds={age}")
-    return CheckResult(
-        "db_maintenance", True, f"vacuum complete age_seconds={max(0, age)}"
-    )
 
 
 def _is_trading_day(day: date) -> bool:
@@ -2017,11 +1593,7 @@ def check_restore_gate(_settings: Settings, now: int) -> CheckResult:
 CHECKS: tuple[Callable[[Settings, int], CheckResult], ...] = (
     check_metrics,
     check_notification_transport,
-    check_backup,
-    check_restore_drill,
-    check_offsite,
     check_event_enrichment,
-    check_db_maintenance,
     check_trading_calendar,
     check_market_timer,
     check_market_history,
@@ -2039,16 +1611,6 @@ def evaluate(settings: Settings, now: int) -> list[CheckResult]:
         )
     results: list[CheckResult] = []
     for check in CHECKS:
-        if check.__name__ in _POLICY_DISABLED_CHECKS:
-            valid_policy = _BACKUP_POLICY == "NO_BACKUP"
-            results.append(CheckResult(
-                _POLICY_DISABLED_CHECKS[check.__name__],
-                valid_policy,
-                "SKIPPED_BY_POLICY NO_BACKUP; not executed or verified; prior evidence retained"
-                if valid_policy else "backup policy invalid; refusing to assume backup required or healthy",
-                skipped=valid_policy,
-            ))
-            continue
         if (
             settings.run_deadline_monotonic is not None
             and time.monotonic() >= settings.run_deadline_monotonic
@@ -2067,8 +1629,7 @@ def evaluate(settings: Settings, now: int) -> list[CheckResult]:
                 bool(result.ok),
                 _safe_detail(result.detail),
                 bool(result.warning),
-                bool(result.skipped),
-                result.evidence_present,
+                evidence_present=result.evidence_present,
             )
         )
     if Path(__file__).name == "ai-filter-ops-check" and Path("/etc/ai-filter/handoff-capacity.json").exists():
@@ -2079,15 +1640,9 @@ def evaluate(settings: Settings, now: int) -> list[CheckResult]:
 
 
 def _fingerprint(results: Iterable[CheckResult]) -> str:
-    # Details can contain a growing age counter. Fingerprinting them would turn
-    # one stale backup into a new incident every run and defeat the cooldown.
+    # An increasing age must not bypass the notification cooldown.
     def normalized_detail(detail: str) -> str:
-        value = detail.lower()
-        value = re.sub(r"(age_seconds=)-?[0-9]+(?:\.[0-9]+)?", r"\1#", value)
-        value = re.sub(
-            r"(archive=system_backup_)[^ ;]+", r"\1#", value
-        )
-        return value
+        return re.sub(r"(age_seconds=)-?[0-9]+(?:\.[0-9]+)?", r"\1#", detail.lower())
 
     failed = sorted(
         f"{item.name}:{normalized_detail(item.detail)}"
@@ -2103,39 +1658,29 @@ def notification_decision(
     previous: dict[str, object], results: list[CheckResult], now: int, cooldown: int
 ) -> str:
     failed = any(not item.ok for item in results)
-    # Old aggregate fingerprints cannot reveal whether the prior failure was a
-    # retired backup check. The first natural policy-epoch transition must not
-    # turn intentional retirement into a recovery notification. A current real
-    # business failure still follows the existing failure path below, and the
-    # normal state write records the epoch for later genuine recoveries.
-    if (
-        not failed
-        and any(item.skipped for item in results)
-        and previous.get("backup_policy_epoch") != _BACKUP_POLICY_EPOCH
-    ):
-        return ""
     prior_status = str(previous.get("status") or "unknown")
+    pending = str(previous.get("pending_notification") or "")
+    if not failed:
+        # Retry a recovery already observed before an upgrade. An old failure
+        # alone may have come from a retired job, so it cannot prove recovery.
+        if prior_status == "healthy" and pending == "recovery":
+            return "recovery"
+        if prior_status == "failing" and previous.get("version") == _ALERT_STATE_VERSION:
+            return "recovery"
+        return ""
+
     prior_fingerprint = str(previous.get("fingerprint") or "")
     try:
         prior_notice = int(previous.get("last_notice_at") or 0)
     except (TypeError, ValueError):
         prior_notice = 0
-    current_fingerprint = _fingerprint(results)
-    pending = str(previous.get("pending_notification") or "")
-    if pending == "failure" and failed:
+    if (
+        pending == "failure"
+        or prior_status != "failing"
+        or prior_fingerprint != _fingerprint(results)
+        or now - prior_notice >= cooldown
+    ):
         return "failure"
-    if pending == "recovery" and not failed:
-        return "recovery"
-    if failed:
-        if (
-            prior_status != "failing"
-            or prior_fingerprint != current_fingerprint
-            or now - prior_notice >= cooldown
-        ):
-            return "failure"
-        return ""
-    if prior_status == "failing":
-        return "recovery"
     return ""
 
 
@@ -2291,13 +1836,11 @@ def _write_state(path: Path, payload: dict[str, object]) -> None:
 
 
 _DASHBOARD_CHECK_NAMES = frozenset({
-    "metrics", "notification_transport", "backup", "restore_drill",
-    "offsite_upload", "event_enrichment", "db_maintenance", "market_timer",
+    "metrics", "notification_transport", "event_enrichment", "market_timer",
     "market_history", "trading_calendar", "root_disk", "release_containers",
     "web_ingress", "handoff_capacity", "restore_gate",
 })
 _DASHBOARD_CHECK_ALIASES = {
-    "check_offsite": "offsite_upload",
     "check_release_and_containers": "release_containers",
     **{f"check_{name}": name for name in _DASHBOARD_CHECK_NAMES},
 }
@@ -2324,10 +1867,7 @@ def _dashboard_check_rows(results: list[CheckResult]) -> list[dict[str, str]]:
         if name in seen:
             return []  # Ambiguous evidence must not produce a healthy card.
         seen.add(name)
-        status = "FAIL"
-        if result.ok:
-            status = "SKIPPED_BY_POLICY" if result.skipped else "WARN" if result.warning else "PASS"
-        rows.append({"name": name, "status": status})
+        rows.append({"name": name, "status": result.disposition})
     return rows
 
 
@@ -2487,8 +2027,6 @@ def _render(results: list[CheckResult], *, as_json: bool, quiet: bool) -> None:
         state = "OK" if item.ok else "FAIL"
         if item.warning and item.ok:
             state = "WARN"
-        if item.skipped:
-            state = "SKIP"
         print(f"{state} {item.name}: {item.detail}")
 
 
@@ -2514,10 +2052,7 @@ def _watchdog_heartbeat() -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Read-only AI-Filter host checks")
     parser.add_argument("--config", default=os.environ.get("OPS_CONFIG_FILE", "/etc/ai-filter/ops-monitor.env"))
-    parser.add_argument("--backup-config", default=os.environ.get("SYSTEM_BACKUP_CONFIG_FILE", "/etc/ai-filter/backup.env"))
     parser.add_argument("--root")
-    parser.add_argument("--backup-dir")
-    parser.add_argument("--backup-max-age", type=int)
     parser.add_argument("--state-file")
     parser.add_argument("--cooldown", type=int)
     parser.add_argument("--now", type=int, help=argparse.SUPPRESS)
@@ -2530,7 +2065,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        _load_configuration_files((Path(args.config), Path(args.backup_config)))
+        _load_configuration_file(Path(args.config))
         settings = settings_from_env(args)
     except ValueError as exc:
         print(f"configuration error: {_safe_detail(exc)}", file=sys.stderr)
@@ -2557,10 +2092,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         previous = _read_state(settings.state_file)
-        settings = dataclasses.replace(
-            settings,
-            persist_verification_state=True,
-        )
         dashboard_identity = _dashboard_release_identity(settings)
         results = evaluate(settings, now)
         refresh_batch = _last_refresh_batch(settings)
@@ -2583,8 +2114,7 @@ def main(argv: list[str] | None = None) -> int:
 
         failing = any(not item.ok for item in results)
         state = {
-            "version": 2,
-            "backup_policy_epoch": _BACKUP_POLICY_EPOCH,
+            "version": _ALERT_STATE_VERSION,
             "status": "failing" if failing else "healthy",
             "fingerprint": _fingerprint(results),
             "refresh_batch": refresh_batch,

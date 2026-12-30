@@ -81,94 +81,6 @@ install_if_changed() {
     if (( INSTALL_UID == 0 )); then chown 0:0 "$target"; fi
 }
 
-restore_drill_bundle_digest() {
-    python3 - \
-        "$SOURCE_ROOT/ops/backup/restore_drill.py" \
-        "$SOURCE_ROOT/db/event_core.py" <<'PY'
-import hashlib
-from pathlib import Path
-import sys
-
-digest = hashlib.sha256()
-for name in sys.argv[1:]:
-    data = Path(name).read_bytes()
-    digest.update(len(data).to_bytes(8, "big"))
-    digest.update(data)
-print(digest.hexdigest())
-PY
-}
-
-install_restore_drill_bundle() {
-    local bundle_digest bundle_name bundle_dir selector_source rc
-    if [[ "$LIBEXEC_DIR" != /* || -L "$LIBEXEC_DIR" ]]; then
-        printf 'refusing to install: restore drill libexec path is unsafe\n' >&2
-        return 78
-    fi
-    if [[ -L "$LOCAL_SBIN_DIR/ai-filter-restore-drill" || \
-          ( -e "$LOCAL_SBIN_DIR/ai-filter-restore-drill" && \
-            ! -f "$LOCAL_SBIN_DIR/ai-filter-restore-drill" ) ]]; then
-        printf 'refusing to install: restore drill launcher path is unsafe\n' >&2
-        return 78
-    fi
-    mkdir -p "$LIBEXEC_DIR"
-    chmod 0700 "$LIBEXEC_DIR"
-    if (( INSTALL_UID == 0 )); then chown 0:0 "$LIBEXEC_DIR"; fi
-
-    bundle_digest=$(restore_drill_bundle_digest)
-    if [[ ! "$bundle_digest" =~ ^[0-9a-f]{64}$ ]]; then
-        printf 'refusing to install: restore drill bundle digest is invalid\n' >&2
-        return 78
-    fi
-    bundle_name="restore-drill-$bundle_digest"
-    bundle_dir="$LIBEXEC_DIR/$bundle_name"
-    if [[ -L "$bundle_dir" || ( -e "$bundle_dir" && ! -d "$bundle_dir" ) ]]; then
-        printf 'refusing to install: restore drill bundle path is unsafe\n' >&2
-        return 78
-    fi
-    mkdir -p "$bundle_dir"
-    chmod 0700 "$bundle_dir"
-    if (( INSTALL_UID == 0 )); then chown 0:0 "$bundle_dir"; fi
-    if [[ -L "$bundle_dir/restore_drill.py" || \
-          ( -e "$bundle_dir/restore_drill.py" && ! -f "$bundle_dir/restore_drill.py" ) || \
-          -L "$bundle_dir/event_core.py" || \
-          ( -e "$bundle_dir/event_core.py" && ! -f "$bundle_dir/event_core.py" ) ]]; then
-        printf 'refusing to install: restore drill bundle member is unsafe\n' >&2
-        return 78
-    fi
-    install_if_changed \
-        "$SOURCE_ROOT/ops/backup/restore_drill.py" \
-        "$bundle_dir/restore_drill.py" 0600
-    install_if_changed \
-        "$SOURCE_ROOT/db/event_core.py" \
-        "$bundle_dir/event_core.py" 0600
-    if ! python3 -I "$bundle_dir/restore_drill.py" --help >/dev/null; then
-        printf 'refusing to install: restore drill bundle smoke test failed\n' >&2
-        return 78
-    fi
-
-    selector_source=$(mktemp "$LIBEXEC_DIR/.restore-drill-selector.XXXXXX")
-    printf '%s\n' "$bundle_name" > "$selector_source"
-    if [[ -L "$LIBEXEC_DIR/restore-drill-current" || \
-          ( -e "$LIBEXEC_DIR/restore-drill-current" && \
-            ! -f "$LIBEXEC_DIR/restore-drill-current" ) ]]; then
-        rm -f -- "$selector_source"
-        printf 'refusing to install: restore drill selector is unsafe\n' >&2
-        return 78
-    fi
-    if install_if_changed \
-        "$selector_source" "$LIBEXEC_DIR/restore-drill-current" 0600; then
-        :
-    else
-        rc=$?
-        rm -f -- "$selector_source"
-        return "$rc"
-    fi
-    rm -f -- "$selector_source"
-    install_if_changed \
-        "$SOURCE_ROOT/ops/backup/ai-filter-restore-drill" \
-        "$LOCAL_SBIN_DIR/ai-filter-restore-drill" 0700
-}
-
 read_crontab() {
     local destination=$1 rc
     if [[ -n "$CRONTAB_FILE" ]]; then
@@ -216,7 +128,7 @@ secure_operator_file() {
 # Validate and build the desired crontab before changing any host asset. A
 # malformed marker must never make the installer consume all following user
 # jobs. Only byte-for-byte legacy lines from the pre-versioned production
-# schedule are migrated; customized unmanaged commands fail closed.
+# schedule are migrated. Refuse customized jobs even within the managed block.
 current=$(mktemp)
 observed=$(mktemp)
 stripped=$(mktemp)
@@ -251,13 +163,17 @@ if ! flock -n 8; then
     exit 75
 fi
 read_crontab "$current"
-if ! python3 - "$current" "$stripped" <<'PY'
+if ! python3 - "$current" "$stripped" "$SOURCE_ROOT/ops/cron/ai-filter.crontab" <<'PY'
 from pathlib import Path
 import sys
 
-source, destination = map(Path, sys.argv[1:])
+source, destination, template = map(Path, sys.argv[1:])
 begin = "# BEGIN AI_FILTER_MANAGED"
 end = "# END AI_FILTER_MANAGED"
+retired_weekly = (
+    "0 3 * * 0 umask 077; python3 /root/ai-rss-filter/scripts/run_db_maintenance.py "
+    "--host >> /var/log/ai-filter-db-maintenance.log 2>&1"
+)
 legacy = {
     "30 3 * * * /root/backup_system.sh",
     "30 3 * * * timeout --signal=TERM --kill-after=60s 45m /root/backup_system.sh",
@@ -278,9 +194,16 @@ managed_paths = (
     "/usr/local/sbin/ai-filter-ops-check",
     "/usr/local/sbin/ai-filter-restore-drill",
     "/root/ai-rss-filter/scripts/cron_event_enrichment.sh",
+    "run_db_maintenance.py",
+    "maintenance_gate.py",
 )
 
+def is_job(line):
+    return bool(line.strip()) and not line.lstrip().startswith("#")
+
+
 output: list[str] = []
+current_jobs: list[str] = []
 inside = False
 blocks = 0
 for line in source.read_text(encoding="utf-8").splitlines():
@@ -296,14 +219,20 @@ for line in source.read_text(encoding="utf-8").splitlines():
         inside = False
         continue
     if inside:
+        if is_job(line) and line != retired_weekly:
+            current_jobs.append(line)
         continue
     if line in legacy or line in legacy_comments:
         continue
-    if any(path in line for path in managed_paths):
+    if is_job(line) and any(path in line for path in managed_paths):
         raise SystemExit("custom unmanaged AI-Filter cron entry requires manual migration")
     output.append(line)
 if inside:
     raise SystemExit("AI-Filter cron begin marker has no matching end")
+# Do not re-enable locally disabled jobs or silently reset a custom schedule.
+expected_jobs = [line for line in template.read_text(encoding="utf-8").splitlines() if is_job(line)]
+if blocks and current_jobs != expected_jobs:
+    raise SystemExit("custom AI-Filter managed block requires manual migration")
 while output and not output[-1]:
     output.pop()
 destination.write_text("\n".join(output) + ("\n" if output else ""), encoding="utf-8")
@@ -317,34 +246,20 @@ cat "$stripped" > "$desired"
 if [[ -s "$desired" ]]; then printf '\n' >> "$desired"; fi
 cat "$SOURCE_ROOT/ops/cron/ai-filter.crontab" >> "$desired"
 
-install_if_changed \
-    "$SOURCE_ROOT/ops/systemd/ai-filter-market-close.service" \
-    "$SYSTEMD_DIR/ai-filter-market-close.service" 0644
-install_if_changed \
-    "$SOURCE_ROOT/ops/systemd/ai-filter-market-close.timer" \
-    "$SYSTEMD_DIR/ai-filter-market-close.timer" 0644
-install_if_changed \
-    "$SOURCE_ROOT/ops/systemd/ai-filter-market-close-repair.service" \
-    "$SYSTEMD_DIR/ai-filter-market-close-repair.service" 0644
-install_if_changed \
-    "$SOURCE_ROOT/ops/systemd/ai-filter-market-close-repair.timer" \
-    "$SYSTEMD_DIR/ai-filter-market-close-repair.timer" 0644
-install_if_changed \
-    "$SOURCE_ROOT/ops/systemd/ai-filter-market-close-history.service" \
-    "$SYSTEMD_DIR/ai-filter-market-close-history.service" 0644
-install_if_changed \
-    "$SOURCE_ROOT/ops/systemd/ai-filter-market-close-history.timer" \
-    "$SYSTEMD_DIR/ai-filter-market-close-history.timer" 0644
-install_if_changed \
-    "$SOURCE_ROOT/ops/backup/backup_system.sh" \
-    "$ROOT_SCRIPT_DIR/backup_system.sh" 0700
-install_restore_drill_bundle
-policy="$LIBEXEC_DIR/web_ingress_policy.py"
-if [[ -L "$policy" || ( -e "$policy" && ! -f "$policy" ) ]]; then
-    printf 'unsafe web ingress policy path\n' >&2
+if [[ -L "$(dirname "$LIBEXEC_DIR")" || -L "$LIBEXEC_DIR" || \
+      ( -e "$LIBEXEC_DIR" && ! -d "$LIBEXEC_DIR" ) || \
+      -L "$LIBEXEC_DIR/web_ingress_policy.py" || \
+      ( -e "$LIBEXEC_DIR/web_ingress_policy.py" && ! -f "$LIBEXEC_DIR/web_ingress_policy.py" ) ]]; then
+    printf 'refusing to install: web ingress policy target is unsafe\n' >&2
     exit 78
 fi
-install_if_changed "$SOURCE_ROOT/services/web_ingress_policy.py" "$policy" 0600
+mkdir -p "$LIBEXEC_DIR"
+secure_operator_file "$LIBEXEC_DIR" 0700
+
+for unit in ai-filter-market-close{,-repair,-history}.{service,timer}; do
+    install_if_changed "$SOURCE_ROOT/ops/systemd/$unit" "$SYSTEMD_DIR/$unit" 0644
+done
+install_if_changed "$SOURCE_ROOT/services/web_ingress_policy.py" "$LIBEXEC_DIR/web_ingress_policy.py" 0600
 install_if_changed \
     "$SOURCE_ROOT/deploy/health_check.sh" \
     "$ROOT_SCRIPT_DIR/health_check.sh" 0700
@@ -369,11 +284,6 @@ if [[ ! -e "$CONFIG_DIR/ops-monitor.env" ]]; then
         "$CONFIG_DIR/ops-monitor.env"
 fi
 secure_operator_file "$CONFIG_DIR/ops-monitor.env" 0600
-if [[ ! -e "$CONFIG_DIR/backup.env" ]]; then
-    install -m 0600 -- "$SOURCE_ROOT/ops/backup.env.example" \
-        "$CONFIG_DIR/backup.env"
-fi
-secure_operator_file "$CONFIG_DIR/backup.env" 0600
 
 if [[ "$SKIP_SYSTEMCTL" == "0" ]]; then
     systemctl daemon-reload

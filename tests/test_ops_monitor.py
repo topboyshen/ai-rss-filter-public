@@ -1,13 +1,11 @@
 import dataclasses
 import fcntl
 import hashlib
-import io
 import json
 import os
 import sqlite3
 import subprocess
-import tarfile
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -40,10 +38,7 @@ def _healthy_metrics(**updates: float) -> bytes:
 
 def _settings(tmp_path: Path, **updates) -> monitor.Settings:
     base = monitor.Settings(
-        db_maintenance_log=tmp_path / "db-maintenance.log",
         root=tmp_path / "app",
-        backup_dir=tmp_path / "backups",
-        backup_max_age_seconds=108000,
         state_file=tmp_path / "state" / "state.json",
         cooldown_seconds=1800,
         metrics_url="http://127.0.0.1:5000/metrics",
@@ -53,35 +48,11 @@ def _settings(tmp_path: Path, **updates) -> monitor.Settings:
         compose_project="ai-rss-filter",
         required_services=("ai-filter-api", "redis"),
         app_services=("ai-filter-api",),
-        offsite_hook=None,
-        offsite_state_file=tmp_path / "backups" / ".offsite-upload.state",
-        require_offsite=False,
         telegram_token="",
         telegram_chat_id="",
         command_timeout_seconds=5,
     )
     return dataclasses.replace(base, **updates)
-
-
-def _valid_backup(settings: monitor.Settings, now: int) -> tuple[Path, str]:
-    settings.backup_dir.mkdir(parents=True)
-    archive = settings.backup_dir / "system_backup_2026-07-19T033001.tar.gz"
-    _write_backup_archive(archive, b"verified-backup")
-    os.utime(archive, (now - 60, now - 60))
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    Path(str(archive) + ".sha256").write_text(
-        f"{digest}  {archive.name}\n", encoding="ascii"
-    )
-    return archive, digest
-
-
-def _write_backup_archive(path: Path, payload: bytes) -> None:
-    with tarfile.open(path, "w:gz") as bundle:
-        member = tarfile.TarInfo(
-            "2026-07-19/ai-rss-filter/sqlite/data/cache.db"
-        )
-        member.size = len(payload)
-        bundle.addfile(member, io.BytesIO(payload))
 
 
 def _release_registry(
@@ -104,195 +75,17 @@ def _release_registry(
     return registry, digest, manifest
 
 
-def test_backup_check_requires_fresh_archive_and_matching_sha(tmp_path):
-    now = 2_000_000_000
-    settings = _settings(tmp_path)
-    archive, _digest = _valid_backup(settings, now)
-
-    result = monitor.check_backup(settings, now)
-    assert result.ok is True
-    assert archive.name in result.detail
-
-    archive.write_bytes(b"tampered")
-    os.utime(archive, (now - 60, now - 60))
-    result = monitor.check_backup(settings, now)
-    assert result.ok is False
-    assert result.detail == "SHA256 mismatch"
-
-
-def test_backup_check_rejects_stale_archive(tmp_path):
-    now = 2_000_000_000
-    settings = _settings(tmp_path, backup_max_age_seconds=100)
-    archive, _digest = _valid_backup(settings, now)
-    os.utime(archive, (now - 101, now - 101))
-
-    result = monitor.check_backup(settings, now)
-
-    assert result.ok is False
-    assert result.detail.startswith("stale age_seconds=")
-
-
-def test_backup_check_rejects_archive_without_canonical_database(tmp_path):
-    now = 2_000_000_000
-    settings = _settings(tmp_path)
-    settings.backup_dir.mkdir(parents=True)
-    archive = settings.backup_dir / "system_backup_2026-07-19T033001.tar.gz"
-    with tarfile.open(archive, "w:gz") as bundle:
-        member = tarfile.TarInfo("2026-07-19/ai-rss-filter/source-config.tar.gz")
-        member.size = 4
-        bundle.addfile(member, io.BytesIO(b"data"))
-    os.utime(archive, (now - 60, now - 60))
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    Path(str(archive) + ".sha256").write_text(
-        f"{digest}  {archive.name}\n", encoding="ascii"
-    )
-
-    result = monitor.check_backup(settings, now)
-
-    assert result.ok is False
-    assert "data/cache.db" in result.detail
-
-
-def test_backup_hash_is_cached_privately_and_new_archive_is_reverified(
-    monkeypatch, tmp_path
-):
-    now = 2_000_000_000
-    verification_state = tmp_path / "state" / "backup-verification.json"
-    settings = _settings(
-        tmp_path,
-        backup_verification_state_file=verification_state,
-        persist_verification_state=True,
-    )
-    _valid_backup(settings, now)
-    real_hash = monitor._hash_file
-    calls = []
-
-    def counted(path, **kwargs):
-        calls.append(path.name)
-        return real_hash(path, **kwargs)
-
-    monkeypatch.setattr(monitor, "_hash_file", counted)
-    first = monitor.check_backup(settings, now)
-    second = monitor.check_backup(settings, now + 60)
-
-    assert first.ok is True and "verification=full" in first.detail
-    assert second.ok is True and "verification=cached" in second.detail
-    assert calls == ["system_backup_2026-07-19T033001.tar.gz"]
-    assert verification_state.stat().st_mode & 0o777 == 0o600
-
-    archive = settings.backup_dir / "system_backup_2026-07-20T033001.tar.gz"
-    _write_backup_archive(archive, b"next-verified-backup")
-    os.utime(archive, (now + 120, now + 120))
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    Path(str(archive) + ".sha256").write_text(
-        f"{digest}  {archive.name}\n", encoding="ascii"
-    )
-    third = monitor.check_backup(settings, now + 180)
-
-    assert third.ok is True and "verification=full" in third.detail
-    assert calls[-1] == archive.name
-
-
-def test_backup_dry_run_mode_never_writes_verification_state(tmp_path):
-    now = 2_000_000_000
-    verification_state = tmp_path / "state" / "backup-verification.json"
-    settings = _settings(
-        tmp_path,
-        backup_verification_state_file=verification_state,
-        persist_verification_state=False,
-    )
-    _valid_backup(settings, now)
-
-    result = monitor.check_backup(settings, now)
-
-    assert result.ok is True
-    assert "verification=full" in result.detail
-    assert not verification_state.exists()
-
-
-def test_offsite_unconfigured_is_explicit_and_can_be_required(tmp_path):
-    optional = monitor.check_offsite(_settings(tmp_path), 2_000_000_000)
-    required = monitor.check_offsite(
-        _settings(tmp_path, require_offsite=True), 2_000_000_000
-    )
-
-    assert optional.ok is True
-    assert optional.warning is True
-    assert "local-only" in optional.detail
-    assert required.ok is False
-    assert "unconfigured" in required.detail
-
-
-def test_restore_drill_requires_private_fresh_success_state(tmp_path):
-    now = 2_000_000_000
-    state = tmp_path / "state" / "restore-drill.json"
-    state.parent.mkdir()
-    state.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "status": "ok",
-                "checked_at": now - 60,
-                "archive": "system_backup_2026-07-19T033001.tar.gz",
-                "sha256": "a" * 64,
-                "required_tables": [
-                    "news_cache",
-                    "app_meta",
-                    "event_mapping_replay_ledger",
-                    "event_mapping_replay_dirty_roots",
-                    "event_similarity_replay_dirty_roots",
-                    "feedback_example_snapshots",
-                    "scoring_contract_snapshots",
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    state.chmod(0o600)
-    settings = _settings(
-        tmp_path,
-        restore_drill_state_file=state,
-        restore_drill_max_age_seconds=100,
-    )
-
-    assert monitor.check_restore_drill(settings, now).ok is True
-    assert monitor.check_restore_drill(settings, now + 101).ok is False
-
-    state.chmod(0o644)
-    unsafe = monitor.check_restore_drill(settings, now)
-    assert unsafe.ok is False
-    assert "unsafe" in unsafe.detail
-
-
-def test_restore_drill_running_state_warns_briefly_then_fails_closed(tmp_path):
-    now = 2_000_000_000
-    state = tmp_path / "state" / "restore-drill.json"
-    state.parent.mkdir()
-    state.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "status": "running",
-                "started_at": now - 60,
-                "checked_at": now - 60,
-            }
-        ),
-        encoding="utf-8",
-    )
-    state.chmod(0o600)
-    settings = _settings(
-        tmp_path,
-        restore_drill_state_file=state,
-        restore_drill_running_grace_seconds=3000,
-    )
-
-    active = monitor.check_restore_drill(settings, now)
-    timed_out = monitor.check_restore_drill(settings, now + 2941)
-
-    assert active.ok is True and active.warning is True
-    assert "running" in active.detail
-    assert timed_out.ok is False
-    assert "timeout" in timed_out.detail
+def test_monitor_ignores_retired_config(monkeypatch, tmp_path, capsys):
+    obsolete = tmp_path / "backup.env"
+    obsolete.write_text("invalid config line\n", encoding="utf-8")
+    monkeypatch.setenv("SYSTEM_BACKUP_CONFIG_FILE", str(obsolete))
+    monkeypatch.setenv("OPS_BACKUP_MAX_AGE_SECONDS", "invalid")
+    monkeypatch.setenv("OPS_RESTORE_DRILL_MAX_AGE_SECONDS", "invalid")
+    monkeypatch.setenv("OPS_REQUIRE_OFFSITE_UPLOAD", "invalid")
+    monkeypatch.setattr(monitor, "CHECKS", (lambda *_: monitor.CheckResult("metrics", True, "ok"),))
+    args = _monitor_arguments(tmp_path, tmp_path / "state.json", 2_000_000_000)
+    assert monitor.main([*args, "--dry-run", "--json"]) == 0
+    assert [row["name"] for row in json.loads(capsys.readouterr().out)["checks"]] == ["metrics"]
 
 
 def test_event_enrichment_check_rejects_failed_and_stale_state(tmp_path):
@@ -354,128 +147,6 @@ def test_event_enrichment_check_accepts_explicit_successful_noop(tmp_path):
 
     assert result.ok is True
     assert "completed" in result.detail
-
-
-def _utc(at: int) -> str:
-    return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
-
-
-def _write_db_maintenance_log(path: Path, *records: dict) -> None:
-    path.write_text(
-        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
-    )
-
-
-def _maintenance_start(at: int, **fields) -> dict:
-    record = {
-        "utc": _utc(at),
-        "task": "db_maintenance",
-        "run_id": "a" * 32,
-        "scope": "host",
-        "event": "start",
-        "timeout_seconds": 3600,
-        "kill_after_seconds": 60,
-    }
-    record.update(fields)
-    return record
-
-
-def _maintenance_finish(at: int, **fields) -> dict:
-    record = {
-        "utc": _utc(at),
-        "task": "db_maintenance",
-        "run_id": "a" * 32,
-        "scope": "host",
-        "event": "finish",
-        "rc": 0,
-        "outcome": "success",
-        "integrity_check": "success",
-        "vacuum": "success",
-        "close": "success",
-    }
-    record.update(fields)
-    return record
-
-
-def test_db_maintenance_check_surfaces_a_locked_vacuum(tmp_path):
-    """The weekly VACUUM fails after 5s of write lock and nothing else reads it."""
-    now = 2_000_000_000
-    log = tmp_path / "db-maintenance.log"
-    _write_db_maintenance_log(
-        log,
-        _maintenance_start(now - 30),
-        {
-            "utc": _utc(now - 28),
-            "task": "db_maintenance",
-            "run_id": "a" * 32,
-            "scope": "database",
-            "event": "phase_end",
-            "phase": "vacuum",
-            "status": "failed",
-            "error_type": "OperationalError",
-            "error": "database is locked",
-        },
-        _maintenance_finish(now - 27, rc=1, outcome="failed", vacuum="failed"),
-    )
-
-    result = monitor.check_db_maintenance(
-        _settings(tmp_path, db_maintenance_log=log), now
-    )
-
-    assert result.ok is False
-    assert "vacuum=failed" in result.detail
-    assert "error=database is locked" in result.detail
-
-
-def test_db_maintenance_check_tracks_weekly_freshness(tmp_path):
-    now = 2_000_000_000
-    log = tmp_path / "db-maintenance.log"
-    settings = _settings(tmp_path, db_maintenance_log=log)
-
-    # Only the newest run counts: an older failure must not mask a later success.
-    _write_db_maintenance_log(
-        log,
-        _maintenance_finish(now - 7200, rc=1, outcome="failed", vacuum="failed"),
-        _maintenance_finish(now - 3600),
-    )
-    fresh = monitor.check_db_maintenance(settings, now)
-    assert fresh.ok is True
-    assert "vacuum complete" in fresh.detail
-
-    stale_at = now - monitor._DB_MAINTENANCE_MAX_AGE_SECONDS - 1
-    _write_db_maintenance_log(log, _maintenance_finish(stale_at))
-    stale = monitor.check_db_maintenance(settings, now)
-    assert stale.ok is False
-    assert "stale" in stale.detail
-
-
-def test_db_maintenance_check_waits_for_an_unfinished_run_then_fails(tmp_path):
-    now = 2_000_000_000
-    log = tmp_path / "db-maintenance.log"
-    settings = _settings(tmp_path, db_maintenance_log=log)
-
-    _write_db_maintenance_log(log, _maintenance_start(now - 60))
-    running = monitor.check_db_maintenance(settings, now)
-    assert running.ok is True and running.warning is True
-    assert "in progress" in running.detail
-
-    wedged_at = now - monitor._DB_MAINTENANCE_RUNNING_GRACE_SECONDS - 60
-    _write_db_maintenance_log(log, _maintenance_start(wedged_at))
-    wedged = monitor.check_db_maintenance(settings, now)
-    assert wedged.ok is False
-    assert "did not finish" in wedged.detail
-
-
-def test_db_maintenance_check_is_pending_before_the_first_weekly_run(tmp_path):
-    result = monitor.check_db_maintenance(
-        _settings(tmp_path, db_maintenance_log=tmp_path / "absent.log"), 2_000_000_000
-    )
-    assert result.ok is True and result.warning is True
-    assert "no maintenance result" in result.detail
-
-
-def test_db_maintenance_check_is_registered():
-    assert monitor.check_db_maintenance in monitor.CHECKS
 
 
 def _market_database(path: Path, trade_date: str, source_ts: int) -> None:
@@ -937,12 +608,8 @@ def test_seen_history_receipt_is_exported_to_state(monkeypatch, tmp_path):
     arguments = [
         "--config",
         str(tmp_path / "missing-monitor.env"),
-        "--backup-config",
-        str(tmp_path / "missing-backup.env"),
         "--root",
         str(tmp_path / "app"),
-        "--backup-dir",
-        str(tmp_path / "backups"),
         "--state-file",
         str(state),
     ]
@@ -965,9 +632,7 @@ def test_seen_history_receipt_is_exported_to_state(monkeypatch, tmp_path):
 def _monitor_arguments(tmp_path: Path, state: Path, now: int) -> list[str]:
     return [
         "--config", str(tmp_path / "missing-monitor.env"),
-        "--backup-config", str(tmp_path / "missing-backup.env"),
         "--root", str(tmp_path / "app"),
-        "--backup-dir", str(tmp_path / "backups"),
         "--state-file", str(state),
         "--now", str(now),
     ]
@@ -1096,19 +761,35 @@ def test_root_disk_uses_df_ceiling_at_thresholds(monkeypatch, tmp_path, used, ex
     assert f"root_disk_used_percent={expected}" in result.detail
 
 
-def test_alert_cooldown_deduplicates_and_recovery_is_once(tmp_path):
-    del tmp_path
-    failure = [monitor.CheckResult("backup", False, "stale")]
-    changed_detail = [monitor.CheckResult("backup", False, "sha mismatch")]
+def test_retiring_old_jobs_is_not_a_recovery_or_a_reason_to_suppress_new_failures():
+    previous = {"version": 2, "status": "failing", "pending_notification": ""}
+    healthy = [monitor.CheckResult("metrics", True, "fresh")]
+    failed = [monitor.CheckResult("metrics", False, "stale")]
+    assert monitor.notification_decision(previous, healthy, 1000, 300) == ""
+    assert monitor.notification_decision(previous, failed, 1000, 300) == "failure"
+
+
+def test_upgrade_retries_an_already_observed_recovery_only_if_still_healthy():
+    previous = {"version": 2, "status": "healthy", "pending_notification": "recovery"}
+    healthy = [monitor.CheckResult("metrics", True, "fresh")]
+    failed = [monitor.CheckResult("metrics", False, "stale")]
+    assert monitor.notification_decision(previous, healthy, 1000, 300) == "recovery"
+    assert monitor.notification_decision(previous, failed, 1000, 300) == "failure"
+
+
+def test_alert_cooldown_deduplicates_and_recovery_is_once():
+    failure = [monitor.CheckResult("event_enrichment", False, "stale")]
+    changed_detail = [monitor.CheckResult("event_enrichment", False, "sha mismatch")]
     changed_check = [
-        monitor.CheckResult("backup", False, "stale"),
+        monitor.CheckResult("event_enrichment", False, "stale"),
         monitor.CheckResult("timer", False, "inactive"),
     ]
-    healthy = [monitor.CheckResult("backup", True, "fresh")]
+    healthy = [monitor.CheckResult("event_enrichment", True, "fresh")]
     now = 1000
 
     assert monitor.notification_decision({}, failure, now, 300) == "failure"
     previous = {
+        "version": monitor._ALERT_STATE_VERSION,
         "status": "failing",
         "fingerprint": monitor._fingerprint(failure),
         "last_notice_at": now,
@@ -1735,7 +1416,7 @@ def test_configuration_file_must_be_private(tmp_path):
     config.chmod(0o644)
 
     with pytest.raises(ValueError, match="ownership or mode is unsafe"):
-        monitor._load_configuration_files((config,))
+        monitor._load_configuration_file(config)
 
 
 def test_dry_run_writes_no_state(monkeypatch, tmp_path, capsys):
@@ -1749,12 +1430,8 @@ def test_dry_run_writes_no_state(monkeypatch, tmp_path, capsys):
         [
             "--config",
             str(tmp_path / "missing-monitor.env"),
-            "--backup-config",
-            str(tmp_path / "missing-backup.env"),
             "--root",
             str(tmp_path / "app"),
-            "--backup-dir",
-            str(tmp_path / "backups"),
             "--state-file",
             str(state),
             "--dry-run",

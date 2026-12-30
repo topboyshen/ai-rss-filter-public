@@ -763,9 +763,10 @@ def events_feed():
     )
 
 
-def _single_source_response(xml: str, *, complete: bool) -> Response:
+def _filter_response(xml: str, *, complete: bool, multi: bool = False) -> Response:
     response = Response(xml, mimetype="application/rss+xml")
-    response.headers["X-Filter-State"] = "complete" if complete else "partial"
+    header = "X-Filter-Multi-State" if multi else "X-Filter-State"
+    response.headers[header] = "complete" if complete else "partial"
     if not complete:
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -791,7 +792,7 @@ def filter_rss():
 
     cached_xml = get_cached(cache_url, cfg["cache_ttl"])
     if cached_xml is not None and _cached_rss_has_item_dates(cached_xml, cfg, target_url):
-        return _single_source_response(cached_xml, complete=True)
+        return _filter_response(cached_xml, complete=True)
 
     # 内\u5b58\u7f13\u5b58\u4e0d\u5b58\u5728\uff0c\u4ece\u6570\u636e\u5e93\u964d\u7ea7\u91cd\u5efa（\u6309\u6765\u6e90\u8fc7\u6ee4）
     try:
@@ -822,7 +823,7 @@ def filter_rss():
         xml_out = build_rss_xml(passed, channel_title, target_url, request.url, cfg)
         # Stored rows prove availability, not that the last source processing
         # finished. Never promote a previously partial cold result to complete.
-        return _single_source_response(xml_out, complete=False)
+        return _filter_response(xml_out, complete=False)
 
     # \u6570\u636e\u5e93\u4e5f\u65e0\u6570\u636e\uff0c\u5b9e\u65f6\u5904\u7406（\u964d\u7ea7）
     if profiles.is_scrapling_url(cfg, target_url):
@@ -877,7 +878,7 @@ def filter_rss():
     complete = feed_processing_complete(stats, error)
     if passed_entries and complete:
         set_cached(cache_url, xml_out)
-    return _single_source_response(xml_out, complete=complete)
+    return _filter_response(xml_out, complete=complete)
 
 
 def _multi_source_cached_entries(cache_key: str, cfg: dict) -> list | None:
@@ -1040,14 +1041,6 @@ def _multi_source_cold_entries(urls: list, cfg: dict) -> tuple[list, bool, bool]
     return entries, complete, available
 
 
-def _multi_source_response(xml: str, *, complete: bool) -> Response:
-    response = Response(xml, mimetype="application/rss+xml")
-    response.headers["X-Filter-Multi-State"] = "complete" if complete else "partial"
-    if not complete:
-        response.headers["Cache-Control"] = "no-store"
-    return response
-
-
 @feed_bp.route("/filter/multi")
 def filter_multi():
     if not check_api_key():
@@ -1070,7 +1063,7 @@ def filter_multi():
     cache_key = strategy_cache_key("multi:source-complete-v1:event-identity-v2:" + urls_param, cfg)
     cached_xml = get_cached(cache_key, cfg["cache_ttl"])
     if cached_xml is not None:
-        return _multi_source_response(cached_xml, complete=True)
+        return _filter_response(cached_xml, complete=True, multi=True)
 
     all_passed, pending, complete, available = _multi_source_warm_entries(urls, cfg)
     warm_available = available
@@ -1100,7 +1093,7 @@ def filter_multi():
     xml_out = build_rss_xml(all_passed, channel_title, urls_param, request.url, cfg)
     if all_passed and complete:
         set_cached(cache_key, xml_out)
-    return _multi_source_response(xml_out, complete=complete)
+    return _filter_response(xml_out, complete=complete, multi=True)
 
 
 @feed_bp.route("/cached_feed")
@@ -1144,7 +1137,7 @@ def cached_feed():
                     request.url,
                     cfg,
                 )
-                return _single_source_response(xml, complete=not query_failed)
+                return _filter_response(xml, complete=not query_failed)
         except Exception as e:
             query_failed = True
             logger.warning("[cached_feed] preview failed for %s: %s", target_url, str(e)[:160])
@@ -1164,7 +1157,7 @@ def cached_feed():
                 request.url,
                 cfg,
             )
-            return _single_source_response(xml, complete=not query_failed)
+            return _filter_response(xml, complete=not query_failed)
     except Exception as e:
         # 与 preview/fallback 两条路径保持一致：数据库或渲染故障必须留痕，
         # 否则日志里与「该源确实没有高分条目」无法区分。
@@ -1192,7 +1185,7 @@ def cached_feed():
                 request.url,
                 cfg,
             )
-            return _single_source_response(xml, complete=not query_failed)
+            return _filter_response(xml, complete=not query_failed)
     except Exception as e:
         logger.warning("[cached_feed] fallback preview failed for %s: %s", target_url, str(e)[:160])
         return feed_unavailable_response()

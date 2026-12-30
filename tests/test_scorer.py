@@ -811,7 +811,7 @@ def test_llm_call_forwards_response_format(monkeypatch):
     assert calls[0]["response_format"] == response_format
 
 
-def test_structured_llm_result_preserves_metadata(monkeypatch):
+def test_structured_llm_logs_metadata_and_returns_text(monkeypatch):
     from types import SimpleNamespace
 
     calls = []
@@ -832,10 +832,11 @@ def test_structured_llm_result_preserves_metadata(monkeypatch):
     )
     backend.client = SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
     scorer = object.__new__(Scorer)
-    monkeypatch.setattr(scorer, "_log_llm_call", lambda *args, **kwargs: None)
+    logged = []
+    monkeypatch.setattr(scorer, "_log_llm_call", lambda *args, **kwargs: logged.append(kwargs))
     monkeypatch.setattr(scorer, "_estimate_cost", lambda *args, **kwargs: 0.0)
 
-    result = scorer._call_structured_llm_result(
+    text = scorer._call_structured_llm(
         backend,
         [{"role": "user", "content": "return json"}],
         max_tokens=100,
@@ -848,7 +849,10 @@ def test_structured_llm_result_preserves_metadata(monkeypatch):
         },
     )
 
-    assert result.content == '{"summary":"ok"}'
+    (call,) = logged
+    assert call["success"] is True
+    result = call["result"]
+    assert result.content == text == '{"summary":"ok"}'
     assert result.model == "qwen-actual"
     assert result.usage == {
         "prompt_tokens": 11,

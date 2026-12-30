@@ -69,6 +69,8 @@ from scoring_provenance import (
     SEMANTIC_RESOLUTION_MARKET_FLASH,
     is_fixed_safe_neutral_fields,
     is_insufficient_input_fields,
+    is_real_model_identity,
+    matches_scoring_model,
     normalize_score_path,
 )
 from core.metrics import get_metrics
@@ -431,17 +433,6 @@ def _score_stage_with_identity(
     return values, _model_name(scorer), "", ""
 
 
-def _is_real_model_identity(value: Any) -> bool:
-    normalized = str(value or "").strip()
-    return bool(normalized) and normalized.casefold() not in {
-        "fallback_local",
-        "local_safe_neutral",
-        "local",
-        "none",
-        "unknown",
-    }
-
-
 def _is_usable_quality_repair_result(
     *,
     score: Any,
@@ -461,17 +452,7 @@ def _is_usable_quality_repair_result(
     selected_model = str(model_name or "").strip()
     if is_similarity_copy:
         return path == "similarity" and not selected_model
-    if path == "llm":
-        return (
-            _is_real_model_identity(selected_model)
-            and str(stage1_model or "").strip() == selected_model
-        )
-    if path == "stage2":
-        return (
-            _is_real_model_identity(selected_model)
-            and str(stage2_model or "").strip() == selected_model
-        )
-    return False
+    return matches_scoring_model(path, selected_model, stage1_model, stage2_model)
 
 
 def _set_scoring_meta(entry, **meta) -> None:
@@ -1910,7 +1891,7 @@ def _review_entry_score(
         if result.retryable_no_verdict and review_budget:
             result.budget_retry_at = min(result.budget_retry_at or review_budget, review_budget)
         if (keep_stage1 or result.retryable_no_verdict) and (
-            not _is_real_model_identity(result.stage2_model)
+            not is_real_model_identity(result.stage2_model)
             or result.stage2_model == "local_market_flash_rule"
             or not (result.stage2_resolution or is_usable_score_result(*values[:3]))
         ):

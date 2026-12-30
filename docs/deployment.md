@@ -57,7 +57,7 @@ CI 成功只证明该提交的检查通过。它不证明生产已切换。
 镜像回退不恢复 SQLite。
 镜像回退不撤销迁移。
 
-当前 [NO_BACKUP 策略](../ops/README.md#jd-policy-no_backup-2026-09-10) 仍然有效。本文不授权创建备份。
+当前 [NO_BACKUP 策略](../ops/README.md#jd-policy-no_backup) 仍然有效。本文不授权创建备份。
 
 ## 5. 失败后做什么
 

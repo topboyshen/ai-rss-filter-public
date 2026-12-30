@@ -518,17 +518,11 @@ def test_host_transport_close_error_after_zero_exit_cannot_report_success(
     assert summary["container_exit"] == "unknown"
 
 
-def test_cron_preserves_schedule_log_path_and_no_backup_policy():
+def test_default_cron_does_not_schedule_database_maintenance():
     cron = (ROOT / "ops/cron/ai-filter.crontab").read_text(encoding="utf-8")
-    lines = [line for line in cron.splitlines() if line.startswith("0 3 * * 0 ")]
-    assert len(lines) == 1
-    assert (
-        "umask 077; python3 /root/ai-rss-filter/scripts/run_db_maintenance.py --host"
-        in lines[0]
-    )
-    assert lines[0].endswith(">> /var/log/ai-filter-db-maintenance.log 2>&1")
-    assert "# NO_BACKUP 2026-09-10 | 30 3 * * *" in cron
-    assert "# NO_BACKUP 2026-09-10 | 30 4 * * 0" in cron
+    assert "run_db_maintenance.py" not in cron
+    assert "maintenance_gate.py" not in cron
+    assert "VACUUM" not in cron.upper()
 
 
 @pytest.mark.parametrize("kind", ["missing", "empty", "other", "view", "version", "symlink"])
