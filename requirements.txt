@@ -8,5 +8,5 @@ pytest==9.2.0
 pytest-cov==7.1.0
 coverage==7.18.0
 pytest-timeout==2.4.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 execnet==2.1.2
