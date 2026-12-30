@@ -73,7 +73,7 @@ sed -n '1,2p' data/releases/previous.state     # 再只读：可回退的目标
 - 回滚使用该版本发布时归档的拓扑，不是拿旧镜像套今天的 Compose 文件。
 - **回退镜像不等于回滚数据库**：镜像回退不恢复 SQLite，也不撤销迁移或冻结账本。
   含迁移的变更需另有人工确认的备份与恢复方案。
-  当前 [NO_BACKUP 策略](README.md#jd-policy-no_backup-2026-09-10)继续适用；本页不授权创建备份或恢复备份调度。
+  当前 [NO_BACKUP 策略](README.md#jd-policy-no_backup)继续适用；本页不授权创建备份或恢复备份调度。
 
 ## 4. 失败后怎么办
 

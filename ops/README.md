@@ -1,380 +1,97 @@
-# AI-Filter host operations
+# AI-RSS-Filter 主机运维
 
-This directory is the versioned source of truth for AI-Filter host scheduling,
-backup, drift verification, and read-only operational alerts. Application image
-rollback remains separate from SQLite data recovery.
+[日常查看、发布与回滚](DAILY-OPS.md) · [部署、迁移与恢复](../docs/deployment-and-recovery.md)
 
+## 默认运行哪些任务
 
-## JD policy: NO_BACKUP (2026-09-10)
+| 任务 | 时间 | 作用 |
+|---|---|---|
+| 健康检查 | 每分钟 | 检查服务并按既有规则处理异常 |
+| 新闻刷新 | 工作日 08:00 至 16:30 每半小时，其他时段降频 | 更新新闻，具体时刻见 [cron 模板](cron/ai-filter.crontab) |
+| 事件增强 | 每小时 15 分和 45 分 | 补充个股关联，合并跨来源重复快讯 |
+| 主机巡检 | 每小时第 7 分钟 | 检查采集、评分、行情和服务状态，更新运维看板 |
+| A 股收盘采集 | 工作日 15:10 | 保存收盘价，检查四个指数和待结算个股 |
+| 当日补价 | 工作日 15:25 | 仅补当天缺口 |
+| 历史补价 | 工作日 16:30 | 处理截至上一交易日的缺口 |
 
-The operator has retired automatic backups and restore drills. The daily 03:00
-Miniflux job, daily 03:30 system backup, and Sunday 04:30 restore drill are disabled
-in root cron. The managed cron template retains its two former jobs as comments,
-so installing the current source does not reinstate them. The Miniflux line is
-outside the managed block and is retained as a disabled comment as well.
+cron 使用主机时区，行情定时器使用上海时间。具体交易日以交易日历为准。
+应用容器和主机任务分别发布，修改仓库文件不会替换已安装的程序。
 
-The ops checker explicitly reports backup, restore_drill, and offsite_upload as
-SKIPPED_BY_POLICY, not as a successful backup or verified recovery. Other business,
-market, enrichment and container checks are unchanged. The first natural checker
-cycle stamps a policy epoch and suppresses a policy-only recovery notification;
-current business failures and subsequent real recovery retain normal deduplication.
-This migration does not run the checker or mutate its notification state. Historic
-archives, logs, state attestations, failed units and the isolated 2.1 GiB rehearsal
-are preserved. The three original executable scripts remain unchanged; their
-continued existence is not permission to run them manually.
+## JD policy NO_BACKUP
 
-The historical backup/restore examples below are retained as reference, not
-current instructions or authorization. Do not run them, create a new backup,
-configure/upload offsite storage, or enable a backup schedule without separate
-explicit authorization. The general installer is NOT the scoped policy migration:
-it also enables market timers and is not to be run as part of this change.
+默认安装不创建数据库快照，不安装备份、恢复演练或异地上传工具，
+不创建或读取 `backup.env`，也不安排每周全库 `VACUUM`。
+[手动工具](backup/) 和 [数据库维护脚本](../scripts/run_db_maintenance.py) 仍保留在源码中。
+安装器不删除旧主机文件，也不管理异地设备的任务。
 
-历史恢复演练证据与未来条目的记录格式见
-[docs/deployment-and-recovery.md](../docs/deployment-and-recovery.md#51-restore-drill-log)。
+这些工具需要单独授权。默认任务不生成恢复点，镜像回滚无法撤销数据库变更。
+历史记录见[恢复演练日志](../docs/deployment-and-recovery.md#51-restore-drill-log)。
+涉及迁移或实际恢复时，先核实授权和可用副本。恢复 `cache.db` 后，保持所有读写端停止，
+按[数据库恢复流程](../docs/deployment-and-recovery.md#5-数据库恢复)轮换 Outbox epoch，
+核对隔离的新闻通知并完成 Quant 对账，再恢复服务。
 
-## Dashboard host-check snapshot
+## 安装与校验
 
-The existing hourly checker also writes `data/ops/host_status.json` next to the
-configured database. This small, atomic snapshot (version 2) contains fixed check
-names, PASS/WARN/FAIL/SKIPPED_BY_POLICY statuses, start/end times, the release
-reference and bounded host resource summaries (CPU, memory, disk and logged-in
-users). It does not export raw diagnostic details, secrets or host paths.
-`--dry-run` does not write it; export failure leaves the previous file intact and
-does not change the checker's existing alert or exit decisions. The protected
-`/dashboard/ops` page reads the snapshot without executing checks; missing,
-malformed, version-mismatched, stale-over-90-minute or wrong-release data is
-shown as unknown.
-
-The authenticated dashboard reads this file without running checks. Missing,
-invalid, older-than-90-minute or different-release snapshots display as unknown.
-The service headline reflects only `release_containers`; other checks are shown
-separately. Policy skips are not successful backups. This is a last-check view,
-not a live-health claim, and requires both the updated application image and
-the updated host checker. No Docker socket or new schedule is needed.
-
-## Assets
-
-- `systemd/`: the verified weekday 15:10 market-close collector plus the 15:25
-  exact-date daily-K repair one-shots and timers. The repair is a secondary
-  completeness check; it does not replace or manually replay the primary job.
-- `cron/ai-filter.crontab`: a marked block for system backup, conservative
-  recovery health checks, read-only alerts, and refresh triggers.
-- `backup/backup_system.sh`: atomic archive creation, SQLite online backup,
-  `quick_check`, SHA256 verification, and optional encrypted off-host hook.
-- `backup/restore_drill.py`: weekly SHA-verified extraction of `cache.db` into a
-  private temporary directory, followed by SQLite `quick_check`, required-table
-  reads, and an atomic status attestation. The installer publishes it together
-  with the exact event-core schema verifier as an immutable, root-only libexec
-  bundle, then atomically switches the selector consumed by a small launcher.
-  It never writes the production tree.
-- `ai_filter_ops_check.py`: read-only checks for authenticated `/metrics`,
-  backup age/hash, off-host upload state, timer state, and the
-  immutable release/container state.
-- `install.sh` and `verify.sh`: explicit installation and hash-equivalent drift
-  detection. Neither script deploys an application image.
-- `logrotate/ai-filter`: bounded retention for health, refresh, backup, and
-  operational-check logs.
-
-## Install and verify
-
-Review the diff first. Installation is intentionally disabled without the
-explicit flag:
+从仓库根目录执行。第一条只检查源码，第二条会写入主机配置并启用三个行情定时器，
+第三条核对已安装文件、权限及定时任务。
 
 ```bash
+ops/verify.sh --source-only
 sudo ops/install.sh --apply
 sudo ops/verify.sh
-ops/verify.sh --source-only
 ```
 
-`install.sh` preserves unrelated root cron entries and replaces only the block
-between `BEGIN AI_FILTER_MANAGED` and `END AI_FILTER_MANAGED`. It also removes
-only byte-for-byte legacy unmarked AI-Filter commands to avoid duplicate
-schedules. An unbalanced marker or customized unmanaged AI-Filter command makes
-installation fail before any host file is changed. The previous crontab is kept
-root-only as `/etc/ai-filter/root.crontab.previous`. A failed crontab read or a
-concurrent edit aborts installation rather than guessing that the spool is empty.
-Running the installer repeatedly is idempotent.
+- 安装器只接管标记区和可精确识别的旧版任务。原受管区内标准的周日 03:00 整理任务会移除。
+  受管区内的其他任务有自定义时间、增删或停用时，安装器会保留现场并退出。先对照模板核对差异。
+- 安装前读取并锁定任务表，写入前再比对。读取失败、并发修改或标记异常会中止安装。
+  写入时上一版任务表保存在 `/etc/ai-filter/root.crontab.previous`，仅管理员可读。
+- 巡检配置 `/etc/ai-filter/ops-monitor.env` 只在缺失时创建，权限为 `0600`。
+  交易日历、[网页入口检查](../README.md#web-入口和登录)和巡检程序需要配套安装。安装中断后运行 `ops/verify.sh` 核对差异，再重试。
+  单个文件原子替换，多文件更新可能只完成一部分。
 
-The restore-drill launcher lives at
-`/usr/local/sbin/ai-filter-restore-drill`. Its matching script and schema
-verifier live under `/usr/local/libexec/ai-filter/restore-drill-<sha256>/`;
-`restore-drill-current` selects a complete bundle. This prevents a partial host
-asset update from pairing a new drill with an old verifier. Do not copy the
-Python entry point into `/usr/local/sbin` by itself.
-
-Each individual host file and the bundle selector are published atomically;
-the full multi-asset installation is intentionally not a transaction. If the
-installer returns non-zero after changing an asset (for example because the
-final crontab compare-and-swap detects a concurrent edit), run `ops/verify.sh`,
-resolve the reported drift, and retry. The installer does not guess a global
-rollback across systemd, cron, configuration, and libexec assets.
-
-The installer creates `/etc/ai-filter/ops-monitor.env` and
-`/etc/ai-filter/backup.env` only when absent and never overwrites operator
-configuration. Both are mode `0600`. Production drift is reported by asset
-name; no file contents or secrets are printed.
-
-## Weekly database maintenance results
-
-The managed template retains Sunday 03:00 host time and writes to
-`/var/log/ai-filter-db-maintenance.log`. The host runs
-`scripts/run_db_maintenance.py --host` with Python 3 and streams that same source
-to `docker exec -i ... python -u -`; the existing application image needs no new
-file. GNU timeout retains `--signal=TERM --kill-after=60s 60m`. This change updates
-the versioned template only; it does not install cron or run maintenance.
-
-`--host` and an explicit `--db` are mutually exclusive: their combination exits
-with argument-error status 2 before starting Docker or opening SQLite, even when
-`--db` names the default path or is empty. Use `--host` for the managed container,
-or `--db <path>` without `--host` for a directly selected database. With neither
-option, the database path remains `/app/data/cache.db`.
-
-The runner opens an existing regular database in SQLite read/write mode without
-creation. It checks the application's schema version (7) and columns in
-`app_meta`, `news_cache` and `backtest_signals`. Update this contract alongside
-database migrations. After a successful integrity check, the runner requires
-free bytes of at least twice the larger of logical and on-disk size plus 2 GiB
-on both the database and SQLite temporary filesystems. It emits `space_check`
-with both free-space values. A failed preflight leaves the database uncompressed,
-reports `vacuum=skipped`, exits nonzero and is visible to the hourly monitor.
-Investigate capacity and competing writers before trying again. Retain the
-active and rollback files and never remove SQLite sidecars to reclaim space.
-
-Each JSON log line includes a UTC timestamp and a unique `run_id`. Host and
-database start/finish records distinguish the Docker client's exit code from the
-database result. Connection, `integrity_check`, `vacuum`, and close have separate
-phase records; the final records summarize success, failure, or skipped phases.
-The complete integrity result must be one `ok` row before VACUUM starts. A non-ok result
-or check exception skips VACUUM and exits nonzero. A VACUUM or close exception
-also exits nonzero, and close is attempted after a database exception.
-
-The hourly ops check reads the last `host`/`finish` record in that log as the
-`db_maintenance` result: any nonzero `rc`, an `outcome` other than `success`, or
-a non-success `integrity_check`/`vacuum`/`close` phase fails the check and names
-the first failed phase and its error text. A success older than eight days is
-reported as stale. A run that has only a `start` record is reported as in
-progress for up to the 70-minute budget and then fails as unfinished, and a log
-that has no result yet is a warning rather than a failure, so a fresh install
-does not page before its first Sunday. The check only reads the log; the
-maintenance schedule, its locks, and the SQLite connection settings are
-unchanged.
-
-The host records real transport failures, including timeout exit 124 and killed
-exit 137. A timeout ends observation of the Docker client; it does **not** prove
-the container's Python process stopped. Already observed phase results remain
-visible, unfinished results and the container exit are `unknown`, and the run is
-not a success. Missing finish records, including abrupt host termination, also
-mean completion is unknown. Correlate UTC phase windows with lock errors before
-inferring a cause. No retries, new locks, scheduling/concurrency changes,
-`busy_timeout` changes, VACUUM tuning, or backup actions are introduced; the
-existing SQLite connection defaults and NO_BACKUP policy remain in effect.
-
-## Pending event-outcome prices
-
-The existing 15:10 collector now gives frozen, selected V5 observations a
-separate current-day budget of 500 missing symbols, in addition to the latest
-500 current event mappings and the four required indices. It uses the frozen
-mapping revision, so a mapping retiring or leaving the latest-event ranking
-does not by itself end observation. Similarity copies, non-formal paths,
-non-equity/concept mappings, invalid snapshots and withdrawn signals do not
-gain eligibility. This does not change scores or make a historical mapping
-semantically correct.
-
-Needed prices are the exact baseline and T+1/T+3/T+5/T+20 closes, for both the
-equity and `sh000300`. A missing date is never shifted to the next trading day.
-The collector retries pending equities even when the four indices are complete;
-one failed live chunk does not erase other chunks. Its exact-date daily-K fallback
-allows up to 32 pending equities plus missing indices, with a 120-second budget
-checked before each request. Missing required indices retain the existing
-no-write failure behavior; with complete indices, valid partial prices are saved
-before unresolved pending demand or truncation produces a nonzero exit.
-
-The existing 15:25 repair also runs when today's indices are already complete.
-It checks frozen signals within the preceding 120 calendar days and requests up
-to 32 missing symbol/date pairs per run, plus missing current indices. Newest
-dates are attempted first; successful pairs are saved individually. The shared
-120-second request-start budget does not cancel an in-flight request, which
-retains its existing 15-second transport timeout. This is bounded gap repair,
-not unlimited historical backfill or a guarantee to clear a large backlog in
-one run. Demand beyond the budget stays visible as incomplete.
-
-Tencent responses must pass exact symbol/date, post-close timestamp and numeric
-validation. Sina remains an index-only fallback. The existing daily-K provider
-does not support Beijing symbols; these stay explicitly unresolved, not
-relabelled as Shanghai/Shenzhen. New prices use the existing revision store and
-outcome materializer; historical signal/mapping/outcome rows are not overwritten.
-The repair refuses mismatched read/write database paths.
-
-Inspect the existing job logs and exit status for pending counts, rejected
-symbols/reasons, deferred work and final remaining demand. The ops monitor's
-four-index database check is **not** an all-equity completeness assertion.
-No new service, schedule, database table or acceptance framework is introduced.
-Updating code alone does not deploy the collector image or execute a repair.
-
-## Security-master one-shot
-
-The A-share security master is an explicit maintenance task, not a timer. Its
-Compose service is isolated behind the `security-master` profile, loads no
-`.env` or Docker secrets, and defaults to a query-only dry run. The host runner
-uses only the archived manifest and image digest recorded by the current
-release; it never guesses `IMAGE_REF` or falls back to the working-tree
-Compose file.
-
-After deploying a release that contains the profile, create and verify a fresh
-backup, inspect the dry-run JSON, and only then apply:
+## 巡检与告警
 
 ```bash
-sudo /root/backup_system.sh
-sudo scripts/run_security_master_sync.sh --dry-run
-sudo scripts/run_security_master_sync.sh --apply
-```
-
-Review `candidate_count`, `confirmed_count`, `name_mismatch_count`,
-`manual_conflicts`, and `legacy_conflicts` before applying. The importer is
-insert-only: it never overwrites or reactivates an existing security and never
-creates `event_securities`. Application-image rollback therefore does not undo
-successfully inserted database rows; retain the pre-run backup. Do not schedule
-this task until source-count drift and conflict output have been observed over
-multiple manual runs.
-
-## Host test environment boundary
-
-Do not run pytest directly in the production checkout or inherit its runtime
-environment. It contains real `secrets/`; release-test fixtures refuse to
-overwrite them. The host's system Python packages are not the pinned test
-environment either. A fixture refusal or dependency mismatch is not a passing
-test, and must not be reported as full-suite success.
-
-Use the existing isolated runner from a clean, committed checkout instead of
-manually copying secrets or building another test wrapper:
-
-```bash
-AI_FILTER_TEST_PYTHON=/root/ai-rss-filter/.venv-release-gate/bin/python \
-  ./scripts/run-release-tests.sh focused
-AI_FILTER_TEST_PYTHON=/root/ai-rss-filter/.venv-release-gate/bin/python \
-  ./scripts/run-release-tests.sh full
-```
-
-The interpreter must already have the repository's pinned test dependencies.
-The runner freezes HEAD, makes a detached clean worktree, clears the inherited
-environment, and supplies separate HOME and TMPDIR directories. `focused`
-runs release-script tests; `full` runs the complete suite with the coverage
-floor. Linux release tests require the Linux/GNU flock and Bash environment
-used by CI; a developer-machine run is not evidence for unexecuted Linux paths.
-Collection-only checks do not execute tests and are not a substitute.
-
-A successful isolated test run or GitHub CI is test evidence, not a production
-release authorization or a SHA-bound release receipt. Before build/deploy use
-`scripts/run-release-gate.sh` and the existing release workflow. Do not install
-or upgrade the production host's Python packages just to mask a test mismatch.
-
-## Optional Prometheus template (inactive)
-
-Production metrics inspection is performed by `ops/ai_filter_ops_check.py`:
-it requests loopback `/metrics` with `X-API-Key` and validates required metric
-values. Its schedule is the installed cron configuration; do not infer a
-five-minute interval from an old report. This is not a Prometheus time-series
-store. `core/metrics.py` also has live scoring/processing callers and is not
-an unused class to remove wholesale.
-
-`docker-compose.monitoring.yml` is a legacy optional stack, not part of the
-normal application release. Its pinned [Prometheus 2.48 configuration](https://github.com/prometheus/prometheus/blob/v2.48.0/docs/configuration/configuration.md#scrape_config) cannot
-send the required custom `X-API-Key` header. The endpoint does not accept a
-Bearer token as a replacement; an anonymous request correctly returns 401.
-Therefore `monitoring/prometheus.yml` has no active scrape jobs. Its commented
-example records the correct service (`ai-filter-api:5000`) and path (`/metrics`)
-without claiming an authenticated integration exists.
-
-Do not start that stack as part of this documentation correction. Re-enabling
-it requires a separate decision, secret-file/header wiring compatible with
-the selected collector, and an actual authenticated scrape check. Do not put
-API keys in query strings, checked-in YAML or process arguments, enable query
-authentication, or remove endpoint protection to work around the mismatch.
-Existing host checks and the NO_BACKUP policy are unchanged.
-
-## Read-only alert check
-
-Before enabling its cron line, run:
-
-```bash
-sudo /usr/local/sbin/ai-filter-ops-check --dry-run
 sudo /usr/local/sbin/ai-filter-ops-check --dry-run --json
 ```
 
-The normal mode writes only alert-deduplication state under
-`/var/lib/ai-filter-ops-check`. Failures are notified on transition, when the
-failure fingerprint changes, or after the configured cooldown. Telegram is
-optional; set both `OPS_TELEGRAM_BOT_TOKEN` and `OPS_TELEGRAM_CHAT_ID` through
-the root-only configuration. Tokens, API keys, request URLs containing tokens,
-and remote response bodies are never logged.
+试运行不发通知、不发心跳、不写状态。巡检默认预算为 55 秒。常规检查包含应用指标、通知通道、
+事件增强、交易日历、收盘采集、历史补价、根分区空间、发布与容器、Web 入口绑定。
+主机已配置容量交接或分阶段恢复时，巡检还会读取相应闸门的心跳。
+巡检通过本机 HTTP 访问 `/metrics`，使用 `X-API-Key`。密钥来自环境、指定文件或受限的项目配置。
+刷新超期、采集降级和持久队列报警需要处理。评分兜底、容量和拒绝计数按指标分别展示。
+保守中性的数量、分母和比例分别统计 2 小时和 24 小时。分母仅包含直接模型评分、
+本地后端兜底和保守中性，排除相似复制、快速放行和本地拒绝。
 
-The hourly check has a 55-second internal work budget, leaving time inside
-the cron wrapper for notification and atomic state persistence. Critical metric
-gauges (refresh freshness/degradation and durable queue alert state) fail closed.
-Capacity saturation and cumulative rejection or
-replay counters are reported as warnings. A new backup is fully hashed once;
-the private verification attestation avoids re-reading the same large archive
-on every run and expires after one day. `--dry-run` never writes it.
+告警状态保存在 `/var/lib/ai-filter-ops-check/`。出现新故障、故障变化或冷却期满时才再次告警。
+升级后首次运行不会因移除旧任务而发送恢复消息。Telegram 可选，配置见
+[ops-monitor.env.example](ops-monitor.env.example)。未验证发送前请直接查看本机结果。
 
-Safe-neutral scoring resolutions are exported independently for 2-hour and
-24-hour windows as count, denominator, and ratio. Their denominator contains
-direct model scores, local backend fallbacks, and safe-neutral resolutions; it
-excludes similarity copies, fast passes, local rejects, and other non-model
-paths. The first version is informational only: it does not change the existing
-fallback definition, alert threshold, checker result, or model routing.
+可选的[巡检心跳](../docs/deployment-and-recovery.md#新闻通知巡检心跳与容器权限)在正式巡检写入状态后发送。
+业务检查失败时也会发送。心跳只能证明巡检程序仍在运行。
 
-The event-enrichment check remains deliberately small: it verifies the host
-cron state is recent, completed, and exited successfully. Restore drills still
-validate the durable event replay tables needed to recover an existing database.
+受保护的 `/dashboard/ops` 从数据库同级的 `ops/host_status.json` 读取上次巡检结果。
+页面不会触发巡检。第 2 版文件包含检查项、状态、时间、发布标识和 CPU、内存、磁盘、登录用户摘要。
+文件不含原始诊断、凭据或主机路径。导出失败时保留上一版文件，告警和退出码不变。
+缺失、损坏、格式版本或发布标识不符、超过 90 分钟的结果显示未知。服务总览取发布与容器检查的状态。
+旧版巡检仍可显示其维护结果，当前版本不再为已停用的任务生成占位项。
 
-At 04:30 each Sunday, the restore drill validates the newest archive in an
-isolated temporary directory. Its success must remain newer than eight days.
-The drill replaces its prior success with a private `running` attestation before
-reading the archive. A normal SIGTERM is persisted as failure; an uncatchable
-termination remains warning-only for at most 50 minutes and then fails closed.
-After first installation, run `/usr/local/sbin/ai-filter-restore-drill` once
-before enabling alert delivery so the monitor has an initial attestation.
+## A 股行情与证券主数据
 
-The drill is intentionally read-only and is not the production restore
-orchestrator. After an actual `cache.db` restore, keep every application/cron
-writer stopped and run `scripts/rotate_integration_outbox_epoch.py --db <path>
---confirm-writes-stopped` before reopening the API. Then create a fresh backup,
-so future restore points contain the Outbox table and the post-restore epoch.
+- 15:10 采集最近事件映射及冻结的 V5 入选观察。两组个股各有 500 个名额。
+  需核对个股和沪深 300 的基准日、T+1、T+3、T+5、T+20 收盘价，缺失日期不顺延。
+- 四个指数齐全只说明指数数据完整。还需查看采集和补价记录中的待处理数、拒绝原因、截断和退出码。
+  当日与历史修复每轮各有 32 个待补证券日期组合的上限，请求启动预算为 120 秒。
+  部分成功的行情可保存，剩余缺口继续追踪。价格修订保留历史记录。
+- 腾讯行情须通过代码、日期、收盘时点和数值检查。新浪只用于指数兜底。
+  日 K 数据源不支持的北交所证券保持缺失。
+- 证券主数据同步是手工操作。先用 `scripts/run_security_master_sync.sh --dry-run`
+  查看候选、确认、名称不符与冲突计数。写入前需单独授权并核验新的可恢复备份。
+  该操作只新增证券，不覆盖现有记录，也不生成事件映射。
 
-An alert transport is deliberately not guessed. Until Telegram (or an external
-consumer of the exit status/log) is configured and test-delivered, this is a
-local checker rather than a complete paging path.
+## 隔离测试
 
-The metrics URL must be loopback HTTP. The checker reads `AI_FILTER_API_KEY`
-from its environment, a configured key file, or the project's root-only `.env`.
-
-## Encrypted off-host hook
-
-No remote destination is guessed. Without configuration each backup logs:
-
-```text
-WARN: offsite_upload=unconfigured local_only=true
-```
-
-To add a destination, implement a separate root-owned executable and configure
-its absolute path in `/etc/ai-filter/backup.env`:
-
-```bash
-SYSTEM_BACKUP_UPLOAD_HOOK=/absolute/path/to/encrypted-upload-hook
-SYSTEM_BACKUP_UPLOAD_REQUIRED=1
-```
-
-The hook receives the archive and SHA256 manifest paths. It must encrypt before
-network transfer, verify the remote object, emit no credentials, and return
-zero only after durable completion. The backup script discards hook output and
-records a non-secret local success attestation. The monitor treats an unsafe,
-stale, mismatched, or lagging upload attestation as a failure.
-
-The weekly drill verifies archive integrity and SQLite readability, but it is not
-a complete disaster-recovery rehearsal: it does not restore Redis, start the
-read-only API, validate key row counts, or prove an RPO/RTO. Those remain explicit
-follow-up work before any recovery-time claim is made.
-
-## 日常查看、发布与恢复
-
-- 一页操作入口：[DAILY-OPS.md](DAILY-OPS.md)（看状态、发布、恢复、失败后处理；含只读与操作命令区分）
+生产工作目录含真实凭据，禁止在其中直接运行 pytest。按[隔离测试说明](../README.md#测试)
+准备独立 Python 3.11 环境。从干净的提交运行 `./scripts/run-release-tests.sh focused` 验证发布脚本，
+运行 `./scripts/run-release-tests.sh full` 验证完整测试及覆盖率。
+测试会使用独立工作树、HOME 和临时目录。测试通过后，正式发布仍需执行[发布门禁](DAILY-OPS.md)。

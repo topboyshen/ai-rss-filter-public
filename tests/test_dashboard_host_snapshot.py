@@ -405,6 +405,16 @@ def test_authenticated_dashboard_renders_real_snapshot_and_private_headers(
     assert response.headers["X-Content-Type-Options"] == "nosniff"
 
 
+def test_current_snapshot_omits_retired_rows_and_flags_missing_active_checks(tmp_path):
+    checks = [
+        {"name": name, "status": "PASS"}
+        for name in monitor._DASHBOARD_CHECK_NAMES if name != "metrics"
+    ]
+    result = _read(tmp_path, _payload(checks=checks))
+    assert {row["name"] for row in result["checks"]} == monitor._DASHBOARD_CHECK_NAMES
+    assert _check(result, "metrics")["status"] == "unknown"
+
+
 def test_every_host_check_reaches_the_dashboard_and_the_consumer():
     produced = {
         monitor._DASHBOARD_CHECK_ALIASES.get(check.__name__, check.__name__)
@@ -418,11 +428,4 @@ def test_every_host_check_reaches_the_dashboard_and_the_consumer():
     # must therefore change together; this pins them to the check list.
     assert len(produced) == len(monitor.CHECKS) + 2
     assert produced == set(monitor._DASHBOARD_CHECK_NAMES)
-    assert produced == set(ops._HOST_CHECKS)
-    # The consumer rejects SKIPPED_BY_POLICY outside this allowlist, again
-    # degrading the whole card, so a policy-disabled check must live inside it.
-    assert set(monitor._POLICY_DISABLED_CHECKS.values()) <= {
-        "backup",
-        "restore_drill",
-        "offsite_upload",
-    }
+    assert produced == set(ops._HOST_CHECKS) - ops._LEGACY_HOST_CHECKS

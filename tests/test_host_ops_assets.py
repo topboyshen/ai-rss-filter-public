@@ -5,10 +5,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INSTALL = PROJECT_ROOT / "ops" / "install.sh"
 VERIFY = PROJECT_ROOT / "ops" / "verify.sh"
+CRON = PROJECT_ROOT / "ops" / "cron" / "ai-filter.crontab"
+LEGACY_WEEKLY = (
+    "0 3 * * 0 umask 077; python3 /root/ai-rss-filter/scripts/run_db_maintenance.py "
+    "--host >> /var/log/ai-filter-db-maintenance.log 2>&1"
+)
 
 
 def _run(script: Path, *args: str, env: dict[str, str]):
@@ -157,13 +163,23 @@ def test_host_asset_install_is_idempotent_and_preserves_unrelated_cron(tmp_path)
     text = cron.read_text(encoding="utf-8")
     assert text.count("# BEGIN AI_FILTER_MANAGED") == 1
     assert text.count("# END AI_FILTER_MANAGED") == 1
-    assert text.count("/root/backup_system.sh") == 1
+    assert "/root/backup_system.sh" not in text
+    assert "ai-filter-restore-drill" not in text
+    assert "NO_BACKUP" not in text
     assert text.count("/root/health_check.sh") == 1
     assert "/root/backup_miniflux.sh" in text
     assert (tmp_path / "etc-ai-filter" / "ops-monitor.env").stat().st_mode & 0o777 == 0o600
-    assert (tmp_path / "etc-ai-filter" / "backup.env").stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "etc-ai-filter" / "backup.env").exists()
+    assert not (tmp_path / "root-scripts" / "backup_system.sh").exists()
+    assert not (tmp_path / "sbin" / "ai-filter-restore-drill").exists()
+    libexec = tmp_path / "libexec" / "ai-filter"
+    assert libexec.stat().st_mode & 0o777 == 0o700
+    assert list(libexec.iterdir()) == [libexec / "web_ingress_policy.py"]
+    assert (libexec / "web_ingress_policy.py").stat().st_mode & 0o777 == 0o600
     installed_logrotate = tmp_path / "logrotate" / "ai-filter"
     assert installed_logrotate.stat().st_mode & 0o777 == 0o644
+    assert "backup" not in installed_logrotate.read_text()
+    assert "restore-drill" not in installed_logrotate.read_text()
     assert "/var/log/ai-filter-event-enrichment.log" in installed_logrotate.read_text(
         encoding="utf-8"
     )
@@ -181,25 +197,6 @@ def test_host_asset_install_is_idempotent_and_preserves_unrelated_cron(tmp_path)
     verified = _run(VERIFY, env=env)
     assert verified.returncode == 0, verified.stderr
 
-    launcher = tmp_path / "sbin" / "ai-filter-restore-drill"
-    selector = tmp_path / "libexec" / "ai-filter" / "restore-drill-current"
-    bundle_name = selector.read_text(encoding="ascii").strip()
-    bundle = selector.parent / bundle_name
-    assert bundle_name.startswith("restore-drill-")
-    assert (bundle / "restore_drill.py").stat().st_mode & 0o777 == 0o600
-    assert (bundle / "event_core.py").stat().st_mode & 0o777 == 0o600
-    installed = subprocess.run(
-        [str(launcher), "--help"],
-        cwd=tmp_path,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    assert installed.returncode == 0, installed.stderr
-    assert "Isolated AI-Filter restore drill" in installed.stdout
-
 
 def test_verify_detects_installed_hash_drift(tmp_path):
     env, _cron = _install_env(tmp_path)
@@ -213,24 +210,29 @@ def test_verify_detects_installed_hash_drift(tmp_path):
     assert "DRIFT systemd:timer" in result.stderr
 
 
-def test_installed_restore_drill_rejects_tampered_bundle(tmp_path):
-    env, _cron = _install_env(tmp_path)
-    assert _run(INSTALL, "--apply", env=env).returncode == 0
-    selector = tmp_path / "libexec" / "ai-filter" / "restore-drill-current"
-    bundle = selector.parent / selector.read_text(encoding="ascii").strip()
+def test_manual_restore_drill_rejects_tampered_bundle(tmp_path):
+    source = PROJECT_ROOT / "ops" / "backup"
+    members = [source / "restore_drill.py", PROJECT_ROOT / "db" / "event_core.py"]
+    digest = hashlib.sha256()
+    for member in members:
+        data = member.read_bytes()
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    bundle = tmp_path / "libexec" / "ai-filter" / f"restore-drill-{digest.hexdigest()}"
+    bundle.mkdir(parents=True)
+    for member in members:
+        (bundle / member.name).write_bytes(member.read_bytes())
+    (bundle.parent / "restore-drill-current").write_text(bundle.name + "\n", encoding="ascii")
+    launcher = tmp_path / "sbin" / "ai-filter-restore-drill"
+    launcher.parent.mkdir()
+    launcher.write_bytes((source / launcher.name).read_bytes())
+    ok = _run(launcher, "--help", env=os.environ.copy())
+    assert ok.returncode == 0, ok.stderr
+    assert "Isolated AI-Filter restore drill" in ok.stdout
+
     verifier = bundle / "event_core.py"
     verifier.write_bytes(verifier.read_bytes() + b"\n# drift\n")
-
-    result = subprocess.run(
-        [str(tmp_path / "sbin" / "ai-filter-restore-drill"), "--help"],
-        cwd=tmp_path,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-
+    result = _run(launcher, "--help", env=os.environ.copy())
     assert result.returncode != 0
     assert "bundle digest does not match" in result.stderr
 
@@ -248,12 +250,38 @@ def test_install_refuses_unbalanced_marker_without_touching_crontab_or_assets(tm
     assert "refusing to modify" in result.stderr
 
 
-def test_install_refuses_custom_unmanaged_ai_cron_without_deleting_it(tmp_path):
+def test_install_retires_only_the_standard_managed_weekly_job(tmp_path):
     env, cron = _install_env(tmp_path)
-    custom = (
-        "SHELL=/bin/bash\n"
-        "17 4 * * * flock -n /tmp/custom.lock /root/backup_system.sh --verify-only\n"
-    )
+    template = CRON.read_text(encoding="utf-8")
+    end = "# END AI_FILTER_MANAGED"
+    previous = template.replace(end, f"{LEGACY_WEEKLY}\n{end}")
+    other = "# disabled maintenance_gate.py --weekly\n0 2 * * * /root/backup_miniflux.sh\n"
+    cron.write_text(other + previous, encoding="utf-8")
+
+    result = _run(INSTALL, "--apply", env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert cron.read_text(encoding="utf-8") == other + "\n" + template
+    assert _run(VERIFY, env=env).returncode == 0
+    for job in (
+        LEGACY_WEEKLY,
+        "18 6 * * 0 python3 /usr/local/libexec/maintenance_gate.py --weekly",
+        "30 3 * * * /root/backup_system.sh",
+        "30 4 * * 0 /usr/local/sbin/ai-filter-restore-drill",
+    ):
+        cron.write_text(f"{job}\n{template}", encoding="utf-8")
+        assert _run(VERIFY, env=env).returncode == 1
+
+
+@pytest.mark.parametrize("job", [
+    "17 4 * * * flock -n /tmp/custom.lock /root/backup_system.sh --verify-only",
+    "7 * * * * /root/ai-rss-filter/scripts/cron_event_enrichment.sh --custom",
+    LEGACY_WEEKLY,
+    "18 6 * * 0 python3 /usr/local/libexec/maintenance_gate.py --weekly",
+])
+def test_install_refuses_custom_unmanaged_ai_cron_without_deleting_it(tmp_path, job):
+    env, cron = _install_env(tmp_path)
+    custom = f"SHELL=/bin/bash\n{job}\n"
     cron.write_text(custom, encoding="utf-8")
 
     result = _run(INSTALL, "--apply", env=env)
@@ -263,12 +291,27 @@ def test_install_refuses_custom_unmanaged_ai_cron_without_deleting_it(tmp_path):
     assert not (tmp_path / "systemd").exists()
 
 
-def test_install_refuses_unmanaged_event_enrichment_cron(tmp_path):
+@pytest.mark.parametrize("job", [
+    LEGACY_WEEKLY.replace("0 3", "15 4"),
+    "18 6 * * 0 python3 /usr/local/libexec/maintenance_gate.py --weekly",
+    "0 2 * * * /root/important-user-job",
+])
+def test_install_refuses_to_overwrite_local_jobs_inside_managed_block(tmp_path, job):
     env, cron = _install_env(tmp_path)
-    custom = (
-        "SHELL=/bin/bash\n"
-        "7 * * * * /root/ai-rss-filter/scripts/cron_event_enrichment.sh --custom\n"
-    )
+    end = "# END AI_FILTER_MANAGED"
+    custom = CRON.read_text(encoding="utf-8").replace(end, f"{job}\n{end}")
+    cron.write_text(custom, encoding="utf-8")
+
+    result = _run(INSTALL, "--apply", env=env)
+
+    assert result.returncode == 78
+    assert cron.read_text(encoding="utf-8") == custom
+    assert not (tmp_path / "systemd").exists()
+
+
+def test_install_refuses_to_reenable_disabled_managed_job(tmp_path):
+    env, cron = _install_env(tmp_path)
+    custom = CRON.read_text(encoding="utf-8").replace("\n7 * * * * ", "\n# 7 * * * * ")
     cron.write_text(custom, encoding="utf-8")
 
     result = _run(INSTALL, "--apply", env=env)
@@ -377,7 +420,23 @@ def test_install_rejects_noncanonical_local_sbin_before_writing_assets(tmp_path)
     assert not (tmp_path / "systemd").exists()
 
 
-def test_install_repairs_existing_operator_file_modes(tmp_path):
+@pytest.mark.parametrize("target", ["libexec", "libexec/ai-filter", "libexec/ai-filter/web_ingress_policy.py"])
+def test_install_rejects_symlink_policy_location_before_writing_assets(tmp_path, target):
+    env, cron = _install_env(tmp_path)
+    previous = cron.read_bytes()
+    link = tmp_path / target
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(tmp_path / "elsewhere")
+
+    result = _run(INSTALL, "--apply", env=env)
+
+    assert result.returncode == 78
+    assert cron.read_bytes() == previous
+    assert not (tmp_path / "systemd").exists()
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_install_repairs_monitor_mode_but_leaves_manual_backup_config_alone(tmp_path):
     env, _cron = _install_env(tmp_path)
     config_dir = Path(env["OPS_CONFIG_DIR"])
     config_dir.mkdir()
@@ -392,7 +451,9 @@ def test_install_repairs_existing_operator_file_modes(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert monitor_config.stat().st_mode & 0o777 == 0o600
-    assert backup_config.stat().st_mode & 0o777 == 0o600
+    assert backup_config.stat().st_mode & 0o777 == 0o666
+    assert backup_config.read_text(encoding="utf-8") == "SYSTEM_BACKUP_UPLOAD_REQUIRED=0\n"
+    assert _run(VERIFY, env=env).returncode == 0
 
 
 def test_source_verify_runs_systemd_analyze_contract(tmp_path):

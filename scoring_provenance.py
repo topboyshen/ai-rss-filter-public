@@ -174,6 +174,22 @@ def is_recognized_score_path(value: object) -> bool:
     return normalize_score_path(value) in RECOGNIZED_SCORE_PATHS
 
 
+def is_real_model_identity(value: object) -> bool:
+    return str(value or "").strip().casefold() not in {
+        "", "fallback_local", "local_safe_neutral", "local", "none", "unknown",
+    }
+
+
+def matches_scoring_model(
+    path: str, selected_model: str, stage1_model: str, stage2_model: str
+) -> bool:
+    """Only the selected stage can attest to a direct model score."""
+    if path not in {"llm", "stage2"} or not is_real_model_identity(selected_model):
+        return False
+    stage_model = stage1_model if path == "llm" else stage2_model
+    return str(stage_model or "").strip() == selected_model
+
+
 SAFE_NEUTRAL_SCORE_PATH_METADATA = {
     path: (stage, resolution)
     for resolution, paths in SAFE_NEUTRAL_SCORE_PATHS_BY_RESOLUTION.items()

@@ -22,6 +22,42 @@ from db.event_migration import (
 )
 
 
+def _create_legacy_radar_tables(conn) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS event_cache (
+            event_id TEXT PRIMARY KEY,
+            canonical_title TEXT DEFAULT '',
+            canonical_link TEXT DEFAULT '',
+            summary TEXT DEFAULT '',
+            score REAL DEFAULT 0,
+            tag TEXT DEFAULT '',
+            source_count INTEGER DEFAULT 0,
+            first_seen_at INTEGER DEFAULT 0,
+            last_seen_at INTEGER DEFAULT 0,
+            strategy_version TEXT DEFAULT ''
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS event_articles (
+            event_id TEXT NOT NULL,
+            link TEXT NOT NULL,
+            feed_url TEXT DEFAULT '',
+            raw_title TEXT DEFAULT '',
+            score REAL DEFAULT 0,
+            created_at INTEGER DEFAULT 0,
+            PRIMARY KEY (event_id, link)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_event_cache_last_seen "
+        "ON event_cache(last_seen_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_event_articles_link "
+        "ON event_articles(link)"
+    )
+
+
 def _legacy_news(conn, link: str, *, title: str = "旧政策新闻") -> None:
     # init_db now records a completed marker for a genuinely empty new image.
     # This helper deliberately turns that image into an uncompleted legacy
@@ -485,7 +521,7 @@ def test_explicit_backfill_assigns_one_uuid_to_news_ledger_and_legacy_audit_map(
     with database.get_connection() as conn:
         # Model a database created by the retired Radar event-cache release.
         # Fresh installations no longer create this second identity authority.
-        database._init_event_tables(conn.cursor())
+        _create_legacy_radar_tables(conn)
         _legacy_news(conn, link)
         _legacy_signal(conn, link)
         conn.execute(
@@ -528,7 +564,7 @@ def test_explicit_backfill_assigns_one_uuid_to_news_ledger_and_legacy_audit_map(
 def test_empty_legacy_radar_membership_table_allows_migration(database):
     link = "https://example.com/empty-legacy-radar-membership"
     with database.get_connection() as conn:
-        database._init_event_tables(conn.cursor())
+        _create_legacy_radar_tables(conn)
         _legacy_news(conn, link)
         assert conn.execute("SELECT COUNT(*) FROM event_articles").fetchone()[0] == 0
         conn.commit()
@@ -555,7 +591,7 @@ def test_cli_rejects_nonempty_legacy_radar_membership_without_partial_write(
 
     link = "https://example.com/nonempty-legacy-radar-membership"
     with database.get_connection() as conn:
-        database._init_event_tables(conn.cursor())
+        _create_legacy_radar_tables(conn)
         _legacy_news(conn, link)
         conn.execute(
             "INSERT INTO event_cache "

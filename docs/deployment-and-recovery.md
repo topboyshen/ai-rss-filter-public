@@ -1,6 +1,6 @@
 # 部署、迁移与恢复
 
-本文说明生产发布的安全边界。具体 systemd、cron、备份、恢复演练和告警资产见
+本文说明生产发布的安全边界。具体 systemd、cron、主机巡检和手工恢复工具见
 [`ops/README.md`](../ops/README.md)。
 日常发布与镜像回退的完整命令统一维护在[日常操作入口](../ops/DAILY-OPS.md)。
 
@@ -121,7 +121,7 @@ worktree 里直接改 `config.yaml`）是该接口唯一切实可用的场景。
 镜像回滚只处理应用与 Compose manifest，不恢复 SQLite。若某次变更包含数据库迁移，
 发布前必须有经过 `quick_check`、SHA-256 校验并完成隔离恢复演练的备份。
 
-当前主机执行 [NO_BACKUP 策略](../ops/README.md#jd-policy-no_backup-2026-09-10)。
+当前主机执行 [NO_BACKUP 策略](../ops/README.md#jd-policy-no_backup)。
 本文专项迁移、重放和数据库恢复的备份前提仍有效，但不授权创建备份、恢复演练或恢复备份调度；
 涉及这些操作时，沿用该策略中的单独授权边界。
 
@@ -245,7 +245,7 @@ Quant 游标，也不要把清空 retained Outbox 当作普通恢复步骤。
 ### 5.1 Restore Drill Log
 
 本表只记录**经单独授权的真实恢复演练**。它不改变
-[NO_BACKUP 策略](../ops/README.md#jd-policy-no_backup-2026-09-10)，也不授权创建备份、
+[NO_BACKUP 策略](../ops/README.md#jd-policy-no_backup)，也不授权创建备份、
 恢复生产库或启用演练调度。没有授权的条目不能写成 PASS。
 
 历史证据：

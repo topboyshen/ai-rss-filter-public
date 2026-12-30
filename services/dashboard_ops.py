@@ -24,6 +24,8 @@ CST = ZoneInfo("Asia/Shanghai")
 _TASK = re.compile(r"^[0-9a-f]{64}\.json$")
 _KINDS = (("collector", "收盘采集"), ("repair", "待结算修复"), ("history", "历史行情"))
 HOST_SNAPSHOT_MAX_AGE = 90 * 60
+# Older host checkers can still send these results during a rolling upgrade.
+_LEGACY_HOST_CHECKS = {"db_maintenance", "backup", "restore_drill", "offsite_upload"}
 _HOST_CHECKS = {
     "release_containers": "发布与容器",
     "metrics": "应用指标",
@@ -118,6 +120,8 @@ def read_host_ops_snapshot(path, expected_release, now=None) -> dict:
             by_name[name] = status
         rows = []
         for name, title in _HOST_CHECKS.items():
+            if name in _LEGACY_HOST_CHECKS and name not in by_name:
+                continue
             status, label = _HOST_STATES.get(by_name.get(name), ("unknown", "未记录"))
             rows.append(
                 {"name": name, "title": title, "status": status, "label": label}

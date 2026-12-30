@@ -2179,7 +2179,7 @@ class Scorer:
         )
         return mentions_format and explicitly_unsupported
 
-    def _call_structured(
+    def _call_structured_llm(
         self,
         backend: LLMBackend,
         messages: list,
@@ -2188,8 +2188,7 @@ class Scorer:
         response_schema: Dict[str, Any],
         cfg: Optional[dict] = None,
         timeout: Optional[int] = None,
-        return_result: bool = False,
-    ) -> Any:
+    ) -> str:
         """Prefer strict schema output, downgrading only on explicit incompatibility.
 
         Parsing remains strict even in ``json_object`` or prompt-only mode.  A
@@ -2230,12 +2229,11 @@ class Scorer:
                 }
                 if response_format is not None:
                     kwargs["response_format"] = response_format
-                caller = self._call_llm_result if return_result else self._call_llm
                 with _llm_call_scope(
                     request_id=request_id, response_mode=mode,
                     format_retry=format_retry,
                 ):
-                    return caller(
+                    result = self._call_llm(
                         backend,
                         messages,
                         max_tokens=max_tokens,
@@ -2257,55 +2255,10 @@ class Scorer:
                 mode = next_mode
                 modes[key] = mode
                 format_retry = True
-
-    def _call_structured_llm(
-        self,
-        backend: LLMBackend,
-        messages: list,
-        max_tokens: int,
-        purpose: str,
-        response_schema: Dict[str, Any],
-        cfg: Optional[dict] = None,
-        timeout: Optional[int] = None,
-    ) -> str:
-        result = self._call_structured(
-            backend,
-            messages,
-            max_tokens,
-            purpose,
-            response_schema,
-            cfg=cfg,
-            timeout=timeout,
-            return_result=False,
-        )
-        if not isinstance(result, str):
-            raise TypeError("structured LLM call did not return text")
-        return result
-
-    def _call_structured_llm_result(
-        self,
-        backend: LLMBackend,
-        messages: list,
-        max_tokens: int,
-        purpose: str,
-        response_schema: Dict[str, Any],
-        cfg: Optional[dict] = None,
-        timeout: Optional[int] = None,
-    ) -> LLMCallResult:
-        """Structured-output variant that preserves model, usage and latency metadata."""
-        result = self._call_structured(
-            backend,
-            messages,
-            max_tokens,
-            purpose,
-            response_schema,
-            cfg=cfg,
-            timeout=timeout,
-            return_result=True,
-        )
-        if not isinstance(result, LLMCallResult):
-            raise TypeError("structured LLM call did not return call metadata")
-        return result
+            else:
+                if not isinstance(result, str):
+                    raise TypeError("structured LLM call did not return text")
+                return result
 
     @staticmethod
     def _model_rates(model_name: str, cfg: Optional[dict]) -> tuple[float, float, bool]:

@@ -17,7 +17,7 @@ NOW = 2_000_000_000
 def host_run(monkeypatch, tmp_path):
     registry, _, _ = _release_registry(tmp_path, ("ai-filter-api", "redis"))
     settings = _settings(tmp_path, release_registry=registry)
-    monkeypatch.setattr(monitor, "_load_configuration_files", lambda _paths: None)
+    monkeypatch.setattr(monitor, "_load_configuration_file", lambda _path: None)
     monkeypatch.setattr(monitor, "settings_from_env", lambda _args: settings)
     monkeypatch.setattr(monitor.time, "time", lambda: NOW + 7)
     monkeypatch.setattr(
@@ -25,7 +25,6 @@ def host_run(monkeypatch, tmp_path):
         lambda _settings, _now: [
             monitor.CheckResult("release_containers", True, "private detail"),
             monitor.CheckResult("root_disk", True, "private path", warning=True),
-            monitor.CheckResult("backup", True, "NO_BACKUP", skipped=True),
         ],
     )
     return settings
@@ -49,7 +48,6 @@ def test_normal_run_exports_typed_snapshot_without_private_fields(host_run):
     assert payload["checks"] == [
         {"name": "release_containers", "status": "PASS"},
         {"name": "root_disk", "status": "WARN"},
-        {"name": "backup", "status": "SKIPPED_BY_POLICY"},
     ]
     host = payload["metrics"]["host"]
     assert set(host) == {
@@ -89,14 +87,12 @@ def test_check_allowlist_drops_secrets_and_normalizes_budget_failures():
     results = [
         monitor.CheckResult("check_release_and_containers", False, "token=secret"),
         monitor.CheckResult("check_metrics", False, "/private/path"),
-        monitor.CheckResult("check_offsite", True, "private", skipped=True),
         monitor.CheckResult("unrecognized-secret-name", False, "token=secret"),
     ]
 
     assert monitor._dashboard_check_rows(results) == [
         {"name": "release_containers", "status": "FAIL"},
         {"name": "metrics", "status": "FAIL"},
-        {"name": "offsite_upload", "status": "SKIPPED_BY_POLICY"},
     ]
 
 
@@ -124,16 +120,10 @@ def test_capacity_and_restore_results_reach_the_allowlisted_rows():
     ]
 
 
-def test_db_maintenance_result_reaches_the_allowlisted_rows():
-    result = monitor.CheckResult(
-        "db_maintenance",
-        False,
-        "rc=1 outcome=failed vacuum=failed error=database is locked",
-    )
-
-    assert monitor._dashboard_check_rows([result]) == [
-        {"name": "db_maintenance", "status": "FAIL"}
-    ]
+def test_discontinued_jobs_are_not_published_as_active_checks():
+    retired = {"backup", "restore_drill", "offsite_upload", "db_maintenance"}
+    results = [monitor.CheckResult(name, True, "unused") for name in retired]
+    assert monitor._dashboard_check_rows(results) == []
 
 
 def test_duplicate_check_names_do_not_produce_healthy_snapshot():
@@ -145,12 +135,10 @@ def test_duplicate_check_names_do_not_produce_healthy_snapshot():
     assert monitor._dashboard_check_rows(results) == []
 
 
-def test_failed_policy_check_cannot_be_reported_as_skipped():
-    result = monitor.CheckResult("backup", False, "invalid policy", skipped=True)
-
-    assert monitor._dashboard_check_rows([result]) == [
-        {"name": "backup", "status": "FAIL"}
-    ]
+def test_failure_takes_precedence_over_warning_in_both_outputs():
+    result = monitor.CheckResult("metrics", False, "invalid", warning=True)
+    assert result.public()["disposition"] == "FAIL"
+    assert monitor._dashboard_check_rows([result]) == [{"name": "metrics", "status": "FAIL"}]
 
 
 @pytest.mark.parametrize("change", ["ref", "digest", "missing", "invalid"])
