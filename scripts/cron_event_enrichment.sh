@@ -4,6 +4,7 @@
 # （规范化标题一致 + 独立来源 + 36 小时内）会一直以两条 active 记录并存。
 set -euo pipefail
 umask 077
+SECONDS=0
 
 ROOT="${AI_FILTER_ROOT:-/root/ai-rss-filter}"
 REGISTRY_DIR="${RELEASE_REGISTRY_DIR:-${ROOT}/data/releases}"
@@ -15,7 +16,8 @@ REFRESH_EXECUTION_LOCK_FILE="${ROOT}/data/.refresh-execution.lock"
 STATE_FILE="${AI_FILTER_ENRICHMENT_STATE_FILE:-/var/lib/ai-filter-ops-check/event-enrichment.json}"
 MAINTENANCE_FILE="${AI_FILTER_MAINTENANCE_FILE:-${HEALTH_MAINTENANCE_FILE:-/var/lib/ai-filter-health/maintenance}}"
 RELEASE_LOCK_TIMEOUT="${ENRICHMENT_RELEASE_LOCK_TIMEOUT_SECONDS:-300}"
-RUN_TIMEOUT="${ENRICHMENT_RUN_TIMEOUT_SECONDS:-540}"
+REFRESH_LOCK_TIMEOUT="${ENRICHMENT_REFRESH_LOCK_TIMEOUT_SECONDS:-120}"
+RUN_TIMEOUT="${ENRICHMENT_RUN_TIMEOUT_SECONDS:-720}"
 ENRICH_DAYS="${AI_FILTER_ENRICH_DAYS:-7}"
 ENRICH_LIMIT="${AI_FILTER_ENRICH_LIMIT:-5000}"
 ENRICH_MAX_PAIRS="${AI_FILTER_ENRICH_MAX_PAIRS:-10000}"
@@ -41,8 +43,12 @@ for required_command in flock python3 docker timeout sha256sum; do
     exit 69
   fi
 done
-if [[ ! "$RELEASE_LOCK_TIMEOUT" =~ ^[0-9]+$ ]] || [[ ! "$RUN_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+if [[ ! "$RELEASE_LOCK_TIMEOUT" =~ ^[0-9]+$ ]] || [[ ! "$RUN_TIMEOUT" =~ ^[1-9][0-9]{0,3}$ ]]; then
   log "error: invalid enrichment timeout configuration"
+  exit 2
+fi
+if [[ ! "$REFRESH_LOCK_TIMEOUT" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( REFRESH_LOCK_TIMEOUT > 120 )); then
+  log "error: refresh lock timeout must be 0 to 120 seconds"
   exit 2
 fi
 if [[ ! -d "$REGISTRY_DIR" ]]; then
@@ -172,9 +178,9 @@ fi
 # The worker holds the container peer of this file for the complete refresh
 # sweep (`/app/data/.refresh-execution.lock`).  The host bind mount exposes the
 # same inode below ROOT/data, so taking this lock serializes the two long-lived
-# SQLite writer lanes across their separate containers.  A busy enrichment run
-# is deliberately deferred to the next cron tick; leaving the last successful
-# heartbeat untouched lets the ops check detect persistent starvation as stale.
+# SQLite writer lanes across their separate containers. Score continuations
+# share this lock. Allow a short batch to finish within the 18-minute cron
+# budget. A timeout leaves the last successful heartbeat untouched.
 if ! python3 "$LOCK_VALIDATOR" "$REFRESH_EXECUTION_LOCK_FILE"; then
   log "error: refusing unsafe refresh execution lock path (${REFRESH_EXECUTION_LOCK_FILE})"
   exit 78
@@ -188,7 +194,22 @@ if ! python3 "$LOCK_VALIDATOR" "$REFRESH_EXECUTION_LOCK_FILE" 7; then
   log "error: refresh execution lock verification failed (${REFRESH_EXECUTION_LOCK_FILE})"
   exit 78
 fi
-if ! flock -n 7; then
+if flock -E 75 -w "$REFRESH_LOCK_TIMEOUT" 7; then
+  # Recheck after waiting, before recording a run or starting a writer.
+  if [[ -e "$MAINTENANCE_FILE" || -L "$MAINTENANCE_FILE" ]]; then
+    log "maintenance: event enrichment skipped (${MAINTENANCE_FILE})"
+    exit 0
+  fi
+  if ! python3 "$LOCK_VALIDATOR" "$REFRESH_EXECUTION_LOCK_FILE" 7; then
+    log "error: refresh execution lock changed while waiting"
+    exit 78
+  fi
+else
+  rc=$?
+  if (( rc != 75 )); then
+    log "error: refresh execution lock failed (exit=${rc})"
+    exit "$rc"
+  fi
   log "status=deferred reason=refresh_execution_lock_busy retry=next_schedule"
   exit 0
 fi
@@ -325,18 +346,43 @@ if ! grep -Fqx -- "event-enrichment" <<< "$CONFIGURED_SERVICES"; then
   exit 3
 fi
 
-log "release=${IMAGE_REF} digest=${RECORDED_DIGEST} manifest=${MANIFEST_HASH}"
+# The 18-minute cron deadline includes lock waits and Compose setup. Reserve
+# two minutes for launch, termination, waiting for Docker and writing state.
+run_seconds=$((960 - SECONDS))
+if (( run_seconds <= 0 )); then
+  log "error: no time left for event enrichment"
+  exit 124
+fi
+if (( RUN_TIMEOUT < run_seconds )); then
+  run_seconds=$RUN_TIMEOUT
+fi
+run_name="ai-filter-event-enrichment-run-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+log "release=${IMAGE_REF} digest=${RECORDED_DIGEST} manifest=${MANIFEST_HASH} container=${run_name} budget_seconds=${run_seconds}"
+# The in-container watchdog owns the writer. Timing out the Compose client
+# alone can leave Python running after the host releases its SQLite lock.
 set +e
 result="$(
-  IMAGE_REF="$RECORDED_DIGEST" timeout --signal=TERM --kill-after=60s \
-    "${RUN_TIMEOUT}s" docker compose --project-directory "$ROOT" \
+  IMAGE_REF="$RECORDED_DIGEST" timeout --signal=TERM --kill-after=20s \
+    "$((run_seconds + 60))s" docker compose --project-directory "$ROOT" \
       -f "$MANIFEST_FILE" ${OVERRIDE_ARGS[@]+"${OVERRIDE_ARGS[@]}"} --profile cron run --pull never --rm --no-deps \
-      event-enrichment python scripts/run_event_enrichment.py \
+      --name "$run_name" event-enrichment /usr/bin/timeout --signal=TERM --kill-after=15s \
+      "${run_seconds}s" python scripts/run_event_enrichment.py \
       --days "$ENRICH_DAYS" --limit "$ENRICH_LIMIT" --max-pairs "$ENRICH_MAX_PAIRS"
 )"
 rc=$?
 set -e
 if (( rc != 0 )); then
+  # A disconnected client may have left a running one-off. Wait only for
+  # this invocation, holding all three locks. Preserve the original failure.
+  if ! remaining_id="$(timeout 10s docker ps -aq --no-trunc --filter "name=^/${run_name}$")"; then
+    log "error: cannot verify event enrichment container exit (${run_name})"
+  elif [[ -n "$remaining_id" ]]; then
+    wait_seconds=$((1050 - SECONDS))
+    if [[ ! "$remaining_id" =~ ^[0-9a-f]{64}$ ]] || (( wait_seconds <= 0 )) ||
+       ! timeout --kill-after=5s "${wait_seconds}s" docker wait "$remaining_id" >/dev/null; then
+      log "error: event enrichment container exit unconfirmed (${run_name})"
+    fi
+  fi
   completed="$(date +%s)"
   observed_status="$(write_enrichment_state failed "$started" "$completed" "$rc" "$result")"
   finalized=1

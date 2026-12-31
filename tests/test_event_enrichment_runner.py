@@ -44,10 +44,20 @@ if [ "$1" = image ] && [ "$2" = inspect ]; then
   case "$*" in *"{{.Id}}"*) printf '%s\n' "$FAKE_IMAGE_ID";; esac
   exit 0
 fi
+if [ "$1" = ps ]; then
+  printf '%s\n' "${FAKE_REMAINING_ID:-}"
+  exit "${FAKE_PS_EXIT:-0}"
+fi
+if [ "$1" = wait ] && [ "$2" = "$FAKE_REMAINING_ID" ]; then
+  if [ -n "${FAKE_WAIT_EXIT:-}" ]; then exit "$FAKE_WAIT_EXIT"; fi
+  touch "$FAKE_WAIT_STARTED"
+  while [ ! -e "$FAKE_WAIT_RELEASE" ]; do sleep 0.01; done
+  exit 0
+fi
 if [ "$1" = compose ]; then
   case "$*" in
     *"--profile cron config --services") printf 'event-enrichment\n'; exit 0;;
-    *"--profile cron run --pull never --rm --no-deps event-enrichment"*)
+    *"--profile cron run --pull never --rm --no-deps --name "*" event-enrichment /usr/bin/timeout "*)
       if [ -n "${FAKE_RUN_STARTED:-}" ]; then
         printf 'started\n' > "$FAKE_RUN_STARTED"
       fi
@@ -68,8 +78,12 @@ exit 90
     timeout.write_text(
         """#!/bin/sh
 set -eu
-[ "$1" = --signal=TERM ]; shift
-[ "$1" = --kill-after=60s ]; shift
+case "$1" in
+  --signal=TERM) shift; [ "$1" = --kill-after=20s ]; shift; echo "$1" > "$FAKE_CLIENT_BUDGET";;
+  --kill-after=5s) shift;;
+  10s) ;;
+  *) exit 91;;
+esac
 case "$1" in *s) ;; *) exit 91;; esac
 shift
 exec "$@"
@@ -83,16 +97,28 @@ exec "$@"
     flock.write_text(
         """#!/usr/bin/env python3
 import fcntl
+import os
 import sys
+import time
+from pathlib import Path
 
 args = sys.argv[1:]
+if args[-1] == "7" and os.environ.get("FAKE_REFRESH_LOCK_ERROR"):
+    raise SystemExit(74)
 operation = fcntl.LOCK_SH if "-s" in args else fcntl.LOCK_EX
-if "-n" in args:
-    operation |= fcntl.LOCK_NB
-try:
-    fcntl.flock(int(args[-1]), operation)
-except BlockingIOError:
-    raise SystemExit(1)
+conflict = int(args[args.index("-E") + 1]) if "-E" in args else 1
+wait = float(args[args.index("-w") + 1]) if "-w" in args else 0
+deadline = time.monotonic() + wait
+while True:
+    try:
+        fcntl.flock(int(args[-1]), operation | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if args[-1] == "7" and os.environ.get("FAKE_WAITING"):
+            Path(os.environ["FAKE_WAITING"]).touch()
+        if time.monotonic() >= deadline:
+            raise SystemExit(conflict)
+        time.sleep(0.01)
 """,
         encoding="utf-8",
     )
@@ -105,6 +131,8 @@ except BlockingIOError:
         "graph": {"merged": 0},
     }
     env = os.environ.copy()
+    for key in ("ENRICHMENT_REFRESH_LOCK_TIMEOUT_SECONDS", "FAKE_REFRESH_LOCK_ERROR", "FAKE_WAITING"):
+        env.pop(key, None)
     env.update(
         {
             "PATH": f"{fake_bin}:{env['PATH']}",
@@ -115,6 +143,10 @@ except BlockingIOError:
             "ENRICHMENT_RELEASE_LOCK_TIMEOUT_SECONDS": "1",
             "ENRICHMENT_RUN_TIMEOUT_SECONDS": "30",
             "FAKE_DOCKER_LOG": str(docker_log),
+            "FAKE_CLIENT_BUDGET": str(tmp_path / "client-budget"),
+            "FAKE_REMAINING_ID": "",
+            "FAKE_PS_EXIT": "0",
+            "FAKE_WAIT_EXIT": "",
             "FAKE_IMAGE_ID": IMAGE_ID,
             "FAKE_RESULT": json.dumps(result),
         }
@@ -231,10 +263,84 @@ def test_runner_uses_recorded_digest_manifest_and_writes_heartbeat(runner_env):
     assert all(line.startswith(f"{IMAGE_ID}|") for line in lines[2:])
     assert any(f"-f {manifest} --profile cron config --services" in line for line in lines)
     assert any(
-        "event-enrichment python scripts/run_event_enrichment.py --days 7 "
+        "event-enrichment /usr/bin/timeout --signal=TERM --kill-after=15s "
+        "30s python scripts/run_event_enrichment.py --days 7 "
         "--limit 5000 --max-pairs 10000" in line
         for line in lines
     )
+    assert Path(env["FAKE_CLIENT_BUDGET"]).read_text().strip() == "90s"
+
+
+@pytest.mark.parametrize("override", [None, "1800"])
+def test_writer_timeout_reserves_time_for_host_cleanup(runner_env, override):
+    env, _state, _manifest, docker_log = runner_env
+    if override is None:
+        env.pop("ENRICHMENT_RUN_TIMEOUT_SECONDS")
+    else:
+        env["ENRICHMENT_RUN_TIMEOUT_SECONDS"] = override
+    result = _run(env)
+    assert result.returncode == 0, result.stderr
+    run = next(line for line in docker_log.read_text().splitlines() if "--profile cron run" in line)
+    seconds = int(run.split("--kill-after=15s ")[1].split("s ")[0])
+    if override is None:
+        assert seconds == 720
+    assert 0 < seconds <= 960
+    assert Path(env["FAKE_CLIENT_BUDGET"]).read_text().strip() == f"{seconds + 60}s"
+
+
+def test_client_timeout_keeps_writer_lock_until_exact_container_exits(runner_env, tmp_path):
+    env, state, _manifest, docker_log = runner_env
+    started, release = tmp_path / "wait-started", tmp_path / "wait-release"
+    env.update(
+        FAKE_RUN_EXIT="124",
+        FAKE_RESULT="",
+        FAKE_REMAINING_ID="b" * 64,
+        FAKE_WAIT_STARTED=str(started),
+        FAKE_WAIT_RELEASE=str(release),
+    )
+    pipeline_lock = Path(env["AI_FILTER_ROOT"]) / "data" / ".refresh-execution.lock"
+    proc = subprocess.Popen(
+        ["bash", str(RUNNER)],
+        cwd=PROJECT_ROOT,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_path(started, proc=proc)
+        assert json.loads(state.read_text())["status"] == "running"
+        assert _run_refresh_probe(pipeline_lock) == "refresh_busy"
+        logs = docker_log.read_text()
+        name = logs.split("--name ")[1].split()[0]
+        assert f"--filter name=^/{name}$" in logs
+        assert f"|wait {env['FAKE_REMAINING_ID']}" in logs
+    finally:
+        release.touch()
+        stdout, stderr = proc.communicate(timeout=5)
+    assert proc.returncode == 124, (stdout, stderr)
+    payload = json.loads(state.read_text())
+    assert payload["status"] == "failed" and payload["exit_code"] == 124
+
+
+@pytest.mark.parametrize("failure", ["lookup", "ambiguous", "wait"])
+def test_unconfirmed_container_exit_preserves_original_failure(runner_env, failure):
+    env, state, _manifest, docker_log = runner_env
+    env.update(FAKE_RUN_EXIT="42", FAKE_RESULT="", FAKE_REMAINING_ID="a" * 64)
+    if failure == "lookup":
+        env["FAKE_PS_EXIT"] = "1"
+    elif failure == "ambiguous":
+        env["FAKE_REMAINING_ID"] += "\n" + "b" * 64
+    else:
+        env["FAKE_WAIT_EXIT"] = "124"
+
+    result = _run(env)
+    assert result.returncode == 42
+    message = "cannot verify event enrichment container exit" if failure == "lookup" else "container exit unconfirmed"
+    assert message in result.stdout
+    assert ("|wait " in docker_log.read_text()) == (failure == "wait")
+    payload = json.loads(state.read_text())
+    assert payload["status"] == "failed" and payload["exit_code"] == 42
 
 
 def _record_forced_override(env, manifest):
@@ -362,8 +468,29 @@ def test_runner_fails_closed_on_tampered_manifest(runner_env):
     assert json.loads(state.read_text(encoding="utf-8"))["status"] == "failed"
 
 
-def test_refresh_owner_defers_enrichment_without_overwriting_last_success(runner_env):
+@pytest.mark.parametrize("invalid", ["-1", "121", "1.5", "010"])
+def test_runner_rejects_invalid_refresh_wait_before_starting_job(runner_env, invalid):
     env, state, _manifest, docker_log = runner_env
+    env["ENRICHMENT_REFRESH_LOCK_TIMEOUT_SECONDS"] = invalid
+    result = _run(env)
+    assert result.returncode == 2
+    assert "refresh lock timeout" in result.stdout
+    assert not state.exists() and not docker_log.exists()
+
+
+def test_refresh_lock_error_is_not_a_deferred_run(runner_env):
+    env, state, _manifest, docker_log = runner_env
+    env["FAKE_REFRESH_LOCK_ERROR"] = "1"
+    result = _run(env)
+    assert result.returncode == 74
+    assert "status=deferred" not in result.stdout
+    assert not state.exists() and not docker_log.exists()
+
+
+@pytest.mark.parametrize("timeout", ["0", "1"])
+def test_refresh_owner_defers_enrichment_without_overwriting_last_success(runner_env, timeout):
+    env, state, _manifest, docker_log = runner_env
+    env["ENRICHMENT_REFRESH_LOCK_TIMEOUT_SECONDS"] = timeout
     pipeline_lock = Path(env["AI_FILTER_ROOT"]) / "data" / ".refresh-execution.lock"
 
     first = _run(env)
@@ -395,6 +522,42 @@ def test_refresh_owner_defers_enrichment_without_overwriting_last_success(runner
     assert len(docker_log.read_text(encoding="utf-8").splitlines()) > len(
         docker_before.splitlines()
     )
+
+
+@pytest.mark.parametrize("action", ["finish", "maintenance", "replace"])
+def test_enrichment_waits_for_short_writer_and_rechecks_guards(runner_env, action):
+    env, state, _manifest, docker_log = runner_env
+    lock = Path(env["AI_FILTER_ROOT"]) / "data" / ".refresh-execution.lock"
+    waiting = lock.parent / "waiting"
+    env["FAKE_WAITING"] = str(waiting)
+    release = lock.parent / "release"
+    holder = _start_lock_holder(lock, lock.parent / "ready", release)
+    proc = subprocess.Popen(
+        ["bash", str(RUNNER)],
+        cwd=PROJECT_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_for_path(waiting, proc=proc)
+        assert not state.exists() and not docker_log.exists()
+        if action == "maintenance":
+            Path(env["HEALTH_MAINTENANCE_FILE"]).touch()
+        if action == "replace":
+            lock.unlink()
+            lock.touch()
+    finally:
+        release.touch()
+        holder.communicate(timeout=5)
+        stdout, stderr = proc.communicate(timeout=5)
+    assert proc.returncode == (78 if action == "replace" else 0), (stdout, stderr)
+    if action == "finish":
+        assert json.loads(state.read_text())["status"] == "ok"
+        assert docker_log.read_text().count("--profile cron run") == 1
+    else:
+        assert not state.exists() and not docker_log.exists()
 
 
 def test_enrichment_owner_makes_refresh_busy_then_releases_for_retry(runner_env):
