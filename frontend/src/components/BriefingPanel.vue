@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
+import EditionIcon from "@/components/EditionIcon.vue"
 import type { BriefingData, HomeModule } from "@/api/types"
 import OriginalAction from "./OriginalAction.vue"
 import { formatCollectedTime, formatMonthDay, formatScore } from "@/lib/format"
@@ -12,11 +13,13 @@ const props = defineProps<{
 
 const feed = useHomeFeed()
 const expanded = ref(false)
+const showSources = ref<Record<string, boolean>>({})
 
 watch(
   () => props.module.generated_at,
   () => {
     expanded.value = false
+    showSources.value = {}
   },
 )
 
@@ -46,9 +49,12 @@ function retry(): void {
 </script>
 
 <template>
-  <section class="home-brief border-t-[3px] border-navy bg-bg px-4 pb-2.5 pt-4 lg:px-[22px]" aria-labelledby="briefing-heading" data-testid="briefing-panel">
-    <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-      <h2 id="briefing-heading" class="text-xl font-semibold tracking-[0.025em]">{{ title }}</h2>
+  <section class="home-brief home-panel" aria-labelledby="briefing-heading" data-testid="briefing-panel">
+    <div class="panel-heading">
+      <h2 id="briefing-heading" tabindex="-1">
+        <EditionIcon name="briefing" />
+        {{ title }}
+      </h2>
       <span class="text-[13px] text-muted tabular">{{ duration }}</span>
     </div>
     <template v-if="!module.data">
@@ -64,33 +70,39 @@ function retry(): void {
         <li
           v-for="{ theme, number } in visibleThemes"
           :key="number + theme.theme_display_name"
-          class="border-t border-rule py-3"
+          class="brief-topic"
         >
-          <div class="flex items-baseline gap-2.5">
-            <span class="font-serif text-base font-semibold italic text-accent" aria-hidden="true">{{ number }}</span>
-            <div class="min-w-0 flex-1">
-              <h3 class="text-base font-semibold leading-snug">{{ theme.theme_display_name }}</h3>
-              <p class="mt-1 text-sm text-muted">{{ theme.source_confirmation }}</p>
-              <div class="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[13px] text-muted tabular">
-                <span>阅读优先级 {{ formatScore(theme.importance) }}</span>
-                <span>{{ theme.direction }}</span>
-              </div>
-              <ul class="m-0 mt-1.5 list-none space-y-1.5 p-0">
-                <li v-for="article in theme.articles" :key="article.url">
-                  <OriginalAction
-                    :title="article.title"
-                    :source="article.source"
-                    :url="article.url"
-                    :collected-at="article.first_seen_at"
-                    class="text-left font-semibold text-ink"
-                  >{{ article.title }} ↗</OriginalAction>
-                  <div class="text-[13px] text-muted tabular">
-                    {{ article.source }} · {{ formatCollectedTime(article.first_seen_at, referenceIso) }} 收录
-                  </div>
-                </li>
-              </ul>
-            </div>
+          <div class="brief-label">
+            <span class="brief-index tabular" aria-hidden="true">{{ number }}</span>
+            <h3>{{ theme.theme_display_name }}</h3>
+            <span class="brief-score tabular">阅读优先级 <b>{{ formatScore(theme.importance) }}</b></span>
+            <span class="brief-direction">{{ theme.direction }}</span>
           </div>
+          <ul>
+            <li
+              v-for="article in showSources[number] ? theme.articles : theme.articles.slice(0, 1)"
+              :key="article.url"
+            >
+              <OriginalAction
+                :title="article.title"
+                :source="article.source"
+                :url="article.url"
+                :collected-at="article.first_seen_at"
+                class="brief-article"
+              >{{ article.title }}<span aria-hidden="true">&nbsp;↗</span></OriginalAction>
+              <div class="brief-byline tabular">
+                {{ article.source }} · {{ formatCollectedTime(article.first_seen_at, referenceIso) }} 收录
+              </div>
+            </li>
+          </ul>
+          <p class="brief-confirmation">{{ theme.source_confirmation }}</p>
+          <button
+            v-if="theme.articles.length > 1"
+            type="button"
+            class="link touch-target brief-sources"
+            :aria-expanded="Boolean(showSources[number])"
+            @click="showSources[number] = !showSources[number]"
+          >{{ showSources[number] ? "收起相关报道" : `另有 ${theme.articles.length - 1} 篇相关报道` }}</button>
         </li>
       </ol>
       <button

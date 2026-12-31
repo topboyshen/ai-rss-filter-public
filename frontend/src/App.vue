@@ -40,7 +40,7 @@ watch(
 <template>
   <a class="skip-link" href="#main">跳到正文</a>
   <DemoBar v-if="mock" />
-  <div class="wrap flex min-h-screen flex-col">
+  <div class="wrap flex min-h-screen flex-col" :class="{ 'reading-home': route.path === '/' }">
     <AppHeader />
     <main id="main" class="flex-1 pb-10" tabindex="-1">
       <RouterView />

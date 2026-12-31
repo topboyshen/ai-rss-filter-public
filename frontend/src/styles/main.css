@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./today.css";
 
 @theme inline {
   --color-paper: var(--paper);
@@ -154,66 +155,6 @@ h3 {
 @media (max-width: 630px) {
   .wrap {
     width: calc(100% - 32px);
-  }
-}
-
-.home-grid {
-  display: flex;
-  flex-direction: column;
-}
-
-.home-side {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.home-brief {
-  order: 2;
-}
-
-.home-changes {
-  order: 1;
-}
-
-.home-market {
-  order: 3;
-}
-
-@media (min-width: 1024px) {
-  .home-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-    column-gap: 38px;
-    grid-template-areas:
-      "lead side"
-      "more side";
-    grid-template-rows: max-content 1fr;
-    align-items: start;
-  }
-
-  .home-lead {
-    grid-area: lead;
-  }
-
-  .home-side {
-    grid-area: side;
-  }
-
-  .home-more {
-    grid-area: more;
-  }
-
-  .home-brief {
-    order: 1;
-  }
-
-  .home-changes {
-    order: 2;
-  }
-
-  .home-market {
-    order: 3;
   }
 }
 
