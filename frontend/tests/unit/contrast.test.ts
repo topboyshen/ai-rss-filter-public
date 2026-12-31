@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, expect, it } from "vitest"
 
-const css = readFileSync(resolve(process.cwd(), "src/styles/main.css"), "utf8")
+const css = ["main", "today"].map((name) => readFileSync(resolve(process.cwd(), `src/styles/${name}.css`), "utf8")).join("\n")
 
 function parseTokens(selector: string): Record<string, string> {
   const index = css.indexOf(`${selector} {`)
@@ -73,6 +73,18 @@ describe("theme token contrast", () => {
   it("keeps focus outlines visible with at least 3:1 against paper", () => {
     expect(contrast(light.focus!, light.paper!)).toBeGreaterThanOrEqual(3)
     expect(contrast(dark.focus!, dark.paper!)).toBeGreaterThanOrEqual(3)
+  })
+
+  it.each([
+    { mode: "light", tokens: { ...light, ...parseTokens("body:has(.reading-home)") } },
+    { mode: "dark", tokens: { ...dark, ...parseTokens(".dark body:has(.reading-home)") } },
+  ])("keeps reading-home text legible in $mode mode", ({ tokens }) => {
+    for (const [fg, bg] of [
+      ["ink", "canvas"], ["muted", "canvas"], ["muted", "paper"], ["blue", "tint"],
+      ["blue", "paper"], ["blue", "canvas"], ["warning", "alert"],
+    ] as const) {
+      expect(contrast(tokens[fg]!, tokens[bg]!), `${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5)
+    }
   })
 
   it("matches the handoff light palette", () => {

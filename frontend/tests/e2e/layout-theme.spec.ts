@@ -218,3 +218,17 @@ test("场景切换后回到正常并清空留存提示", async ({ page }) => {
   await expect(page.getByTestId("retained-notice")).toHaveCount(0)
   await expect(page.locator("#lead-link")).toHaveText("澄川材料披露储能新线试产进度，量产时间仍待确认")
 })
+
+test("手机首页可在快讯、简报和事件变化之间直接跳转，标题不被遮挡", async ({ page, isMobile }) => {
+  test.skip(!isMobile, "single column reading shortcuts")
+  await openReadyToday(page)
+  const jumps = page.getByRole("navigation", { name: "本页速览" })
+  for (const [name, heading] of [["简报", "briefing-heading"], ["事件变化", "changes-heading"], ["快讯", "more-heading"]] as const) {
+    await jumps.getByRole("button", { name }).click()
+    const title = page.locator(`#${heading}`)
+    await expect(title).toBeFocused()
+    await expect(title).toBeInViewport()
+    const bar = await jumps.boundingBox()
+    expect((await title.boundingBox())!.y).toBeGreaterThanOrEqual(bar!.y + bar!.height)
+  }
+})
