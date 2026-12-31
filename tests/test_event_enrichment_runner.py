@@ -16,6 +16,41 @@ IMAGE_REF = "my-ai-filter:2026.08.04.3"
 IMAGE_ID = "sha256:" + "a" * 64
 
 
+def _install_fake_flock(fake_bin: Path) -> None:
+    # Keep the shell test portable on development hosts without util-linux
+    # flock while preserving real advisory-lock behavior on inherited FDs.
+    flock = fake_bin / "flock"
+    flock.write_text(
+        """#!/usr/bin/env python3
+import fcntl
+import os
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[-1] == "7" and os.environ.get("FAKE_REFRESH_LOCK_ERROR"):
+    raise SystemExit(74)
+operation = fcntl.LOCK_SH if "-s" in args else fcntl.LOCK_EX
+conflict = int(args[args.index("-E") + 1]) if "-E" in args else 1
+wait = float(args[args.index("-w") + 1]) if "-w" in args else 0
+deadline = time.monotonic() + wait
+while True:
+    try:
+        fcntl.flock(int(args[-1]), operation | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if args[-1] == "7" and os.environ.get("FAKE_WAITING"):
+            Path(os.environ["FAKE_WAITING"]).touch()
+        if time.monotonic() >= deadline:
+            raise SystemExit(conflict)
+        time.sleep(0.01)
+""",
+        encoding="utf-8",
+    )
+    flock.chmod(0o755)
+
+
 @pytest.fixture
 def runner_env(tmp_path):
     fake_bin = tmp_path / "bin"
@@ -91,38 +126,7 @@ exec "$@"
         encoding="utf-8",
     )
     timeout.chmod(0o755)
-    # Keep the shell test portable on development hosts without util-linux
-    # flock while preserving real advisory-lock behavior on inherited FDs.
-    flock = fake_bin / "flock"
-    flock.write_text(
-        """#!/usr/bin/env python3
-import fcntl
-import os
-import sys
-import time
-from pathlib import Path
-
-args = sys.argv[1:]
-if args[-1] == "7" and os.environ.get("FAKE_REFRESH_LOCK_ERROR"):
-    raise SystemExit(74)
-operation = fcntl.LOCK_SH if "-s" in args else fcntl.LOCK_EX
-conflict = int(args[args.index("-E") + 1]) if "-E" in args else 1
-wait = float(args[args.index("-w") + 1]) if "-w" in args else 0
-deadline = time.monotonic() + wait
-while True:
-    try:
-        fcntl.flock(int(args[-1]), operation | fcntl.LOCK_NB)
-        break
-    except BlockingIOError:
-        if args[-1] == "7" and os.environ.get("FAKE_WAITING"):
-            Path(os.environ["FAKE_WAITING"]).touch()
-        if time.monotonic() >= deadline:
-            raise SystemExit(conflict)
-        time.sleep(0.01)
-""",
-        encoding="utf-8",
-    )
-    flock.chmod(0o755)
+    _install_fake_flock(fake_bin)
 
     state = tmp_path / "state" / "event-enrichment.json"
     result = {
@@ -336,7 +340,11 @@ def test_unconfirmed_container_exit_preserves_original_failure(runner_env, failu
 
     result = _run(env)
     assert result.returncode == 42
-    message = "cannot verify event enrichment container exit" if failure == "lookup" else "container exit unconfirmed"
+    message = (
+        "cannot verify event enrichment container exit"
+        if failure == "lookup"
+        else "container exit unconfirmed"
+    )
     assert message in result.stdout
     assert ("|wait " in docker_log.read_text()) == (failure == "wait")
     payload = json.loads(state.read_text())
