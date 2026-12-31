@@ -168,7 +168,9 @@ function computeBack(): void {
   backInfo.value = { href: listHref, text: "返回事件列表", mode: "replace" }
 }
 
-function goBack(): void {
+function goBack(event: MouseEvent): void {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.defaultPrevented) return
+  event.preventDefault()
   if (backInfo.value.mode === "back") router.back()
   else void router.replace(listLink())
 }
@@ -463,9 +465,9 @@ onUnmounted(() => {
           <span class="text-[13px] font-semibold tracking-[0.06em] text-accent">站内事件</span>
           <a
             id="event-back"
-            :href="backInfo.href"
+            :href="router.resolve(backInfo.href).href"
             class="link touch-target text-sm font-semibold"
-            @click.prevent="goBack"
+            @click="goBack"
           >← {{ backInfo.text }}</a>
         </div>
 
