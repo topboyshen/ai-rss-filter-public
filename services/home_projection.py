@@ -175,6 +175,7 @@ def _project_news_item(entry: dict) -> dict[str, Any]:
     )
     from services.news_reading import score_contract_label
 
+    review = entry.get("_publisher_review") is True
     title = _card_display_title(entry, str(entry.get("title") or ""))
     if not _non_empty(title):
         raise HomeProjectionError("news.title: expected non-empty string")
@@ -197,7 +198,12 @@ def _project_news_item(entry: dict) -> dict[str, Any]:
     uncertainty = "；".join(
         value for value in (_neutral_evidence_note(entry), score_contract_label(entry)) if value
     )
-    event_id = _uuid_or_none(entry.get("event_id"))
+    if review:
+        title = "【原文待核】" + title
+        score, direction = 4.0, "未判断"
+        level, selection_reason = "观察", "出版方原文"
+        uncertainty = "模型依据未通过校验，请以原文为准"
+    event_id = None if review else _uuid_or_none(entry.get("event_id"))
     event_version = None
     if event_id is not None:
         raw_version = entry.get("event_version")

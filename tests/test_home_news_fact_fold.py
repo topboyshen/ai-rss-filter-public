@@ -7,6 +7,7 @@ stay intact. The fold affects presentation only.
 """
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 import sqlite3
 import socket
 import uuid
@@ -43,7 +44,7 @@ def news_db(tmp_path, monkeypatch):
         raise AssertionError("External network is forbidden")
 
     monkeypatch.setattr(socket.socket, "connect", forbidden)
-    monkeypatch.setattr(sse_engine.time, "time", lambda: NOW)
+    monkeypatch.setattr(sse_engine, "time", SimpleNamespace(time=lambda: NOW))
     monkeypatch.setattr(sse_engine, "load_config", lambda: CFG)
     monkeypatch.setattr(database, "get_direct_equity_mentions_batch", lambda titles: [
         {"raw_title": title, "status": "ok", "reason": "no_match", "mentions": []}
@@ -107,6 +108,7 @@ def _build_publish_read(snapshot_dir, monkeypatch):
     monkeypatch.setenv("AI_FILTER_ROLE", "worker")
     stamp = datetime.fromtimestamp(NOW, timezone.utc).isoformat()
     monkeypatch.setattr(snapshots, "_utc_now", lambda: stamp)
+    monkeypatch.setattr(home_snapshots, "_clock", lambda: NOW)
     snapshots._build_one_dashboard_snapshot("realtime", snapshot_dir=snapshot_dir)
 
     monkeypatch.setenv("AI_FILTER_ROLE", "web")
