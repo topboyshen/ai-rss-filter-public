@@ -43,7 +43,8 @@ def caixin_payload(rows):
 def test_csrc_uses_current_section_and_only_configured_articles(monkeypatch):
     calls = []
 
-    def fetch(url, timeout, attempts):
+    def fetch(url, timeout, attempts, retry_connect_timeout=None):
+        assert retry_connect_timeout == (None if url == feeds.CSRC_INDEX else 5.0)
         calls.append(url)
         return index() if url == feeds.CSRC_INDEX else article()
 
@@ -94,14 +95,22 @@ class _PublisherSocket:
     def __init__(self, response):
         self.response = io.BytesIO(response)
         self.destination = None
+        self.connect_timeout = None
         self.timeout = None
         self.sent = b""
 
     def connect(self, destination):
         self.destination = destination
+        self.connect_timeout = self.timeout
 
     def settimeout(self, timeout):
         self.timeout = timeout
+
+    def gettimeout(self):
+        return self.timeout
+
+    def recv_into(self, buffer):
+        return self.response.readinto(buffer)
 
     def sendall(self, request):
         self.sent += request
@@ -136,6 +145,7 @@ def _install_publisher_transport(monkeypatch, raw_responses, *, tls_error=None):
 
         def wrap_socket(self, sock, *, server_hostname):
             assert server_hostname == "www.csrc.gov.cn"
+            sock.tls_timeout = sock.gettimeout()
             if tls_error:
                 raise tls_error
             return sock
@@ -186,7 +196,119 @@ def test_csrc_diagnostic_distinguishes_dns_failure_from_rejected_address(monkeyp
     assert str(failure.value) == f"CSRC fetch stage=index phase={phase} family=unknown errno={errnum} http_status=unknown"
 
 
-def test_csrc_diagnostic_redacts_detail_http_error_and_retains_pinned_request(monkeypatch):
+def test_csrc_deadline_does_not_attribute_timeout_to_an_untried_address(monkeypatch):
+    from routes import security
+
+    clock = [100.0]
+    attempted = []
+
+    class Stall(_PublisherSocket):
+        def __init__(self, family, _kind):
+            super().__init__(b"")
+            attempted.append(family)
+
+        def connect(self, destination):
+            clock[0] += self.timeout
+            raise TimeoutError("private detail")
+
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(security.socket, "getaddrinfo", lambda *_a, **_k: _addrinfo(
+        "2606:4700:4700::1111", "93.184.216.34"))
+    monkeypatch.setattr(security.socket, "socket", Stall)
+    with pytest.raises(TimeoutError, match="stage=index phase=connect family=IPv4"):
+        feeds.load_publisher_feed(cfg()["feeds"][0]["url"], cfg(), 20, 1)
+    assert attempted == [socket.AF_INET]
+
+
+@pytest.fixture
+def csrc_clock(monkeypatch):
+    clock = [100.0]
+
+    def advance(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("time.sleep", advance)
+    monkeypatch.setattr("utils.helpers.random.uniform", lambda *_: 0.75)
+    return clock
+
+
+def test_csrc_stalled_detail_can_retry_within_original_budget(monkeypatch, csrc_clock):
+    sockets = _install_publisher_transport(monkeypatch, [
+        _http_response(200, "OK", index()),
+        b"",
+        _http_response(200, "OK", article()),
+    ])
+    closed = []
+    original = _PublisherSocket.connect
+
+    def connect(sock, destination):
+        original(sock, destination)
+        if len(sockets) == 2:
+            csrc_clock[0] += sock.timeout
+            raise TimeoutError("private detail")
+
+    monkeypatch.setattr(_PublisherSocket, "connect", connect)
+    monkeypatch.setattr(_PublisherSocket, "close", lambda sock: closed.append(sock))
+    xml = feeds.load_publisher_feed(cfg()["feeds"][0]["url"], cfg(limit=1), 20, 2)
+    assert len(feedparser.parse(xml).entries) == 1
+    assert [sock.timeout for sock in sockets] == [20, 5, 13.5]
+    assert [sock.destination for sock in sockets] == [("93.184.216.34", 443)] * 3
+    assert sockets[1] in closed and not sockets[1].sent
+    assert b"GET /csrc/c100028/c1/content.shtml " in sockets[2].sent
+    assert csrc_clock[0] == 106.5
+
+
+def test_csrc_detail_uses_remaining_budget_for_tls_on_next_address(monkeypatch, csrc_clock):
+    from routes import security
+
+    sockets = _install_publisher_transport(monkeypatch, [b"", _http_response(200, "OK", article())])
+    monkeypatch.setattr(security.socket, "getaddrinfo", lambda *_a, **_k: _addrinfo(
+        "93.184.216.34", "93.184.216.35"))
+    dial = []
+
+    def connect(sock, destination):
+        dial.append((destination, sock.timeout))
+        if len(dial) == 1:
+            csrc_clock[0] += sock.timeout
+            raise TimeoutError("first address stalled")
+
+    monkeypatch.setattr(_PublisherSocket, "connect", connect)
+    feeds._csrc_article("https://www.csrc.gov.cn/csrc/c100028/c1/content.shtml", 20, 3)
+    assert dial == [(("93.184.216.34", 443), 5), (("93.184.216.35", 443), 5)]
+    assert sockets[1].tls_timeout == 15
+    assert sockets[1].timeout == 15
+    assert b"Host: www.csrc.gov.cn\r\n" in sockets[1].sent
+
+
+def test_retry_connect_cap_does_not_limit_plain_http_io(monkeypatch, csrc_clock):
+    sockets = _install_publisher_transport(monkeypatch, [_http_response(200, "OK", b"ok")])
+    url = "http://public.example/rss"
+    payload = feeds.fetch_feed(url, 20, max_attempts=2, cfg={"feeds": [{"url": url}]}, retry_connect_timeout=5)
+    assert payload == b"ok"
+    assert sockets[0].connect_timeout == 5
+    assert sockets[0].timeout == 20
+
+
+@pytest.mark.parametrize(("budget", "timeouts"), [(20, [5, 5, 5.5]), (3, [3])])
+def test_csrc_repeated_stalls_exhaust_one_deadline(monkeypatch, csrc_clock, budget, timeouts):
+    sockets = _install_publisher_transport(monkeypatch, [b""] * 3)
+
+    def stall(sock, destination):
+        csrc_clock[0] += sock.timeout
+        raise TimeoutError("private detail")
+
+    monkeypatch.setattr(_PublisherSocket, "connect", stall)
+    with pytest.raises(TimeoutError, match="stage=detail phase=connect family=IPv4"):
+        feeds._csrc_article("https://www.csrc.gov.cn/csrc/c100028/c1/content.shtml", budget, 3)
+    assert [sock.timeout for sock in sockets] == timeouts
+    assert csrc_clock[0] == 100 + budget
+
+
+@pytest.mark.parametrize(("attempts", "detail_timeout"), [(1, 17), (3, 5)])
+def test_csrc_diagnostic_redacts_detail_http_error_and_retains_pinned_request(
+    monkeypatch, attempts, detail_timeout,
+):
     sockets = _install_publisher_transport(monkeypatch, [
         _http_response(200, "OK", index()),
         _http_response(403, "private reason https://secret.invalid", b"private response"),
@@ -195,12 +317,14 @@ def test_csrc_diagnostic_redacts_detail_http_error_and_retains_pinned_request(mo
     with monkeypatch.context() as clock, pytest.raises(HTTPError) as failure:
         # The mocked transport consumes no time from either request budget.
         clock.setattr("time.monotonic", lambda: 1000.0)
-        feeds.load_publisher_feed(cfg()["feeds"][0]["url"], cfg(limit=1), 17, 3)
+        feeds.load_publisher_feed(cfg()["feeds"][0]["url"], cfg(limit=1), 17, attempts)
     error = failure.value
     assert error.code == 403
     assert str(error) == "CSRC fetch stage=detail phase=http family=IPv4 errno=unknown http_status=403"
     assert error.filename == "" and error.read() == b"" and error.hdrs is None
     assert [sock.destination for sock in sockets] == [("93.184.216.34", 443)] * 2
+    assert [sock.connect_timeout for sock in sockets] == [17, detail_timeout]
+    assert [sock.tls_timeout for sock in sockets] == [17, 17]
     assert [sock.timeout for sock in sockets] == [17, 17]
     assert b"GET /csrc/xwfb/index.shtml " in sockets[0].sent
     assert b"GET /csrc/c100028/c1/content.shtml " in sockets[1].sent
@@ -404,7 +528,7 @@ def test_native_fetch_keeps_pinned_fetcher_with_exact_policy(monkeypatch):
 
     monkeypatch.setattr(feeds, "fetch_feed", fetch)
     assert feeds._fetch(feeds.CAIXIN_INDEX, 20, 3) == b"ok"
-    assert captured == {"url": feeds.CAIXIN_INDEX, "timeout": 20, "max_attempts": 3,
+    assert captured == {"url": feeds.CAIXIN_INDEX, "timeout": 20, "max_attempts": 3, "retry_connect_timeout": None,
                         "cfg": {"feeds": [{"url": feeds.CAIXIN_INDEX}]}}
 
 

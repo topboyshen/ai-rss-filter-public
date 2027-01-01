@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 from utils.helpers import capture_feed_fetch_trace, fetch_feed, plain_text_from_markup
 
 CSRC_INDEX = "https://www.csrc.gov.cn/csrc/xwfb/index.shtml"
+_CSRC_DETAIL_CONNECT_TIMEOUT = 5.0
 CAIXIN_INDEX = "https://gateway.caixin.com/api/dataplatform/scroll/index"
 WALLSTREET_API = "https://api-one-wscn.awtmt.com/apiv1/content/"
 _LOGGER = logging.getLogger(__name__)
@@ -67,9 +68,12 @@ def _route(url):
     return None
 
 
-def _fetch(url, timeout, attempts):
+def _fetch(url, timeout, attempts, retry_connect_timeout=None):
     # Narrow independent policy, never inherit allow_unconfigured_feed_urls.
-    return fetch_feed(url, timeout, max_attempts=attempts, cfg={"feeds": [{"url": url}]})
+    return fetch_feed(
+        url, timeout, max_attempts=attempts, cfg={"feeds": [{"url": url}]},
+        retry_connect_timeout=retry_connect_timeout,
+    )
 
 
 class _CsrcHTTPError(HTTPError):
@@ -85,6 +89,8 @@ class _CsrcURLError(URLError):
 def _csrc_fetch(url, timeout, attempts, *, stage):
     with capture_feed_fetch_trace() as trace:
         try:
+            if stage == "detail":
+                return _fetch(url, timeout, attempts, _CSRC_DETAIL_CONNECT_TIMEOUT)
             return _fetch(url, timeout, attempts)
         except Exception as exc:
             status = exc.code if isinstance(exc, HTTPError) else trace.http_status

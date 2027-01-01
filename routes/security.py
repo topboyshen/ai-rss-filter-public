@@ -529,12 +529,13 @@ def _connect_pinned_addresses(
 ):
     last_error: OSError | None = None
     for address in addresses:
+        # An expired budget must not attribute the timeout to the next address.
+        remaining = _remaining(deadline)
         parsed = ipaddress.ip_address(address)
         family = socket.AF_INET6 if parsed.version == 6 else socket.AF_INET
         mark_feed_fetch_phase("connect", family=parsed.version)
         sock = None
         try:
-            remaining = _remaining(deadline)
             sock = socket.socket(family, socket.SOCK_STREAM)
             if deadline is not None:
                 if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and isinstance(timeout, (int, float)):
@@ -556,8 +557,11 @@ def _connect_pinned_addresses(
             # Connect the numeric sockaddr directly. No resolver is involved
             # after policy validation, including for an IP-looking hostname.
             sock.connect(destination)
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("timed out")
+            if deadline is not None:
+                remaining = _remaining(deadline)
+                # A shorter TCP timeout must not cap subsequent HTTP I/O.
+                if effective < remaining and _supports_deadline_wrapper(sock):
+                    sock.settimeout(remaining)
             return sock
         except OSError as exc:
             if sock is not None:
