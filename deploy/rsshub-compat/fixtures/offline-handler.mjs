@@ -12,9 +12,15 @@ function render(node) {
   if (node === null || node === undefined || node === false) return '';
   if (Array.isArray(node)) return node.map(render).join('');
   if (typeof node !== 'object') return String(node);
+  if (typeof node.type === 'function') return render(node.type(node.props));
   return render(node.props?.children);
 }
-async function got(options) {
+async function got(options, params) {
+  if (options === 'https://query.sse.com.cn/statusAction.do') {
+    calls.push({ url: options, ...params });
+    if (input.upstreamError) throw new TypeError(input.upstreamError);
+    return { data: { result: input.items } };
+  }
   calls.push(options.url);
   if (options.url.includes('/information-flow?')) return { data: { data: { items: input.items ?? [] } } };
   if (options.url.includes('/lives?')) return { data: { data: { items: input.items ?? [] } } };
@@ -23,7 +29,13 @@ async function got(options) {
   if (!detail) return { data: { code: 404, data: {} } };
   return { data: { code: 20000, data: detail } };
 }
+const mockDay = (value) => ({ locale: () => ({ format: () => value }) });
+mockDay.extend = () => {};
 const dependencies = {
+  './parse-date-in-timezone-CRHPnZ_H.mjs': { t: (value, offset) => [value, offset] },
+  dayjs: { default: mockDay },
+  'dayjs/plugin/localizedFormat.js': { default: () => {} },
+  'dayjs/locale/zh-cn.js': {},
   './cache-CtYX8KBG.mjs': { t: { tryGet: async (_key, work) => work() } },
   './parse-date-LfqgAehp.mjs': { t: date },
   './got-CzLN7yeY.mjs': { t: got },
