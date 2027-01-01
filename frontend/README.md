@@ -17,7 +17,8 @@
 
 ## 环境与版本
 
-- 固定工具链：Node `22.22.3`、npm `10.9.8`（见 `.nvmrc`、`package.json`、`package-lock.json`）。
+- CI 与容器构建使用 Node `22.22.3`，本地可用 `nvm use` 切换到 [`.nvmrc`](.nvmrc) 中的版本。
+- 本地开发需 Node `>=22.22.2 <23` 和 npm `>=10.9.0 <11`。推荐使用 npm `10.9.8`。
 - 主要依赖（精确版本锁定）：`vue 3.5.48`、`vue-router 5.7.6`、`vite 8.4.4`、`@vitejs/plugin-vue 6.1.2`、
   `tailwindcss 4.3.5`、`@tailwindcss/vite 4.3.5`、`typescript 5.9.3`、`vue-tsc 3.4.3`、
   `vitest 5.1.2`、`@playwright/test 1.66.1`、`ajv 8.20.0`、`ajv-formats 3.0.1`。
