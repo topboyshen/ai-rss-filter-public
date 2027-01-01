@@ -13,7 +13,7 @@ from db.event_core import (
     upsert_event_evidence,
     verify_event_core_schema,
 )
-from db.event_report_indexes import HISTORY_INDEX_NAME, init_event_report_indexes
+from db.event_report_indexes import HISTORY_INDEX_NAME, RADAR_INDEX_NAME, init_event_report_indexes
 
 
 @pytest.fixture
@@ -84,7 +84,7 @@ def test_fresh_database_startup_installs_optional_index(database):
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_existing_core_upgrades_by_one_index_without_modifying_rows_or_constraints(event_conn):
+def test_existing_core_adds_only_two_indexes_without_modifying_rows_or_constraints(event_conn):
     conn = event_conn
     _seed(conn)
     before_schema, before_rows = _schema(conn), _rows(conn)
@@ -92,7 +92,10 @@ def test_existing_core_upgrades_by_one_index_without_modifying_rows_or_constrain
 
     init_event_report_indexes(conn)
 
-    assert _schema(conn, exclude_history_index=True) == before_schema
+    assert sorted(_schema(conn)) == sorted(before_schema + [
+        row for row in _schema(conn) if row[0] == "index" and row[1] in {HISTORY_INDEX_NAME, RADAR_INDEX_NAME}
+    ])
+    assert len(_schema(conn)) == len(before_schema) + 2
     assert _rows(conn) == before_rows
     assert conn.total_changes == before_changes
     _assert_index_contract(conn)
@@ -124,6 +127,7 @@ def test_unchanged_old_core_verifier_accepts_extra_index_and_does_not_require_it
     verify_event_core_schema(conn)
     assert _schema_is_current(conn)
     conn.execute(f"DROP INDEX {HISTORY_INDEX_NAME}")
+    conn.execute(f"DROP INDEX {RADAR_INDEX_NAME}")
     assert _schema(conn) == before
     verify_event_core_schema(conn)
     assert _schema_is_current(conn)
@@ -294,3 +298,13 @@ def test_history_lookup_has_event_and_time_index_access(event_conn):
     assert HISTORY_INDEX_NAME in descriptions
     assert "event_id=? AND observed_at<?" in descriptions
     assert "USE TEMP B-TREE" not in descriptions
+
+
+def test_conflicting_radar_index_rejected_before_installing_history(event_conn):
+    from db.event_report_indexes import _RADAR_INDEX_SQL
+
+    event_conn.execute(_RADAR_INDEX_SQL.replace("'active'", "'ACTIVE'"))
+    before = _schema(event_conn)
+    with pytest.raises(EventCoreSchemaError, match=RADAR_INDEX_NAME):
+        init_event_report_indexes(event_conn)
+    assert _schema(event_conn) == before

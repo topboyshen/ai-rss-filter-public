@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 
-from db.event_core import init_event_core_schema, resolve_or_create_event, upsert_event_evidence
+from db.event_core import resolve_or_create_event, upsert_event_evidence, verify_event_core_schema
 from services import event_radar_query as radar
 
 MIDNIGHT = int(datetime.fromisoformat("2025-01-03T00:00:00+08:00").timestamp())
@@ -91,7 +91,12 @@ def test_indexes_seek_on_each_clock_and_upgrade_without_rewriting(database):
         add(conn, "已存事件", READ - 90)
         source = tuple(conn.execute("SELECT * FROM events").fetchone())
         conn.execute("DROP INDEX idx_events_radar_early")
-        init_event_core_schema(conn)
+        verify_event_core_schema(conn)
+        conn.commit()
+    database.init_db()
+    database.init_db()
+    with database.get_connection() as conn:
+        verify_event_core_schema(conn)
         assert tuple(conn.execute("SELECT * FROM events").fetchone()) == source
         filters, args = radar._page_filters(False, False, 6.5, ("other",))
         sql, values = radar._ordered_candidates(filters, args, (READ, 8.0, str(uuid.uuid4())), 30)
