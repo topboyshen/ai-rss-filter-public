@@ -602,3 +602,43 @@ def test_backend_contract_fixtures_match_real_projection_and_http(api_env):
     assert invalid["modules"]["news"]["data"]["items"][0]["url"] == INVALID_URL
     assert is_public_json_url(VALID_URL) is True
     assert is_public_json_url(INVALID_URL) is False
+
+
+def test_progress_is_optional_file_only_and_not_part_of_frozen_snapshot(api_env, monkeypatch):
+    import time
+    from services import home_progress as status
+
+    client, directory = api_env
+    _write(directory, "news", NOW - 30, ingestion="incomplete")
+    baseline = client.get("/api/v1/home")
+    assert baseline.status_code == 200 and status.HEADER not in baseline.headers
+    monkeypatch.setenv("AI_FILTER_HOME_PROJECTION", "1")
+    now = int(time.time())
+    attempt = {"version": 1, "status": "partial", "enabled_sources": 3, "succeeded_sources": 1,
+               "partial_sources": 1, "failed_sources": 1, "rss_overflow_pending": 4,
+               "rss_overflow_unadmitted": 1, "finished_at": now - 50, "started_at": now - 60,
+               "failures": [{"source": "https://secret.example/", "error": "private"}]}
+    summary = {"total": 12, "active": 5, "due": 4, "terminal": 7, "unscored_terminal": 0,
+               "quarantined": 0, "max_active": 128, "staging": {"unreadable": 0, "staged": 3}}
+
+    def get_meta(key):
+        if key == "last_refresh_result":
+            return json.dumps(attempt)
+        return json.dumps({"as_of": now - 1, "summary": summary})
+
+    status.publish(get_meta)
+    response = client.get("/api/v1/home")
+    assert response.data == baseline.data
+    assert response.headers[status.HEADER] == f"v1,{now - 50},1,1,{now - 1},5,3"
+    assert b"secret" not in (directory / status.FILE).read_bytes()
+    summary["active"] = summary["staging"]["staged"] = 0
+    status.publish(get_meta)
+    updated = client.get("/api/v1/home", headers={"If-None-Match": baseline.headers["ETag"]})
+    assert updated.status_code == 304 and updated.headers[status.HEADER].endswith(",0,0")
+    assert status.header(clock=lambda: now + 2401)[status.HEADER] == f"v1,{now - 50},1,1"
+    summary["staging"]["unreadable"] = 1
+    status.publish(get_meta)
+    assert status.header()[status.HEADER] == f"v1,{now - 50},1,1"
+    for damaged in [b"[]", b"[true,0,0]", b"1,2", b"[" + b"9" * 130 + b"]"]:
+        (directory / status.FILE).write_bytes(damaged)
+        assert status.HEADER not in client.get("/api/v1/home").headers

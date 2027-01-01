@@ -343,16 +343,22 @@ def test_event_page_uses_correlated_equity_filter_for_bounded_work():
     )
     assert "OR EXISTS (" in sql
     assert "HAVING" not in sql
-    assert conn.calls[0][1] == (
-        1_000,
+    assert "AND (e.occurred_at, e.priority, e.event_id) < (?, ?, ?)" in sql
+    assert "AND (e.available_at, e.priority, e.event_id) < (?, ?, ?)" in sql
+    stream = (
+        900,
+        7.5,
+        "event-cursor",
         *radar._NON_CONCEPT_RELATION_SQL_VALUES,
         *radar._PUBLIC_SCORE_PATH_VALUES,
         6.0,
         "rumor",
         "noise",
-        900,
-        7.5,
-        "event-cursor",
+    )
+    assert conn.calls[0][1] == (
+        1_000,
+        *stream,
+        *stream,
         9,
         *radar._PUBLIC_SCORE_PATH_VALUES,
     )

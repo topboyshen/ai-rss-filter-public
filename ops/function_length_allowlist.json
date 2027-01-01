@@ -36,7 +36,6 @@
   "services/event_enrichment.py:enrich_event_security_mappings": 274,
   "services/event_enrichment.py:resolve_event_graph": 482,
   "services/event_radar_query.py:_historical_outcome_stats": 124,
-  "services/event_radar_query.py:_load_event_page": 205,
   "services/event_radar_query.py:_load_generated_observation_states": 210,
   "services/event_radar_query.py:_load_outcomes": 150,
   "services/event_radar_query.py:_load_similar_events": 160,

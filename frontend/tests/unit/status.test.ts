@@ -31,6 +31,11 @@ describe("home status labels and notices", () => {
   it("labels complete, partial, noop, stale and empty editions", () => {
     expect(statusLabel(readyHomeResponse())).toBe("采集完整")
     expect(statusLabel(partialIngestionResponse())).toBe("部分采集")
+    const live = { finished: 50, failed: 0, notQueued: 0, queue: { asOf: 60, active: 0, staged: 0 } }
+    expect(statusLabel(partialIngestionResponse(), live)).toBe("待评队列已清空")
+    expect(statusLabel(partialIngestionResponse(), { ...live, failed: 1 })).toBe("部分采集")
+    expect(statusLabel(partialIngestionResponse(), { ...live, notQueued: 1 })).toBe("部分采集")
+    expect(statusLabel(partialIngestionResponse(), { ...live, queue: { ...live.queue, active: 5 } })).toBe("仍有待评")
     expect(statusLabel(noopIngestionResponse())).toBe("未采集")
     expect(statusLabel(staleHomeResponse())).toBe("旧版快照")
     expect(statusLabel(emptyHomeResponse())).toBe("采集完整")

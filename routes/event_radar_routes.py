@@ -140,6 +140,15 @@ def _time_view(value: object) -> dict[str, str]:
     }
 
 
+def _event_time_view(event):
+    source = _time_view(event.get("occurred_at"))
+    if "radar_at" not in event:
+        return source
+    observed = _time_view(event["radar_at"])
+    observed["label"] += f" 收录 · 公告日期 {source['label'][:10]}"
+    return observed
+
+
 def _event_view(raw: dict[str, Any]) -> dict[str, Any]:
     event = dict(raw)
     event_type = str(event.get("event_type") or "").strip()
@@ -152,7 +161,7 @@ def _event_view(raw: dict[str, Any]) -> dict[str, Any]:
         or event_type in {"囸级政策、国家级政策"}
     ):
         event["event_type"] = "其他事件"
-    occurred = _time_view(event.get("occurred_at"))
+    occurred = _event_time_view(event)
     event["occurred_at_label"] = occurred["label"]
     event["occurred_at_iso"] = occurred["iso"]
     available = _time_view(event.get("available_at"))
@@ -631,7 +640,7 @@ def _similarity_views(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "occurred_at": event.get("occurred_at"),
             }
         )
-        occurred = _time_view(item.get("occurred_at"))
+        occurred = _event_time_view(event)
         item["occurred_at_label"] = occurred["label"]
         item["method_label"] = (
             "标题候选 · 未据此合并"

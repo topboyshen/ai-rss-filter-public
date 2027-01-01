@@ -9,6 +9,7 @@ without waiting for unrelated work holding the process-wide write lock.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -18,7 +19,7 @@ import time
 from time import perf_counter
 import uuid
 from datetime import datetime, time as datetime_time
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -44,7 +45,7 @@ from scoring_provenance import (
     PUBLIC_SCORE_PATHS,
     normalize_score_path,
 )
-from services.display_title_fold import fold_event_stream_items
+from services.display_title_fold import fold_event_stream_items, normalize_display_headline
 from utils.helpers import plain_text_from_markup
 from services.event_outcomes import (
     LEGACY_OUTCOME_DATA_VERSION_PREFIX,
@@ -90,7 +91,7 @@ _MARKET_TZ = ZoneInfo("Asia/Shanghai")
 _MARKET_CLOSE = datetime_time(15, 0)
 _PUBLIC_SCORE_PATH_VALUES = tuple(sorted(PUBLIC_SCORE_PATHS))
 
-_CURSOR_VERSION = 1
+_CURSOR_VERSION = 2
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-" r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
@@ -376,10 +377,18 @@ def _parse_uuid(value: object, *, optional: bool = False) -> str:
     return normalized
 
 
-def _encode_cursor(occurred_at: int, priority: float, event_id: str) -> str:
+class _PageCursor(NamedTuple):
+    radar_at: int
+    priority: float
+    event_id: str
+    fold: str = ""
+
+
+def _encode_cursor(occurred_at: int, priority: float, event_id: str, fold: str = "") -> str:
     payload = json.dumps(
         {
             "v": _CURSOR_VERSION,
+            **({"fold": fold} if fold else {}),
             "occurred_at": int(occurred_at),
             "priority": float(priority),
             "event_id": event_id,
@@ -391,7 +400,7 @@ def _encode_cursor(occurred_at: int, priority: float, event_id: str) -> str:
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
-def _decode_cursor(value: object) -> tuple[int, float, str] | None:
+def _decode_cursor(value: object) -> _PageCursor | None:
     raw = "" if value is None else str(value).strip()
     if not raw:
         return None
@@ -407,7 +416,7 @@ def _decode_cursor(value: object) -> tuple[int, float, str] | None:
         payload = json.loads(decoded.decode("utf-8"))
     except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
         raise EventRadarQueryError("cursor is malformed") from exc
-    if not isinstance(payload, dict) or set(payload) != {
+    if not isinstance(payload, dict) or set(payload) - {"fold"} != {
         "v",
         "occurred_at",
         "priority",
@@ -428,7 +437,10 @@ def _decode_cursor(value: object) -> tuple[int, float, str] | None:
     ):
         raise EventRadarQueryError("cursor is malformed")
     event_id = _parse_uuid(payload.get("event_id"))
-    return occurred_at, priority, event_id
+    fold = payload.get("fold", "")
+    if not isinstance(fold, str) or (fold and not re.fullmatch(r"[1-9a-f][0-9a-f]{0,29}:[0-9a-f]{24}", fold)):
+        raise EventRadarQueryError("cursor is malformed")
+    return _PageCursor(occurred_at, priority, event_id, fold)
 
 
 def _safe_external_url(value: object) -> str:
@@ -669,35 +681,33 @@ def _load_page_stock_chips(
     return result
 
 
-def _load_event_page(
-    conn: sqlite3.Connection,
-    cursor: tuple[int, float, str] | None,
-    limit: int,
-    has_stocks: bool,
-    read_at: int,
-    min_priority: float | None = None,
-    *,
-    require_non_concept_stock: bool = False,
-    excluded_event_types: tuple[str, ...] = (),
-) -> tuple[list[dict[str, Any]], str | None, bool]:
-    """Load one stable keyset-paginated page from a frozen database snapshot.
+# The exchange publishes some documents the evening *before* their
+# disclosure date. The source date is evidence, never an intraday timestamp.
+# Limit the exception to the original, already visible SZSE announcement.
+# 16:00 UTC is midnight in Shanghai. Keep this in sync with idx_events_radar_early.
+_EARLY_DISCLOSURE = (
+    "e.occurred_at > e.available_at AND e.available_at > 0 "
+    "AND e.occurred_at % 86400 = 57600 "
+    "AND EXISTS (SELECT 1 FROM event_evidence AS origin "
+    "WHERE origin.event_id = e.event_id AND origin.mapping_id IS NULL "
+    "AND origin.observed_at > 0 AND origin.observed_at <= e.available_at "
+    "AND origin.announcement_at = e.occurred_at "
+    "AND origin.source_uri GLOB 'https://www.szse.cn/disclosure/listed/"
+    "bulletinDetail/index.html[?]????????-????-????-????-????????????' "
+    "AND substr(origin.source_uri,-36) NOT GLOB '*[^0-9a-fA-F-]*' "
+    "AND length(replace(substr(origin.source_uri,-36),'-','')) = 32)"
+)
+_RADAR_TIME = f"CASE WHEN {_EARLY_DISCLOSURE} THEN e.available_at ELSE e.occurred_at END"
 
-    Args:
-        conn: Active SQLite connection with ``db_lock`` held.
-        cursor: Decoded ordering tuple from the preceding page.
-        limit: Maximum number of visible events.
-        has_stocks: Restrict results to events with eligible equity mappings.
-        read_at: Snapshot boundary used by every query in the request.
-        min_priority: Optional lower priority bound for compact public cards.
-        require_non_concept_stock: Require evidence-backed non-concept mappings.
-        excluded_event_types: Bounded event types omitted from public surfaces.
 
-    Returns:
-        ``(items, next_cursor, has_more)`` with a stable opaque cursor.
-    """
-    started_at = perf_counter()
-    params: list[object] = [read_at]
-    equity_filter_ctes = ""
+def _radar_time_fields(row: sqlite3.Row) -> dict[str, int]:
+    occurred = int(row["occurred_at"])
+    at = int(row["radar_at"])
+    return {"occurred_at": occurred, **({"radar_at": at} if at != occurred else {})}
+
+
+def _page_filters(has_stocks, require_non_concept_stock, min_priority, excluded_event_types):
+    params: list[object] = []
     equity_filter_clause = ""
     if has_stocks:
         relation_values = (
@@ -785,32 +795,73 @@ def _load_event_page(
             f" AND COALESCE(e.event_type, '') NOT IN ({event_type_placeholders})"
         )
         params.extend(excluded_event_types)
-    cursor_clause = ""
-    if cursor is not None:
-        occurred_at, priority, event_id = cursor
-        # A row-value comparison is semantically identical to the expanded OR
-        # predicate, but lets SQLite seek into ``idx_events_radar_order`` instead
-        # of scanning the partial index from its newest entry on every page.
-        cursor_clause = " AND (e.occurred_at, e.priority, e.event_id) < (?, ?, ?)"
-        params.extend([occurred_at, priority, event_id])
-    params.append(limit + 1)
+    return equity_filter_clause + public_event_clause + priority_clause + event_type_clause, params
+
+
+def _ordered_candidates(filters, values, cursor, limit):
+    """Merge two disjoint ordered seeks *before* LIMIT and title folding.
+
+    Re-sorting the original first page loses displaced items and corrupts
+    pagination when the entire overfetch window is dated tomorrow.
+    """
+    streams, args = [], []
+    for key, predicate in (
+        ("e.occurred_at", f"NOT ({_EARLY_DISCLOSURE})"),
+        ("e.available_at", _EARLY_DISCLOSURE),
+    ):
+        seek = ""
+        if cursor is not None:
+            seek = f" AND ({key}, e.priority, e.event_id) < (?, ?, ?)"
+            args.extend(cursor[:3])
+        streams.append(
+            "SELECT e.event_id, e.title, e.event_type, e.direction, e.priority, "
+            "e.occurred_at, e.version, e.first_seen_at, e.last_seen_at, e.available_at, "
+            f"{key} AS radar_at FROM events AS e WHERE e.merge_state = 'active' "
+            "AND e.available_at <= (SELECT read_at FROM read_boundary) "
+            f"AND {predicate}" + seek + filters
+        )
+        args.extend(values)
+    sql = " UNION ALL ".join(streams)
+    return sql + " ORDER BY radar_at DESC, priority DESC, event_id DESC LIMIT ?", args + [limit + 1]
+
+
+def _load_event_page(
+    conn: sqlite3.Connection,
+    cursor: _PageCursor | tuple[int, float, str] | None,
+    limit: int,
+    has_stocks: bool,
+    read_at: int,
+    min_priority: float | None = None,
+    *,
+    require_non_concept_stock: bool = False,
+    excluded_event_types: tuple[str, ...] = (),
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    """Load one stable keyset-paginated page from a frozen database snapshot.
+
+    Args:
+        conn: Active SQLite connection with ``db_lock`` held.
+        cursor: Decoded ordering tuple from the preceding page.
+        limit: Maximum number of visible events.
+        has_stocks: Restrict results to events with eligible equity mappings.
+        read_at: Snapshot boundary used by every query in the request.
+        min_priority: Optional lower priority bound for compact public cards.
+        require_non_concept_stock: Require evidence-backed non-concept mappings.
+        excluded_event_types: Bounded event types omitted from public surfaces.
+
+    Returns:
+        ``(items, next_cursor, has_more)`` with a stable opaque cursor.
+    """
+    started_at = perf_counter()
+    filters, values = _page_filters(
+        has_stocks, require_non_concept_stock, min_priority, excluded_event_types
+    )
+    candidates, params = _ordered_candidates(filters, values, cursor, limit)
     source_count_predicate = _public_cache_evidence_predicate("evidence")
     params.extend(_PUBLIC_SCORE_PATH_VALUES)
     rows = conn.execute(
-        "WITH RECURSIVE read_boundary(read_at) AS (VALUES (?)), "
-        + equity_filter_ctes
-        + "page_events AS ("
-        " SELECT e.event_id, e.title, e.event_type, e.direction, e.priority, "
-        " e.occurred_at, e.version, e.first_seen_at, e.last_seen_at, e.available_at "
-        " FROM events AS e WHERE e.merge_state = 'active'"
-        " AND e.available_at <= (SELECT read_at FROM read_boundary)"
-        + equity_filter_clause
-        + public_event_clause
-        + priority_clause
-        + event_type_clause
-        + cursor_clause
-        + " ORDER BY e.occurred_at DESC, e.priority DESC, e.event_id DESC LIMIT ?"
-        "), event_group(root_id, member_id) AS ("
+        "WITH RECURSIVE read_boundary(read_at) AS (VALUES (?)), page_events AS ("
+        + candidates
+        + "), event_group(root_id, member_id) AS ("
         " SELECT event_id, event_id FROM page_events UNION "
         " SELECT parent.root_id, child.event_id FROM events AS child "
         " JOIN event_group AS parent ON child.merged_into = parent.member_id "
@@ -828,9 +879,9 @@ def _load_event_page(
         ") SELECT page_events.*, COALESCE(source_counts.source_count, 0) AS source_count "
         " FROM page_events LEFT JOIN source_counts "
         " ON source_counts.root_id = page_events.event_id "
-        " ORDER BY page_events.occurred_at DESC, page_events.priority DESC, "
+        " ORDER BY page_events.radar_at DESC, page_events.priority DESC, "
         " page_events.event_id DESC",
-        tuple(params),
+        (read_at, *params),
     ).fetchall()
 
     logger.debug(
@@ -855,7 +906,7 @@ def _load_event_page(
             "direction": _bounded_text(row["direction"], 64),
             "priority": float(row["priority"]),
             "importance_score": float(row["priority"]),
-            "occurred_at": int(row["occurred_at"]),
+            **_radar_time_fields(row),
             "version": int(row["version"]),
             "first_seen_at": int(row["first_seen_at"]),
             "last_seen_at": int(row["last_seen_at"]),
@@ -870,7 +921,7 @@ def _load_event_page(
     if has_more and items:
         final = items[-1]
         next_cursor = _encode_cursor(
-            final["occurred_at"], final["priority"], final["event_id"]
+            final.get("radar_at", final["occurred_at"]), final["priority"], final["event_id"]
         )
     _log_operation_duration("load_event_page", started_at, item_count=len(items))
     return items, next_cursor, has_more
@@ -2683,7 +2734,7 @@ def _load_similar_events(
         metadata_rows = conn.execute(
             "SELECT event_id, title, event_type, direction, priority, occurred_at, "
             " version, first_seen_at, last_seen_at, available_at, merge_state "
-            f"FROM events WHERE event_id IN ({placeholders})",
+            f", {_RADAR_TIME} AS radar_at FROM events AS e WHERE event_id IN ({placeholders})",
             tuple(ids),
         ).fetchall()
         metadata = {str(row["event_id"]): row for row in metadata_rows}
@@ -2725,7 +2776,7 @@ def _load_similar_events(
                 "direction": _bounded_text(event["direction"], 64),
                 "priority": float(event["priority"]),
                 "importance_score": float(event["priority"]),
-                "occurred_at": int(event["occurred_at"]),
+                **_radar_time_fields(event),
                 "version": int(event["version"]),
                 "first_seen_at": int(event["first_seen_at"]),
                 "last_seen_at": int(event["last_seen_at"]),
@@ -2774,7 +2825,7 @@ def _load_detail(
     row = conn.execute(
         "SELECT event_id, title, event_type, direction, priority, occurred_at, "
         "version, merge_state, strategy_version, model_version, created_at, updated_at, "
-        "first_seen_at, last_seen_at, available_at FROM events WHERE event_id = ?",
+        f"first_seen_at, last_seen_at, available_at, {_RADAR_TIME} AS radar_at FROM events AS e WHERE event_id = ?",
         (root_event_id,),
     ).fetchone()
     if row is None or str(row["merge_state"]) != "active":
@@ -2816,7 +2867,7 @@ def _load_detail(
         "direction": _bounded_text(row["direction"], 64),
         "priority": float(row["priority"]),
         "importance_score": float(row["priority"]),
-        "occurred_at": int(row["occurred_at"]),
+        **_radar_time_fields(row),
         "version": int(row["version"]),
         "merge_state": str(row["merge_state"]),
         "strategy_version": _bounded_text(row["strategy_version"], 255),
@@ -2850,27 +2901,49 @@ def _load_detail(
 
 
 
+def _fold_prefix(items, mask):
+    # Only carry folds already witnessed in this bounded overfetch. A changed
+    # prefix (new evidence, insertion, different filters) must never hide a row.
+    observed = [
+        (item["event_id"], normalize_display_headline(item["title"]))
+        for item in items[:mask.bit_length()]
+    ]
+    digest = hashlib.sha256(json.dumps(observed).encode()).hexdigest()[:24]
+    return f"{mask:x}:{digest}"
+
+
 def _fold_event_page_items(
     items: list[dict[str, Any]],
     *,
     limit: int,
     sql_has_more: bool,
+    previous: _PageCursor | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, bool]:
-    """Fold punctuation-equivalent titles, then refill to ``limit``.
-
-    Cursor is rebuilt from the last visible representative so a folded twin
-    does not consume a unique slot on compact cards. Stored events are intact.
-    """
-    folded = fold_event_stream_items(items)
+    """Keep a title's first representative, including across a page boundary."""
+    prior = 0
+    if previous and previous.fold:
+        mask = int(previous.fold.split(":")[0], 16)
+        if mask.bit_length() <= len(items) and _fold_prefix(items, mask) == previous.fold:
+            prior = mask
+    folded = fold_event_stream_items([x for i, x in enumerate(items) if not prior & (1 << i)])
     has_more = sql_has_more or len(folded) > limit
     visible = folded[:limit]
-    next_cursor = None
-    if has_more and visible:
-        final = visible[-1]
-        next_cursor = _encode_cursor(
-            final["occurred_at"], final["priority"], final["event_id"]
-        )
-    return visible, next_cursor, has_more
+    if not has_more or not visible:
+        return visible, None, False
+
+    final = visible[-1]
+    consumed = 1 + next(i for i, row in enumerate(items) if row["event_id"] == final["event_id"])
+    seen = {normalize_display_headline(x["title"]) for x in visible} - {""}
+    suffix = items[consumed:_DISPLAY_TITLE_FOLD_FETCH_CAP]
+    mask = prior >> consumed
+    for i, row in enumerate(suffix):
+        if normalize_display_headline(row["title"]) in seen:
+            mask |= 1 << i
+    cursor = _encode_cursor(
+        final.get("radar_at", final["occurred_at"]), final["priority"], final["event_id"],
+        _fold_prefix(suffix, mask) if mask else "",
+    )
+    return visible, cursor, True
 
 
 def load_event_radar(
@@ -2903,7 +2976,9 @@ def load_event_radar(
             try:
                 read_at = _freeze_read_at()
                 fetch_limit = min(
-                    max(parsed_limit * _DISPLAY_TITLE_FOLD_OVERFETCH, parsed_limit),
+                    max(parsed_limit * _DISPLAY_TITLE_FOLD_OVERFETCH, parsed_limit,
+                        int(parsed_cursor.fold.split(":")[0], 16).bit_length() + 1
+                        if parsed_cursor and parsed_cursor.fold else 0),
                     _DISPLAY_TITLE_FOLD_FETCH_CAP,
                 )
                 events, next_cursor, has_more = _load_event_page(
@@ -2914,7 +2989,7 @@ def load_event_radar(
                     read_at,
                 )
                 events, next_cursor, has_more = _fold_event_page_items(
-                    events, limit=parsed_limit, sql_has_more=has_more,
+                    events, limit=parsed_limit, sql_has_more=has_more, previous=parsed_cursor,
                 )
                 selected_request = requested_event_id
                 if not selected_request and events:

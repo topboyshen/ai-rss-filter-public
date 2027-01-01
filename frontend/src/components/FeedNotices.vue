@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue"
+import { progressText } from "@/api/collectionProgress"
 import { useHomeFeed } from "@/composables/homeFeed"
 import { buildStatusNotices, retainedNotice, retryHint } from "@/lib/status"
 
@@ -26,7 +27,12 @@ function retry(): void {
       class="flex flex-wrap items-center justify-between gap-2 border-l-[3px] border-accent bg-alert px-4 py-3 text-sm text-ink"
       :data-testid="`notice-${notice.id}`"
     >
-      <span>{{ notice.text }}</span>
+      <span>
+        {{ notice.text }}
+        <span v-if="notice.id === 'ingestion-incomplete'" class="block" data-testid="score-progress">
+          {{ progressText(state.progress) }}
+        </span>
+      </span>
     </div>
     <div
       v-if="retained"

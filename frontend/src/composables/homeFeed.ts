@@ -1,3 +1,4 @@
+import type { CollectionProgress } from "@/api/collectionProgress"
 import { reactive } from "vue"
 import type { HomeFetchResult, HomeSource } from "@/api/homeClient"
 import type { HomeModule, HomeModules, HomeResponse, ModuleKey } from "@/api/types"
@@ -20,6 +21,7 @@ export interface HomeFeedError {
 }
 
 export interface HomeFeedState {
+  progress: CollectionProgress | null
   snapshot: HomeSnapshot | null
   pending: HomeSnapshot | null
   loading: boolean
@@ -190,6 +192,7 @@ export class HomeFeedController {
     this.maxBackoffMs = config.maxBackoffMs ?? 300_000
     this.now = config.now ?? Date.now
     this.state = reactive<HomeFeedState>({
+      progress: null,
       snapshot: null,
       pending: null,
       loading: false,
@@ -329,6 +332,7 @@ export class HomeFeedController {
     this.pendingEdition = null
     this.state.loading = false
     this.state.snapshot = null
+    this.state.progress = null
     this.state.pending = null
     this.state.error = null
     this.state.nextRefreshAt = null
@@ -473,6 +477,7 @@ export class HomeFeedController {
           this.recordFailure("unavailable", 200, null, now)
           return false
         }
+        this.state.progress = result.progress ?? null
         const incoming = result.response
         this.failureCount = 0
         this.state.error = null
@@ -570,6 +575,7 @@ export class HomeFeedController {
       const backoff = Math.min(this.maxBackoffMs, this.minIntervalMs * 2 ** (this.failureCount - 1))
       retryAt = now + Math.max(backoff, 1000)
     }
+    this.state.progress = null
     this.state.error = { kind, status, retryAfterSeconds, retryAt, at: now }
   }
 

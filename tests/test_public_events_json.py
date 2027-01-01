@@ -35,7 +35,8 @@ def fake_radar(**kwargs):
         "event_type": "项目进展",
         "direction": "利多",
         "priority": 8.2,
-        "occurred_at": 1797980000,
+        "occurred_at": 1797955200,
+        "radar_at": 1797954191,
         "source_count": 2,
         "stocks": [{
             "name": "示例公司", "exchange": "SSE", "ticker": "600000",
@@ -112,6 +113,8 @@ with reader.app.test_client() as client:
     for forbidden in ("secret-id", "secret-feed", "private rationale", "private-outcome-id", "private-model"):
         assert forbidden not in body_text, forbidden
     assert data["detail"]["event"]["event_id"] == "11111111-1111-4111-8111-111111111111"
+    assert data["detail"]["event"]["radar_at"] == data["events"][0]["radar_at"]
+    assert "收录 · 公告日期" in data["events"][0]["occurred_at_label"]
     assert data["detail"]["sources"][0]["publisher"]
     assert data["detail"]["outcomes"][0]["gross_return"] == 0.0123
     assert data["detail"]["similar"]["items"][0]["title"] == "历史相似事件"

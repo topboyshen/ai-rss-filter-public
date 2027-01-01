@@ -671,6 +671,10 @@ _DDL = (
 _INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_events_occurred_priority ON events(occurred_at DESC, priority DESC)",
     "CREATE INDEX IF NOT EXISTS idx_events_radar_order ON events(occurred_at DESC, priority DESC, event_id DESC) WHERE merge_state = 'active'",
+    # A second, small keyset stream for announcements dated at a future
+    # Shanghai midnight. Source verification is performed at read time.
+    "CREATE INDEX IF NOT EXISTS idx_events_radar_early ON events(available_at DESC, priority DESC, event_id DESC) "
+    "WHERE merge_state = 'active' AND occurred_at > available_at AND available_at > 0 AND occurred_at % 86400 = 57600",
     "CREATE INDEX IF NOT EXISTS idx_events_merge_target ON events(merged_into) WHERE merged_into IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_event_identities_event ON event_identities(event_id)",
     "CREATE INDEX IF NOT EXISTS idx_securities_name ON securities(name)",
@@ -1413,6 +1417,7 @@ _REQUIRED_FOREIGN_KEY_GROUPS = {
 _REQUIRED_INDEX_NAMES = {
     "idx_events_occurred_priority",
     "idx_events_radar_order",
+    "idx_events_radar_early",
     "idx_events_merge_target",
     "idx_event_identities_event",
     "idx_securities_name",

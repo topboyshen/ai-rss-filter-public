@@ -22,7 +22,7 @@ const state = feed.state
 const response = computed(() => state.snapshot?.response ?? null)
 const asOf = computed(() => response.value?.as_of ?? null)
 const stale = computed(() => (response.value ? hasStaleModule(response.value) : false))
-const status = computed(() => (response.value ? statusLabel(response.value) : ""))
+const status = computed(() => (response.value ? statusLabel(response.value, state.progress) : ""))
 
 const newsModule = computed(() => response.value?.modules.news ?? null)
 const newsUsable = computed(() => Boolean(newsModule.value && newsModule.value.data !== null))
