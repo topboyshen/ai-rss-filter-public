@@ -18,8 +18,10 @@ NEWS = "wallstreetcn-news-BKjmaYn2.mjs"
 LIVE = "wallstreetcn-live-Dn6YC-py.mjs"
 CLS = "cls-telegraph-DFOzEo9d.mjs"
 YICAI = "yicai-latest-CkhpqUUe.mjs"
+SSE = "sse-renewal-Bi-Mn9JL.mjs"
 ERROR = "not-found-CaYyolkS.mjs"
 AFTER = {
+    SSE: "cecc8b86d9ab8b2ae92ca2170cbd33f65ed5850fad8157a02a35f6f3ede14a8a",
     NEWS: "81465413a6be812cfa16a45002bf39abf1c5ae8cb484611d7bd113da66c6fde1",
     LIVE: "cac09bd189c96257c08b3feb3aabfb3c83004920ee8262867564ca16dec8289a",
     CLS: "c69222247c422099080f835c222a9a7f58053ef238b23a88df597b79ce25c9ce",
@@ -95,7 +97,7 @@ def test_exact_modules_and_manifest(tmp_path):
     manifest = json.loads(manifest_path.read_text())
     assert manifest == result["manifest"]
     assert manifest["schema_version"] == 1
-    assert manifest["compat_version"] == "v2-yicai-empty-cache"
+    assert manifest["compat_version"] == "v3-sse-ipo"
     assert manifest["context_sha256"] == "a" * 64
     assert manifest["base_image"].endswith(
         "e7cd1bd8838b91f89c2ed56b0889f3754edc6aa1f1f5dac002e2e97e1079bd54"
@@ -114,7 +116,7 @@ def test_exact_modules_and_manifest(tmp_path):
     }]
 
 
-@pytest.mark.parametrize("name", [NEWS, LIVE, CLS, YICAI, ERROR])
+@pytest.mark.parametrize("name", [NEWS, LIVE, CLS, YICAI, SSE, ERROR])
 @pytest.mark.parametrize("mode", ["changed", "missing", "symlink"])
 def test_any_input_drift_fails_before_module_write(tmp_path, name, mode):
     dist = _tree(tmp_path)
@@ -349,6 +351,105 @@ def test_yicai_latest_preserves_items_limits_and_upstream_errors():
     assert not error["ok"] and error["error_name"] == "TypeError"
 
 
+def _sse_project(status, **attrs):
+    return {
+        "stockAuditNum": "2399",
+        "stockAuditName": "候选项目",
+        "currStatus": status,
+        "stockIssuer": [{"s_issueCompanyFullName": "甲公司", "s_province": "甲地", "s_csrcCodeDesc": "制造业"}],
+        "intermediary": [
+            {"i_intermediaryType": role, "i_intermediaryName": name}
+            for role, name in [(1, "保荐甲"), ("1", "保荐乙"), (2, "审计丙"), (3, "法律丁"), (4, "评估戊")]
+        ],
+        "updateDate": "20251229123456",
+        "auditApplyDate": "20251023154321",
+        **attrs,
+    }
+
+
+def test_sse_status_depends_on_stage_and_matching_substatus():
+    cases = [
+        (1, {}, "已受理"),
+        ("2", {"registeResult": 1}, "已问询"),
+        (3, {"commitiResult": 1}, "上市委会议通过"),
+        (3, {"commitiResult": "2"}, "有条件通过"),
+        (3, {"commitiResult": 3}, "上市委会议未通过"),
+        (3, {"commitiResult": 6}, "暂缓审议"),
+        (3, {"commitiResult": 4}, "上市委会议（待核实）"),
+        (4, {}, "提交注册"),
+        (5, {"registeResult": "1"}, "注册生效"),
+        (5, {"registeResult": 2}, "不予注册"),
+        (5, {"registeResult": 3}, "终止注册"),
+        (5, {"registeResult": "constructor"}, "注册结果（待核实）"),
+        (5, {}, "注册结果（待核实）"),
+        (7, {"suspendStatus": []}, "中止（待核实）"),
+        (6, {}, "已发行"),
+        ("7", {"suspendStatus": 1}, "中止(财报更新)"),
+        (7, {"suspendStatus": "2"}, "中止(其他事项)"),
+        (7, {}, "中止及财报更新"),
+        (7, {"suspendStatus": 31}, "中止（待核实）"),
+        ("8", {"suspendStatus": 1}, "终止"),
+        (9, {"commitiResult": 4}, "复审委会议通过"),
+        (9, {"commitiResult": "5"}, "复审委会议未通过"),
+        (9, {"commitiResult": 1}, "复审委会议（待核实）"),
+        (10, {}, "补充审核"),
+        (None, {}, "审核状态待核实"),
+        ("__proto__", {}, "审核状态待核实"),
+    ]
+    rows = [_sse_project(stage, **attrs) for stage, attrs, _ in cases]
+    result = _handler(SSE, items=rows)
+    assert result["ok"]
+    items = result["result"]["item"]
+    assert len(items) == len(cases)
+    for item, (_, _, text) in zip(items, cases, strict=True):
+        assert item["title"] == f"【{text}】甲公司"
+        assert f"审核状态{text}注册地" in item["description"]
+
+
+def test_sse_preserves_query_and_date_and_lists_all_firms_by_role():
+    rows = [_sse_project(7, suspendStatus="1"), _sse_project(8, stockAuditNum=7)]
+    before = _handler(SSE, items=rows, unpatched=True)
+    after = _handler(SSE, items=rows)
+    assert [r["title"] for r in before["result"]["item"]] == ["【注册结果】候选项目", "【中止】候选项目"]
+    for output in (before, after):
+        call, = output["calls"]
+        assert isinstance(call["searchParams"].pop("_"), int)
+    assert before["calls"] == after["calls"]
+    item, second = after["result"]["item"]
+    assert item["pubDate"] == before["result"]["item"][0]["pubDate"] == ["20251229123456", 8]
+    assert item["link"] == "https://www.sse.com.cn/listing/renewal/ipo/index_listing_detail.shtml?auditId=2399&rssStage=7-1&rssUpdate=20251229123456"
+    assert second["link"].endswith("?auditId=7&rssStage=8&rssUpdate=20251229123456")
+    assert item["author"] == "甲公司"
+    assert "保荐机构保荐甲、保荐乙律师事务所法律丁会计师事务所审计丙评估机构评估戊" in item["description"]
+
+
+def test_sse_project_keys_follow_revisions_and_ignore_unrelated_fields():
+    rows = [_sse_project(7, suspendStatus=1), _sse_project("7", suspendStatus="1", registeResult=2),
+            _sse_project(7, suspendStatus=2), _sse_project(8, suspendStatus=2),
+            _sse_project(8, updateDate="20251230000000"), _sse_project(7, suspendStatus="&auditId=3")]
+    result = _handler(SSE, items=rows)
+    assert result["ok"]
+    keys = [item["link"] for item in result["result"]["item"]]
+    assert keys[0] == keys[1]
+    assert len(set(keys)) == 5
+    assert all(k.count("auditId=") == 1 and "auditId=2399&" in k for k in keys)
+    assert "rssStage=7-unknown" in keys[-1]
+
+
+def test_sse_handles_missing_optional_fields_and_invalid_input():
+    rows = [_sse_project(2, stockIssuer=[], intermediary=None, updateDate=None)]
+    item, = _handler(SSE, items=rows)["result"]["item"]
+    assert item["title"] == "【已问询】候选项目" and "pubDate" not in item
+    assert "评估机构" not in item["description"]
+    firms = [None, {"i_intermediaryType": 99, "i_intermediaryName": "未知"}]
+    firms += _sse_project(2)["intermediary"][2:3] * 2
+    description = _handler(SSE, items=[_sse_project(2, intermediary=firms)])["result"]["item"][0]["description"]
+    assert "保荐机构—律师事务所—会计师事务所审计丙更新日期" in description and "未知" not in description
+    for attrs in ({"stockAuditNum": "5&tag="}, {"stockIssuer": None, "stockAuditName": ""}):
+        assert not _handler(SSE, items=[_sse_project(1, **attrs)])["ok"]
+    assert _handler(SSE, upstreamError="upstream")["error_name"] == "TypeError"
+
+
 def test_dockerfile_keeps_runtime_and_only_uses_pinned_base():
     text = (CONTEXT / "Dockerfile").read_text()
     instructions = [line.strip().split()[0].upper() for line in text.splitlines()
@@ -358,4 +459,5 @@ def test_dockerfile_keeps_runtime_and_only_uses_pinned_base():
     assert "FROM diygod/rsshub@sha256:e7cd1bd8838b91f89c2ed56b0889f3754edc6aa1f1f5dac002e2e97e1079bd54" in text
     assert "--context-sha256" in text
     assert "io.ai-filter.rsshub-compat.context-sha256" in text
+    assert 'io.ai-filter.rsshub-compat.version="v3-sse-ipo"' in text
     assert "git" not in text.lower()

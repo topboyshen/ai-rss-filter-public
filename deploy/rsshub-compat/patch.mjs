@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { patchSseRenewal } from './sse-renewal.mjs';
 
 export const BASE_IMAGE = 'diygod/rsshub@sha256:e7cd1bd8838b91f89c2ed56b0889f3754edc6aa1f1f5dac002e2e97e1079bd54';
 export const BASE_REVISION = 'f23ada8a636fbbb5f92d8e91558cf4e8ffaca66a';
 export const MODULES = Object.freeze({
+  'sse-renewal-Bi-Mn9JL.mjs': '9466415306e6b88970ce4913176fdbcfec61bacaabbccce92cc54bc6925f218f',
   'wallstreetcn-news-BKjmaYn2.mjs': '80539407f40be2ed181c6e5853a7c3e26247a1ecedb372d5b0e7ab0ccea0fee7',
   'wallstreetcn-live-Dn6YC-py.mjs': '5601de068e2c74be984fb99171e3350d03500842a9a70b33083f3a1a76aaff9a',
   'cls-telegraph-DFOzEo9d.mjs': '06d7f8eed8704604c0848084a1f595ce1dc0c2926c5444b6f1fc38eefcd604de',
@@ -45,6 +47,8 @@ export function patchModule(name, bytes) {
     source = replaceExactlyOnce(source,
       'link:e.shareurl||`https://www.cls.cn/detail/${e.id}`,',
       'link:s===void 0?e.shareurl:e.shareurl||`https://www.cls.cn/detail/${e.id}`,');
+  } else if (name === 'sse-renewal-Bi-Mn9JL.mjs') {
+    source = patchSseRenewal(source, replaceExactlyOnce);
   } else if (name === 'yicai-latest-CkhpqUUe.mjs') {
     // Reject an empty feed before RSSHub can put the handler result in its route cache.
     source = replaceExactlyOnce(source,
@@ -105,7 +109,7 @@ export function patchTree(dist, manifestPath, contextSha256) {
   }
   const manifest = {
     schema_version: 1,
-    compat_version: 'v2-yicai-empty-cache',
+    compat_version: 'v3-sse-ipo',
     base_image: BASE_IMAGE,
     base_revision: BASE_REVISION,
     context_sha256: contextSha256,
