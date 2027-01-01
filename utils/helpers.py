@@ -763,13 +763,17 @@ def fetch_feed(
     max_attempts: int = 3,
     backoff_base: float = 2.0,
     cfg: Optional[dict] = None,
+    *,
+    retry_connect_timeout: float | None = None,
 ) -> bytes:
     """拉取 RSS 字节；timeout 是单次 HTTP 拉取总预算，快速失败在预算内重试。
 
     The budget covers address connect, TLS, headers, body reads and retry
     backoff for one call (including its redirect chain). Multi-request
     publisher adapters call fetch once per request, so this is not an overall
-    adapter deadline. Initial and redirect targets use the policy in
+    adapter deadline. An optional per-address TCP cap leaves room for retries
+    before the last attempt. TLS and response I/O retain the shared deadline.
+    Initial and redirect targets use the policy in
     ``routes.security``. A missing config is intentionally fail-closed.
     """
     import os
@@ -777,6 +781,8 @@ def fetch_feed(
 
     if max_attempts < 1:
         max_attempts = 1
+    if retry_connect_timeout is not None and not retry_connect_timeout > 0:
+        raise ValueError("retry_connect_timeout must be positive")
     # 修复 URL 中的空格（Flask 解析查询参数时 + 变空格导致）
     target_url = target_url.replace(' ', '%20')
     policy_cfg = cfg or {}
@@ -816,6 +822,8 @@ def fetch_feed(
                 else max(0.001, min(budget, remaining)) if remaining > 0
                 else budget
             )
+            if retry_connect_timeout is not None and attempt + 1 < max_attempts:
+                attempt_timeout = min(attempt_timeout, retry_connect_timeout)
             trace.attempts = attempt + 1
             trace.attempt_timeout = attempt_timeout
             trace.phase = "request"
