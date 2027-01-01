@@ -642,3 +642,23 @@ def test_progress_is_optional_file_only_and_not_part_of_frozen_snapshot(api_env,
     for damaged in [b"[]", b"[true,0,0]", b"1,2", b"[" + b"9" * 130 + b"]"]:
         (directory / status.FILE).write_bytes(damaged)
         assert status.HEADER not in client.get("/api/v1/home").headers
+
+
+def test_queue_badge_does_not_hide_terminal_invalid_or_unresolved_work():
+    from services.home_progress import project
+    attempt = dict(version=1, status="partial", enabled_sources=1, succeeded_sources=0,
+                   partial_sources=1, failed_sources=0, score_deferred_entries=4,
+                   score_continuations={"remaining": {"active": 4}}, started_at=80, finished_at=90)
+    summary = dict(total=4, active=0, due=0, terminal=4, unscored_terminal=0, quarantined=0,
+                   max_active=128, staging={"unreadable": 0, "staged": 0})
+
+    def check(**values):
+        return project(attempt, {"as_of": 95, "summary": dict(summary, **values)}, 100)
+
+    assert check() == [90, 0, 0, 95, 0, 0]
+    assert check(unscored_terminal=1, last_unscored_at=76) == [90, 0, 0, 95, 0, 0]
+    for issue in (dict(unscored_terminal=1, last_unscored_at=81), dict(quarantined=1),
+                  dict(staging=dict(summary["staging"], expired=1))):
+        assert check(**issue) == [90, 0, 0]
+    attempt["entry_errors"] = 1
+    assert check() == [90, 0, 0]

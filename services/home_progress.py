@@ -7,7 +7,7 @@ import time
 
 from services import dashboard_snapshots as store, home_snapshots as home
 from services.ingestion_status import describe_refresh_coverage
-from services.refresh_state import LIVE_QUEUE_META_KEY, LIVE_QUEUE_STALE_SECONDS, parse_live_queue
+from services.refresh_state import LIVE_QUEUE_META_KEY, LIVE_QUEUE_STALE_SECONDS, deferred_only_partial, parse_live_queue
 
 logger = logging.getLogger(__name__)
 FILE = "home-collection-progress-v1.json"
@@ -18,7 +18,8 @@ def _count(value):
     return type(value) is int and 0 <= value <= 10_000_000
 
 
-def _queue(raw, finished, now):
+def _queue(raw, attempt, now):
+    finished = attempt["finished_at"]
     parsed = parse_live_queue(raw)
     if not parsed or not finished <= parsed["as_of"] <= now:
         return []
@@ -29,6 +30,16 @@ def _queue(raw, finished, now):
     counts = [summary["active"], staging.get("staged")]
     if not all(_count(value) for value in counts):
         return []
+    if not any(counts):
+        # A drained queue alone must not obscure parse failures or lost work.
+        last = summary.get("last_unscored_at")
+        if (summary["quarantined"] or (summary["unscored_terminal"] and
+                (not last or last >= attempt["started_at"])) or any(staging.get(key) for key in
+                ("manual_review", "expired", "invalid", "contract_changed", "quarantined"))):
+            return []
+        if (attempt["status"] == "partial" and not attempt["failed_sources"]
+                and not deferred_only_partial(attempt)):
+            return []
     return [int(parsed["as_of"]), *counts]
 
 
@@ -40,7 +51,7 @@ def project(attempt, live, now):
     if not _count(failed) or not _count(not_queued):
         return None
     finished = attempt["finished_at"]
-    return [finished, failed, not_queued, *_queue(live, finished, now)]
+    return [finished, failed, not_queued, *_queue(live, attempt, now)]
 
 
 def publish(get_meta, *, clock=time.time, live_available=True):
