@@ -146,6 +146,11 @@ def _proxy_to_events(path: str) -> Response:
             return _json_response(parsed, status, headers)
         if status != 200:
             return _error("temporarily_unavailable", 503, retry_after=5)
+        if name == "radar" and "event_id" not in request.args and not request.args.get("cursor"):
+            from services.disclosure_digest import attach
+            enriched = attach(body)
+            if len(enriched) <= _MAX_RESPONSE_BYTES:
+                body = enriched
         return Response(body, status=200, mimetype="application/json", headers=headers)
     finally:
         slots.release()

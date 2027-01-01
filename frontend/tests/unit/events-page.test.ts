@@ -26,7 +26,7 @@ const detailEvent = (canonical: string) => ({
 let calls: string[] = []
 let active: ReturnType<typeof mount> | null = null
 
-function installFetch() {
+function installFetch(disclosureTime = false) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input)
     calls.push(url)
@@ -39,14 +39,30 @@ function installFetch() {
         pagination: { limit: 30, cursor: "", next_cursor: null, has_more: false },
         filters: { has_stocks: false }, tab: parsed.searchParams.get("tab") || "overview",
         selected_event_id: canonical, read_at: "2026-12-23T00:00:00+08:00",
-        detail: { ...detailEvent(canonical), canonicalized: canonical !== requested },
+        detail: {
+          ...detailEvent(canonical), canonicalized: canonical !== requested,
+          ...(disclosureTime ? { event: {
+            ...listEvent(canonical, "提前披露"),
+            occurred_at_label: "2026-12-22 18:20 收录 · 公告日期 2026-12-23",
+            radar_at: "2026-12-22T18:20:00+08:00",
+          } } : {}),
+        },
       }
       return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify(payload) } as Response
     }
     const mapped = parsed.searchParams.get("scope") === "mapped"
+    const lead = disclosureTime ? {
+      ...listEvent(A, "提前披露"),
+      occurred_at_label: "2026-12-22 18:20 收录 · 公告日期 2026-12-23",
+      radar_at: "2026-12-22T18:20:00+08:00",
+    } : listEvent(A, "甲")
     const payload = {
       schema_version: 1, scope: mapped ? "mapped" : "all",
-      events: mapped ? [listEvent(A, "甲")] : [listEvent(A, "甲"), listEvent(B, "乙")],
+      ...(disclosureTime ? { disclosure_review: {
+        checked: 1797930000, partial: true, truncated: true,
+        items: [{ day: "2026-12-23", id: B, title: "重整计划执行" }],
+      } } : {}),
+      events: mapped ? [lead] : [lead, listEvent(B, "乙")],
       pagination: { limit: 30, cursor: "", next_cursor: null, has_more: false },
       filters: mapped ? { has_stocks: true, min_priority: 6 } : { has_stocks: parsed.searchParams.get("has_stocks") === "1" },
       read_at: "2026-12-23T00:00:00+08:00",
@@ -94,6 +110,22 @@ afterEach(() => {
 })
 
 describe("EventsPage request canonicalization and reuse", () => {
+  it("keeps supplementary filings separate from radar ranking and links to SZSE", async () => {
+    installFetch(true)
+    await mountAt("/events?scope=mapped")
+    const box = active!.get('[data-testid="disclosure-review"]')
+    expect(box.text()).toContain("核对未完成")
+    expect(box.text()).toContain("仅显示最近 200 份")
+    expect(box.get("a").attributes("href")).toBe("https://www.szse.cn/disclosure/listed/bulletinDetail/index.html?" + B)
+    expect(active!.get('[data-testid="events-count"]').text()).toContain("1 条事件")
+  })
+  it("keeps supplemental filings available alongside the desktop detail pane", async () => {
+    installFetch(true)
+    await mountAt("/events", true)
+    const box = active!.get('[data-testid="disclosure-review"]')
+    expect(box.text()).toContain("重整计划执行")
+    expect(box.classes()).toContain("lg:block")
+  })
   it.each([
     ["/events?scope=mapped&cursor=abc123", "/events?scope=mapped", "scope=mapped&limit=30&has_stocks=1"],
     ["/events?scope=mapped&stocks=1", "/events?scope=mapped", "scope=mapped&limit=30&has_stocks=1"],
@@ -116,6 +148,20 @@ describe("EventsPage request canonicalization and reuse", () => {
     expect(detailCalls[0]).toContain(`event_id=${ALIAS}`)
     expect(router.currentRoute.value.query.id).toBe(C)
     expect(active?.text()).toContain("事件-3333")
+  })
+
+  it("uses the same time in the event list and the heading", async () => {
+    installFetch(true)
+    await mountAt("/events", false)
+    expect(active?.get('[data-testid="events-count"]').text()).toContain("18:20 收录")
+    expect(active?.get('[data-testid="events-count"]').text()).not.toContain("00:00")
+  })
+
+  it("distinguishes a disclosure date from its actual collection time", async () => {
+    installFetch(true)
+    await mountAt(`/events?id=${A}&tab=overview`, false)
+    expect(active?.text()).toContain("2026-12-22 18:20 收录 · 公告日期 2026-12-23")
+    expect(active?.text()).not.toContain("2026-12-23 发生")
   })
 
   it("requests one detail response per tab change", async () => {

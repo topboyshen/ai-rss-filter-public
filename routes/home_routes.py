@@ -32,6 +32,7 @@ def home_api() -> Response:
     if request.query_string:
         return _no_store_error("unexpected_query", 400)
     from services.home_snapshots import build_home_response, home_etag_matches
+    from services.home_progress import header
 
     result = build_home_response()
     if result["status"] != 200:
@@ -49,6 +50,7 @@ def home_api() -> Response:
     headers = {
         "Cache-Control": f"public, max-age={result['cache_seconds']}",
         "ETag": result["etag"],
+        **header(),
         "X-Content-Type-Options": "nosniff",
     }
     if home_etag_matches(request.headers.get("If-None-Match"), result["etag"]):

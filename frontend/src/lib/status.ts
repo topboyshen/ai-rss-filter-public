@@ -1,3 +1,4 @@
+import type { CollectionProgress } from "@/api/collectionProgress"
 import type { EventChangeItem, HomeResponse, MarketBackgroundItem, ModuleKey, NewsItem } from "@/api/types"
 import { MODULE_KEYS, isUsableModule } from "@/api/types"
 import type { HomeFeedError, HomeSnapshot } from "@/composables/homeFeed"
@@ -34,12 +35,17 @@ export function hasStaleModule(response: HomeResponse): boolean {
   return MODULE_KEYS.some((key) => response.modules[key].state === "stale")
 }
 
-export function statusLabel(response: HomeResponse): string {
+export function statusLabel(response: HomeResponse, progress?: CollectionProgress | null): string {
   const modules = MODULE_KEYS.map((key) => response.modules[key])
   if (modules.some((module) => module.state === "stale")) return "旧版快照"
   if (modules.some((module) => module.state === "unavailable")) return "部分不可用"
   const ingestion = modules.map((module) => module.ingestion_state).filter((value) => value !== null)
-  if (ingestion.includes("incomplete")) return "部分采集"
+  if (ingestion.includes("incomplete")) {
+    if (progress?.queue && !progress.failed && !progress.notQueued) {
+      return progress.queue.active || progress.queue.staged ? "仍有待评" : "待评队列已清空"
+    }
+    return "部分采集"
+  }
   if (ingestion.includes("unknown")) return "采集状态未知"
   if (ingestion.length > 0 && ingestion.every((value) => value === "noop")) return "未采集"
   if (ingestion.length > 0 && ingestion.every((value) => value === "complete")) return "采集完整"

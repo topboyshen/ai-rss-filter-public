@@ -6,6 +6,7 @@ import {
   fetchRadarDetail,
   fetchRadarList,
   ReadingApiError,
+  type DisclosureReview,
   type RadarDetail,
   type RadarEventSummary,
   type RadarOutcome,
@@ -24,6 +25,7 @@ import { formatCollectedTime, formatPercent, formatScore } from "@/lib/format"
 const route = useRoute()
 const router = useRouter()
 
+const review = ref<DisclosureReview | null>(null)
 const listEvents = ref<RadarEventSummary[] | null>(null)
 const loadedListKey = ref("")
 const listLoading = ref(false)
@@ -54,7 +56,9 @@ const radarMode = computed<"list" | "detail">(() => (selectedId.value ? "detail"
 
 const eventCountText = computed(() => {
   if (!listEvents.value) return ""
-  const date = listEvents.value[0]?.occurred_at ? formatCollectedTime(listEvents.value[0]!.occurred_at, null) : ""
+  const first = listEvents.value[0]
+  const stamp = first?.radar_at ?? first?.occurred_at
+  const date = stamp ? formatCollectedTime(stamp, null) + (first?.radar_at ? " 收录" : "") : ""
   return `${date}${date ? "　·　" : ""}${visibleEvents.value.length} 条事件`
 })
 
@@ -213,6 +217,7 @@ async function loadList(): Promise<void> {
             signal: controller.signal,
           })
     if (controller.signal.aborted) return
+    review.value = response.disclosure_review ?? null
     listEvents.value = response.events
     loadedListKey.value = requestedKey
     nextCursor.value = response.pagination.next_cursor ?? null
@@ -412,6 +417,27 @@ onUnmounted(() => {
       <span v-else class="text-muted">稳定事件核心 · 支持分页与详情</span>
     </div>
 
+    <details v-if="review && (review.items.length || review.partial)"
+      :class="{ 'hidden lg:block': selectedId }"
+      class="mb-3 border-t border-rule text-sm" data-testid="disclosure-review">
+      <summary class="cursor-pointer py-3 font-semibold text-ink">
+        深交所公告补读 · {{ review.items.length }} 份
+        <span v-if="review.partial" class="text-accent">（核对未完成）</span>
+      </summary>
+      <p class="pb-2 text-xs leading-5 text-muted">
+        {{ formatCollectedTime(new Date(review.checked * 1000).toISOString(), null) }} 核对。
+        按公告日期列出近一周和提前披露的原文，独立于事件排名。{{ review.truncated ? "仅显示最近 200 份。" : "" }}
+      </p>
+      <ul class="max-h-[50vh] overflow-y-auto">
+        <li v-for="item in review.items" :key="item.id" class="border-t border-rule">
+          <a class="block break-words py-3 leading-6 text-ink hover:underline" rel="noopener noreferrer"
+            target="_blank" :href="'https://www.szse.cn/disclosure/listed/bulletinDetail/index.html?' + encodeURIComponent(item.id)">
+            <span class="mr-2 text-xs text-muted">{{ item.day }}</span>{{ item.title }}
+          </a>
+        </li>
+      </ul>
+    </details>
+
     <div class="radar" :data-mode="radarMode">
       <section class="choices border-t-2 border-navy" aria-label="事件列表" data-testid="event-list">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-rule py-2">
@@ -490,7 +516,7 @@ onUnmounted(() => {
           <div class="mt-3 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px] text-muted tabular">
             <span>{{ detail.sources[0]?.publisher ?? "来源待补充" }}</span>
             <span>阅读优先级 {{ formatScore(detail.event.priority) }}</span>
-            <span>{{ detail.event.occurred_at_label }} 发生</span>
+            <span>{{ detail.event.occurred_at_label }}{{ detail.event.radar_at ? "" : " 发生" }}</span>
             <span>证据来源 {{ detail.event.source_count }} 个</span>
             <OriginalAction
               v-if="firstSource?.url"

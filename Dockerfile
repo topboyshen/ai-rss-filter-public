@@ -58,6 +58,7 @@ COPY templates/ ./templates/
 COPY workers/ ./workers/
 COPY modules/ ./modules/
 COPY scripts/run_event_enrichment.py ./scripts/run_event_enrichment.py
+COPY scripts/reconcile_szse_disclosures.py ./scripts/reconcile_szse_disclosures.py
 COPY scripts/report_short_title_merge_candidates.py ./scripts/report_short_title_merge_candidates.py
 COPY scripts/run_provenance_shadow.py ./scripts/run_provenance_shadow.py
 COPY scripts/export_score_gold_candidates.py ./scripts/export_score_gold_candidates.py

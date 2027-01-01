@@ -97,6 +97,7 @@ def test_compose_projects_only_explicit_role_credentials_without_env_file():
         "ai-filter-worker": {
             "AI_FILTER_API_KEY",
             "AI_FILTER_QUANT_CONTEXT_MAX_BYTES",
+            "AI_FILTER_SZSE_CATALOGUE",
             "KIMI_CODE_API_KEY",
             "LLM_API_KEY",
             "TELEGRAM_BOT_TOKEN",
@@ -121,6 +122,16 @@ def test_compose_projects_only_explicit_role_credentials_without_env_file():
         services["ai-filter-api"]["environment"]["PUBLIC_BASE_URL"]
         == "${PUBLIC_BASE_URL:-}"
     )
+
+
+def test_szse_catalogue_is_an_opt_in_setting_only_on_the_worker():
+    key = "AI_FILTER_SZSE_CATALOGUE"
+    roles = {
+        name: service["environment"][key]
+        for name, service in _compose_services().items()
+        if key in (service.get("environment") or {})
+    }
+    assert roles == {"ai-filter-worker": "${AI_FILTER_SZSE_CATALOGUE:-0}"}
 
 
 def test_compose_explicitly_disables_event_workbench_for_both_roles():

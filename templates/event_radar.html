@@ -1041,7 +1041,7 @@
           {% endif %}
           <div class="detail-meta">
             <time{% if selected.occurred_at_iso %} datetime="{{ selected.occurred_at_iso }}"{% endif %}>
-              发生于 {{ selected.occurred_at_label or selected.time_label or selected.occurred_at or '未知时间' }}
+              {% if not selected.radar_at %}发生于 {% endif %}{{ selected.occurred_at_label or selected.time_label or selected.occurred_at or '未知时间' }}
             </time>
             <time{% if selected.available_at_iso %} datetime="{{ selected.available_at_iso }}"{% endif %}>
               实际可用 {{ selected.available_at_label or '时间未知' }}

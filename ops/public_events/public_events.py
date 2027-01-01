@@ -478,6 +478,7 @@ def _public_event_summary(raw):
         "priority_label": f"{priority:.1f}",
         "occurred_at": _iso_utc_or_cst(occurred) if occurred else None,
         "occurred_at_label": event.get("occurred_at_label") or "时间未知",
+        **({"radar_at": _iso_utc_or_cst(event["radar_at"])} if event.get("radar_at") else {}),
         "has_stocks": bool(stocks),
         "stocks": stocks,
         "source_count": int(event.get("source_count") or 0),

@@ -32,7 +32,7 @@ const asOf = computed(() => response.value?.as_of ?? null)
 const stale = computed(() => (response.value ? hasStaleModule(response.value) : false))
 const stamp = computed(() => {
   if (!asOf.value || !response.value) return ""
-  const label = statusLabel(response.value)
+  const label = statusLabel(response.value, state.progress)
   return `${formatEditionStamp(asOf.value)}${label ? ` · ${label}` : ""}`
 })
 

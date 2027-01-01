@@ -92,6 +92,7 @@ export interface RadarEventSummary {
   priority_label: string
   occurred_at: string | null
   occurred_at_label: string
+  radar_at?: string
   has_stocks: boolean
   stocks: RadarStockChip[]
   source_count: number
@@ -104,7 +105,15 @@ export interface RadarPagination {
   has_more: boolean
 }
 
+export interface DisclosureReview {
+  checked: number
+  partial: boolean
+  truncated: boolean
+  items: { id: string; title: string; day: string }[]
+}
+
 export interface RadarListResponse {
+  disclosure_review?: DisclosureReview
   schema_version: 1
   scope: "all" | "mapped"
   events: RadarEventSummary[]

@@ -1,9 +1,10 @@
+import { parseProgress, type CollectionProgress } from "./collectionProgress"
 import type { HomeResponse } from "./types"
 import { allModulesUnavailable } from "./types"
 import { validateHomeResponse } from "./validateHome"
 
 export type HomeFetchResult =
-  | { kind: "ok"; response: HomeResponse; receivedAt: number }
+  | { kind: "ok"; response: HomeResponse; receivedAt: number; progress?: CollectionProgress | null }
   | { kind: "unavailable"; status: number; response: HomeResponse; retryAfterSeconds: number | null }
   | { kind: "rate_limited"; status: number; retryAfterSeconds: number | null }
   | { kind: "http_error"; status: number; retryAfterSeconds: number | null }
@@ -85,7 +86,9 @@ export function createHttpHomeSource(options: HttpHomeSourceOptions = {}): HomeS
         if (allModulesUnavailable(validated.value)) {
           return { kind: "unavailable", status: 200, response: validated.value, retryAfterSeconds: retryAfter }
         }
-        return { kind: "ok", response: validated.value, receivedAt: now() }
+        const receivedAt = now()
+        const progress = parseProgress(response.headers.get("X-Collection-Progress"), receivedAt)
+        return { kind: "ok", response: validated.value, receivedAt, progress }
       }
       if (response.status === 503) {
         const parsed = await readJson(response)

@@ -128,12 +128,23 @@ def _record_remaining(cfg, continuations):
     publish_live_queue(cfg)
 
 
+def _publish_progress(*, live_available=True):
+    try:
+        from services.home_progress import publish
+        publish(DB.get_app_meta, live_available=live_available)
+    except Exception:
+        logger.warning("[Refresh] progress unavailable", exc_info=True)
+
+
 def publish_live_queue(cfg) -> bool:
     """Publish the journal's current state for readiness; failures only log."""
     try:
         summary = live_overview(cfg)
-        return summary is not None and record_live_queue(DB.set_app_meta, summary)
+        recorded = summary is not None and record_live_queue(DB.set_app_meta, summary)
+        _publish_progress(live_available=recorded)
+        return recorded
     except Exception:
+        _publish_progress(live_available=False)
         logger.warning("[Refresh] live queue state not published", exc_info=True)
         return False
 
@@ -847,6 +858,7 @@ def _execute_feed_refresh():
             result,
             successful_at=finished_at if collection_complete else None,
         )
+        _publish_progress()
 
         if succeeded_sources > 0:
             _cleanup_after_refresh(cfg)
@@ -878,7 +890,13 @@ def run_refresh_command() -> bool | str:
                 logger.info("[Refresh] another worker owns the execution lock")
                 return REFRESH_BUSY
             result = _execute_feed_refresh()
-            return result.get("status") in {"success", "partial", "noop"}
+        if os.environ.get("AI_FILTER_SZSE_CATALOGUE") == "1":
+            try:
+                from services.szse_sync import start_if_enabled
+                start_if_enabled()
+            except Exception as exc:
+                logger.warning("[SZSE] independent catalogue unavailable (%s)", type(exc).__name__)
+        return result.get("status") in {"success", "partial", "noop"}
     finally:
         set_refresh_running(False)
 
