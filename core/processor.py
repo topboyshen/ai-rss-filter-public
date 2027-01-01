@@ -1094,18 +1094,22 @@ _LOW_VALUE_SENTENCE_SPLIT = re.compile(r"[。；;！!？?\n]+")
 # Keep a list together for qualification. The action matcher itself still
 # forbids joining an action and a quantity across the enumeration mark (、).
 _LOW_VALUE_CLAUSE_SPLIT = re.compile(r"[，,：:]+")
-# Check a complete rebuttal clause before accepting an earlier action. A
-# different object ("同时否认降息传闻") must not retract a confirmed RRR cut.
+_LOW_VALUE_ACTION = re.compile(
+    r"(?:降准|降息|加息|上调|下调|印发|出台|投放|发行|回购|增持|减持|中标|签约|订单|"
+    r"投资|融资|补贴|减税|降费|涨价|降价|扩产|投产|开工|交付|获批|批准|收购|并购|重组)"
+)
 _LOW_VALUE_REFERENCE = r"(?:该|此|这一|上述|相关|有关)?(?:消息|说法|传闻|报道|信息)"
+_LOW_VALUE_FALSE_REPORT = r"不实|不属实|失实|与事实不符|并非事实|纯属谣言|系谣言|没有此事|无此事"
 _LOW_VALUE_DENIAL_REPLY = re.compile(
-    r'[，,：:](?:对此|随后|但)?'
+    r'(?:对此|随后|但)?'
     r'(?:[^，,：:]{0,16}(?:回应称?|表示|澄清|称)|央行|官方|有关方面|相关部门)?'
     rf'["“‘]?(?:对此|对?{_LOW_VALUE_REFERENCE})?'
     r'(?:已?被(?:央行|官方|有关方面)?|已)?(?:明确|予以|并|均)?'
-    rf'(?:(?:否认|辟谣)(?:了?{_LOW_VALUE_REFERENCE})?|不实|不属实|失实|'
-    r'与事实不符|并非事实|纯属谣言|系谣言|没有此事|无此事)'
-    r'["”’]?(?=$|[，,：:])'
+    rf'(?:(?:否认|辟谣)(?:了?{_LOW_VALUE_REFERENCE})?|{_LOW_VALUE_FALSE_REPORT})'
+    r'["”’]?'
 )
+_LOW_VALUE_NAMED_DENIAL = re.compile(rf"否认|辟谣|{_LOW_VALUE_FALSE_REPORT}")
+_LOW_VALUE_NEGATED_DENIAL = re.compile(r"(?:不予|未|没有|拒绝|不)(?:明确|直接)?(?:否认|辟谣)")
 _LOW_VALUE_UNCONFIRMED = re.compile(
     r"否认|辟谣|澄清|反驳|拒绝|驳回|网传|不实|不属实|失实|"
     r"预期|预计|有望|可能|或将|拟|拟议|计划|考虑|酝酿|传闻|据传|据悉|消息称|"
@@ -1114,12 +1118,10 @@ _LOW_VALUE_UNCONFIRMED = re.compile(
     r"若|如果|倘若|一旦|"
     r"强调|表示|认为|指出|声称|看好|关注|"
     r"(?:不|未|没(?:有)?)(?!断|仅|但|过|久|少|只|来)[^。；;！!？?\n，,、：:]{0,4}"
-    r"(?:降准|降息|加息|上调|下调|印发|出台|投放|发行|回购|增持|减持|中标|签约|订单|"
-    r"投资|融资|补贴|减税|降费|涨价|降价|扩产|投产|开工|交付|获批|批准|收购|并购|重组)"
+    + _LOW_VALUE_ACTION.pattern
 )
 _LOW_VALUE_SUBSTANTIVE_ACTION = re.compile(
-    r"(?:降准|降息|加息|上调|下调|印发|出台|投放|发行|回购|增持|减持|中标|签约|订单|"
-    r"投资|融资|补贴|减税|降费|涨价|降价|扩产|投产|开工|交付|获批|批准|收购|并购|重组)"
+    rf"{_LOW_VALUE_ACTION.pattern}"
     r"[^。；;，,、：:！!？?\n]{0,16}\d+(?:\.\d+)?"
     r"(?:%|％|个百分点|亿元|万元|亿|万|吨|台|辆|架|座|项(?!议程|议题|日程|安排))"
 )
@@ -1127,22 +1129,48 @@ _LOW_VALUE_TAGS = {"艺术", "拍卖"}
 _LOW_VALUE_CAP = 5.0
 
 
+def _confirmed_in_sentence(sentence: str, allow_concrete: bool) -> bool:
+    """Keep independent facts when a reply denies only a named action."""
+    claims: list[set[str]] = []
+    denied: set[str] = set()
+    topic: set[str] = set()
+    qualified = False
+    for clause in _LOW_VALUE_CLAUSE_SPLIT.split(sentence):
+        names = set(_LOW_VALUE_ACTION.findall(clause))
+        # A reply can name the subject itself or refer back across punctuation:
+        # “对于降息传闻，央行回应：消息不实”. A generic denial covers all facts.
+        named_denial = names and _LOW_VALUE_NAMED_DENIAL.search(clause)
+        if named_denial or _LOW_VALUE_DENIAL_REPLY.fullmatch(clause):
+            if not _LOW_VALUE_NEGATED_DENIAL.search(clause):
+                if not names and not topic:
+                    return False
+                denied.update(names or topic)
+            topic = set()
+            qualified = True
+            continue
+        # An expectation can qualify all later actions. Keep reading for
+        # corrections to *earlier* facts, even after a qualifying clause.
+        if _LOW_VALUE_UNCONFIRMED.search(clause):
+            qualified = True
+        if names and (qualified or re.search(r"针对|对于|关于", clause)):
+            topic = names
+        if qualified:
+            continue
+        # “签约投资50亿元” is one claim. A separately enumerated action
+        # can still be valid if only the first one was denied.
+        for item in clause.split("、"):
+            concrete = set(_LOW_VALUE_CONCRETE_ACTION.findall(item)) if allow_concrete else set()
+            if concrete or _LOW_VALUE_SUBSTANTIVE_ACTION.search(item):
+                claims.append(concrete | set(_LOW_VALUE_ACTION.findall(item)))
+    return any(claim.isdisjoint(denied) for claim in claims)
+
+
 def _has_confirmed_action(text: str, *, allow_concrete: bool = False) -> bool:
     """Keep each action local to its clause and a denial local to its sentence."""
-    for sentence in _LOW_VALUE_SENTENCE_SPLIT.split(str(text or "")):
-        sentence = re.sub(r"\s+", "", sentence)
-        if _LOW_VALUE_DENIAL_REPLY.search(sentence):
-            continue
-        for clause in _LOW_VALUE_CLAUSE_SPLIT.split(sentence):
-            # The same expectation can govern every action in an enumeration,
-            # including concrete title actions such as “否认，投资50亿元”.
-            if _LOW_VALUE_UNCONFIRMED.search(clause):
-                break
-            if _LOW_VALUE_SUBSTANTIVE_ACTION.search(clause):
-                return True
-            if allow_concrete and _LOW_VALUE_CONCRETE_ACTION.search(clause):
-                return True
-    return False
+    return any(
+        _confirmed_in_sentence(re.sub(r"\s+", "", sentence), allow_concrete)
+        for sentence in _LOW_VALUE_SENTENCE_SPLIT.split(str(text or ""))
+    )
 
 
 def _cap_low_value_announcement(score: float, tag: str, logic: str, raw_title: str, raw_summary: str = "") -> Tuple[float, str, str]:

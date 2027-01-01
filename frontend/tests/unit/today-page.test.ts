@@ -43,6 +43,48 @@ afterEach(() => {
 })
 
 describe("TodayPage renders server groups and backend event fields", () => {
+  it("separates a wire headline from its introduction without shortening the original action", async () => {
+    const response = readyHomeResponse()
+    const item = response.modules.news.data!.items[0]!
+    item.title = "【澄川材料披露新线试生产进展】公司同时表示，实际量产时间仍待确认。"
+    installSnapshot(response)
+    const wrapper = mountToday()
+    await flushPromises()
+    expect(wrapper.get("#lead-link").text()).toBe("澄川材料披露新线试生产进展")
+    expect(wrapper.get(".lead-intro").text()).toBe("公司同时表示，实际量产时间仍待确认。")
+    expect(wrapper.getComponent({ name: "OriginalAction" }).props("title")).toBe(item.title)
+  })
+
+  it.each(["【快讯】内河航线下周开行", "【北湾港新增两条内河航线】", "普通标题，不带前缀"])(
+    "keeps short tags and standalone headlines intact: %s",
+    async (title) => {
+      const response = readyHomeResponse()
+      response.modules.news.data!.items[0]!.title = title
+      installSnapshot(response)
+      const wrapper = mountToday()
+      await flushPromises()
+      expect(wrapper.get("#lead-link").text()).toBe(title)
+      expect(wrapper.find(".lead-intro").exists()).toBe(false)
+    },
+  )
+
+  it("keeps source caveats visible when related reports are collapsed", async () => {
+    const response = readyHomeResponse()
+    const theme = response.modules.briefing.data!.themes[0]!
+    theme.articles.push({ ...theme.articles[0]!, title: "跟进报道", url: "https://example.org/follow-up" })
+    installSnapshot(response)
+    const wrapper = mountToday()
+    const panel = wrapper.get('[data-testid="briefing-panel"]')
+    const toggle = panel.get(".brief-sources")
+    expect(panel.text()).toContain(theme.source_confirmation)
+    expect(panel.text()).not.toContain("跟进报道")
+    await toggle.trigger("click")
+    expect(toggle.attributes("aria-expanded")).toBe("true")
+    expect(panel.text()).toContain("跟进报道")
+    await toggle.trigger("click")
+    expect(panel.text()).not.toContain("跟进报道")
+  })
+
   it("shows all four server news sections in order with multiple strong items", async () => {
     installSnapshot(fourSectionHomeResponse())
     const wrapper = mountToday()

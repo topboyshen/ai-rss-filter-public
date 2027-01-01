@@ -577,12 +577,13 @@ class ReceiptStore:
                 return cold
         return record
 
-    def load(self, delivery_id):
+    def load(self, delivery_id, *, for_admission=False):
+        """Only admission can resume an intent via accept(); lookup must fail closed."""
         _identifier(delivery_id)
         if not self._directories():
             return self._cold.lookup(delivery=delivery_id) if self._cold else None
         record = self._delivery(delivery_id)
-        if record is None and self._alias_intent(delivery_id) is not None:
+        if record is None and self._alias_intent(delivery_id) is not None and not for_admission:
             raise ReceiptConflict("alias acceptance intent has no confirmed receipt")
         if record is not None:
             primary = self.find_task(record["task_digest"])

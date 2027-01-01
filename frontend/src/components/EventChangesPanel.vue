@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue"
+import EditionIcon from "@/components/EditionIcon.vue"
 import type { EventChangeItem, EventChangesData, HomeModule } from "@/api/types"
 import OriginalAction from "./OriginalAction.vue"
 import { changeBlockLabel } from "@/lib/status"
@@ -54,9 +55,12 @@ function retry(): void {
 </script>
 
 <template>
-  <section class="home-changes border-t-2 border-navy pb-2 pt-2" aria-labelledby="changes-heading" data-testid="event-changes">
-    <div class="flex flex-wrap items-baseline justify-between gap-2 border-b border-rule pb-2">
-      <h2 id="changes-heading" class="text-xl font-semibold tracking-[0.025em]">事件变化</h2>
+  <section class="home-changes home-panel" aria-labelledby="changes-heading" data-testid="event-changes">
+    <div class="panel-heading">
+      <h2 id="changes-heading" tabindex="-1">
+        <EditionIcon name="changes" />
+        事件变化
+      </h2>
       <span v-if="data" class="text-[13px] text-muted tabular">{{ formatReportDate(data.report_date) }}</span>
     </div>
     <template v-if="!data">
@@ -81,33 +85,33 @@ function retry(): void {
           :key="`${item.block}-${item.event_id ?? index}`"
           class="border-t border-rule py-3"
         >
-          <div class="grid grid-cols-[auto_1fr] gap-3">
-            <span class="whitespace-nowrap text-[13px] font-semibold leading-[1.9] text-accent">{{ changeBlockLabel(item) }}</span>
-            <div class="min-w-0">
-              <RouterLink
-                v-if="eventLinks.get(item)"
-                :id="`change-link-${item.event_id}`"
-                :to="eventLinks.get(item)!"
-                class="link touch-target text-[15px] font-medium"
-                @click="rememberFocus(`change-link-${item.event_id}`)"
-              >{{ item.title }}</RouterLink>
-              <span v-else class="text-[15px] font-medium">{{ item.title }}</span>
-              <p v-if="item.background_note" class="mt-1 text-[13px] text-muted" data-testid="change-background">{{ item.background_note }}</p>
-              <p class="mt-1 text-sm text-muted">{{ item.change }}</p>
-              <div class="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[13px] text-muted">
-                <span v-if="item.companies.length">原文提及公司：{{ item.companies.join("、") }}</span>
-                <template v-if="primarySource(item)">
-                  <span class="tabular" data-testid="change-source-meta">{{ item.sources[0]?.publisher }} · 证据入库 {{ sourceTimeLabel(item) }}</span>
-                  <OriginalAction
-                    :title="item.title"
-                    :source="item.sources[0]?.publisher ?? ''"
-                    :url="item.sources[0]?.url ?? ''"
-                    :collected-at="item.sources[0]?.observed_at ?? ''"
-                  >证据原文 ↗</OriginalAction>
-                </template>
-                <span class="tabular" data-testid="change-latest-time">组内最新入库 {{ formatShortDateTime(item.latest_at) }}</span>
-              </div>
-            </div>
+          <RouterLink
+            v-if="eventLinks.get(item)"
+            :id="`change-link-${item.event_id}`"
+            :to="eventLinks.get(item)!"
+            class="link touch-target change-title"
+            @click="rememberFocus(`change-link-${item.event_id}`)"
+          >
+            <span class="change-label">{{ changeBlockLabel(item) }}</span>{{ item.title }}
+          </RouterLink>
+          <span v-else class="change-title">
+            <span class="change-label">{{ changeBlockLabel(item) }}</span>{{ item.title }}
+          </span>
+          <p v-if="item.background_note" class="mt-1 text-[13px] text-muted" data-testid="change-background">{{ item.background_note }}</p>
+          <p class="mt-1 text-sm text-muted">{{ item.change }}</p>
+          <div class="change-evidence tabular">
+            <span v-if="item.companies.length">原文提及公司：{{ item.companies.join("、") }}</span>
+            <template v-if="primarySource(item)">
+              <span data-testid="change-source-meta">{{ item.sources[0]?.publisher }} · 证据入库 {{ sourceTimeLabel(item) }}</span>
+              <OriginalAction
+                class="change-original"
+                :title="item.title"
+                :source="item.sources[0]?.publisher ?? ''"
+                :url="item.sources[0]?.url ?? ''"
+                :collected-at="item.sources[0]?.observed_at ?? ''"
+              >证据原文 ↗</OriginalAction>
+            </template>
+            <span data-testid="change-latest-time">组内最新入库 {{ formatShortDateTime(item.latest_at) }}</span>
           </div>
         </li>
       </ul>

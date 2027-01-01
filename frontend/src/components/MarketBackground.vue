@@ -14,10 +14,9 @@ const views = computed(() =>
 </script>
 
 <template>
-  <details class="home-market border-t-2 border-navy pb-2 pt-1" data-testid="market-background">
+  <details class="home-market home-panel" data-testid="market-background">
     <summary class="touch-target flex min-h-11 cursor-pointer items-center justify-between gap-2 py-2 text-lg font-semibold">
       <span>市场背景</span>
-      <span class="text-[13px] font-normal text-muted">次级信息 · 点击展开</span>
     </summary>
     <p v-if="views.length === 0" class="py-2 text-sm text-muted" data-testid="market-empty">暂无行情</p>
     <ul v-else class="m-0 list-none p-0">
