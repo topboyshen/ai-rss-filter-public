@@ -368,6 +368,7 @@ def _select_balanced_cards(
     fallback_hours: int = REALTIME_FEED_HOURS,
     max_per_source: Optional[int] = REALTIME_MAX_PER_SOURCE,
     now_ts: Optional[int] = None,
+    observations: list[dict] | None = None,
 ) -> tuple[list[dict], int, int]:
     """Freshness first; within each window show strong signals before observations."""
     if limit <= 0:
@@ -431,6 +432,8 @@ def _select_balanced_cards(
         return strong, observe
 
     fresh_strong, fresh_observe = _split(fresh)
+    if observations is not None:
+        observations.extend(fresh_observe)
     fallback_strong, fallback_observe = _split(fallback)
 
     _take(fresh_strong, "fresh_strong", spread=False)
@@ -1047,6 +1050,12 @@ def _load_from_db(
             conn.close()
 
 
+def _before_fallback(entries):
+    # Always preserve a nonempty baseline's lead, even on a quiet day.
+    return next((i for i, e in enumerate(entries) if i and
+                 e["_realtime_section"].startswith("fallback_")), len(entries))
+
+
 def build_news_source(
     *, feed_url: str | None = None, min_score: float | None = None, strict: bool = True,
 ) -> dict:
@@ -1090,11 +1099,30 @@ def build_news_source(
                 entry.get("raw_title", ""), entry.get("title", "")
             ),
         })
+    observations = [] if not feed_url and min_score is None else None
     selected, fresh_count, fallback_count = _select_balanced_cards(
         candidates,
         limit=REALTIME_CARD_LIMIT,
         max_per_source=None if feed_url else REALTIME_MAX_PER_SOURCE,
+        observations=observations,
     )
+    checks = []
+    if observations is not None:
+        from db.database import DB_PATH
+        from services.publisher_review import extend_view, review_titles
+
+        now = int(time.time())
+        reviews = review_titles(DB_PATH, now, cfg, _enabled_feed_config, _entry_matches_public_contract)
+        selected, extra = extend_view(
+            selected, observations, reviews, now, bucket=_source_bucket,
+            cap=REALTIME_MAX_PER_SOURCE, limit=REALTIME_CARD_LIMIT,
+        )
+        if extra:
+            checks = [e for e in extra if e.get("_publisher_review")]
+            start = _before_fallback(selected)
+            selected[start:start] = [e for e in extra if not e.get("_publisher_review")]
+            fallback_count = sum(e["_realtime_section"].startswith("fallback_") for e in selected)
+            fresh_count = len(selected) + len(checks) - fallback_count
     # Dedupe may keep semantic fields from the highest-scored copy but delivery
     # metadata from the freshest publisher.  Rebind the explanation to that
     # final feed so the displayed source and source threshold cannot diverge.
@@ -1114,8 +1142,13 @@ def build_news_source(
     from services.news_mentions import attach_title_mentions
 
     selected = attach_title_mentions(selected)
+    prepared = _prepare_news_entries(selected)
+    if checks:
+        # Raw titles have no generated text, entity suggestions or trading references.
+        start = _before_fallback(prepared)
+        prepared[start:start] = checks
     return {
-        "entries": _prepare_news_entries(selected),
+        "entries": prepared,
         "fresh_count": fresh_count,
         "fallback_count": fallback_count,
     }

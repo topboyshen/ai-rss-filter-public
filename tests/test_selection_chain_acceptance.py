@@ -964,3 +964,29 @@ def test_capped_policy_action_five_stays_bounded_across_cache_and_ledger_reuse(t
     assert _ledger_rows(entry.link) == ledger and _outbox_rows(entry.link) == outbox
     assert _content_cap_marker(entry.link) is True
     assert _briefing_row(cfg, entry.link) is None
+
+
+def test_home_title_review_is_not_a_selected_signal():
+    """Only an explicitly marked publisher title crosses this read boundary."""
+    from services.home_projection import project_home_module
+    from scoring_provenance import NON_SUBSTANTIVE_SCORE_PATHS, PUBLIC_SCORE_PATHS
+
+    path = "llm_safe_neutral_grounding"
+    assert path in NON_SUBSTANTIVE_SCORE_PATHS and path not in PUBLIC_SCORE_PATHS
+    entry = {
+        "_publisher_review": True, "_realtime_section": "fresh_observe",
+        "score_path": path, "importance_score": 4.0, "direction": "正面",
+        "title": "示例集团：被立案调查", "logic": "被拒的理由",
+        "raw_score": 9.0, "source": "示例报", "time": 1700000000,
+        "link": "https://example.com/news/42",
+    }
+    result = project_home_module(
+        "realtime", {"entries": [entry], "fresh_count": 1, "fallback_count": 0},
+        generated_at="2026-07-01T01:00:00+00:00", ingestion_state="complete",
+    )
+    item, = result["data"]["items"]
+    assert item["title"] == "【原文待核】" + entry["title"]
+    assert item["importance_score"] == 4 and item["direction"] == "未判断"
+    assert item["event_id"] is None and item["event_version"] is None
+    assert "校验" in item["uncertainty"] and "原文" in item["reason"]
+    assert "被拒的理由" not in str(item) and "raw_score" not in item
