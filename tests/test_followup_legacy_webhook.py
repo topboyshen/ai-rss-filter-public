@@ -54,6 +54,83 @@ def test_legacy_completed_receipt_replay_and_pretty_alias_do_not_rescore(
     assert _counts()["backtest_signals"] == 1
 
 
+def test_tracked_section_mixed_batch_replays_exact_previous_receipt(
+    cfg, isolated_spool, monkeypatch,  # noqa: F811
+):
+    # The previous version left the tracked section raw but already preserved
+    # long reader URLs. The older, truncated task format cannot describe both.
+    calls = _model(monkeypatch)
+    tracked = SECTION + "?utm_source=a"
+    body = _payload([
+        {"title": TITLE, "url": tracked, "hash": "first"},
+        {"title": "合成乙公司公告资产交割", "url": LONG},
+    ])
+    old = wt.normalize_webhook_delivery(body)
+    assert old["entries"][1]["reader_url"] == LONG
+    old["entries"][0]["url"] = tracked
+    assert queue._persist_webhook_delivery(old, body)[0] == "stored"
+    _claim_execute_complete(queue)
+    for replay in (body, json.dumps(json.loads(body), indent=2).encode()):
+        response = _post_signed(replay)
+        assert response.status_code == 202 and response.get_json()["status"] == "duplicate"
+    assert queue._claim_next_spooled_task() is None
+    assert len(calls) == 2
+
+    # The old task lost the upstream hash. The original body must still
+    # distinguish an otherwise identical article with a new hash.
+    changed = json.loads(body)
+    changed["entries"][0]["hash"] = "second"
+    response = _post_signed(json.dumps(changed).encode())
+    assert response.status_code == 202 and response.get_json()["status"] == "received"
+    _claim_execute_complete(queue)
+    assert len(calls) == 3 and _counts()["events"] == 3
+
+
+@pytest.mark.parametrize("old_state", ["pending", "completed", "archived"])
+@pytest.mark.parametrize("other_url", [SECTION, SECTION + "?utm_source=b"])
+def test_old_tracked_receipts_win_over_a_coexisting_normalized_task(
+    cfg, isolated_spool, monkeypatch, old_state, other_url,  # noqa: F811
+):
+    from services import webhook_receipt_archive as archive
+
+    calls = _model(monkeypatch)
+    entry = {"title": TITLE, "url": SECTION + "?utm_source=a", "hash": "stable"}
+    body = _payload([entry])
+    old = wt.normalized_delivery_task(json.loads(body), ignore_section_tracking=False)
+    status, first = queue._persist_webhook_delivery(old, body)
+    assert status == "stored"
+    alias = json.dumps(json.loads(body), indent=2).encode()
+    old_alias = _post_signed(alias).get_json()
+    assert old_alias["task_digest"] == first["task_digest"]
+    if old_state != "pending":
+        _claim_execute_complete(queue)
+    if old_state == "archived":
+        monkeypatch.setenv("WEBHOOK_RECEIPT_ARCHIVE", "1")
+        monkeypatch.setattr(archive, "HOT_RECORDS", 1)
+        assert queue.archive_completed_receipts()["archived"] == 2
+
+    # The old index used the exact tracking URL. A different spelling can
+    # have its own primary whose digest now also matches the old payload.
+    other = _payload([dict(entry, url=other_url)])
+    current = _post_signed(other).get_json()
+    assert current["status"] == "received"
+    assert current["task_digest"] != first["task_digest"]
+    assert current["task_digest"] == queue._task_digest(wt.normalize_webhook_delivery(body))
+    spool = Path(queue._webhook_spool_dir)
+    before = {p.name: p.read_bytes() for p in spool.glob("*.json")}
+    for raw, expected in ((body, first), (alias, old_alias), (other, current)):
+        prior = _post_signed(raw, path="/webhook/receipt").get_json()
+        replay = _post_signed(raw)
+        assert replay.status_code == 202
+        result = replay.get_json()
+        assert result["status"] == "duplicate"
+        for field in ("task_digest", "delivery_id", "primary_delivery_id", "accepted_at"):
+            assert result[field] == prior[field] == expected[field]
+        assert result["state"] == prior["state"]
+    assert {p.name: p.read_bytes() for p in spool.glob("*.json")} == before
+    assert len(calls) == (0 if old_state == "pending" else 1)
+
+
 def test_legacy_crash_before_receipt_reuses_one_pending_task(cfg, isolated_spool, monkeypatch):  # noqa: F811
     calls = _model(monkeypatch)
     body = _payload([{"title": TITLE, "url": LONG}])

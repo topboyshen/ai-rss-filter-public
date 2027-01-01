@@ -158,6 +158,16 @@ def test_confirmed_quantified_policy_action_is_symmetric_in_title_and_summary(
     "网传降准0.5个百分点不实",
     "降准0.5个百分点的消息不属实",
     "降准0.5个百分点，央行否认",
+    "决定降准0.5个百分点，央行回应称消息不实",
+    "决定降准0.5个百分点，官方回应：“该消息不属实”。",
+    "降准0.5个百分点，央行否认了这一消息",
+    "降准0.5个百分点，央行对该传闻予以否认",
+    "降准0.5个百分点，官方回应称并无此事",
+    "降准0.5个百分点, 有关方面对此予以否认",
+    "降准0.5个百分点，央行表示，上述说法与事实不符，请以公告为准。",
+    "降准0.5个百分点、降息0.25个百分点，相关消息已被官方辟谣",
+    "签约投资50亿元，主办方回应称此消息失实",
+    "签约投资50亿元，主办方澄清投资消息不实",
     "降准0.5个百分点、降息0.25个百分点的消息不实",
     "市场预期降准0.5个百分点、降息0.25个百分点、投放100亿元",
     "会议讨论投资50亿元",
@@ -196,6 +206,11 @@ def test_agenda_counts_never_lift_the_cap(agenda):
     "不断加大投资50亿元",
     "市场预期降准0.5个百分点。央行决定降息0.25个百分点。",
     "央行否认降息传闻\n会议决定投资50亿元",
+    "决定降准0.5个百分点，央行回应称消息不实。会议决定投放100亿元。",
+    "决定降准0.5个百分点，同时否认降息传闻",
+    "决定降准0.5个百分点，央行称降息消息不实",
+    "决定降准0.5个百分点，央行未否认",
+    "决定降准0.5个百分点，市场预计下月生效",
 ])
 def test_confirmed_decision_phrases_and_ongoing_actions_are_not_misblocked(text):
     score, _, _ = _cap_low_value_announcement(
@@ -229,3 +244,35 @@ def test_confirmed_action_never_raises_a_low_score(low_score):
         POLICY_MEETING + POLICY_ACTION, False, POLICY_ACTION,
     )
     assert adjusted == low_score and capped is False
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ("央行回应称降准消息不实", 5.0),
+    ("央行明确否认降准", 5.0),
+    ("官方否认了有关降准的传闻", 5.0),
+    ("针对降准传闻，央行回应：该消息不实", 5.0),
+    ("央行回应称降息消息不实", 7.0),
+    ("同时否认降息传闻", 7.0),
+    ("对于降息传闻，央行回应称消息不实", 7.0),
+    ("对降息传闻央行回应称消息不实", 7.0),
+    ("针对降息传闻，官方回应：该消息不实", 7.0),
+    ("央行未否认降准", 7.0),
+    ("关于降息的说法不实，但上述降准消息也不实", 5.0),
+])
+def test_denial_targets_the_action_in_title_and_summary(reply, expected):
+    text = POLICY_ACTION + "，" + reply
+    for title, summary in ((POLICY_MEETING + text, ""), (POLICY_MEETING, text)):
+        score, _, _ = _cap_low_value_announcement(7.0, "货币政策", "会议召开", title, summary)
+        assert score == expected
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ("官方称上述消息不实", 5.0),
+    ("央行否认降息传闻", 7.0),
+    ("央行否认降准", 7.0),
+    ("先后否认降准、降息传闻", 5.0),
+])
+def test_denial_can_leave_an_independent_quantified_action(reply, expected):
+    text = POLICY_ACTION + "、降息0.25个百分点，" + reply
+    score, _, _ = _cap_low_value_announcement(7.0, "货币政策", "", POLICY_MEETING, text)
+    assert score == expected

@@ -772,6 +772,8 @@ def test_confirmed_policy_action_positions_reach_selection_chain(
     ("h2-expected-summary", H2_MEETING, "市场预期降准0.5个百分点"),
     ("h2-discussion-summary", H2_MEETING, "会议讨论降准0.5个百分点"),
     ("h2-denied-title", H2_MEETING + "央行否认全面降准0.5个百分点", ""),
+    ("h2-denial-after-action-title", "央行会议决定降准0.5个百分点，央行回应称消息不实", ""),
+    ("h2-denial-after-action-summary", H2_MEETING, H2_ACTION + "，官方对此予以否认。"),
     ("h2-expected-title", H2_MEETING + "市场预期降准0.5个百分点", ""),
     ("h2-discussion-title", H2_MEETING + "会议讨论降准0.5个百分点", ""),
     ("h2-denied-investment", H2_MEETING + "，央行否认，投资50亿元", ""),
@@ -904,8 +906,11 @@ def _content_cap_marker(link, strategy=STRATEGY):
     return None if row is None else bool(row[0])
 
 
-def test_capped_policy_action_five_stays_bounded_across_cache_and_ledger_reuse():
-    title = H2_MEETING + "央行否认全面降准0.5个百分点"
+@pytest.mark.parametrize("title", [
+    H2_MEETING + "央行否认全面降准0.5个百分点",
+    H2_MEETING + H2_ACTION + "，央行回应称消息不实",
+])
+def test_capped_policy_action_five_stays_bounded_across_cache_and_ledger_reuse(title):
     scorer = _FixedScorer((7.0, "货币政策", "会议召开", "⚖️"))
     first, entry = _run(
         "h2-floor5-reuse",

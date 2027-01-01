@@ -172,12 +172,19 @@ def _evidence_rows():
         ).fetchall()
 
 
+@pytest.mark.parametrize("suffix_a,suffix_b", [
+    ("", ""),
+    ("?utm_source=a", "?utm_source=b"),
+    ("?from=miniflux", "?from=miniflux"),
+])
 def test_distinct_items_on_shared_section_url_are_scored_and_stored_separately(
-    deliver, monkeypatch
+    deliver, monkeypatch, suffix_a, suffix_b,
 ):
     calls = []
     a = _telegraph("hash-a", "SK海力士预计AI基础设施规模增长20倍", 101)
     b = _telegraph("hash-b", "贝莱德减持恒瑞医药H股至5.74%", 102)
+    a["url"] += suffix_a
+    b["url"] += suffix_b
     _score(deliver([a]), monkeypatch, calls)
     _score(deliver([b]), monkeypatch, calls)
 
@@ -209,7 +216,8 @@ def test_same_item_across_section_url_variants_has_one_durable_identity(deliver,
     calls = []
     item = _telegraph("hash-canonical", "国际航线运力恢复", 301)
     variants = (SECTION, "http://www.cls.cn/telegraph", SECTION + "/",
-                "https://WWW.CLS.CN/telegraph/")
+                "https://WWW.CLS.CN/telegraph/", SECTION + "?utm_source=a",
+                "https://WWW.CLS.CN:443/telegraph/?UTM_Campaign=b&from=miniflux&spm=1")
     tasks = [deliver([dict(item, url=url)]) for url in variants]
     for task in tasks:
         _score(task, monkeypatch, calls)
@@ -287,6 +295,12 @@ def test_real_article_links_are_unchanged(deliver):
 
 @pytest.mark.parametrize("url", [
     "https://www.cls.cn/telegraph?id=9",
+    "https://www.cls.cn/telegraph?utm_campaign=x&id=9&from=feed",
+    "https://www.cls.cn/telegraph?ref=x&ai_filter_item=h-existing",
+    "https://www.cls.cn/telegraph?utm_source=a&unknown=",
+    "https://www.cls.cn/telegraph?utm_source=a#publisher-fragment",
+    "https://user:pw@www.cls.cn/telegraph?from=feed",
+    "https://other.example/telegraph?utm_source=a",
     "https://www.cls.cn/telegraph?ai_filter_item=publisher-value",
     "https://www.cls.cn/telegraph#publisher-fragment",
     "https://www.cls.cn/telegraph/123",
@@ -311,15 +325,17 @@ def test_section_match_is_explicit_and_configurable(cfg, deliver):
     task = deliver([{"id": 5, "hash": "hz", "title": "t", "url": "https://example.com/flash",
                      "content": "x"}])
     assert task["entries"][0]["url"] == "https://example.com/flash?ai_filter_item=h-hz"
-    for url in ("http://example.com/flash/", "https://EXAMPLE.COM/flash"):
+    for url in ("http://example.com/flash/", "https://EXAMPLE.COM/flash",
+                "https://example.com/flash?from=miniflux"):
         task = deliver([{"id": 5, "hash": "hz", "title": "t", "url": url, "content": "x"}])
         assert task["entries"][0]["url"] == "https://example.com/flash?ai_filter_item=h-hz"
 
 
-def test_key_falls_back_to_id_then_title(deliver):
-    by_id = deliver([{"id": 77, "title": "t", "url": SECTION, "content": "x"}])
+@pytest.mark.parametrize("url", [SECTION, SECTION + "?utm_medium=feed&from=app"])
+def test_key_falls_back_to_id_then_title(deliver, url):
+    by_id = deliver([{"id": 77, "title": "t", "url": url, "content": "x"}])
     assert by_id["entries"][0]["url"] == SECTION + "?ai_filter_item=i-77"
-    by_title = deliver([{"title": "电报标题", "url": SECTION, "content": "x"}])
+    by_title = deliver([{"title": "电报标题", "url": url, "content": "x"}])
     digest = hashlib.sha256("电报标题".encode()).hexdigest()[:32]
     assert by_title["entries"][0]["url"] == f"{SECTION}?ai_filter_item=t-{digest}"
 
