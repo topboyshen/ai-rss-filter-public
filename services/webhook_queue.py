@@ -784,6 +784,18 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
     """Shared durable path; caller holds the real admission AND spool locks."""
     store = _receipt_store(directory)
     digest = _task_digest(task)
+    # A tracked section and its bare URL may already have separate receipts.
+    # Resolve exact replays before a newer task can claim the same body.
+    previous = store.load(hashlib.sha256(body).hexdigest(), for_admission=True)
+    if previous is not None:
+        if previous["raw_body_b64"] != base64.b64encode(body).decode("ascii"):
+            raise ReceiptConflict("duplicate delivery raw body mismatch")
+        if digest != previous["task_digest"]:
+            variants = webhook_tasks.delivery_task_variants(json.loads(body))
+            if task not in variants or previous["task"] not in variants:
+                raise ReceiptConflict("duplicate delivery identity mismatch")
+        return "duplicate", _public_delivery(directory, previous)
+
     existing, usage = store.find_task_with_usage(digest)
     if existing:
         # A direct hit can be the prefix of a longer, legacy-truncated URL or item ID.
@@ -817,26 +829,6 @@ def persist_delivery_locked(directory: Path, task: dict, body: bytes) -> tuple[s
             return "duplicate", _public_delivery(directory, historical)
     if digest in _load_receipts_unlocked(directory):
         raise ValueError("legacy completion cannot prove durable delivery")
-    # Exact original-body replay of a historical receipt must return its
-    # durable duplicate even when the stored task predates published_at
-    # persistence. Other normalization conflicts remain fail-closed.
-    delivery_id = hashlib.sha256(body).hexdigest()
-    previous = store.load(delivery_id)
-    if previous is not None:
-        expected_body = base64.b64encode(body).decode("ascii")
-        if previous["raw_body_b64"] != expected_body:
-            raise ReceiptConflict("duplicate delivery raw body mismatch")
-        if _task_digest(task) != previous["task_digest"]:
-            if not isinstance(payload, dict) or not webhook_tasks.delivery_task_matches(
-                payload, previous["task"], current_task=task,
-            ):
-                raise ReceiptConflict("duplicate delivery identity mismatch")
-            receipt, _ = store.accept(
-                body, previous["task"], strategy=previous["accepted_strategy"],
-                revision=previous["accepted_revision"],
-            )
-            return "duplicate", _public_delivery(directory, receipt)
-        return "duplicate", _public_delivery(directory, previous)
     if _active_task_count_unlocked(directory) >= _webhook_spool_max_tasks:
         raise OSError("delivery queue is full")
     envelope = _new_spool_envelope(task, digest)
