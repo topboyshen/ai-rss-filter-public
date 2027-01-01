@@ -119,6 +119,13 @@ describe("EventsPage request canonicalization and reuse", () => {
     expect(box.get("a").attributes("href")).toBe("https://www.szse.cn/disclosure/listed/bulletinDetail/index.html?" + B)
     expect(active!.get('[data-testid="events-count"]').text()).toContain("1 条事件")
   })
+  it("keeps supplemental filings available alongside the desktop detail pane", async () => {
+    installFetch(true)
+    await mountAt("/events", true)
+    const box = active!.get('[data-testid="disclosure-review"]')
+    expect(box.text()).toContain("重整计划执行")
+    expect(box.classes()).toContain("lg:block")
+  })
   it.each([
     ["/events?scope=mapped&cursor=abc123", "/events?scope=mapped", "scope=mapped&limit=30&has_stocks=1"],
     ["/events?scope=mapped&stocks=1", "/events?scope=mapped", "scope=mapped&limit=30&has_stocks=1"],

@@ -417,7 +417,8 @@ onUnmounted(() => {
       <span v-else class="text-muted">稳定事件核心 · 支持分页与详情</span>
     </div>
 
-    <details v-if="review && !selectedId && (review.items.length || review.partial)"
+    <details v-if="review && (review.items.length || review.partial)"
+      :class="{ 'hidden lg:block': selectedId }"
       class="mb-3 border-t border-rule text-sm" data-testid="disclosure-review">
       <summary class="cursor-pointer py-3 font-semibold text-ink">
         深交所公告补读 · {{ review.items.length }} 份
