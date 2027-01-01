@@ -46,7 +46,7 @@ def test_compose_pins_the_validated_derived_artifact_without_runtime_patch_or_re
     service = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]["rsshub"]
     assert service["image"] == (
         "ghcr.io/topboyshen/ai-rss-filter-rsshub-compat@sha256:"
-        "75e83ea300ba883de3d2d0877071c4bd54c46eabbd82c6a4cba30526ef795610"
+        "4fedb6369ba3430d585d2736708cf314ec4f8579f79111d271b784980f87f2eb"
     )
     assert service["mem_limit"] == "768m" and service["pids_limit"] == 256
     assert not any(key in service for key in ("entrypoint", "command", "volumes", "build"))
