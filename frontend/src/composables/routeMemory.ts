@@ -4,8 +4,12 @@ import type { Router } from "vue-router"
 export interface SavedRoutePosition {
   y: number
   focusId: string | null
+  expandedReasons?: string[]
+  story?: { key: string; action: "title" | "event"; top: number }
 }
 
+const MAX_POSITIONS = 40
+const STORY = "article[data-reading-key]"
 const savedPositions = new Map<string, SavedRoutePosition>()
 let pendingFocusId: string | null = null
 
@@ -14,7 +18,26 @@ export function rememberFocus(id: string): void {
 }
 
 export function saveRoutePosition(fullPath: string, y: number, focusId: string | null): void {
-  savedPositions.set(fullPath, { y, focusId })
+  const saved: SavedRoutePosition = { y, focusId }
+  if (typeof document !== "undefined") {
+    const element = focusId ? document.getElementById(focusId) : null
+    const key = element?.closest<HTMLElement>(STORY)?.dataset.readingKey
+    const action = element?.dataset.readingAction
+    if (key && element && (action === "title" || action === "event")) {
+      saved.story = { key, action, top: element.getBoundingClientRect().top }
+    }
+    const expanded = Array.from(document.querySelectorAll<HTMLElement>(STORY))
+      .filter((article) => article.querySelector("details[open]"))
+      .map((article) => article.dataset.readingKey)
+      .filter((key): key is string => Boolean(key))
+    if (expanded.length) saved.expandedReasons = expanded
+  }
+  savedPositions.delete(fullPath)
+  savedPositions.set(fullPath, saved)
+  if (savedPositions.size > MAX_POSITIONS) {
+    const oldest = savedPositions.keys().next().value
+    if (oldest !== undefined) savedPositions.delete(oldest)
+  }
 }
 
 export function saveCurrentPosition(fullPath: string): void {
@@ -42,13 +65,28 @@ function isMobileViewport(): boolean {
     : false
 }
 
-function restorePosition(saved: SavedRoutePosition): void {
+function restorePosition(saved: SavedRoutePosition, isCurrent: () => boolean): void {
   const apply = () => {
-    window.scrollTo(0, saved.y)
-    if (saved.focusId) {
-      const element = document.getElementById(saved.focusId)
-      if (element instanceof HTMLElement) element.focus({ preventScroll: true })
+    if (!isCurrent()) return
+    // A disclosure above the current story changes its vertical position.
+    // Only restore a reason on the same article, even if the feed was reordered.
+    let element = !saved.story && saved.focusId ? document.getElementById(saved.focusId) : null
+    const expanded = new Set(saved.expandedReasons)
+    for (const article of document.querySelectorAll<HTMLElement>(STORY)) {
+      const key = article.dataset.readingKey
+      if (!key) continue
+      const detail = article.querySelector("details")
+      if (detail) detail.open = expanded.has(key)
+      if (saved.story?.key === key) {
+        element = article.querySelector<HTMLElement>(`[data-reading-action="${saved.story.action}"]`)
+      }
     }
+    // A refresh can move a story or reuse an event ID for another article.
+    const top = element && saved.story
+      ? window.scrollY + element.getBoundingClientRect().top - saved.story.top
+      : saved.y
+    window.scrollTo(0, top)
+    element?.focus({ preventScroll: true })
   }
   void nextTick(() => {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply)
@@ -67,11 +105,11 @@ export function installRouteMemory(router: Router, options: { isMobile?: () => b
       saveCurrentPosition(from.fullPath)
     }
   })
-  router.afterEach((to, from) => {
-    if (to.fullPath === from.fullPath) return
+  router.afterEach((to, from, failure) => {
+    if (failure || to.fullPath === from.fullPath) return
     const saved = takeRoutePosition(to.fullPath)
     if (saved) {
-      restorePosition(saved)
+      restorePosition(saved, () => router.currentRoute.value === to)
       return
     }
     if (to.path === from.path) {

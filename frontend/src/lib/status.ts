@@ -145,6 +145,39 @@ export function sectionLabel(section: string): string {
   return "本版重点"
 }
 
+export interface NewsRowKey {
+  story: string
+  link: string
+}
+
+// A compact UI key, never a raw article URL in the DOM or route memory.
+function shortKey(text: string): string {
+  let hash = 0xcbf29ce484222325n
+  for (let i = 0; i < text.length; i++) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(text.charCodeAt(i))) * 0x100000001b3n)
+  }
+  return hash.toString(36)
+}
+
+export function newsRowKeys(items: NewsItem[]): NewsRowKey[] {
+  const stories = items.map((item) => shortKey(JSON.stringify([item.source, item.first_seen_at, item.title])))
+  const events = items.map((item) => item.event_id)
+  const occurrences = new Map<string, number>()
+  return items.map((item, index) => {
+    // Several articles may describe one event. Consult the URL only to
+    // disambiguate otherwise identical headlines from the same source and time.
+    const base = stories[index]
+    const key = stories.indexOf(base) === stories.lastIndexOf(base) ? base : base + "-" + shortKey(item.url)
+    const count = occurrences.get(key) ?? 0
+    occurrences.set(key, count + 1)
+    const id = item.event_id
+    return {
+      story: count ? key + "-" + count : key,
+      link: id && events.indexOf(id) === events.lastIndexOf(id) ? id : `idx-${index}`,
+    }
+  })
+}
+
 export interface NewsSectionGroup {
   section: string
   items: Array<{ item: NewsItem; index: number }>

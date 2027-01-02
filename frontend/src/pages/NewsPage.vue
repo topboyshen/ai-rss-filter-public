@@ -20,7 +20,7 @@ import {
   type NewsSort,
 } from "@/lib/newsFilter"
 import { formatEditionStamp } from "@/lib/format"
-import { hasStaleModule, statusLabel } from "@/lib/status"
+import { hasStaleModule, newsRowKeys, statusLabel } from "@/lib/status"
 
 const route = useRoute()
 const router = useRouter()
@@ -48,6 +48,7 @@ const filter = computed<NewsFilter>(() => {
   return normalizeNewsFilter(parsed, items.value)
 })
 const matched = computed(() => filterNews(items.value, filter.value))
+const rowKeys = computed(() => newsRowKeys(matched.value))
 const rangeText = computed(() => describeFilterRange(filter.value))
 const hasFilter = computed(() => Boolean(filter.value.source || filter.value.score || filter.value.sort))
 
@@ -179,7 +180,8 @@ function clearFilters(): void {
         <template v-else>
           <NewsRow
             v-for="(item, index) in matched"
-            :key="item.event_id ?? `news-${index}`"
+            :key="rowKeys[index].story"
+            :row-key="rowKeys[index]"
             :item="item"
             :reference-iso="asOf"
             :index="index"

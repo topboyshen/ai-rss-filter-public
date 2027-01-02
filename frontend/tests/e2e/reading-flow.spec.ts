@@ -54,6 +54,7 @@ test("桌面走查：今日 → 事件详情 → 原文 → 标签 → 返回今
   await page.locator("#event-back").click()
   await expect(page).toHaveURL(/\/$/)
   await expect(lead).toBeFocused()
+  await expect(reason).toHaveJSProperty("open", true)
 })
 
 test("快讯筛选：无结果 → 降到 8 分 → 进入事件 → 切换标签 → 返回保留筛选与焦点", async ({ page }) => {
@@ -76,6 +77,9 @@ test("快讯筛选：无结果 → 降到 8 分 → 进入事件 → 切换标�
 
   const link = page.locator(`#news-link-${U_BEIWANG}`)
   await expect(link).toBeVisible()
+  const reason = page.getByTestId("news-reason-0")
+  await reason.locator("summary").click()
+  await expect(reason).toHaveJSProperty("open", true)
   await link.click()
   await expect(page).toHaveURL(new RegExp(`/events\\?id=${U_BEIWANG}&tab=overview`))
   await expect(page.getByTestId("event-detail")).toContainText(BEIWANG)
@@ -94,6 +98,7 @@ test("快讯筛选：无结果 → 降到 8 分 → 进入事件 → 切换标�
   await expect(page.locator("#filter-score")).toHaveValue("8")
   await expect(page.getByTestId("filter-counts")).toContainText("匹配 1 条")
   await expect(link).toBeFocused()
+  await expect(reason).toHaveJSProperty("open", true)
 })
 
 test("浏览器前进后退保留筛选与事件位置", async ({ page }) => {

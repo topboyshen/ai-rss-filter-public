@@ -13,7 +13,7 @@ import ReasonDetails from "@/components/ReasonDetails.vue"
 import { useHomeFeed } from "@/composables/homeFeed"
 import { formatCollectedTime, formatEditionStamp, formatScore } from "@/lib/format"
 import { rememberFocus } from "@/composables/routeMemory"
-import { groupNewsBySection, hasStaleModule, sectionLabel, statusLabel } from "@/lib/status"
+import { groupNewsBySection, hasStaleModule, newsRowKeys, sectionLabel, statusLabel } from "@/lib/status"
 import { eventDetailRoute } from "@/lib/events"
 
 const feed = useHomeFeed()
@@ -27,6 +27,7 @@ const status = computed(() => (response.value ? statusLabel(response.value, stat
 const newsModule = computed(() => response.value?.modules.news ?? null)
 const newsUsable = computed(() => Boolean(newsModule.value && newsModule.value.data !== null))
 const newsItems = computed(() => (newsModule.value?.data ? newsModule.value.data.items : []))
+const rowKeys = computed(() => newsRowKeys(newsItems.value))
 const lead = computed(() => newsItems.value[0] ?? null)
 const rest = computed(() => newsItems.value.slice(1))
 const restGroups = computed(() => groupNewsBySection(rest.value, 1))
@@ -64,7 +65,7 @@ function jumpTo(id: string): void {
     <FeedNotices class="edition-alerts" />
 
     <div class="home-grid">
-      <article v-if="lead" class="home-lead lead-story">
+      <article v-if="lead" :key="rowKeys[0].story" :data-reading-key="rowKeys[0].story" class="home-lead lead-story">
         <svg class="lead-waves" aria-hidden="true" viewBox="0 0 800 340" preserveAspectRatio="none" fill="none">
           <path
             v-for="i in 38"
@@ -80,12 +81,14 @@ function jumpTo(id: string): void {
           <RouterLink
             v-if="leadEventLink"
             id="lead-link"
+            data-reading-action="title"
             :to="leadEventLink"
             @click="rememberFocus('lead-link')"
           ><LeadText :text="leadText.headline" /></RouterLink>
           <a
             v-else
             id="lead-link"
+            data-reading-action="title"
             :href="lead.url"
             target="_blank"
             rel="noopener noreferrer"
@@ -108,6 +111,7 @@ function jumpTo(id: string): void {
           <RouterLink
             v-if="leadEventLink"
             id="lead-event-link"
+            data-reading-action="event"
             :to="leadEventLink"
             class="link touch-target"
             data-testid="lead-event"
@@ -156,7 +160,8 @@ function jumpTo(id: string): void {
           </div>
           <NewsRow
             v-for="{ item, index } in group.items"
-            :key="item.event_id ?? `rest-${index}`"
+            :key="rowKeys[index].story"
+            :row-key="rowKeys[index]"
             :item="item"
             :reference-iso="asOf"
             :index="index"
