@@ -7,6 +7,7 @@
 | 现象 | 先查什么 | 下一步 |
 |---|---|---|
 | 页面能打开，新闻没有更新 | [刷新结果和当前队列](readiness-rss-overflow.md) | [来源恢复](../ops/SOURCE-RECOVERY.md) · [快照发布](home-api.md) |
+| 深交所公告缺失或时间不符 | [公告对账和阅读时间](disclosure-reconciliation.md) | [事件雷达口径](event-radar-semantics.md) |
 | 文章待评分或队列已满 | [续评生命周期](natural-score-continuations.md) | [暂存、写锁与调用恢复](ingestion-recovery.md) |
 | 原文、标题或评分对不上 | [标题绑定与存量恢复](title-binding-recovery.md) | [逐篇处理日志](news-processing-trace.md) · [数据边界](data-boundaries.md) |
 | 分数、方向或入选结果有疑问 | [入选规则](selection-semantics.md) | [保守处理记录](neutral-records.md) · [模型质量](model-quality.md) |
