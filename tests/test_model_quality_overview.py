@@ -41,7 +41,7 @@ def test_empty_observed_window_is_zero_without_inventing_validation(monkeypatch)
     html = _render(data)
     assert "调用尝试 0 次" in html and "基础评分记录 0 条" in html
     assert "未观测到校验记录；校验结果未知" in html
-    assert "0%" not in html and "人工核对结果" in html
+    assert "0%" not in html and "还没有可展示的复核批次。" in html
 
 
 @pytest.mark.parametrize("snapshot", [

@@ -357,6 +357,7 @@ def build_public_quality_payload(
     processing_overview: Any,
 ) -> dict[str, Any]:
     """Project one validated pre-render quality result into a strict public payload."""
+    from services.quality_review import project
     if not isinstance(result, dict) or not isinstance(mapping, dict):
         raise PublicQualityValidationError("quality source must be objects")
     strategy = str(result.get("strategy_version") or "").strip()
@@ -393,11 +394,7 @@ def build_public_quality_payload(
                 mapping_view[key] = safe
     payload = {
         "overview": _project_overview(processing_overview, strategy),
-        "explanation_quality": {
-            "status": "not_evaluated",
-            "label": "尚未评估",
-            "note": "公开页未接入人工核对结果；不能据此判断新闻解释是否可靠，亦不代表其他地方不存在人工核对。",
-        },
+        "explanation_quality": project(result.get("_review_data"), strategy),
         "score_backtest": score,
         "mapping_validation": mapping_view,
     }
@@ -412,7 +409,8 @@ def _validate_payload(payload: Any) -> None:
         raise PublicQualityValidationError("overview invalid")
     if set(payload["overview"]) != _OVERVIEW_FIELDS:
         raise PublicQualityValidationError("overview fields invalid")
-    if not isinstance(payload["explanation_quality"], dict):
+    from services.quality_review import valid_projection
+    if not valid_projection(payload["explanation_quality"]):
         raise PublicQualityValidationError("explanation quality invalid")
     if not isinstance(payload["score_backtest"], dict) or not isinstance(payload["mapping_validation"], dict):
         raise PublicQualityValidationError("quality sections invalid")

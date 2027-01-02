@@ -878,6 +878,7 @@ def _current_model_quality_contract() -> tuple[str, str]:
 def _render_model_quality_card() -> _RenderedCard:
     from services import model_quality_card
     from services.model_quality_overview import collect_processing_overview
+    from services.quality_review import load_review
 
     try:
         result, mapping = model_quality_card.load_research(90, None, fresh=True)
@@ -898,12 +899,13 @@ def _render_model_quality_card() -> _RenderedCard:
     strategy_version, mapping_version = computed
     view = dict(result)
     view["_processing_overview"] = collect_processing_overview(strategy_version)
+    view["_review_data"] = load_review(_database_path().parent)
     view["_include_full_research"] = True
     html = model_quality_card.render_research(view, mapping, compact=True)
     try:
         from services.public_quality import build_public_quality_payload
         public_payload = build_public_quality_payload(
-            result, mapping, view["_processing_overview"]
+            view, mapping, view["_processing_overview"]
         )
     except Exception as exc:
         raise DashboardSnapshotBuildError("model-quality public projection failed") from exc

@@ -64,6 +64,16 @@ def collect_processing_overview(strategy_version: str) -> dict:
             "validation_attempts": validation, "final_paths": paths}
 
 
+def _review_html(result: dict) -> str:
+    from services.quality_review import project, review_lines
+
+    report = project(result.get("_review_data"), result.get("strategy_version"))
+    if report["status"] in {"not_evaluated", "unavailable"}:
+        return f'<p>解释质量 · {escape(report["label"])}。{escape(report["note"])}</p>'
+    text = "".join(f"<p>{escape(line)}</p>" for line in review_lines(report))
+    return f'<h4>解释质量 · {escape(report["label"])}</h4>{text}'
+
+
 def render_quality_overview(result: dict) -> str:
     """Render a frozen allowlisted summary without queries or input mutations."""
     overview = result.get("_processing_overview")
@@ -131,8 +141,7 @@ def render_quality_overview(result: dict) -> str:
         '<p class="mq-note">调用次数、校验尝试、基础评分记录是三种计量单位，不能组成逐条对应的通过率漏斗。'
         '基础评分记录按评分时间统计，排除相似副本。保守中性不是模型错误率，也不证明拒收正确。</p></div>'
         '<div class="mq-assessment">'
-        '<p>解释质量：尚未评估（本页未接入人工核对结果）。无法据此评定新闻解释是否可靠；'
-        '这不表示其他地方不存在人工核对。</p>'
+        f'{_review_html(result)}'
         f'{render_neutral_records_entry()}'
         '<p class="mq-note">上方入口按缓存条目时间查看当前契约近24小时的现存记录，最多50条；'
         '账本按评分时间统计。两处查询的时间口径不同。</p></div>'

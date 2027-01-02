@@ -404,7 +404,7 @@ def test_testonly_states_survive_real_snapshot_publication_and_read(
         dashboard_routes._without_quality_card_entry(html)
     )
     assert expected in first_screen
-    assert "尚未评估（本页未接入人工核对结果）" in first_screen
+    assert "待核对。还没有可展示的复核批次。" in first_screen
     assert "模型准确率" not in first_screen
     assert "保守中性不是模型错误率" in first_screen
     if state in {"unassessed", "failed"}:
