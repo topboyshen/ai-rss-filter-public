@@ -3088,6 +3088,15 @@ def _resolve_feed_overflow(tail, prompt, cfg, source, capture, *, reason_details
     strategy = str(cfg.get("scoring_strategy_version") or "")
     for item in tail:
         result, reason = outcomes[item["link"]]
+        if capture and reason == "blacklist":
+            # Resolve pending jobs and concurrent verdicts first. A tail hit must
+            # leave the same durable observation as a hit in the head batch.
+            try:
+                _record_terminal_decision(item, cfg, source, reason, plain_text_from_markup(item.title))
+            except Exception:
+                logger.exception("Could not persist overflow blacklist decision")
+                outcomes[item["link"]] = (None, "overflow_error")
+                continue
         if reason == "unadmitted":
             detail = details.get(item["link"]) or admission_details.get(item["link"]) or "unknown"
             code = overflow_reconciliation.reason_code("overflow", detail)
