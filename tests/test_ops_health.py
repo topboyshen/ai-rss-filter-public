@@ -261,7 +261,7 @@ def test_status_and_health_feeds_match_enabled_sources(tmp_path, monkeypatch):
         "generate_summary": True,
         "feeds": [
             {"name": "财联社深度", "url": disabled_url, "enabled": False},
-            {"name": "财联社电报", "url": enabled_url, "enabled": True},
+            {"name": "财联社电报", "url": enabled_url},
         ],
         "refresh": {},
     }
@@ -291,6 +291,9 @@ def test_status_and_health_feeds_match_enabled_sources(tmp_path, monkeypatch):
     health_body = json.loads(health_response.get_data(as_text=True))
 
     assert status_body["config"]["sources_count"] == 2
+    assert status_body["config"]["sources_total"] == 2
+    assert status_body["config"]["sources_enabled"] == 1
+    assert status_body["config"]["sources_disabled"] == 1
     assert len(status_body["feeds"]) == 1
     assert len(health_body) == 0  # DB.get_feed_health mocked to empty
     assert status_body["feeds"][0]["name"] == "财联社电报"

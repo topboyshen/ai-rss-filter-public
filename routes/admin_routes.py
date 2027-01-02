@@ -451,17 +451,24 @@ def status():
             mimetype="application/json",
         )
     stats_row = DB.get_stats()
+    c = _cfg()
+    feeds = c.get("feeds", [])
+    enabled = sum(1 for feed in feeds if feed.get("enabled", True))
+    thresholds = DB.get_feed_thresholds(c, "")
     result = {
         "service": "AI-Filter",
         "version": release_version(),
         "timestamp": beijing_now().isoformat(),
         "config": {
-            "thresholds": DB.get_feed_thresholds(_cfg(), ""),
-            "pass_threshold": DB.get_feed_thresholds(_cfg(), "")["pass"],
-            "notify_threshold": DB.get_feed_thresholds(_cfg(), "")["notify"],
-            "similarity_threshold": _cfg()["threshold"]["similarity"],
-            "sources_count": len(_cfg().get("feeds", [])),
-            "generate_summary": _cfg().get("generate_summary", False)
+            "thresholds": thresholds,
+            "pass_threshold": thresholds["pass"],
+            "notify_threshold": thresholds["notify"],
+            "similarity_threshold": c["threshold"]["similarity"],
+            "sources_count": len(feeds),  # Preserve the configured count for existing clients.
+            "sources_total": len(feeds),
+            "sources_enabled": enabled,
+            "sources_disabled": len(feeds) - enabled,
+            "generate_summary": c.get("generate_summary", False)
         },
         "stats": {},
         "feeds": []
@@ -484,7 +491,6 @@ def status():
             "last_updated": beijing_fromtimestamp(updated_at).isoformat() if updated_at else None
         }
 
-    c = _cfg()
     si = _staleness_info(c)
     result["refresh"] = {
         "in_progress": is_refresh_job_running(),
