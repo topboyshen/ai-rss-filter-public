@@ -675,20 +675,21 @@ def _get_health_from_news_cache():
 @dash_bp.route("/")
 def index():
     cfg = _cfg()
-    html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>AI-Filter</title>'
+    html = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI-Filter</title>'
     html += '<style>body{font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;background:#0f0f1a;color:#e0e0e0}'
     html += 'h1{color:#f0c040}a{color:#4dabf7;text-decoration:none}a:hover{text-decoration:underline}'
     html += 'ul{line-height:2}</style></head><body>'
     html += '<h1>AI-Filter ' + html_escape(release_version()) + '</h1>'
-    html += '<p>A-Share Macro Intelligence Filter | Local/Qwen first · Kimi deep review · configured fallback</p><ul>'
-    html += '<li><a href="/health">/health</a> - Health Check</li>'
-    html += '<li><a href="/dashboard">/dashboard</a> - Dashboard（含今日情报 Briefing）</li>'
-    html += '<li><a href="/dashboard/events">/dashboard/events</a> - 统一事件雷达</li>'
-    html += '<li><a href="/briefing?format=html">/briefing</a> - 今日情报 Briefing</li>'
-    html += '<li><a href="/quotes">/quotes</a> - Market Data</li>'
-    sample = (cfg.get("feeds") or [{}])[0].get("url", "http://127.0.0.1:1200/cls/depth")
-    html += '<li><code>/filter?url=...</code> — 单源过滤（需 <code>X-API-Key</code> 或 <code>key=</code>，示例源：' + escape_xml(sample) + '）</li>'
-    html += '<li><code>/filter/multi?urls=url1,url2</code> — 多源合并</li>'
+    html += '<p>新闻采集、AI 评分与 A 股事件研究。评分和复核按当前配置执行，实际调用见控制台。</p><ul>'
+    html += '<li><a href="/briefing?format=html">今日简报</a></li>'
+    html += '<li><a href="/dashboard/events">事件雷达</a></li>'
+    html += '<li><a href="/quotes">市场行情</a></li>'
+    html += '<li><a href="/score-backtest">模型质量与历史研究</a></li>'
+    html += '<li><a href="/health">服务健康状态</a></li>'
+    html += '<li><a href="/dashboard">管理控制台</a>（需要认证）</li>'
+    html += '</ul><h2>RSS 接口</h2><p>请用 <code>X-API-Key</code> 请求头认证。</p><ul>'
+    html += '<li><code>/filter?url=...</code> 单源过滤</li>'
+    html += '<li><code>/filter/multi?urls=url1,url2</code> 多源合并</li>'
     html += '</ul><p style="color:#888;font-size:12px;margin-top:40px">'
     thresholds = DB.get_feed_thresholds(cfg, "")
     similarity = (cfg.get("threshold") or {}).get("similarity", "N/A")
