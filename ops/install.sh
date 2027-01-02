@@ -231,7 +231,17 @@ if inside:
     raise SystemExit("AI-Filter cron begin marker has no matching end")
 # Do not re-enable locally disabled jobs or silently reset a custom schedule.
 expected_jobs = [line for line in template.read_text(encoding="utf-8").splitlines() if is_job(line)]
-if blocks and current_jobs != expected_jobs:
+# Recognize only the complete previous schedule, in its original order.
+refresh = " umask 077; /root/ai-rss-filter/scripts/cron_refresh.sh >> /var/log/ai-filter-refresh.log 2>&1"
+previous_jobs = []
+for job in expected_jobs:
+    if job == "*/30 * * * *" + refresh:
+        previous_jobs.extend(schedule + refresh for schedule in (
+            "*/30 8-16 * * 1-5", "5 0,2,4,6,18,20,22 * * 1-5", "5 */2 * * 0,6"
+        ))
+    else:
+        previous_jobs.append(job)
+if blocks and current_jobs not in (expected_jobs, previous_jobs):
     raise SystemExit("custom AI-Filter managed block requires manual migration")
 while output and not output[-1]:
     output.pop()

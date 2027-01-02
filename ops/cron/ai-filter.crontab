@@ -3,11 +3,8 @@
 # Run after the :00 refresh has had time to finish, so a stale partial state
 # cannot race the refresh that is about to replace it.
 7 * * * * umask 077; timeout --signal=TERM --kill-after=5s 90s /usr/local/sbin/ai-filter-ops-check --quiet >> /var/log/ai-filter-ops-check.log 2>&1
-# Trading session: fresh intelligence every 30 minutes on weekdays.
-*/30 8-16 * * 1-5 umask 077; /root/ai-rss-filter/scripts/cron_refresh.sh >> /var/log/ai-filter-refresh.log 2>&1
-# Weekday off-hours and weekends: retain coverage without 48 full sweeps/day.
-5 0,2,4,6,18,20,22 * * 1-5 umask 077; /root/ai-rss-filter/scripts/cron_refresh.sh >> /var/log/ai-filter-refresh.log 2>&1
-5 */2 * * 0,6 umask 077; /root/ai-rss-filter/scripts/cron_refresh.sh >> /var/log/ai-filter-refresh.log 2>&1
+# Poll at :00 and :30 every day, between the two event enrichment runs.
+*/30 * * * * umask 077; /root/ai-rss-filter/scripts/cron_refresh.sh >> /var/log/ai-filter-refresh.log 2>&1
 # Event enrichment: replay real-equity mappings and merge cross-source wire duplicates.
 15,45 * * * * umask 077; timeout --signal=TERM --kill-after=60s 18m /root/ai-rss-filter/scripts/cron_event_enrichment.sh >> /var/log/ai-filter-event-enrichment.log 2>&1
 # END AI_FILTER_MANAGED

@@ -344,3 +344,21 @@ def test_market_backfill_universe_uses_event_availability_not_replay_time(databa
 
     universe = database.get_event_quote_universe(since=5_000, limit=1)
     assert [item["symbol"] for item in universe] == ["sh600002"]
+
+
+def test_missing_open_does_not_create_a_tradable_chart_marker(database):
+    from services.security_history_query import load_security_history
+
+    _event(
+        database, _security(database), "missing-open", title="海上风电新增开工",
+        available_at="2026-07-09 16:00",
+    )
+    database.store_future_prices([{
+        "symbol": "sz002202", "trade_date": "2026-07-10", "ts": _ts("2026-07-10 15:00"),
+        "open_price": 0, "high_price": 0, "low_price": 0, "close_price": 10,
+        "prev_close": 10, "volume": 0, "amount": 0, "tradability_state": "trading_ohlc",
+        "suspension_state": "trading", "limit_state": "not_at_limit",
+    }])
+    view = load_security_history("szse", "002202", window=60)
+    assert view["events"][0]["marker_state"] == "missing_price"
+    assert view["prices"][0]["tradability_state"] == "missing_open"

@@ -596,3 +596,27 @@ def test_collector_keeps_latest_valid_sample_across_retries(monkeypatch):
     assert collector.run(target) == 4
     assert captured[0][0]["ts"] == latest_ts
     assert captured[0][0]["close_price"] == 3001.0
+
+
+@pytest.mark.parametrize(
+    ("last", "opening", "volume", "status", "suspension"),
+    [
+        ("10", "0", "0", "missing_open", "unknown"),
+        ("10", "10", "1", "trading_ohlc", "trading"),
+        ("0", "0", "0", "suspended", "suspended"),
+    ],
+)
+def test_quote_distinguishes_carry_forward_from_trades_and_suspension(
+    last, opening, volume, status, suspension,
+):
+    fields = _quote_payload().split("~")
+    fields[3:7] = [last, "10", opening, volume]
+    fields[31:35] = ["0", "0", opening, opening]
+    fields[37] = volume
+    body = f'v_sz002202="{"~".join(fields)}";'.encode("gbk")
+    quote = a_stock_data.tencent_quote(
+        ["sz002202"], opener=lambda request, **kwargs: _Response(request.full_url, body),
+    )["002202"]
+    assert quote["price"] == quote["last_close"] == 10
+    assert quote["tradability_state"] == status
+    assert quote["suspension_state"] == suspension

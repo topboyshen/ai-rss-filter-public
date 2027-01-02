@@ -250,6 +250,26 @@ def test_install_refuses_unbalanced_marker_without_touching_crontab_or_assets(tm
     assert "refusing to modify" in result.stderr
 
 
+def test_install_upgrades_only_complete_original_refresh_schedule(tmp_path):
+    env, cron = _install_env(tmp_path)
+    template = CRON.read_text(encoding="utf-8")
+    run, = [line for line in template.splitlines() if "/scripts/cron_refresh.sh" in line]
+    assert run.startswith("*/30 * * * * umask 077; ")
+    previous = template.replace(run, "\n".join(
+        run.replace("*/30 * * * *", schedule)
+        for schedule in ("*/30 8-16 * * 1-5", "5 0,2,4,6,18,20,22 * * 1-5", "5 */2 * * 0,6")
+    ))
+    other = "1 2 * * * /usr/bin/true\n"
+    for custom in (previous.replace("5 */2", "7 */2"), previous.replace("5 */2", "# 5 */2")):
+        cron.write_text(other + custom, encoding="utf-8")
+        assert _run(INSTALL, "--apply", env=env).returncode == 78
+        assert cron.read_text(encoding="utf-8") == other + custom
+    cron.write_text(other + previous, encoding="utf-8")
+    assert _run(INSTALL, "--apply", env=env).returncode == 0
+    assert cron.read_text(encoding="utf-8") == other + "\n" + template
+    assert _run(VERIFY, env=env).returncode == 0
+
+
 def test_install_retires_only_the_standard_managed_weekly_job(tmp_path):
     env, cron = _install_env(tmp_path)
     template = CRON.read_text(encoding="utf-8")

@@ -1435,6 +1435,11 @@ def _llm_call_scope(**metadata):
         _active_llm_call_metadata.reset(token)
 
 
+def review_budget_scope(has_verdict):
+    """Only a review with a usable first verdict may yield its budget."""
+    return _llm_call_scope(optional_review=has_verdict)
+
+
 def _reported_total_tokens(response) -> Optional[int]:
     """Raw provider total as evidence; None means missing, 0 is a real zero."""
     source = getattr(response, "usage", None)
@@ -1930,7 +1935,7 @@ class Scorer:
         # never hold these locks. A generation isolates overlapping hot reloads.
         self._runtime_guard = threading.RLock()
         self._runtime_generation = 0
-        self._score_flights: Dict[Tuple[int, str], _ScoreFlight] = {}
+        self._score_flights: Dict[Tuple[int, str, bool], _ScoreFlight] = {}
         self._structured_output_modes: Dict[Tuple[str, str, str, str], str] = {}
         self._init_backends()
 
@@ -2398,7 +2403,7 @@ class Scorer:
             )
             return None
 
-    def _reserve_budget(self, cfg, request):
+    def _reserve_budget(self, cfg, request, optional=None):
         """Reserve the daily budget; a local busy waits a bounded total time."""
         import sqlite3
 
@@ -2411,8 +2416,11 @@ class Scorer:
                 _, _, cost_limit = llm_budget.limits(cfg)
                 if cost_limit and not self._model_rates(request["model"], cfg)[2]:
                     raise llm_budget.BudgetUnavailable("incomplete model price")
-                reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost)
+                reservation = llm_budget.reserve(cfg, request, cap, self._estimate_cost, optional=optional)
                 return reservation
+            except llm_budget.OptionalBudgetHeld:
+                logger.info("[LLM] reserved capacity for primary scoring, skipped=%s", optional)
+                raise
             except llm_budget.BudgetUnavailable as exc:
                 if reservation is not None:
                     try:
@@ -2482,7 +2490,10 @@ class Scorer:
             llm_call_accounting.recover_with_database()
         except Exception:
             logger.warning("[LLM] pending call accounting recovery unavailable")
-        reservation = self._reserve_budget(cfg, request_kwargs)
+        optional = "summary" if purpose == "summary" else None
+        if purpose == "stage2" and metadata.get("optional_review"):
+            optional = "review"
+        reservation = self._reserve_budget(cfg, request_kwargs, optional)
         metadata["budget_reservation"] = reservation
         try:
             call_meta = dict(metadata)
@@ -2898,7 +2909,9 @@ class Scorer:
                 logger.warning("[NewsProcessing] score cache accounting unavailable")
             return cached
 
-        flight_key = (generation, key)
+        # A skipped review must never be shared with a caller still awaiting a verdict.
+        optional = stage == "stage2" and _active_llm_call_metadata.get().get("optional_review", False)
+        flight_key = (generation, key, optional)
         with self._runtime_lock():
             # Close the miss/register race: an earlier owner may have completed
             # between the first lookup and this registration.
@@ -2986,9 +2999,7 @@ class Scorer:
             score_attempt = {"format_retry": False}
             try:
                 requested_tokens = 128 if stage == "stage2" else 100
-                messages = _score_request_messages(
-                    title, summary, prompt_text, few_shot_context, backend,
-                )
+                messages = _score_request_messages(title, summary, prompt_text, few_shot_context, backend)
                 attempt_kind = "initial" if attempted_backends == 0 else "fallback"
                 attempted_backends += 1
                 with _llm_call_scope(
@@ -3023,6 +3034,8 @@ class Scorer:
                     exhausted_original = _rejected_model_score(failure_reason, parsed)
             except IncompleteCompletion:
                 unverdicted += 1
+            except llm_budget.OptionalBudgetHeld:
+                raise
             except DailyBudgetBlocked as exc:
                 unverdicted += 1
                 budget_retry_at = min(budget_retry_at or exc.retry_at, exc.retry_at)
@@ -3239,6 +3252,8 @@ class Scorer:
                     )
             except IncompleteCompletion:
                 continue
+            except (llm_budget.OptionalBudgetHeld, DailyBudgetBlocked):
+                return ""
             except RateLimitTimeoutException as e:
                 logger.warning(
                     "[Summarize] %s local rate-limit timeout: %s",

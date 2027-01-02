@@ -386,3 +386,13 @@ def test_similar_conflict_does_not_write_or_notify_old_score(
     assert args[3] != 9.0
     assert old_logic not in str(args[5])
     assert "similarity" not in phases.calls[phases.calls.index("write"):]
+
+
+def test_reserved_review_keeps_only_completed_stage1(phases):
+    phases.cfg["two_stage_scoring"] = {"enabled": True}
+    phases.failures["stage2"] = processor.OptionalBudgetHeld("reserved")
+    assert run(phases) == (phases.entry, "scored")
+    meta = phases.entry.scoring_meta
+    assert meta["stage1_score"] == 8 and meta["stage2_score"] is None
+    assert (meta["score_path"], meta["model_name"]) == ("llm", "model-one")
+    assert meta["review_reason"] == "boundary_score,stage2_budget_reserved"

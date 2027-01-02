@@ -401,3 +401,84 @@ def test_current_partial_usage_with_covered_components_allows_funded_call(dispat
     call(cfg)
     call(cfg)
     assert len(hits) == 2
+
+
+@pytest.mark.parametrize("summary,review", [
+    (True, 1), (0, .8), (.7, .6), (.5, 1.1), ("0.4", 1), (.4, float("nan")),
+])
+def test_invalid_reserves_fail_closed(summary, review):
+    cfg = {"cost_control": {"daily_call_limit": 10, "summary_until_ratio": summary,
+                            "review_until_ratio": review}}
+    assert llm_budget.status(cfg) == "invalid"
+
+
+def test_primary_capacity_released_over_last_eight_hours(dispatch, monkeypatch):
+    call, hits, backend, _ = dispatch
+    start = int(llm_budget.time.time()) // 86400 * 86400
+    monkeypatch.setattr(llm_budget.time, "time", lambda: start + 15 * 3600)
+    cfg = {"cost_control": {"daily_call_limit": 10, "summary_until_ratio": .6,
+                            "review_until_ratio": .8}, "generate_summary": True}
+    scorer = _quality_circuit_scorer([backend])
+    for _ in range(6):
+        call(cfg)
+    assert scorer.summarize("Title", "content " * 32, cfg) == ""
+    assert len(hits) == 6 and backend.fail_count == 0
+    # Optional review still has two calls. A second stage without a
+    # usable first decision must be treated as primary.
+    from core.scorer import review_budget_scope
+
+    def review():
+        scorer._call_llm_result(backend, [], 20, cfg=cfg, purpose="stage2")
+
+    with review_budget_scope(True):
+        review()
+        review()
+        with pytest.raises(llm_budget.OptionalBudgetHeld):
+            review()
+    assert len(hits) == 8
+    monkeypatch.setattr(llm_budget.time, "time", lambda: start + 20 * 3600)
+    with review_budget_scope(True):
+        review()
+        with pytest.raises(llm_budget.OptionalBudgetHeld):
+            review()
+    review()
+    assert len(hits) == 10
+    with pytest.raises(RateLimitTimeoutException):
+        call(cfg)
+    monkeypatch.setattr(llm_budget.time, "time", lambda: start + 86400)
+    with review_budget_scope(True):
+        review()
+    assert len(hits) == 11
+
+
+def test_review_reserve_is_atomic_and_does_not_charge_skipped_calls(dispatch, monkeypatch):
+    start = int(llm_budget.time.time()) // 86400 * 86400
+    monkeypatch.setattr(llm_budget.time, "time", lambda: start + 60)
+    cfg = {"cost_control": {"daily_token_limit": 1000, "summary_until_ratio": .5,
+                            "review_until_ratio": .8}}
+    request = {"model": "a"}
+
+    def reserve(_):
+        try:
+            return llm_budget.reserve(cfg, request, 200, lambda *_: 1, optional="review")
+        except llm_budget.OptionalBudgetHeld:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        allowed = [hold for hold in pool.map(reserve, range(7)) if hold]
+    assert len(allowed) == 3
+    with database.get_connection() as conn:
+        assert tuple(conn.execute("SELECT calls,tokens FROM llm_daily_budget").fetchone()) == (
+            3, sum(r.tokens for r in allowed),
+        )
+    assert llm_budget.reserve(cfg, request, 200, lambda *_: 1)
+    with pytest.raises(llm_budget.BudgetUnavailable, match="exhausted"):
+        llm_budget.reserve(cfg, request, 200, lambda *_: 1)
+
+
+def test_review_policy_changes_strategy_identity():
+    from core.config import _strategy_fingerprint
+
+    base = _strategy_fingerprint({})
+    assert _strategy_fingerprint({"cost_control": {"review_until_ratio": 1}}) == base
+    assert _strategy_fingerprint({"cost_control": {"review_until_ratio": .8}}) != base
