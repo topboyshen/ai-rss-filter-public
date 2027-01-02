@@ -88,7 +88,8 @@ def inspect_journal(directory: Path, target_limit: int) -> dict:
     # Lower bound only. Count discovery + recheck for each lock and a directory
     # entry, open and at least one chunk per record. Spool and larger files add work.
     minimum = 2 * locks + 3 * sum(states.values())
-    if minimum >= inventory.MAX_FILES:
+    limit = inventory.journal_file_limit(records=sum(states.values()), locks=locks)
+    if minimum >= limit:
         blockers.append("inventory_file_budget")
     staging_directory = directory.parent / "overflow_staging"
     try:
@@ -113,7 +114,7 @@ def inspect_journal(directory: Path, target_limit: int) -> dict:
     return {
         "ok": not blockers, "target_limit": target_limit, "active": active, "total": total,
         "lock_descriptors": descriptors,
-        "journal_scan": {"minimum_units": minimum, "shared_limit": inventory.MAX_FILES},
+        "journal_scan": {"minimum_units": minimum, "shared_limit": limit},
         "quarantined": quarantined, "manual_review": manual_review, "locks": locks, "states": states,
         "staging": staging_view, "blockers": blockers,
     }

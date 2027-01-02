@@ -159,7 +159,7 @@ class IndependentInventoryTests(unittest.TestCase):
             return original(reader, path, *args)
 
         # A smaller work budget makes the large-directory regression reproducible
-        # on hosts with low fd limits. The real 24,000-unit cap remains unchanged.
+        # on hosts with low fd limits. These records only use the base allowance.
         with mock.patch.object(drain, "MAX_FILES", 100), mock.patch.object(drain.Reader, "json", checked):
             with self.sample() as result:
                 self.assertEqual(len(result["lock_identities"]), count + 2)
@@ -170,6 +170,46 @@ class IndependentInventoryTests(unittest.TestCase):
         with mock.patch.object(drain, "MAX_FILES", 60), self.assertRaisesRegex(drain.InventoryError, "file budget"):
             with self.sample():
                 self.fail("a partial inventory cannot be returned")
+
+    def test_only_additional_journal_identities_earn_fixed_work(self):
+        self.assertEqual(drain.continuations.MAX_RECORDS, 8192)
+        for records, locks, limit in (
+            (0, 0, 24000), (4096, 4096, 24000), (4097, 4096, 24003),
+            (4096, 4097, 24002), (5000, 5000, 28520),
+            (8192, 8192, 44480), (9000, 9000, 44480),
+        ):
+            with self.subTest(records=records, locks=locks):
+                self.assertEqual(drain.journal_file_limit(records=records, locks=locks), limit)
+
+    def test_larger_journal_keeps_a_single_budget_including_spool_and_extra_chunks(self):
+        self._terminal_with_locks(8)
+        with self.sample() as baseline:
+            total = baseline["files_inspected"]
+            evidence = baseline["evidence_sha256"]
+
+        # Scale the base down to exercise an exact fit with four additional
+        # identities. The second lock enumeration crosses the base at scale.
+        base = total - 4 * 5
+        with mock.patch.object(drain, "BASE_JOURNAL_CAPACITY", 4):
+            with mock.patch.object(drain, "MAX_FILES", base):
+                with self.sample() as result:
+                    self.assertEqual(result["files_inspected"], total)
+                    self.assertEqual(result["evidence_sha256"], evidence)
+                    self.assertEqual(result["journal"]["completed"], 8)
+                    self.assertEqual(len(result["lock_identities"]), 10)
+                    self.assertFalse(result["switch_authorized"])
+            with mock.patch.object(drain, "MAX_FILES", base - 1), self.assertRaisesRegex(
+                    drain.InventoryError, "file budget"), self.sample():
+                self.fail("discovery or final read escaped the budget")
+
+            payload = next(self.journal.glob("*.json"))
+            payload.write_bytes(payload.read_bytes().ljust(65537, b" "))
+            with mock.patch.object(drain, "MAX_FILES", base), self.assertRaisesRegex(
+                    drain.InventoryError, "file budget"), self.sample():
+                self.fail("a second block consumed an extra allowance")
+            with mock.patch.object(drain, "MAX_BYTES", 100), self.assertRaisesRegex(
+                    drain.InventoryError, "byte budget"), self.sample():
+                self.fail("a journal credit cannot buy bytes")
 
     def test_low_descriptor_limit_refuses_before_holding_identity_locks(self):
         paths = self._terminal_with_locks(3)

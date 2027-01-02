@@ -88,8 +88,13 @@ before provisioning, after provisioning and on the migrated restore.
 Run the quiescent precheck in the intended job environment. Its
 `lock_descriptors` report accounts for the two root locks, per-record locks,
 open descriptors and SQLite headroom. `journal_scan.minimum_units` excludes
-the spool, additional chunks and other work. Keep the shared 24,000-unit
-limit. The receipt scan has separate file and byte limits. No precheck raises
+the spool, additional chunks and other work. The base allowance is 24,000
+units. Each journal record beyond 4,096 adds three units for its entry, open
+and first block. Each identity lock beyond 4,096 adds two for discovery and
+recheck. Both counts stop earning units at 8,192. The combined ceiling is
+44,480, reached only with all records and locks present. Extra blocks and
+other directories earn no units. The same reader retains all work, byte and
+time counters. The receipt scan has separate file and byte limits. No precheck raises
 the host limit, reserves descriptors, or authorizes a switch.
 
 Retain the root, identity and sender locks. Check the contents of receipts,
