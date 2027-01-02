@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 from core.config import config as runtime_config
 from core.article_identity import MAX_ARTICLE_LINK_CHARS, MAX_READER_URL_CHARS, bound_identity_url
 from core.asset_mapping import get_mapping_version
+from core.quote_quality import checked_tradability, tradable_open
 from core.source_contract import (
     ARTICLE_CLAIM_PREFIX,
     MAPPING_CLAIM_PREFIX,
@@ -1825,9 +1826,9 @@ def _tradability_for_symbol(
     tradable = conn.execute(
         "SELECT open_price, suspension_state, limit_state, tradability_state "
         "FROM future_price_revisions WHERE lower(symbol) = ? AND trade_date = ? "
-        "AND recorded_at <= ? "
-        "ORDER BY recorded_at DESC, revision_id DESC LIMIT 1",
-        (symbol.casefold(), trade_date, read_at),
+        "AND recorded_at > 0 AND recorded_at <= ? AND source_ts BETWEEN ? AND ? "
+        "ORDER BY source_ts DESC, recorded_at DESC, revision_id DESC LIMIT 1",
+        (symbol.casefold(), trade_date, read_at, open_at, read_at),
     ).fetchone()
     if tradable is None:
         return {
@@ -1837,15 +1838,11 @@ def _tradability_for_symbol(
             "suspension_status": "unknown",
             "limit_status": "unknown",
         }
-    try:
-        open_price = float(tradable["open_price"])
-        if not math.isfinite(open_price) or open_price <= 0:
-            open_price = None
-    except (TypeError, ValueError):
-        open_price = None
+    # A historical read may still resolve to a pre-correction revision.
+    tradable = checked_tradability(dict(tradable))
     return {
         "tradable_baseline_at": open_at,
-        "tradable_baseline_price": open_price,
+        "tradable_baseline_price": tradable_open(tradable),
         "tradability_status": _bounded_text(tradable["tradability_state"], 32),
         "suspension_status": _bounded_text(tradable["suspension_state"], 32),
         "limit_status": _bounded_text(tradable["limit_state"], 32),

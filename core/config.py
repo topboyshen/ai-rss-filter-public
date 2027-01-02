@@ -441,6 +441,13 @@ def _strategy_fingerprint(cfg: dict) -> str:
         "feeds",
     ]
     payload = {key: cfg.get(key) for key in keys if key in cfg}
+    # Skipping optional reviews can select the first verdict. Keep those
+    # caches and historical evaluations separate from unconditional review.
+    control = cfg.get("cost_control")
+    if isinstance(control, dict):
+        for name in ("summary_until_ratio", "review_until_ratio"):
+            if name in control and control[name] != 1:
+                payload[name] = control[name]
     feeds = payload.get("feeds")
     if isinstance(feeds, list):
         # Fixed Scrapling sources are additive feed registrations. They do not

@@ -41,7 +41,9 @@ from core.scorer import (
     capture_llm_calls,
     coordination_deadline_scope,
     is_usable_score_result,
+    review_budget_scope,
 )
+from db.llm_budget import OptionalBudgetHeld
 from services.score_evidence_capture import (
     capture_article_score,
     persist_scoring_evidence,
@@ -1916,15 +1918,16 @@ def _review_entry_score(
         result.score, result.tag, result.logic
     )
     try:
-        stage2_outcome = _score_stage_with_identity(
-            scorer,
-            "stage2",
-            ctx.raw_title,
-            raw_summary,
-            prompt_text,
-            ctx.cfg,
-            few_shot_context=few_shot_context,
-        )
+        with review_budget_scope(keep_stage1):
+            stage2_outcome = _score_stage_with_identity(
+                scorer,
+                "stage2",
+                ctx.raw_title,
+                raw_summary,
+                prompt_text,
+                ctx.cfg,
+                few_shot_context=few_shot_context,
+            )
         values, result.stage2_model, result.stage2_resolution, stage2_reason = stage2_outcome
         review_budget = getattr(stage2_outcome, "budget_retry_at", None)
         if result.retryable_no_verdict and review_budget:
@@ -1936,6 +1939,11 @@ def _review_entry_score(
         ):
             result.review_reason += ",stage2_no_verdict"
             return
+    except OptionalBudgetHeld:
+        if not keep_stage1:
+            raise
+        result.review_reason += ",stage2_budget_reserved"
+        return
     except Exception:
         if not (keep_stage1 or result.retryable_no_verdict):
             raise
@@ -2470,6 +2478,7 @@ def _defer_unverdicted_safe_neutral(ctx, result) -> None:
             previous = _transport_retry_counts.get(key, _TransportRetry()).attempts
             if not previous:
                 _transport_retry_counts.pop(key, None)
+        logger.info("[Score] deferred before dispatch budget_retry_at=%s", result.budget_retry_at)
         natural_scoring.defer_for_budget(result.budget_retry_at, previous)
     if unverdicted:
         # Circuit-open calls and shared no-verdict results keep the normal round bound.

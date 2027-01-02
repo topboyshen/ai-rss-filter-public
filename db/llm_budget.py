@@ -16,6 +16,32 @@ class BudgetUnavailable(Exception):
         self.retry_at = retry_at
 
 
+class OptionalBudgetHeld(BudgetUnavailable):
+    """Leave space for first verdicts without treating a provider as unavailable."""
+
+
+def optional_thresholds(control):
+    summary = control.get("summary_until_ratio", 1)
+    review = control.get("review_until_ratio", 1)
+    if (any(type(v) not in (int, float) for v in (summary, review))
+            or not 0 < summary <= review <= 1):
+        raise BudgetUnavailable("invalid optional model budget thresholds")
+    return summary, review
+
+
+def _protect_first_verdicts(control, optional, now, day, totals, caps):
+    if optional not in ("summary", "review"):
+        return
+    summary, review = optional_thresholds(control)
+    threshold = summary if optional == "summary" else review
+    # UTC budget day starts at 08:00 in Shanghai. Return unused headroom
+    # gradually from local midnight until rollover, never above a hard cap.
+    released = max(0, now - day - 16 * 3600) / (8 * 3600)
+    share = threshold + (1 - threshold) * released
+    if any(limit and total > limit * share for limit, total in zip(caps, totals, strict=True)):
+        raise OptionalBudgetHeld("holding capacity for first verdicts", day + 86400)
+
+
 def warning_threshold(cfg):
     control = (cfg or {}).get("cost_control", {})
     if not isinstance(control, dict):
@@ -40,6 +66,7 @@ def limits(cfg):
             or (type(cost) is float and not math.isfinite(cost))):
         raise BudgetUnavailable("invalid daily model budget")
     warning_threshold(cfg)
+    optional_thresholds(control)
     return values
 
 
@@ -124,7 +151,7 @@ def _check_dimensions(day, previous, limits):
     return current
 
 
-def reserve(cfg, request, output_cap, estimate_cost):
+def reserve(cfg, request, output_cap, estimate_cost, *, optional=None):
     """Reserve before dispatch. Partial usage or a crash keeps the reservation."""
     call_limit, token_limit, cost_limit = limits(cfg)
     if not any((call_limit, token_limit, cost_limit)):
@@ -147,7 +174,8 @@ def reserve(cfg, request, output_cap, estimate_cost):
     from db.database import get_connection
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        day = int(time.time()) // 86400 * 86400
+        now = int(time.time())
+        day = now // 86400 * 86400
         # Bootstrap a limit enabled mid-day from all previously recorded calls.
         previous = conn.execute(
             "SELECT calls, tokens, cost, limit_dimensions FROM llm_daily_budget WHERE day=?", (day,)
@@ -162,6 +190,9 @@ def reserve(cfg, request, output_cap, estimate_cost):
         totals = (row[0] + 1, row[1] + tokens, row[2] + cost)
         if any(limit and total > limit for limit, total in zip((call_limit, token_limit, cost_limit), totals)):
             raise BudgetUnavailable("daily model budget exhausted", day + 86400)
+        _protect_first_verdicts(
+            cfg["cost_control"], optional, now, day, totals, (call_limit, token_limit, cost_limit),
+        )
         threshold = warning_threshold(cfg)
         if threshold is not None:
             _warn_threshold(

@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from core.quote_quality import checked_tradability, tradable_open
 from db.database import db_lock, get_connection
 from services.event_outcomes import (
     OUTCOME_METHOD_VERSION,
@@ -398,9 +399,9 @@ def load_security_history(
             "amount",
         ):
             row[key] = _finite(row.get(key))
-        prices.append(row)
+        prices.append(checked_tradability(row))
 
-    dates = {str(row["trade_date"]) for row in prices}
+    dates = {str(row["trade_date"]) for row in prices if tradable_open(row) is not None}
     first_date = str(prices[0]["trade_date"]) if prices else ""
     last_date = str(prices[-1]["trade_date"]) if prices else ""
     for event in events:

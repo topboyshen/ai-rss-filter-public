@@ -12,6 +12,8 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List
 from zoneinfo import ZoneInfo
 
+from core.quote_quality import checked_tradability
+
 logger = logging.getLogger(__name__)
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
@@ -210,7 +212,7 @@ def tencent_quote(
             tradability_state = "trading_ohlc"
 
         code = key[2:] if key.casefold().startswith(("sh", "sz", "bj")) else key
-        result[code] = {
+        result[code] = checked_tradability({
             "name": name,
             "price": price,
             "last_close": last_close,
@@ -235,7 +237,7 @@ def tencent_quote(
             "symbol": key,
             "quote_ts": quote_time[0] if quote_time else None,
             "quote_date": quote_time[1] if quote_time else None,
-        }
+        })
     return result
 
 

@@ -18,6 +18,7 @@ from urllib.parse import quote
 from core.article_identity import (
     MAX_READER_URL_CHARS, article_identity_key, is_safe_article_url,
 )
+from core.quote_quality import checked_tradability
 from db.llm_budget import account as account_llm_budget
 from db.article_queries import (
     get_cached_entry,
@@ -2101,6 +2102,35 @@ def _latest_trading_day(before: Optional[datetime] = None) -> str:
     return day.isoformat()
 
 
+def _checked_future_prices(cursor: sqlite3.Cursor, prices: list[dict[str, Any]]):
+    """Do not let a replayed placeholder outrank a correction at the same source time."""
+    for raw in prices:
+        price = checked_tradability(raw)
+        if (
+            price.get("tradability_state") == "missing_open"
+            and price.get("ts") is not None
+            and price.get("close_price") == price.get("prev_close")
+            and all(price.get(field) in (0, None) for field in (
+                "open_price", "high_price", "low_price", "volume", "amount",
+            ))
+        ):
+            # Normalization changes the legacy payload's UUID. A replay would
+            # otherwise earn a new recorded_at, undoing an independently
+            # confirmed suspension or a valid bar from that exact observation.
+            verified = cursor.execute(
+                "SELECT 1 FROM future_prices WHERE symbol = ? AND trade_date = ? AND ts = ? "
+                "AND close_price = ? AND (suspension_state = 'suspended' OR "
+                "(tradability_state IN ('trading_ohlc', 'limit_price_close') AND open_price > 0))",
+                (
+                    price["symbol"], price["trade_date"],
+                    _normalize_future_price_source_ts(price["ts"]), price["close_price"],
+                ),
+            ).fetchone()
+            if verified:
+                continue
+        yield price
+
+
 def store_future_prices(prices: List[Dict[str, Any]]) -> None:
     """Freeze source snapshots, then monotonically advance the current close."""
     with db_lock:
@@ -2115,7 +2145,7 @@ def store_future_prices(prices: List[Dict[str, Any]]) -> None:
                 "candidate",
                 "rival",
             )
-            for price in prices:
+            for price in _checked_future_prices(cursor, prices):
                 recorded_at = int(time.time())
                 source_ts = _normalize_future_price_source_ts(
                     price.get("ts", recorded_at)
