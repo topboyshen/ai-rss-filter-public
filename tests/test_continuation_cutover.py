@@ -37,6 +37,24 @@ def test_quiescent_lock_inventory_flags_descriptor_and_scan_limits(tmp_path, cap
     assert len(list(locks.iterdir())) == 3
 
 
+def test_cutover_counts_only_observed_growth_without_raising_target_capacity(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("AI_FILTER_DB_PATH", str(tmp_path / "test.db"))
+    monkeypatch.setattr(inventory, "BASE_JOURNAL_CAPACITY", 2)
+    monkeypatch.setattr(inventory, "MAX_FILES", 11)
+    directory = store.journal_directory()
+    for index in range(3):
+        link = f"https://example.invalid/{index}"
+        payload = dict(title="synthetic", summary="", prompt="test", feed_url="https://example.invalid/feed")
+        assert store.enqueue("v1", link, payload) == "stored"
+        with store.locked_record("v1", link) as record:
+            record.save(record.data | {"state": "completed"})
+    result = check(capsys, directory, expected=0)
+    assert result["journal_scan"] == {"minimum_units": 15, "shared_limit": 16}
+    assert check(capsys, directory, limit=3)["blockers"] == ["target_capacity"]
+    monkeypatch.setattr(inventory, "MAX_FILES", 10)
+    assert check(capsys, directory)["blockers"] == ["inventory_file_budget"]
+
+
 def test_cutover_inventory_is_read_only_and_blocks_active_work(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("AI_FILTER_DB_PATH", str(tmp_path / "test.db"))
     directory = store.journal_directory()

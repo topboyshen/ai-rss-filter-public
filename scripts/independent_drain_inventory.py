@@ -27,6 +27,10 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 MAX_FILES = 24000
+# The original shared budget included up to 4096 continuation identities.
+# Keep the extension bounded even if the store grows again.
+BASE_JOURNAL_CAPACITY = 4096
+BUDGETED_JOURNAL_CAPACITY = 8192
 MAX_BYTES = 272 * 1024**2
 MAX_SINGLE = 8 * 1024**2
 MAX_ARCHIVE_BYTES = 2 * 1024**3
@@ -91,10 +95,22 @@ def directory_identity(path):
     return _identity(info)
 
 
+def journal_file_limit(*, records, locks):
+    """Count only the fixed work of additional records and identity locks."""
+    def extra(count):
+        return max(0, min(count, BUDGETED_JOURNAL_CAPACITY) - BASE_JOURNAL_CAPACITY)
+
+    # Directory entry, open and first nonempty block per record. Each lock
+    # is enumerated at discovery and rechecked while held. Additional blocks
+    # and all other directories keep sharing the original work allowance.
+    return MAX_FILES + 3 * extra(records) + 2 * extra(locks)
+
+
 class Reader:
     def __init__(self, seconds):
         require(type(seconds) is int and 1 <= seconds <= 10, "invalid inventory deadline")
         self.deadline, self.files, self.bytes = time.monotonic() + seconds, 0, 0
+        self.file_limit = MAX_FILES
         self.fingerprints = {}
         self._observed = {}
 
@@ -125,7 +141,7 @@ class Reader:
     def tick(self):
         require(time.monotonic() <= self.deadline, "inventory deadline")
         self.files += 1
-        require(self.files <= MAX_FILES, "inventory file budget")
+        require(self.files <= self.file_limit, "inventory file budget")
 
     def entries(self, path):
         directory_identity(path)
@@ -691,18 +707,25 @@ def retain_journal_locks(reader, journal, retain):
 
 def _journal(reader, path):
     states = {key: 0 for key in continuations.ACTIVE_STATES | continuations.TERMINAL_STATES}
-    locks = []
+    records = []
+    lock_dir = None
     for item in reader.entries(path):
         if item.name == ".lock":
             require(reader.read(item) == b"", "nonempty journal lock")
         elif item.name == ".locks":
-            locks = _identity_paths(reader, item)
+            lock_dir = item
         else:
             require(item.suffix == ".json" and HEX.fullmatch(item.stem), "unknown journal artifact")
-            value = continuations._validate(reader.json(item, continuations.MAX_RECORD_BYTES), key=item.stem)
-            states[value["state"]] += 1
-    require(sum(states.values()) <= continuations.MAX_RECORDS and len(locks) <= continuations.MAX_RECORDS,
-            "journal hard capacity")
+            records.append(item)
+    require(len(records) <= continuations.MAX_RECORDS, "journal hard capacity")
+    # At capacity the second lock enumeration can cross the base limit.
+    # Account for known record names first. Never reset the reader's counters.
+    reader.file_limit = journal_file_limit(records=len(records), locks=0)
+    locks = _identity_paths(reader, lock_dir) if lock_dir else []
+    reader.file_limit = journal_file_limit(records=len(records), locks=len(locks))
+    for item in records:
+        value = continuations._validate(reader.json(item, continuations.MAX_RECORD_BYTES), key=item.stem)
+        states[value["state"]] += 1
     return states, locks
 
 
