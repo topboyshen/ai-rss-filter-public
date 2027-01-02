@@ -360,6 +360,12 @@ def test_first_blacklisted_overflow_requires_no_model_or_journal(monkeypatch, pi
     assert result["status"] == "success" and stats[-1]["blacklist_hits"] == 2
     assert not ET.fromstring(cached[-1][1]).findall("channel/item")
     assert not p.calls and _record(p.cfg, LINK) is None
+    first = processor.DB.get_terminal_decision(LINK, p.cfg["scoring_strategy_version"], FEED)
+    assert first and first["terminal_reason"] == "blacklist" and first["raw_title"] == _entry().title
+    assert refresh._execute_feed_refresh()["status"] == "success"
+    again = processor.DB.get_terminal_decision(LINK, p.cfg["scoring_strategy_version"], FEED)
+    assert again["first_seen_at"] == first["first_seen_at"]
+    assert not p.calls and _record(p.cfg, LINK) is None and _rows() == ([], [])
 
 
 @pytest.mark.parametrize("threshold,expected", [(0, 1), (0.1, 0)])
@@ -494,3 +500,46 @@ def test_web_process_serves_the_worker_zero_selection_round_as_complete(monkeypa
     assert b"<item>" not in response.data
     assert b"ai-filter-round-complete" in response.data
     assert b"old article" not in response.data
+
+
+def test_overflow_blacklist_failed_write_is_not_a_successful_filter(monkeypatch, pipeline):  # noqa: F811
+    p = pipeline
+    stats, _ = _independent_score_rss(monkeypatch, p)
+    p.cfg["_blacklist_re"] = re.compile("First|" + re.escape(_entry().title))
+    record = processor.DB.record_terminal_decision
+
+    def fail_tail(link, *args, **kwargs):
+        if link == LINK:
+            raise OSError("synthetic write error")
+        record(link, *args, **kwargs)
+
+    monkeypatch.setattr(processor.DB, "record_terminal_decision", fail_tail)
+    result = refresh._execute_feed_refresh()
+    assert result["status"] == "partial" and not result["collection_complete"]
+    assert stats[-1]["rss_overflow_errors"] == 1 and stats[-1]["blacklist_hits"] == 1
+    assert processor.DB.get_terminal_decision(LINK, p.cfg["scoring_strategy_version"], FEED) is None
+    assert not p.calls and _record(p.cfg, LINK) is None
+    monkeypatch.setattr(processor.DB, "record_terminal_decision", record)
+    assert refresh._execute_feed_refresh()["status"] == "success"
+    assert processor.DB.get_terminal_decision(LINK, p.cfg["scoring_strategy_version"], FEED)
+
+
+def test_tail_rejection_is_durable_only_on_capture(pipeline):  # noqa: F811
+    p = pipeline
+    p.cfg["_blacklist_re"] = re.compile("风险提示")
+    item = _entry(title="<b>复牌</b> 风险提示")
+    item.update(published_precision="day", source_date="2026-01-05", first_seen_at=1767600000)
+    version = p.cfg["scoring_strategy_version"]
+    for capture in (False, True):
+        outcomes = processor._resolve_feed_overflow([item], PROMPT, p.cfg, FEED, capture)
+        assert outcomes[LINK] == (None, "blacklist")
+        row = processor.DB.get_terminal_decision(LINK, version, FEED)
+        if not capture:
+            assert row is None
+            continue
+        assert row["raw_title"] == "复牌 风险提示"
+        assert row["first_seen_at"] == 1767600000 and row["source_date"] == "2026-01-05"
+        assert row["published_precision"] == "day" and row["published_at"] is None
+        assert not processor.DB.get_terminal_decision(LINK, version, FEED + "/other")
+        assert not processor.DB.get_terminal_decision(LINK, version + "-other", FEED)
+    assert not p.calls and _record(p.cfg, LINK) is None

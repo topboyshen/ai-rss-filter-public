@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { flushPromises, mount } from "@vue/test-utils"
 import { afterEach, describe, expect, it } from "vitest"
+import { newsRowKeys } from "@/lib/status"
 import TodayPage from "@/pages/TodayPage.vue"
 import NewsRow from "@/components/NewsRow.vue"
 import FeedNotices from "@/components/FeedNotices.vue"
@@ -43,6 +44,30 @@ afterEach(() => {
 })
 
 describe("TodayPage renders server groups and backend event fields", () => {
+  it("keeps headlines for one event distinct without exposing article URLs in reading state", () => {
+    const snapshot = fourSectionHomeResponse()
+    const items = snapshot.modules.news.data!.items
+    const sameEvent = { ...items[1], event_id: "00000000-0000-4000-8000-000000000042" }
+    items[1] = { ...sameEvent, url: "https://source.test/1?tag=private" }
+    items[2] = { ...sameEvent, url: "https://source.test/2" }
+    installSnapshot(snapshot)
+    const wrapper = mountToday()
+    const ids = wrapper.findAll("[id]").map((node) => node.attributes("id"))
+    expect(new Set(ids).size).toBe(ids.length)
+    const keys = wrapper.findAll("article[data-reading-key]").map((node) => node.attributes("data-reading-key"))
+    expect(new Set(keys).size).toBe(items.length)
+    expect(keys.join(",")).toMatch(/^[a-z0-9,-]+$/)
+    expect(newsRowKeys([...items].reverse()).map((row) => row.story)).toEqual([...keys].reverse())
+    wrapper.unmount()
+  })
+
+  it("tracks ordinary stories independently of link tracking parameters and event assignment", () => {
+    const item = readyHomeResponse().modules.news.data!.items[0]
+    const revised = { ...item, event_id: null, url: item.url + "?tracking=123" }
+    expect(newsRowKeys([item])[0].story).toBe(newsRowKeys([revised])[0].story)
+    expect(newsRowKeys([item, item])[0].story).not.toBe(newsRowKeys([item, item])[1].story)
+  })
+
   it("separates a wire headline from its introduction without shortening the original action", async () => {
     const response = readyHomeResponse()
     const item = response.modules.news.data!.items[0]!

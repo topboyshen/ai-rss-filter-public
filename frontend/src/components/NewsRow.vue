@@ -4,7 +4,7 @@ import type { NewsItem } from "@/api/types"
 import OriginalAction from "./OriginalAction.vue"
 import ReasonDetails from "./ReasonDetails.vue"
 import { collectedTimeParts, formatScore } from "@/lib/format"
-import { sectionLabel } from "@/lib/status"
+import { sectionLabel, type NewsRowKey } from "@/lib/status"
 import { rememberFocus } from "@/composables/routeMemory"
 import { eventDetailRoute } from "@/lib/events"
 
@@ -14,9 +14,10 @@ const props = defineProps<{
   index: number
   forceDate?: boolean
   grouped?: boolean
+  rowKey?: NewsRowKey
 }>()
 
-const key = computed(() => props.item.event_id ?? `idx-${props.index}`)
+const key = computed(() => props.rowKey?.link ?? props.item.event_id ?? `idx-${props.index}`)
 const linkId = computed(() => `news-link-${key.value}`)
 const eventLinkId = computed(() => `news-event-link-${key.value}`)
 const eventLink = computed(() => eventDetailRoute(props.item.event_id, "overview"))
@@ -29,6 +30,7 @@ const timeParts = computed(() =>
   <article
     class="grid grid-cols-1 gap-0.5 border-b border-rule py-3.5 lg:grid-cols-[auto_minmax(0,1fr)] lg:gap-2 lg:py-[19px]"
     :data-testid="`news-row-${index}`"
+    :data-reading-key="rowKey?.story"
   >
     <div class="news-time text-[13px] text-muted tabular lg:min-w-[62px] lg:text-[15px]">
       <span v-if="timeParts.dateLabel" class="mr-1.5 whitespace-nowrap text-[13px] lg:mr-0 lg:block">{{ timeParts.dateLabel }}</span>
@@ -40,6 +42,7 @@ const timeParts = computed(() =>
         <RouterLink
           v-if="eventLink"
           :id="linkId"
+          data-reading-action="title"
           :to="eventLink"
           class="hover:underline hover:underline-offset-4"
           @click="rememberFocus(linkId)"
@@ -47,6 +50,7 @@ const timeParts = computed(() =>
         <a
           v-else
           :id="linkId"
+          data-reading-action="title"
           :href="item.url"
           target="_blank"
           rel="noopener noreferrer"
@@ -67,6 +71,7 @@ const timeParts = computed(() =>
         <RouterLink
           v-if="eventLink"
           :id="eventLinkId"
+          data-reading-action="event"
           :to="eventLink"
           class="link touch-target inline-flex items-center gap-1 text-[13px] font-semibold"
           :data-testid="`news-event-${index}`"

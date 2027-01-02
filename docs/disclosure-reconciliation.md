@@ -1,5 +1,7 @@
 # 公告对账和阅读时间
 
+[文档索引](index.md) · [首页接口](home-api.md) · [事件雷达](event-radar-semantics.md)
+
 ## 独立采集
 
 深交所上市公司公告订阅沿用原有窗口。设定 worker 环境变量 `AI_FILTER_SZSE_CATALOGUE=1` 后，常规刷新结束时会在独立线程复核[交易所清单](https://www.szse.cn/disclosure/listed/notice/index.html)。默认为 0。开关仅对 worker 生效。停用后保留已存文件。清单不会进入评分、推送、事件、模拟账户或普通新闻排名。

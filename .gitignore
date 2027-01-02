@@ -83,3 +83,15 @@ data/releases/
 /data/public_quality/.quality.v1.*.tmp
 /data/public_quality-[0-9]*/quality.v1.json
 /data/public_quality-[0-9]*/.quality.v1.*.tmp
+
+# Worker progress, exchange reconciliation and their atomic writes.
+/data/szse_catalogue/writer.lock
+/data/szse_catalogue/catalogue.sqlite3-*
+/data/home_projection/home-collection-progress-v1.json
+/data/home_projection/.home-collection-progress-v1.json.*.tmp
+/data/home_projection/szse-review-v1.json
+/data/home_projection/.szse-review-v1.json.*.tmp
+/data/home_projection-[0-9]*/home-collection-progress-v1.json
+/data/home_projection-[0-9]*/.home-collection-progress-v1.json.*.tmp
+/data/home_projection-[0-9]*/szse-review-v1.json
+/data/home_projection-[0-9]*/.szse-review-v1.json.*.tmp
