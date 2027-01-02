@@ -452,8 +452,8 @@ def test_authenticated_real_dashboard_renders_unknowns_and_escapes_errors(
     assert "未测" in body and "0ms" not in body
     assert "仅记录" in body
     assert "不是误拒率" in body
-    assert "实际评分模型：Qwen / Kimi" in body
-    assert "开发辅助：GPT-5.5" in body
+    assert "评分与复核模型以实际调用统计为准" in body
+    assert "Qwen / Kimi" not in body and "开发辅助" not in body
     assert error not in body
     assert "&lt;script&gt;" in body
     assert response.headers["Cache-Control"].startswith("no-store")

@@ -79,6 +79,7 @@ data/releases/
 /data/home_projection/.home_*.v1.json.*.tmp
 /data/home_projection-[0-9]*/home_*.v1.json
 /data/home_projection-[0-9]*/.home_*.v1.json.*.tmp
+/data/quality-review.v1.json
 /data/public_quality/quality.v1.json
 /data/public_quality/.quality.v1.*.tmp
 /data/public_quality-[0-9]*/quality.v1.json

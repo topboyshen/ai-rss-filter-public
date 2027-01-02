@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from "vue"
 import { RouterLink } from "vue-router"
+import ExplanationReview from "@/components/ExplanationReview.vue"
 import { fetchQuality, ReadingApiError, type QualityResponse } from "@/api/reading"
 
 const quality = ref<QualityResponse | null>(null)
@@ -414,12 +415,7 @@ function retry(): void {
               <p class="mt-2 text-muted">调用次数、校验尝试与基础评分记录为不同计量单位，不能组成逐条对应的通过率漏斗；保守中性不是模型错误率。</p>
             </template>
           </div>
-          <div class="rounded border border-rule p-3 text-[13px] leading-relaxed">
-            <h3 class="text-base font-semibold">解释质量状态</h3>
-            <p class="mt-2"><span class="font-semibold">{{ quality.explanation_quality.label }}</span>（{{ quality.explanation_quality.status }}）</p>
-            <p class="mt-1 text-muted">{{ quality.explanation_quality.note }}</p>
-            <p class="mt-2 text-muted">本页只读取公开白名单汇总，不包含文章级诊断、原始正文、模型身份、错误明细或管理链接。</p>
-          </div>
+          <ExplanationReview :report="quality.explanation_quality" />
         </div>
       </section>
 

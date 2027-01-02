@@ -86,8 +86,8 @@ def test_quality_sections_preserve_original_counters_context_and_auth_explanatio
     ):
         assert sentence in processing
     assessment = parsed.text("mq-assessment")
-    assert "解释质量：尚未评估（本页未接入人工核对结果）" in assessment
-    assert "这不表示其他地方不存在人工核对" in assessment
+    assert "解释质量 · 待核对" in assessment
+    assert "还没有可展示的复核批次。" in assessment
     assert "查看记录（需后台登录）" in assessment
     assert "按缓存条目时间查看当前契约近24小时的现存记录，最多50条" in assessment
     assert "两处查询的时间口径不同" in assessment
@@ -118,7 +118,7 @@ def test_quality_unobserved_processing_does_not_become_zero_or_quality_failure(s
     assert expected in parsed.text("mq-processing")
     assert not parsed.matching("mq-metric")
     assert "调用尝试 0 次" not in parsed.text("mq-processing")
-    assert "解释质量：尚未评估" in parsed.text("mq-assessment")
+    assert "解释质量 · 待核对" in parsed.text("mq-assessment")
     assert "处理状态" not in parsed.text("mq-assessment")
     assert "解释质量" not in parsed.text("mq-processing")
 
@@ -136,7 +136,7 @@ def test_quality_observed_empty_window_retains_zero_and_unknown_validation():
     assert "未观测到校验记录；校验结果未知" in parsed.text("mq-metrics")
     assert "基础评分记录 0 条" in parsed.text("mq-metrics")
     assert "0%" not in parsed.text("mq-metrics")
-    assert "解释质量：尚未评估" in parsed.text("mq-assessment")
+    assert "解释质量 · 待核对" in parsed.text("mq-assessment")
 
 
 @pytest.mark.parametrize("stale,degraded,running,status,color", [

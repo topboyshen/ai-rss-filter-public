@@ -113,14 +113,15 @@ def test_digest_rss_keeps_untrusted_html_inert_inside_cdata():
     assert "&lt;svg/onload=alert(1)&gt;]]&gt;tail" in root.find("./channel/item/description").text
 
 
-def test_root_page_escapes_dynamic_config_values(monkeypatch):
+def test_root_page_escapes_dynamic_config_values_and_omits_feed_urls(monkeypatch):
     import routes.dashboard_routes as dashboard_routes
 
+    monkeypatch.setattr(dashboard_routes, "release_version", lambda: XSS)
     monkeypatch.setattr(
         dashboard_routes,
         "_cfg",
         lambda: {
-            "feeds": [{"url": XSS}],
+            "feeds": [{"url": "https://private-feed.invalid/?token=never-print"}],
             "threshold": {"similarity": XSS},
         },
     )
@@ -135,6 +136,9 @@ def test_root_page_escapes_dynamic_config_values(monkeypatch):
         body = client.get("/").get_data(as_text=True)
 
     assert XSS not in body
+    assert "private-feed.invalid" not in body and "never-print" not in body
+    assert "Local/Qwen" not in body and "configured fallback" not in body
+    assert 'href="/score-backtest"' in body and "实际调用" in body
     assert body.count("&lt;svg/onload=alert(1)&gt;") >= 4
 
 

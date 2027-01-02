@@ -421,6 +421,16 @@ export interface QualityOverview {
   final_paths: Record<string, number>
 }
 
+export interface ExplanationQuality {
+  status: string
+  label: string
+  note: string
+  reviewed_on?: string
+  human?: { reviewed: number; supported: number }
+  blind?: { start?: string; end?: string; events: number; important: number; missed_before: number; missed_after: number }
+  audit?: { start?: string; end?: string; cases: number; titles_accepted: number; false_claims_accepted: number; originals_missing: number }
+}
+
 export interface QualityResponse {
   schema_version: 1
   state: "ready" | "stale"
@@ -429,7 +439,7 @@ export interface QualityResponse {
   strategy_version: string
   mapping_version: string
   overview: QualityOverview
-  explanation_quality: { status: string; label: string; note: string }
+  explanation_quality: ExplanationQuality
   score_backtest: Record<string, unknown>
   mapping_validation: Record<string, unknown>
 }
